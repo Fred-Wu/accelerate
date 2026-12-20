@@ -1,0 +1,374 @@
+mod closure;
+mod functions;
+mod jit;
+mod native_registry;
+mod runtime;
+mod shape;
+mod syntax;
+
+use extendr_api::prelude::*;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::time::Instant;
+
+const UNBOUND: i32 = 0;
+const LOGICAL: i32 = 1;
+const INTEGER: i32 = 2;
+const DOUBLE: i32 = 3;
+
+const VECTOR: u8 = 1;
+const WRITE: u8 = 2;
+const INDEX: u8 = 4;
+const SEQUENCE_INPUT: u8 = 8;
+const READ_ELEMENTS: u8 = 16;
+const FILLS: u8 = 32;
+const CALLABLE: u8 = 128;
+
+// The generated code accesses these fields by offset. Each invocation keeps
+// its own R objects alive for as long as their data addresses are in use.
+#[repr(C)]
+#[derive(Default)]
+struct Slot {
+    data: *mut c_void,
+    object: *mut c_void,
+    scalar: f64,
+    len: i32,
+    rows: i32,
+    cols: i32,
+    kind: i32,
+    dirty: i32,
+    read: i32,
+    start: i32,
+    delayed: bool,
+    reused_zero: bool,
+}
+
+struct Entry {
+    types: Vec<i32>,
+    access: Vec<shape::Access>,
+    helper: Option<Rc<syntax::Program>>,
+    kernel: Option<jit::Kernel>,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: Vec<Entry>,
+    runs: u64,
+    retries: u64,
+    iterations: u64,
+    calls: u64,
+    inlined: u64,
+    compile_seconds: f64,
+}
+
+struct Plan {
+    program: Rc<syntax::Program>,
+    cache: RefCell<Cache>,
+}
+
+impl Cache {
+    fn run(
+        &mut self,
+        program: &syntax::Program,
+        call: &mut runtime::Invocation,
+    ) -> Result<bool, Robj> {
+        let access = call
+            .layout
+            .as_ref()
+            .map_or(&[][..], |layout| layout.inputs.as_slice());
+        let slots = &call.slots;
+        let helper = &call.inlined;
+        // Dimensions and lengths are checked on every invocation.
+        let key: Vec<_> = slots.iter().map(|s| s.kind).collect();
+        let index = match self.entries.iter().position(|entry| {
+            entry.types == key
+                && entry.access == access
+                && match (&entry.helper, helper) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    _ => false,
+                }
+        }) {
+            Some(i) => i,
+            None => {
+                if self.entries.len() == 8 {
+                    return Ok(false);
+                }
+                let start = Instant::now();
+                let kernel = jit::compile(program, &key, helper.clone(), access);
+                self.compile_seconds += start.elapsed().as_secs_f64();
+                self.entries.push(Entry {
+                    types: key,
+                    access: access.to_vec(),
+                    helper: helper.clone(),
+                    kernel,
+                });
+                self.entries.len() - 1
+            }
+        };
+        let Some(kernel) = &self.entries[index].kernel else {
+            return Ok(false);
+        };
+        if let Some(kind) = kernel.output_kind
+            && call.allocate_output(kind).is_none()
+        {
+            return Ok(false);
+        }
+        let helper = &call.inlined;
+        if let Some([iterations, calls]) = kernel.run(
+            &mut call.slots,
+            program.rmath.as_ref(),
+            helper.as_ref().and_then(|p| p.rmath.as_ref()),
+        )? {
+            self.runs += 1;
+            self.iterations += iterations;
+            if helper.is_some() {
+                self.inlined += calls;
+            } else {
+                self.calls += calls;
+            }
+            Ok(true)
+        } else {
+            self.retries += 1;
+            Ok(false)
+        }
+    }
+}
+
+#[extendr]
+fn rcpp_providers() -> List {
+    native_registry::rcpp()
+}
+
+#[extendr]
+fn user_target(ptr: Robj, arity: i32) -> Robj {
+    native_registry::scalar(&ptr, arity)
+        .map(ExternalPtr::new)
+        .into()
+}
+
+// Select a typed target only for a literal or directly bound function.
+// Keep promises containing expressions lazy, including on zero-trip loops.
+#[extendr]
+fn native_matches(frame: Environment, parameters: List, functions: List) -> Robj {
+    let mut matches = Vec::with_capacity(parameters.len());
+    for parameter in parameters.values() {
+        let Some(name) = parameter.as_symbol() else {
+            return ().into();
+        };
+        let Some(f) = runtime::function_argument(&name, &frame) else {
+            return ().into();
+        };
+        let Some(i) = functions
+            .values()
+            .position(|candidate| unsafe { candidate.get() == f.get() })
+        else {
+            return ().into();
+        };
+        matches.push((i + 1) as i32);
+    }
+    matches.into()
+}
+
+#[extendr]
+fn plan(expr: Robj, #[extendr(default = ".registry")] registry: Environment) -> Robj {
+    make_plan(syntax::parse(&expr, &registry, false))
+}
+
+#[extendr]
+fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
+    let mut parsed = syntax::parse(&expr, &registry, true);
+    if let Some(site) = parsed.as_mut().and_then(|p| p.helper.as_mut()) {
+        site.allow_r = direct;
+    }
+    make_plan(parsed)
+}
+
+#[extendr]
+fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
+    make_plan(syntax::parse_scalar(&expr, &params, &registry, dispatch))
+}
+
+fn make_plan(parsed: Option<syntax::Program>) -> Robj {
+    match parsed {
+        Some(program) => ExternalPtr::new(Plan {
+            program: Rc::new(program),
+            cache: RefCell::default(),
+        })
+        .into(),
+        None => ().into(),
+    }
+}
+
+// A serialized plan has a null address. Its original R loop remains usable.
+fn get_plan(ptr: &Robj) -> Option<&Plan> {
+    if !ptr.is_external_pointer()
+        || unsafe { ptr.external_ptr_tag() }.as_str() != Some(std::any::type_name::<Plan>())
+    {
+        return None;
+    }
+    let plan: &ExternalPtr<Plan> = ptr.try_into().ok()?;
+    plan.try_addr().ok()
+}
+
+#[extendr]
+fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
+    let Some(plan) = get_plan(&ptr) else {
+        return true.into();
+    };
+    let program = &plan.program;
+    if program.scalar.is_some() || !runtime::eligible(program, &frame) {
+        return true.into();
+    }
+    let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
+        // Plain sequence arguments use the same peek and commit path as
+        // other inputs. Only re-enter R when an expression needs evaluation.
+        if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
+            return sym.into();
+        }
+        return true.into();
+    };
+    match execute(plan, &mut call) {
+        Ok(true) => {
+            call.commit(program, &frame);
+            false.into()
+        }
+        Ok(false) => true.into(),
+        Err(condition) => condition,
+    }
+}
+
+// Rewriting the operands of a base primitive is safe only while a
+// user-defined function cannot capture them or change their evaluation order.
+#[extendr]
+fn base_visible(names: Vec<String>, frame: Environment) -> bool {
+    let ops: Vec<_> = names.into_iter().map(Symbol::from_string).collect();
+    runtime::unmasked(&ops, &frame)
+}
+
+#[extendr]
+fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
+    let Some(plan) = get_plan(&ptr) else {
+        return ().into();
+    };
+    let program = &plan.program;
+    if program.scalar.is_none() || !runtime::eligible(program, &frame) {
+        return ().into();
+    }
+    let Some(mut call) = runtime::Invocation::prepare_function(program, &frame) else {
+        return runtime::function_promise(program, &frame).map_or_else(|| ().into(), Into::into);
+    };
+    match execute(plan, &mut call) {
+        Ok(true) => call.result(),
+        Ok(false) => ().into(),
+        Err(condition) => condition,
+    }
+}
+
+fn execute(plan: &Plan, call: &mut runtime::Invocation) -> Result<bool, Robj> {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut cache) = plan.cache.try_borrow_mut() else {
+            return Ok(false);
+        };
+        cache.run(&plan.program, call)
+    }))
+    .unwrap_or(Ok(false));
+    if !matches!(result, Ok(true)) {
+        call.restore_outputs();
+    }
+    result
+}
+
+#[extendr]
+fn can_scan(ptr: Robj, frame: Environment) -> bool {
+    get_plan(&ptr)
+        .is_some_and(|plan| !plan.program.draws() && runtime::eligible(&plan.program, &frame))
+        && runtime::unmasked(&["repeat", "{", "next"].map(Symbol::from_string), &frame)
+}
+
+// Search a numeric guard up to the first iteration needing R. The plan
+// contains only "for (i in seq_along(x)) if (test) break". No writes
+// escape this invocation. R performs the actual iteration in its own frame.
+#[extendr]
+fn seek(ptr: Robj, frame: Environment, start: i32, end: i32) -> Robj {
+    let Some(plan) = get_plan(&ptr) else {
+        return start.into();
+    };
+    let program = &plan.program;
+    let syntax::Stmt::For(index, syntax::Sequence::Count(syntax::Expr::Size(_, input)), _) =
+        &program.body
+    else {
+        return start.into();
+    };
+    if start < 1
+        || start >= end
+        || program.draws()
+        || !runtime::eligible(program, &frame)
+        || !runtime::search_ready(program, &frame)
+    {
+        return start.into();
+    }
+    let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
+        return start.into();
+    };
+    if call.slots[*input].len != end {
+        return start.into();
+    }
+    call.slots[*index].start = start - 1;
+    match execute(plan, &mut call) {
+        Ok(true) => (call.slots[*index].scalar as i32).into(),
+        Ok(false) => start.into(),
+        Err(condition) => condition,
+    }
+}
+
+#[extendr]
+fn stats(ptr: Robj) -> Robj {
+    let Some(plan) = get_plan(&ptr) else {
+        return ().into();
+    };
+    let cache = plan.cache.borrow();
+    let mut counts = vec![
+        cache
+            .entries
+            .iter()
+            .filter(|entry| entry.kernel.is_some())
+            .count() as f64,
+        cache.runs as f64,
+        cache.retries as f64,
+        cache.compile_seconds,
+    ];
+    if plan.program.helper.is_some() {
+        counts.extend([
+            cache.iterations as f64,
+            cache.calls as f64,
+            cache.inlined as f64,
+        ]);
+    }
+    counts.into()
+}
+
+extendr_module! {
+    mod accelerate;
+    fn rcpp_providers;
+    fn user_target;
+    fn native_matches;
+    fn plan;
+    fn needs_r;
+    fn can_scan;
+    fn seek;
+    fn callback_plan;
+    fn scalar_plan;
+    fn base_visible;
+    fn scalar_result;
+    fn stats;
+}
+
+// R loads the Rust cdylib directly and looks up this initializer by name.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn R_init_accelerate(info: *mut extendr_ffi::DllInfo) {
+    R_init_accelerate_extendr(info);
+    unsafe { extendr_ffi::R_forceSymbols(info, extendr_ffi::Rboolean::TRUE) };
+}

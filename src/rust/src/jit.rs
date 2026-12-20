@@ -1,0 +1,869 @@
+mod bounds;
+mod call;
+mod counted;
+mod emit_stats;
+mod helper;
+mod integer;
+mod map;
+mod offsets;
+mod sequence;
+
+use super::runtime::{Entry, Rmath};
+use super::shape::Access;
+use super::syntax::{Expr, Program, Stmt};
+use super::{DOUBLE, INDEX, INTEGER, LOGICAL, Slot, UNBOUND, VECTOR, WRITE};
+use cranelift_codegen::ir::{
+    AbiParam, Block, InstBuilder, MemFlagsData, Value,
+    condcodes::{FloatCC as F, IntCC as I},
+    types::{F64, I32, I64},
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module, default_libcall_names};
+use std::mem::{offset_of, size_of};
+use std::rc::Rc;
+
+#[repr(C)]
+struct Run {
+    slots: *mut Slot,
+    completed: i32,
+    counts: [u64; 2],
+}
+
+// The pointer never leaves its owning plan.
+pub struct Kernel {
+    module: Option<JITModule>,
+    entry: Entry,
+    pub output_kind: Option<i32>,
+}
+
+impl Kernel {
+    pub fn run(
+        &self,
+        slots: &mut [Slot],
+        math: Option<&Rmath>,
+        helper: Option<&Rmath>,
+    ) -> Result<Option<[u64; 2]>, extendr_api::Robj> {
+        let mut run = Run {
+            slots: slots.as_mut_ptr(),
+            completed: 0,
+            counts: [0; 2],
+        };
+        let data = std::ptr::from_mut(&mut run).cast();
+        unsafe {
+            if let Some(math) = math {
+                if !math.run(self.entry, data, helper)? {
+                    return Ok(None);
+                }
+            } else {
+                (self.entry)(data);
+            }
+        }
+        Ok((run.completed != 0).then_some(run.counts))
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            unsafe { module.free_memory() }
+        }
+    }
+}
+
+pub fn compile(
+    program: &Program,
+    types: &[i32],
+    inlined: Option<Rc<Program>>,
+    access: &[Access],
+) -> Option<Kernel> {
+    let builder =
+        JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?;
+    let mut module = JITModule::new(builder);
+    if module.target_config().pointer_type() != I64 {
+        return None;
+    }
+    let mut ctx = module.make_context();
+    ctx.func.signature.params.push(AbiParam::new(I64));
+    ctx.func.signature.returns.push(AbiParam::new(I64));
+    let id = module
+        .declare_function("accelerate", Linkage::Local, &ctx.func.signature)
+        .ok()?;
+    let mut context = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut context);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let run = b.block_params(entry)[0];
+    let base = b
+        .ins()
+        .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
+    let mut emitter = Emitter::new(&mut b, base, &program.roles, types, access);
+    emitter.inlined = inlined;
+    if program.helper.is_some() {
+        let zero = emitter.b.ins().iconst(I64, 0);
+        emitter.counts = Some([(); 2].map(|_| {
+            let count = emitter.b.declare_var(I64);
+            emitter.b.def_var(count, zero);
+            count
+        }));
+    }
+    let output_kind = if access.is_empty() {
+        emitter.statement(&program.body, None)?;
+        None
+    } else {
+        Some(emitter.map(&program.body, access)?)
+    };
+    emitter.finish(run);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    if module.define_function(id, &mut ctx).is_err() || module.finalize_definitions().is_err() {
+        unsafe { module.free_memory() }
+        return None;
+    }
+    let code = module.get_finalized_function(id);
+    let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+    Some(Kernel {
+        module: Some(module),
+        output_kind,
+        entry,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct LoopIndex {
+    one_based: Value,
+    // Vector and dimension that bound this counter, when known.
+    bound: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct Local {
+    role: u8,
+    kind: i32,
+    needs_init: bool,
+    // An index proven valid for a loop body or an adjacent store.
+    index: Option<LoopIndex>,
+    // Hoist the fixed buffer address and length out of the loop.
+    buffer: Option<(Value, Value)>,
+    scalar: Variable,
+    read: Variable,
+    dirty: Variable,
+}
+
+impl Local {
+    fn may_be_missing(&self) -> bool {
+        self.role & INDEX != 0 || self.buffer.is_some()
+    }
+
+    fn new(b: &mut FunctionBuilder<'_>, role: u8, initial: Number, zero: Value) -> Self {
+        let (scalar, value) = if initial.1 == INTEGER {
+            (b.declare_var(I64), b.ins().fcvt_to_sint_sat(I64, initial.0))
+        } else {
+            (b.declare_var(F64), initial.0)
+        };
+        let read = b.declare_var(I32);
+        let dirty = b.declare_var(I32);
+        b.def_var(scalar, value);
+        b.def_var(read, zero);
+        b.def_var(dirty, zero);
+        Self {
+            role,
+            kind: initial.1,
+            needs_init: initial.1 == UNBOUND || role & INDEX != 0,
+            index: None,
+            buffer: None,
+            scalar,
+            read,
+            dirty,
+        }
+    }
+}
+
+// Numeric expressions cross the R and scalar-call boundaries as binary64.
+// Keep the R type for promotion, overflow checks, stores and write-back.
+#[derive(Clone, Copy)]
+struct Number(Value, i32);
+
+struct Emitter<'a, 'b> {
+    b: &'a mut FunctionBuilder<'b>,
+    base: Value,
+    bail: Block,
+    locals: Vec<Local>,
+    prechecked: Vec<bounds::Access>,
+    checked_path: bool,
+    offsets: offsets::Offsets,
+    drawing: Variable,
+    uses_rng: bool,
+    counts: Option<[Variable; 2]>,
+    nested: bool,
+    inlined: Option<Rc<Program>>,
+}
+
+const MEM: MemFlagsData = MemFlagsData::new();
+// The invocation keeps each buffer's base address and dimensions fixed for the entire call.
+const LAYOUT: MemFlagsData = MemFlagsData::trusted().with_readonly(true);
+
+fn field(i: usize, offset: usize) -> i32 {
+    (i * size_of::<Slot>() + offset) as i32
+}
+
+fn size_offset(op: &str) -> Option<usize> {
+    Some(match op {
+        "length" => offset_of!(Slot, len),
+        "nrow" => offset_of!(Slot, rows),
+        "ncol" => offset_of!(Slot, cols),
+        _ => return None,
+    })
+}
+
+impl<'a, 'b> Emitter<'a, 'b> {
+    fn new(
+        b: &'a mut FunctionBuilder<'b>,
+        base: Value,
+        roles: &[u8],
+        kinds: &[i32],
+        access: &[Access],
+    ) -> Self {
+        let bail = b.create_block();
+        b.set_cold_block(bail);
+        let zero = b.ins().iconst(I32, 0);
+        let drawing = b.declare_var(I32);
+        b.def_var(drawing, zero);
+        let mut locals = Vec::new();
+        for (i, (&role, &kind)) in roles.iter().zip(kinds).enumerate() {
+            let initial = b
+                .ins()
+                .load(F64, MEM, base, field(i, offset_of!(Slot, scalar)));
+            let mut local = Local::new(b, role, Number(initial, kind), zero);
+            let mapped = !access.is_empty()
+                && (i == kinds.len() - 1 || access.get(i).is_some_and(|a| *a != Access::Scalar));
+            if role & VECTOR != 0 || mapped {
+                let ptr = b
+                    .ins()
+                    .load(I64, LAYOUT, base, field(i, offset_of!(Slot, data)));
+                let len = b
+                    .ins()
+                    .load(I32, LAYOUT, base, field(i, offset_of!(Slot, len)));
+                local.buffer = Some((ptr, b.ins().uextend(I64, len)));
+            }
+            locals.push(local);
+        }
+        Self {
+            b,
+            base,
+            bail,
+            locals,
+            prechecked: Vec::new(),
+            checked_path: false,
+            offsets: offsets::Offsets::default(),
+            drawing,
+            uses_rng: false,
+            counts: None,
+            nested: false,
+            inlined: None,
+        }
+    }
+
+    fn increment(&mut self, counter: usize) {
+        if let Some(counts) = self.counts {
+            let v = self.b.use_var(counts[counter]);
+            let next = self.b.ins().iadd_imm_s(v, 1);
+            self.b.def_var(counts[counter], next);
+        }
+    }
+
+    fn finish(mut self, run: Value) {
+        if let Some(counts) = self.counts {
+            for (i, count) in counts.iter().enumerate() {
+                let value = self.b.use_var(*count);
+                let offset = offset_of!(Run, counts) + i * size_of::<u64>();
+                self.b.ins().store(MEM, value, run, offset as i32);
+            }
+        }
+        for i in 0..self.locals.len() {
+            let slot = self.locals[i];
+            let read = self.b.use_var(slot.read);
+            self.b
+                .ins()
+                .store(MEM, read, self.base, field(i, offset_of!(Slot, read)));
+            if slot.role & WRITE == 0 {
+                continue;
+            }
+            let dirty = self.b.use_var(slot.dirty);
+            self.b
+                .ins()
+                .store(MEM, dirty, self.base, field(i, offset_of!(Slot, dirty)));
+            if slot.role & VECTOR == 0 {
+                let value = self.scalar_value(slot);
+                let kind = self.b.ins().iconst(I32, slot.kind as i64);
+                self.b
+                    .ins()
+                    .store(MEM, value, self.base, field(i, offset_of!(Slot, scalar)));
+                self.b
+                    .ins()
+                    .store(MEM, kind, self.base, field(i, offset_of!(Slot, kind)));
+            }
+        }
+        // Publish R's seed only after every guard has passed. On a retry
+        // the original R loop loads the same seed it started with.
+        if self.uses_rng {
+            self.rng_state(false);
+        }
+        let ok = self.b.ins().iconst(I32, 1);
+        self.b
+            .ins()
+            .store(MEM, ok, run, offset_of!(Run, completed) as i32);
+        self.b.ins().jump(self.bail, &[]);
+        self.b.switch_to_block(self.bail);
+        // R_tryCatch expects a valid R object. Only the success path sets
+        // completed, so a failed guard can use this same return block.
+        let nil = self
+            .b
+            .ins()
+            .iconst(I64, unsafe { extendr_ffi::R_NilValue } as i64);
+        self.b.ins().return_(&[nil]);
+    }
+
+    fn guard(&mut self, ok: Value) {
+        let pass = self.b.create_block();
+        self.offsets.guard(self.b.current_block(), pass);
+        self.b.ins().brif(ok, pass, &[], self.bail, &[]);
+        self.b.switch_to_block(pass);
+    }
+
+    fn read(&mut self, id: usize) {
+        let local = self.locals[id];
+        if local.needs_init {
+            let dirty = self.b.use_var(local.dirty);
+            self.guard(dirty);
+            return;
+        }
+        let one = self.b.ins().iconst(I32, 1);
+        // Element stores always access the original vector binding. Only
+        // scalar reassignment can replace a promise before its first read.
+        let read = if local.role & (VECTOR | WRITE) == WRITE {
+            let dirty = self.b.use_var(local.dirty);
+            let prev = self.b.use_var(local.read);
+            self.b.ins().select(dirty, prev, one)
+        } else {
+            one
+        };
+        self.b.def_var(local.read, read);
+    }
+
+    fn write(&mut self, id: usize) {
+        self.offsets.invalidate(id);
+        let one = self.b.ins().iconst(I32, 1);
+        self.b.def_var(self.locals[id].dirty, one);
+    }
+
+    fn truth(&mut self, x: Value) -> Value {
+        let zero = self.b.ins().f64const(0.0);
+        self.b.ins().fcmp(F::NotEqual, x, zero)
+    }
+
+    fn logical(&mut self, test: Value) -> Number {
+        let x = self.b.ins().uextend(I32, test);
+        Number(self.b.ins().fcvt_from_sint(F64, x), LOGICAL)
+    }
+
+    fn checked(&mut self, x: Value, kind: i32) -> Number {
+        if kind == INTEGER {
+            let limit = self.b.ins().f64const(i32::MAX as f64);
+            let magnitude = self.b.ins().fabs(x);
+            let ok = self.b.ins().fcmp(F::LessThanOrEqual, magnitude, limit);
+            self.guard(ok);
+            // Integer operations cannot produce a negative zero.
+            let zero = self.b.ins().f64const(0.0);
+            return Number(self.b.ins().fadd(x, zero), kind);
+        }
+        let ordered = self.b.ins().fcmp(F::Ordered, x, x);
+        self.guard(ordered);
+        Number(x, kind)
+    }
+
+    fn dim(&mut self, id: usize, offset: usize) -> Value {
+        if offset == offset_of!(Slot, len) {
+            return self.locals[id].buffer.unwrap().1;
+        }
+        let v = self.b.ins().load(I32, LAYOUT, self.base, field(id, offset));
+        self.b.ins().uextend(I64, v)
+    }
+
+    fn exact_integer(&mut self, n: Number) -> Option<Value> {
+        if n.1 == LOGICAL {
+            return None;
+        }
+        let v = self.b.ins().fcvt_to_sint_sat(I64, n.0);
+        let back = self.b.ins().fcvt_from_sint(F64, v);
+        let exact = self.b.ins().fcmp(F::Equal, n.0, back);
+        self.guard(exact);
+        Some(v)
+    }
+
+    fn subscript(&mut self, expr: &Expr, id: usize, offset: usize) -> Option<Value> {
+        if let Some(proven) = self.proven_offset(expr, id, offset) {
+            return Some(proven);
+        }
+        let key = self.offset_key(expr, id, offset);
+        if let Some(key) = key
+            && let Some(index) = self.offsets.get(self.b.current_block(), key)
+        {
+            return Some(index);
+        }
+        let (base, shift) = bounds::split_shift(expr);
+        let index =
+            if matches!(base, Expr::Element(..) | Expr::Scalar(_)) && self.integer_expr(base) {
+                // A single valid R integer shift cannot move NA_INTEGER above
+                // zero. Widening first lets one unsigned test reject missing,
+                // overflowing, zero, negative and out-of-bounds positions.
+                let raw = self.raw_integer(base)?;
+                self.b.ins().iadd_imm_s(raw, shift - 1)
+            } else {
+                let value = if self.integer_expr(expr) {
+                    self.integer_value(expr)?
+                } else {
+                    let n = self.expr(expr)?;
+                    self.exact_integer(n)?
+                };
+                self.b.ins().iadd_imm_s(value, -1)
+            };
+        let limit = self.dim(id, offset);
+        let ok = self.b.ins().icmp(I::UnsignedLessThan, index, limit);
+        self.guard(ok);
+        if let Some(key) = key {
+            self.offsets.insert(self.b.current_block(), key, index);
+        }
+        Some(index)
+    }
+
+    fn address(&mut self, id: usize, indices: &[Expr]) -> Option<Value> {
+        self.read(id);
+        let index = match indices {
+            [i] => self.subscript(i, id, offset_of!(Slot, len))?,
+            [i, j] => {
+                let row = self.subscript(i, id, offset_of!(Slot, rows))?;
+                let col = self.subscript(j, id, offset_of!(Slot, cols))?;
+                let rows = self.dim(id, offset_of!(Slot, rows));
+                let start = self.b.ins().imul(col, rows);
+                self.b.ins().iadd(start, row)
+            }
+            _ => return None,
+        };
+        Some(self.element_address(id, index))
+    }
+
+    fn element_address(&mut self, id: usize, index: Value) -> Value {
+        let width = if self.locals[id].kind == DOUBLE { 8 } else { 4 };
+        let offset = self.b.ins().imul_imm_s(index, width);
+        let data = self.locals[id].buffer.unwrap().0;
+        self.b.ins().iadd(data, offset)
+    }
+
+    fn load_element(&mut self, id: usize, addr: Value) -> Number {
+        let kind = self.locals[id].kind;
+        if kind == DOUBLE {
+            Number(self.b.ins().load(F64, MEM, addr, 0), DOUBLE)
+        } else {
+            let x = self.b.ins().load(I32, MEM, addr, 0);
+            Number(self.b.ins().fcvt_from_sint(F64, x), kind)
+        }
+    }
+
+    fn missing(&mut self, Number(x, kind): Number) -> Value {
+        if kind == DOUBLE {
+            self.b.ins().fcmp(F::Unordered, x, x)
+        } else {
+            let na = self.b.ins().f64const(i32::MIN as f64);
+            self.b.ins().fcmp(F::Equal, x, na)
+        }
+    }
+
+    fn predicate(&mut self, op: &str, arg: &Expr) -> Option<Number> {
+        let Number(x, kind) = self.expr_value(arg, true)?;
+        let test = match op {
+            "is.na" => self.missing(Number(x, kind)),
+            "is.nan" if kind == DOUBLE => {
+                let mut sig =
+                    cranelift_codegen::ir::Signature::new(self.b.func.signature.call_conv);
+                sig.params.push(AbiParam::new(F64));
+                sig.returns.push(AbiParam::new(I32));
+                let sig = self.b.import_signature(sig);
+                let addr = self
+                    .b
+                    .ins()
+                    .iconst(I64, extendr_ffi::R_IsNaN as *const () as i64);
+                let call = self.b.ins().call_indirect(sig, addr, &[x]);
+                let flag = self.b.inst_results(call)[0];
+                self.b.ins().icmp_imm_s(I::NotEqual, flag, 0)
+            }
+            "is.nan" | "is.infinite" if kind != DOUBLE => {
+                return Some(Number(self.b.ins().f64const(0.), LOGICAL));
+            }
+            "is.finite" if kind != DOUBLE => {
+                let missing = self.missing(Number(x, kind));
+                self.b.ins().icmp_imm_s(I::Equal, missing, 0)
+            }
+            "is.finite" | "is.infinite" => {
+                let inf = self.b.ins().f64const(f64::INFINITY);
+                let magnitude = self.b.ins().fabs(x);
+                let cc = if op == "is.finite" {
+                    F::LessThan
+                } else {
+                    F::Equal
+                };
+                self.b.ins().fcmp(cc, magnitude, inf)
+            }
+            _ => return None,
+        };
+        Some(self.logical(test))
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Option<Number> {
+        self.expr_value(expr, false)
+    }
+
+    fn expr_value(&mut self, expr: &Expr, allow_missing: bool) -> Option<Number> {
+        Some(match expr {
+            Expr::Literal(x, kind) => Number(self.b.ins().f64const(*x), *kind),
+            Expr::Scalar(id) => {
+                let local = self.locals[*id];
+                if let Some(index) = local.index {
+                    return Some(Number(
+                        self.b.ins().fcvt_from_sint(F64, index.one_based),
+                        INTEGER,
+                    ));
+                }
+                if local.kind == UNBOUND {
+                    return None;
+                }
+                self.read(*id);
+                let number = Number(self.scalar_value(local), local.kind);
+                if !allow_missing && local.may_be_missing() {
+                    self.require_value(number);
+                }
+                number
+            }
+            Expr::Size(op, id) => {
+                self.read(*id);
+                if self.locals[*id].buffer.is_none() {
+                    // Scalar calls, including helpers inlined in explicit loops.
+                    return (op == "length").then(|| Number(self.b.ins().f64const(1.), INTEGER));
+                }
+                let offset = size_offset(op)?;
+                let n = self.dim(*id, offset);
+                if op != "length" {
+                    self.guard(n)
+                }
+                Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
+            }
+            Expr::Element(id, indices) => {
+                let addr = self.address(*id, indices)?;
+                let number = self.load_element(*id, addr);
+                if !allow_missing {
+                    self.require_value(number);
+                }
+                number
+            }
+            Expr::Call(target, args) => self.call(target, args)?,
+            Expr::Stat(call) => self.stat(call)?,
+            Expr::Helper(id, args) => self.helper(*id, args, allow_missing)?,
+            Expr::Unary(op, arg) if op.starts_with("is.") => self.predicate(op, arg)?,
+            Expr::Unary(op, arg) => {
+                let Number(x, kind) = self.expr(arg)?;
+                let k = kind.max(INTEGER);
+                match op.as_str() {
+                    "+" => Number(x, k),
+                    "-" => {
+                        let v = self.b.ins().fneg(x);
+                        self.checked(v, k)
+                    }
+                    "!" => {
+                        let zero = self.b.ins().f64const(0.0);
+                        let test = self.b.ins().fcmp(F::Equal, x, zero);
+                        self.logical(test)
+                    }
+                    _ => return None,
+                }
+            }
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+                let lhs = self.arithmetic_operand(a)?;
+                let rhs = self.arithmetic_operand(b)?;
+                self.binary(op, lhs, rhs)?
+            }
+            Expr::Binary(op, a, b) => {
+                let lhs = self.expr(a)?;
+                if op == "&&" || op == "||" {
+                    return self.short_circuit(op, lhs, b);
+                }
+                let rhs = self.expr(b)?;
+                self.binary(op, lhs, rhs)?
+            }
+        })
+    }
+
+    // IEEE arithmetic propagates a missing double to the checked result.
+    // The integer NA sentinel must still be caught before any arithmetic.
+    fn arithmetic_operand(&mut self, arg: &Expr) -> Option<Number> {
+        let double = matches!(arg, Expr::Element(id, _) | Expr::Scalar(id)
+            if self.locals[*id].kind == DOUBLE);
+        self.expr_value(arg, double)
+    }
+
+    fn require_value(&mut self, number: Number) {
+        let missing = self.missing(number);
+        let valid = self.b.ins().icmp_imm_s(I::Equal, missing, 0);
+        self.guard(valid);
+    }
+
+    fn short_circuit(&mut self, op: &str, lhs: Number, rhs: &Expr) -> Option<Number> {
+        let more = self.b.create_block();
+        let done = self.b.create_block();
+        let answer = self.b.declare_var(F64);
+        let test = self.truth(lhs.0);
+        let value = self.logical(test);
+        self.b.def_var(answer, value.0);
+        let (yes, no) = if op == "&&" {
+            (more, done)
+        } else {
+            (done, more)
+        };
+        self.b.ins().brif(test, yes, &[], no, &[]);
+        self.b.switch_to_block(more);
+        let x = self.expr(rhs)?;
+        let test = self.truth(x.0);
+        let value = self.logical(test);
+        self.b.def_var(answer, value.0);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Some(Number(self.b.use_var(answer), LOGICAL))
+    }
+
+    fn binary(&mut self, op: &str, a: Number, b: Number) -> Option<Number> {
+        let (x, y) = (a.0, b.0);
+        let kind = if op == "/" {
+            DOUBLE
+        } else {
+            a.1.max(b.1).max(INTEGER)
+        };
+        let value = match op {
+            "+" => self.b.ins().fadd(x, y),
+            "-" => self.b.ins().fsub(x, y),
+            "*" => self.b.ins().fmul(x, y),
+            "/" => self.b.ins().fdiv(x, y),
+            "min" | "max" => {
+                let cc = if op == "min" {
+                    F::LessThan
+                } else {
+                    F::GreaterThan
+                };
+                let use_second = self.b.ins().fcmp(cc, y, x);
+                self.b.ins().select(use_second, y, x)
+            }
+            "&" | "|" | "xor" => {
+                let x = self.truth(x);
+                let y = self.truth(y);
+                let test = match op {
+                    "&" => self.b.ins().band(x, y),
+                    "|" => self.b.ins().bor(x, y),
+                    _ => self.b.ins().bxor(x, y),
+                };
+                return Some(self.logical(test));
+            }
+            _ => {
+                let cc = match op {
+                    "<" => F::LessThan,
+                    "<=" => F::LessThanOrEqual,
+                    ">" => F::GreaterThan,
+                    ">=" => F::GreaterThanOrEqual,
+                    "==" => F::Equal,
+                    "!=" => F::NotEqual,
+                    _ => return None,
+                };
+                let test = self.b.ins().fcmp(cc, x, y);
+                return Some(self.logical(test));
+            }
+        };
+        Some(self.checked(value, kind))
+    }
+
+    fn assign(&mut self, id: usize, indices: &[Expr], rhs: Number) -> Option<()> {
+        let kind = self.locals[id].kind;
+        if indices.is_empty() {
+            if kind != UNBOUND && kind != rhs.1 {
+                return None;
+            }
+            if rhs.1 == INTEGER {
+                let v = self.b.ins().fcvt_to_sint_sat(I64, rhs.0);
+                return self.assign_integer(id, v);
+            }
+            self.locals[id].kind = rhs.1;
+            self.b.def_var(self.locals[id].scalar, rhs.0);
+        } else {
+            if rhs.1 > kind {
+                return None;
+            }
+            let addr = self.address(id, indices)?;
+            self.store(addr, kind, rhs.0);
+        }
+        self.write(id);
+        Some(())
+    }
+
+    fn store(&mut self, addr: Value, kind: i32, value: Value) {
+        let value = if kind == DOUBLE {
+            value
+        } else {
+            self.b.ins().fcvt_to_sint_sat(I32, value)
+        };
+        self.b.ins().store(MEM, value, addr, 0);
+    }
+
+    // A double update such as y[i] <- y[i] + v needs one checked
+    // address. Restrict reuse to identical scalar subscripts so the
+    // compiler never merges separate index computations.
+    fn update(&mut self, id: usize, at: &[Expr], expr: &Expr) -> Option<bool> {
+        if self.locals[id].kind == DOUBLE
+            && let Expr::Binary(op, left, right) = expr
+            && matches!(op.as_str(), "+" | "-" | "*" | "/")
+            && let Expr::Element(source, indices) = left.as_ref()
+            && *source == id
+            && at.len() == indices.len()
+            && at.iter().zip(indices).all(|pair| {
+                matches!(pair,
+                (Expr::Scalar(i), Expr::Scalar(j)) if i == j)
+            })
+        {
+            let addr = self.address(id, at)?;
+            let lhs = self.load_element(id, addr);
+            let rhs = self.arithmetic_operand(right)?;
+            let result = self.binary(op, lhs, rhs)?;
+            self.store(addr, DOUBLE, result.0);
+            self.write(id);
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    fn block(&mut self, stmts: &[Stmt], targets: Option<(Block, Block)>) -> Option<bool> {
+        let mut rest = stmts;
+        while let [stmt, tail @ ..] = rest {
+            if let [next, more @ ..] = tail
+                && self.indexed_store(stmt, next)?
+            {
+                rest = more;
+            } else {
+                if !self.statement(stmt, targets)? {
+                    return Some(false);
+                }
+                rest = tail;
+            }
+        }
+        Some(true)
+    }
+
+    // Return whether execution can fall through to the next statement.
+    fn statement(&mut self, stmt: &Stmt, targets: Option<(Block, Block)>) -> Option<bool> {
+        match stmt {
+            Stmt::Output(expr) => {
+                let result = self.expr(expr)?;
+                self.assign(self.locals.len() - 1, &[], result)?;
+            }
+            Stmt::Block(stmts) => return self.block(stmts, targets),
+            Stmt::Set(id, indices, expr) if indices.is_empty() && self.integer_expr(expr) => {
+                let value = self.integer_value(expr)?;
+                self.assign_integer(*id, value)?;
+            }
+            Stmt::Set(id, indices, expr) => {
+                if !indices.is_empty() && self.update(*id, indices, expr)? {
+                    return Some(true);
+                }
+                let direct = !indices.is_empty() && matches!(expr, Expr::Helper(..));
+                let rhs = self.expr_value(expr, direct)?;
+                self.assign(*id, indices, rhs)?;
+            }
+            Stmt::If(expr, yes, no) => {
+                let test = self.condition(expr)?;
+                let left = self.b.create_block();
+                let right = self.b.create_block();
+                let join = self.b.create_block();
+                self.b.ins().brif(test, left, &[], right, &[]);
+                self.b.switch_to_block(left);
+                self.assume_bounds(expr, true);
+                let l = self.statement(yes, targets)?;
+                if l {
+                    self.b.ins().jump(join, &[]);
+                }
+                self.b.switch_to_block(right);
+                self.assume_bounds(expr, false);
+                let r = match no {
+                    Some(s) => self.statement(s, targets)?,
+                    None => true,
+                };
+                if r {
+                    self.b.ins().jump(join, &[]);
+                }
+                if !l && !r {
+                    return Some(false);
+                }
+                self.b.switch_to_block(join);
+                if !l && no.is_none() {
+                    self.assume_bounds(expr, false);
+                }
+            }
+            Stmt::Break | Stmt::Next => {
+                let (top, end) = targets?;
+                let to = if matches!(stmt, Stmt::Break) {
+                    end
+                } else {
+                    top
+                };
+                self.b.ins().jump(to, &[]);
+                return Some(false);
+            }
+            Stmt::For(id, sequence, body) => self.for_loop(*id, sequence, body)?,
+            Stmt::While(test, body) if self.counted_loop(test.as_ref(), body)? => {}
+            Stmt::While(condition, body) => self.general_while(condition.as_ref(), body)?,
+        }
+        Some(true)
+    }
+
+    fn general_while(&mut self, condition: Option<&Expr>, body: &Stmt) -> Option<()> {
+        let (top, end) = self.start_loop();
+        if let Some(expr) = condition {
+            let test = self.condition(expr)?;
+            self.loop_test(test, end);
+            self.assume_bounds(expr, true);
+        }
+        self.loop_body(body, top, end)?;
+        self.b.switch_to_block(end);
+        Some(())
+    }
+
+    fn start_loop(&mut self) -> (Block, Block) {
+        let top = self.b.create_block();
+        let end = self.b.create_block();
+        self.b.ins().jump(top, &[]);
+        self.b.switch_to_block(top);
+        (top, end)
+    }
+
+    fn loop_test(&mut self, test: Value, end: Block) {
+        let body = self.b.create_block();
+        self.b.ins().brif(test, body, &[], end, &[]);
+        self.b.switch_to_block(body);
+    }
+
+    fn loop_body(&mut self, body: &Stmt, top: Block, end: Block) -> Option<()> {
+        let nested = std::mem::replace(&mut self.nested, true);
+        if !nested {
+            self.increment(0);
+        }
+        if self.statement(body, Some((top, end)))? {
+            self.b.ins().jump(top, &[]);
+        }
+        self.nested = nested;
+        Some(())
+    }
+}

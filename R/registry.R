@@ -1,0 +1,229 @@
+# Entries live in the current accelerate namespace. Keep the original R function
+# for binding checks and the provider's native symbol for DLL lifetime checks.
+.registry <- new.env(parent = emptyenv())
+.aliases <- new.env(parent = emptyenv())
+
+.onLoad <- function(libname, pkgname) {
+    providers <- rcpp_providers()
+    # R selects these entries by the presence of ncp or mu. Keep the
+    # alternative with its R export so it shares that export's binding check.
+    alternatives <- c(beta = "nbeta", chisq = "nchisq", f = "nf",
+                      t = "nt", nbinom = "nbinom_mu")
+    for (prefix in c("d", "p", "q", "r")) {
+        for (family in names(alternatives)) {
+            name <- paste0(prefix, family)
+            variant <- paste0(prefix, alternatives[[family]])
+            providers[[name]]$alternative <- providers[[variant]]$target
+            providers[[variant]] <- NULL
+        }
+    }
+    providers$log$alternative <- providers$log_base$target
+    providers$log_base <- NULL
+    providers$logb <- providers$log
+    for (name in names(providers)) {
+        item <- providers[[name]]
+        package <- if (item$stats) "stats" else "base"
+        f <- getExportedValue(package, name)
+        params <- formals(args(f))
+        if ("..." %in% names(params)) params[["..."]] <- NULL
+        record <- list(target = item$target, params = params, package = package,
+                       alternative = item$alternative)
+        .registry[[name]] <- record
+        .registry[[paste0(package, "::", name)]] <- record
+    }
+    # These stats exports have no scalar Rmath address. Keep the original
+    # R function and its formal names for calls from compiled expressions.
+    for (name in c("pbirthday", "qbirthday", "nextn", "psmirnov", "qsmirnov")) {
+        f <- getExportedValue("stats", name)
+        record <- list(target = NULL, params = formals(f), package = "stats",
+                       namespace = environment(f))
+        .registry[[name]] <- record
+        .registry[[paste0("stats::", name)]] <- record
+    }
+}
+
+# Rcpp and extendr produce a .Call expression with a literal address, a
+# registered symbol in the package namespace, or a name and PACKAGE.
+provider_symbol <- function(f) {
+    expr <- body(f)
+    if (is.call(expr) && identical(expr[[1L]], quote(`{`)) && length(expr) == 2L)
+        expr <- expr[[2L]]
+    if (!is.call(expr) || !identical(expr[[1L]], quote(.Call)))
+        stop("Expected an Rcpp or extendr export", call. = FALSE)
+    # Only direct exports forward each formal unchanged, in native order.
+    actual <- as.list(expr)[-(1:2)]
+    actual$PACKAGE <- NULL
+    expected <- lapply(names(formals(f)), as.name)
+    if (!identical(unname(actual), expected))
+        stop("Expected a direct scalar export", call. = FALSE)
+    symbol <- expr[[2L]]
+    if (is.symbol(symbol)) {
+        symbol <- get(as.character(symbol), environment(f))
+    } else if (is.character(symbol) && is.character(expr$PACKAGE)) {
+        symbol <- getNativeSymbolInfo(symbol, PACKAGE = expr$PACKAGE)
+    }
+    if (inherits(symbol, "NativeSymbolInfo")) symbol <- symbol$address
+    if (typeof(symbol) != "externalptr" ||
+        !inherits(symbol, c("NativeSymbol", "RegisteredNativeSymbol")))
+        stop("Cannot identify the provider's native symbol", call. = FALSE)
+    symbol
+}
+
+# One library can publish several typed scalar entry points.
+provider_records <- function(provider, envir) {
+    if (!is.function(provider) || is.primitive(provider) || length(formals(provider)))
+        stop("Expected a registration function with no arguments", call. = FALSE)
+    owner <- provider_symbol(provider)
+    entries <- provider()
+    keys <- names(entries)
+    if (!is.list(entries) || !length(entries) || is.null(keys) ||
+        anyNA(keys) || any(!nzchar(keys)) || anyDuplicated(keys))
+        stop("Expected a named list of scalar functions", call. = FALSE)
+    # Validate the entire set before publishing any entries.
+    records <- lapply(keys, function(name) {
+        if (grepl("::", name, fixed = TRUE))
+            stop("Use the unqualified export name for ", name, call. = FALSE)
+        f <- get(name, envir, inherits = FALSE)
+        if (!is.function(f) || is.primitive(f) || "..." %in% names(formals(f)))
+            stop("Expected a fixed-arity function for ", name, call. = FALSE)
+        target <- user_target(entries[[name]], length(formals(f)))
+        if (is.null(target))
+            stop("Invalid scalar pointer or arity for ", name, call. = FALSE)
+        list(target = target, params = formals(f), package = NULL, fun = f,
+             owner = owner, symbol = provider_symbol(f))
+    })
+    names(records) <- keys
+    records
+}
+
+# A mapping can refer to an existing export or supply a registration
+# function locally. Only typed scalar addresses are eligible for the JIT.
+native_records <- function(native, envir) {
+    if (is.null(native) || (is.list(native) && !length(native))) return(list())
+    keys <- names(native)
+    if (!is.list(native) || is.null(keys) || anyNA(keys) || any(!nzchar(keys)) ||
+        anyDuplicated(keys) || any(grepl("::", keys, fixed = TRUE)))
+        stop("native must be a list with unique, nonempty function names", call. = FALSE)
+
+    registered <- as.list(.registry, all.names = TRUE)
+    records <- lapply(keys, function(key) {
+        f <- native[[key]]
+        if (!is.function(f) || is.primitive(f))
+            stop("Expected a native function for ", key, call. = FALSE)
+        if (!length(formals(f))) {
+            entries <- provider_records(f, envir)
+            if (length(entries) == 1L) return(entries[[1L]])
+            if (!is.null(entries[[key]])) return(entries[[key]])
+            stop("Use an exported function name to select a provider entry for ", key,
+                 call. = FALSE)
+        }
+        for (entry in registered) {
+            if (!is.null(entry$target) && identical(entry$fun, f)) return(entry)
+        }
+        # An ordinary export takes R objects. Preserve its generated R
+        # interface when the library has supplied no scalar signature.
+        provider_symbol(f)
+        list(target = NULL, params = formals(f), package = NULL, fun = f)
+    })
+    names(records) <- keys
+    records
+}
+
+#' @export
+native_register <- function(..., envir = parent.frame()) {
+    supplied <- list(...)
+    if (!length(supplied)) stop("Supply a native function or provider", call. = FALSE)
+    if (length(supplied) == 1L && is.null(names(supplied))) {
+        item <- supplied[[1L]]
+        if (is.function(item) && !length(formals(item))) {
+            records <- provider_records(item, envir)
+            exports <- if (isNamespace(envir)) getNamespaceExports(envir)
+            for (key in names(records)) {
+                .registry[[key]] <- records[[key]]
+                if (exists(key, .aliases, inherits = FALSE)) rm(list = key, envir = .aliases)
+                if (key %in% exports)
+                    .registry[[paste0(getNamespaceName(envir), "::", key)]] <- records[[key]]
+            }
+            return(invisible(NULL))
+        }
+        if (is.list(item)) {
+            supplied <- item
+        } else {
+            name <- substitute(list(...))[[2L]]
+            if (!is.symbol(name)) stop("Supply a name for the native function", call. = FALSE)
+            names(supplied) <- as.character(name)
+        }
+    }
+    records <- native_records(supplied, envir)
+    for (key in names(records)) {
+        .registry[[key]] <- records[[key]]
+        .aliases[[key]] <- TRUE
+    }
+    invisible(NULL)
+}
+
+# Share the same session and local mappings between functions and loops.
+native_bindings <- function(expr, native, envir, params = NULL) {
+    records <- list()
+    if (length(.aliases)) {
+        used <- c(all.names(expr), all.names(params))
+        keys <- intersect(ls(.aliases, all.names = TRUE), used)
+        if (length(keys)) records <- mget(keys, .registry, inherits = FALSE)
+    }
+    local <- native_records(native, envir)
+    records[names(local)] <- local
+    if (!length(records)) return(list(functions = list(), registry = .registry))
+
+    registry <- list2env(as.list(.registry, all.names = TRUE), parent = emptyenv())
+    functions <- lapply(records, `[[`, "fun")
+    for (key in names(records)) registry[[key]] <- records[[key]]
+    list(functions = functions, registry = registry)
+}
+
+# Give the accelerated closure its own bindings. The same names must be
+# available when an unsupported statement or a failed guard runs in R.
+bind_function <- function(f, functions) {
+    params <- formals(f)
+    for (key in intersect(names(functions), names(params))) {
+        params[[key]] <- functions[[key]]
+        functions[[key]] <- NULL
+    }
+    if (!identical(params, formals(f))) formals(f) <- params
+    if (length(functions))
+        environment(f) <- list2env(functions, parent = environment(f))
+    f
+}
+
+# A formal such as fun in f(x, fun) can select a different function on each
+# call. Cache the plans for the combinations that are actually used.
+argument_dispatch <- function(expr, state) {
+    if (!length(state$formals)) return(NULL)
+    keys <- intersect(state$formals, all.names(expr))
+    if (!length(keys)) return(NULL)
+    keys <- setdiff(keys, all.vars(expr))
+    if (!length(keys)) return(NULL)
+    entries <- as.list(state$registry, all.names = TRUE)
+    entries <- Filter(function(x) !is.null(x$fun) && !is.null(x$target), entries)
+    if (!length(entries)) return(NULL)
+    cache <- new.env(parent = emptyenv())
+    cache$keys <- keys
+    cache$parameters <- lapply(keys, as.name)
+    cache$functions <- lapply(entries, `[[`, "fun")
+    cache$entries <- entries
+    cache$registry <- list2env(as.list(state$registry, all.names = TRUE), parent = emptyenv())
+    cache$expr <- expr
+    cache$plans <- new.env(parent = emptyenv())
+    cache
+}
+
+argument_plan <- function(cache, frame) {
+    ids <- native_matches(frame, cache$parameters, cache$functions)
+    if (is.null(ids)) return(NULL)
+    key <- paste(ids, collapse = ",")
+    if (!exists(key, cache$plans, inherits = FALSE)) {
+        for (i in seq_along(ids))
+            cache$registry[[cache$keys[[i]]]] <- cache$entries[[ids[[i]]]]
+        cache$plans[[key]] <- plan(cache$expr, cache$registry)
+    }
+    cache$plans[[key]]
+}

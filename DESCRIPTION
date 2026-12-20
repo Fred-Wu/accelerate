@@ -1,0 +1,41 @@
+Package: accelerate
+Type: Package
+Title: Just-in-Time Compilation of Numerical R Functions and Loops
+Version: 0.0.1
+Authors@R: c(
+    person("Jianyun", "Wu", role = c("aut", "cre", "cph"),
+           email = "jianyun.fred.wu@hotmail.com"),
+    person("The Cranelift Project Developers", role = "ctb"),
+    person("The Wasmtime Project Developers", role = "ctb"),
+    person("The Extendr contributors", role = "ctb"),
+    person("The Rust Project Developers", role = "ctb"),
+    person("Microsoft Corporation", role = c("ctb", "cph"),
+           comment = "Rust for Windows"),
+    person("Other authors of bundled Rust crates", role = "ctb",
+           comment = "Individual credits in inst/COPYRIGHTS")
+    )
+Description: Brings the performance benefits of native compilation to
+    numerical computing in R while preserving standard R syntax and
+    programming patterns. Compiles supported scalar, vector and matrix
+    expressions, loops inside R functions and standalone 'for' loops
+    to machine code.
+    The 'extendr' interface <https://extendr.rs/> connects R to a Rust
+    compiler that uses 'Cranelift' <https://cranelift.dev/> to generate
+    and cache native code for each supported combination of argument
+    types and access patterns. Unsupported operations continue
+    to execute in R. Scalar calls can use 'Rcpp' <https://www.rcpp.org/>,
+    R's math library and registered functions written in C++ or Rust.
+License: MIT + file LICENSE
+Copyright: 2026 Jianyun Wu. Bundled Rust code by the Cranelift and
+    Wasmtime project developers, the Extendr contributors, the Rust
+    Project Developers, Microsoft Corporation and other upstream authors.
+    See inst/COPYRIGHTS for crate authors, copyright notices and licenses.
+Encoding: UTF-8
+Depends: R (>= 4.6.0)
+Imports: compiler
+LinkingTo: Rcpp
+Suggests: Rcpp
+SystemRequirements: Cargo (>= 1.97), rustc (>= 1.97), C++17, 64-bit platform
+NeedsCompilation: yes
+Config/rextendr/version: 0.5.0
+Config/roxygen2/version: 8.1.1

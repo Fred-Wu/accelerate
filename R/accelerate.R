@@ -1,0 +1,204 @@
+#' @export
+accelerate <- function(f, native = NULL) {
+    expr <- substitute(f)
+    caller <- parent.frame()
+    if (standalone_for(expr)) {
+        code <- prepare_loop(expr, native, caller)
+        return(eval(code, envir = caller))
+    }
+    if (!is.function(f)) stop("Expected a function or a for loop", call. = FALSE)
+    if (is.primitive(f)) return(f)
+
+    original <- body(f)
+    bindings <- native_bindings(original, native, caller, formals(f))
+    if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
+    state <- rewrite_state(original, bindings$registry, names(formals(f)))
+    rewritten <- rewrite_statement(original, state)
+    ptr <- NULL
+    if (!state$r_loop && identical(original, rewritten) && length(state$formals)) {
+        ptr <- scalar_plan(original, lapply(state$formals, as.name),
+                           bindings$registry, dispatch_scalar)
+        if (!is.null(ptr)) rewritten <- as.call(list(dispatch_scalar, ptr, original))
+    }
+    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
+    if (!identical(original, rewritten)) {
+        attrs <- attributes(f)
+        body(f) <- rewritten
+        attrs$srcref <- NULL
+        attributes(f) <- attrs
+    }
+    # Keep ordinary calls in their original frame. R's byte compiler
+    # preserves promises, function lookup and non-local control flow.
+    if (state$r_loop) return(compiler::cmpfun(f))
+    f
+}
+
+# Inspect syntax before forcing f. A function literal or a function-producing
+# expression must continue to take the ordinary function path.
+standalone_for <- function(expr) {
+    if (!is.call(expr)) return(FALSE)
+    if (identical(expr[[1L]], quote(`for`))) return(TRUE)
+    if (identical(expr[[1L]], quote(`{`))) {
+        parts <- as.list(expr)[-1L]
+    } else if (identical(expr[[1L]], quote(`if`))) {
+        parts <- as.list(expr)[-c(1L, 2L)]
+    } else return(FALSE)
+    any(vapply(parts, standalone_for, logical(1)))
+}
+
+prepare_loop <- function(expr, native, caller) {
+    bindings <- native_bindings(expr, native, caller)
+    if (length(bindings$functions)) {
+        # Keep assignments in the caller. Embed mapped functions at call
+        # sites so neither native execution nor R fallback needs temporary
+        # bindings in the user's workspace.
+        attr(bindings$registry, "aliases") <- bindings$functions
+        expr <- bind_loop_calls(expr, bindings$functions)
+    }
+    state <- rewrite_state(expr, bindings$registry, NULL)
+    state$standalone <- TRUE
+    rewrite_statement(expr, state)
+}
+
+bind_loop_calls <- function(expr, functions) {
+    if (!is.call(expr)) return(expr)
+    head <- expr[[1L]]
+    captures <- c("function", "quote", "substitute", "expression", "alist", "bquote", "~")
+    if (is.symbol(head)) {
+        name <- as.character(head)
+        if (name %in% captures) return(expr)
+        if (name %in% names(functions)) expr[[1L]] <- functions[[name]]
+    } else if (is.call(head) && identical(head[[1L]], quote(`::`)) && length(head) == 3L) {
+        if (identical(head[[2L]], quote(base)) && as.character(head[[3L]]) %in% captures)
+            return(expr)
+    } else return(expr)
+    for (i in seq_along(expr)[-1L]) {
+        if (is.call(expr[[i]])) expr[[i]] <- bind_loop_calls(expr[[i]], functions)
+    }
+    expr
+}
+
+rewrite_state <- function(original, registry, params) {
+    state <- new.env(parent = emptyenv())
+    state$registry <- registry
+    state$r_loop <- FALSE
+    state$formals <- params
+    state$names <- params
+    state$original <- original
+    state$standalone <- FALSE
+    state
+}
+
+# Only visit statement positions. Calls such as quote(), substitute() and
+# arbitrary functions may capture their arguments as unevaluated syntax.
+rewrite_statement <- function(expr, state) {
+    if (!is.call(expr) || !is.symbol(expr[[1L]])) return(expr)
+    op <- as.character(expr[[1L]])
+    if (op %in% c("for", "while", "repeat")) {
+        cache <- argument_dispatch(expr, state)
+        if (!is.null(cache)) {
+            # Unsupported or unmatched function arguments retain the usual
+            # compiled callback and nested-loop paths.
+            fallback <- rewrite_r_loop(expr, op, state)
+            return(as.call(list(dispatch_loop, cache, fallback)))
+        }
+        ptr <- plan(expr, state$registry)
+        if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
+
+        # Leave the original loop as a promise in the caller. R can then
+        # byte-compile the fallback along with the surrounding function.
+        return(as.call(list(dispatch_loop, ptr, expr)))
+    }
+    if (op %in% c("{", "if")) {
+        start <- if (op == "{") 2L else 3L
+        if (length(expr) >= start) {
+            for (i in start:length(expr)) {
+                if (is.call(expr[[i]])) expr[[i]] <- rewrite_statement(expr[[i]], state)
+            }
+        }
+    }
+    expr
+}
+
+rewrite_r_loop <- function(expr, op, state) {
+    state$r_loop <- TRUE
+    # Compile eligible inner loops even when the enclosing loop
+    # needs to evaluate arbitrary calls and branches in R.
+    body_pos <- switch(op, "for" = 4L, "while" = 3L, "repeat" = 2L)
+    if (length(expr) == body_pos && is.call(expr[[body_pos]])) {
+        child <- rewrite_statement(expr[[body_pos]], state)
+        if (identical(child, expr[[body_pos]])) {
+            fallback <- if (op == "for") guarded_loop(expr, state) else expr
+            return(callback_loop(expr, fallback, state$registry))
+        }
+        expr[[body_pos]] <- child
+    }
+    return(expr)
+}
+
+# The original expression remains a promise in the function's own frame.
+# NULL signals an unsupported binding, input, or numerical result.
+dispatch_scalar <- function(ptr, original) {
+    frame <- parent.frame()
+    value <- scalar_result(ptr, frame)
+    # A symbol requests the next argument that R must evaluate before the
+    # first operation. Recheck bindings and shapes after each such read.
+    while (is.symbol(value)) {
+        eval(value, envir = frame)
+        value <- scalar_result(ptr, frame)
+    }
+    if (is.null(value)) return(original)
+    if (inherits(value, "condition")) stop(value)
+    value
+}
+
+# Embedding this closure keeps dispatch independent of names in the caller.
+dispatch_loop <- function(ptr, original) {
+    frame <- parent.frame()
+    if (is.environment(ptr)) {
+        ptr <- argument_plan(ptr, frame)
+        if (is.null(ptr)) return(original)
+    }
+    result <- needs_r(ptr, frame, TRUE)
+    if (is.symbol(result)) {
+        eval(result, envir = frame)
+        result <- needs_r(ptr, frame, FALSE)
+    }
+    if (!is.logical(result)) stop(result)
+    if (result) original
+}
+
+# Internal counters distinguish native execution from a correct R fallback.
+loop_stats <- function(f) {
+    visit <- function(x) {
+        if (!is.call(x)) return(NULL)
+        operands <- identical(x[[1L]], dispatch_operands)
+        if (operands || identical(x[[1L]], dispatch_loop) ||
+            identical(x[[1L]], dispatch_scalar) || identical(x[[1L]], advance_scan)) {
+            ptr <- x[[2L]]
+            if (is.environment(ptr)) {
+                results <- lapply(as.list(ptr$plans), stats)
+                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(4L))
+            } else {
+                result <- stats(ptr)
+            }
+            if (is.null(result)) return(NULL)
+            # A mapped argument or guarded loop can select a nested plan.
+            if (result[2L] == 0 && identical(x[[1L]], dispatch_loop) &&
+                (is.environment(ptr) || length(result) > 4L)) {
+                other <- visit(x[[3L]])
+                if (length(other)) return(other)
+            }
+            names(result) <- c("kernels", "runs", "retries", "compile_seconds", "iterations", "direct", "inlined")[seq_along(result)]
+            if (operands) {
+                children <- unlist(lapply(as.list(x)[-(1:3)], visit), recursive = FALSE)
+                return(c(children, list(result)))
+            }
+            return(list(result))
+        }
+        if (!is.symbol(x[[1L]]) && !is.call(x[[1L]]) &&
+            !identical(x[[1L]], base::`if`)) return(NULL)
+        unlist(lapply(as.list(x)[-1L], visit), recursive = FALSE)
+    }
+    visit(body(f))
+}

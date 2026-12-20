@@ -1,0 +1,71 @@
+library(accelerate)
+
+# Compare the draws, scalar result type, saved state and next draw.
+run <- function(f, x) {
+    set.seed(812L)
+    warnings <- character()
+    result <- withCallingHandlers(f(x), warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+    })
+    list(result, .Random.seed, runif(2), warnings)
+}
+check <- function(expr, x = 1:13, retry = FALSE) {
+    f <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) {
+            last <- DRAW
+            y[i] <- last
+        }
+        list(y, last)
+    }
+    body(f) <- do.call(substitute, list(body(f), list(DRAW = expr)))
+    g <- accelerate(f)
+    stopifnot(identical(run(f, x), run(g, x)))
+    counts <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(!"iterations" %in% names(counts), counts["kernels"] == 1,
+              counts["runs"] == !retry, counts["retries"] == retry)
+}
+for (expr in alist(rnorm(1), runif(1), rlnorm(1), rlogis(1), rcauchy(1),
+                   rweibull(1, 1.5), rexp(1, rate = 2), rgamma(1, 2, rate = 3),
+                   rgamma(1, 3, scale = 2), rbeta(1, 2, 3), rchisq(1, 4),
+                   rf(1, 4, 7), rt(1, 5), rpois(1, 2), rbinom(1, 6, 0.4),
+                   rnbinom(1, 3, 0.6), rnbinom(1, 3, mu = 0.6), rgeom(1, 0.3),
+                   rhyper(1, 6, 8, 5), rwilcox(1, 3, 4), rsignrank(1, 4),
+                   rbeta(1, 2, 3, ncp = 0.5), rchisq(1, 3, ncp = 0.5),
+                   rf(1, 4, 7, ncp = 0.5), rt(1, 5, ncp = 0.5),
+                   stats::rnorm(n = 1L, sd = x[i]), rnorm(1) + runif(1) * rt(1, 5))) {
+    check(expr)
+}
+check(quote(rnorm(1) + x[i]), c(1, 2, NA_real_, 4), retry = TRUE)
+check(quote(rpois(1, x[i])), c(2, 3, -1, 2), retry = TRUE)
+check(quote(runif(1) + dpois(x[i], 2)), c(1, 0.5, 3), retry = TRUE)
+
+branch <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) {
+        if (x[i] < 0) next
+        if (x[i] > 4) break
+        y[i] <- rnorm(1)
+    }
+    y
+}
+g <- accelerate(branch)
+for (x in list(c(-1, 2, -1, 3, 5, 0), -1:-5, numeric()))
+    stopifnot(identical(run(branch, x), run(g, x)))
+
+set.seed(731L)
+expected <- vapply(1:6, function(i) rnorm(1, i), numeric(1))
+seed <- .Random.seed
+set.seed(731L)
+out <- numeric(6)
+accelerate(for (i in seq_along(out)) out[i] <- rnorm(1, i))
+stopifnot(identical(out, expected), identical(seed, .Random.seed))
+
+# A generator with state outside .Random.seed must stay with R.
+local({
+    previous <- RNGkind(normal.kind = "Box-Muller")
+    on.exit(do.call(RNGkind, as.list(previous)))
+    x <- c(1, 2, 3)
+    stopifnot(identical(run(branch, x), run(accelerate(branch), x)))
+})

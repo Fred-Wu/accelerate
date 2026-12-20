@@ -1,0 +1,84 @@
+//! Loop-free function calls borrow their arguments and own just the result.
+//! Input shapes are validated before the cache is consulted. No cached
+//! object retains an R data pointer or a particular matrix extent.
+use super::{
+    DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, VALUE, binding, ffi, literal, peek,
+    value,
+};
+use crate::shape::Access;
+use crate::{DOUBLE, INTEGER, LOGICAL};
+use extendr_api::prelude::*;
+use extendr_ffi::SEXPTYPE;
+
+impl Invocation {
+    pub fn prepare_function(program: &Program, frame: &Environment) -> Option<Self> {
+        let arity = program.scalar.as_ref()?.arity;
+        let mut slots = Vec::with_capacity(program.roles.len());
+        let mut roots = Vec::with_capacity(arity + 1);
+        let mut shapes = Vec::with_capacity(arity);
+        for name in &program.vars[..arity] {
+            let x = match binding(name, frame) {
+                DELAYED => peek(name, frame)?,
+                VALUE | FORCED => value(name, frame),
+                _ => return None,
+            };
+            let mut slot = Slot::default();
+            let shape = slot.describe(&x)?;
+            if shape == Shape::Scalar {
+                slot.scalar = literal(&x)?.0;
+            }
+            shapes.push(shape);
+            roots.push(x);
+            slots.push(slot);
+        }
+        // All other slots represent private locals and the final expression.
+        slots.resize_with(program.roles.len(), Slot::default);
+        let layout = if shapes.iter().all(|&s| s == Shape::Scalar) {
+            None
+        } else {
+            let layout = Layout::infer(program, &shapes)?;
+            for ((slot, x), access) in slots.iter_mut().zip(&roots).zip(&layout.inputs) {
+                if matches!(access, Access::Linear | Access::Recycle) {
+                    slot.data = unsafe { ffi::DATAPTR_RO(x.get()).cast_mut() };
+                }
+            }
+            Some(layout)
+        };
+        Some(Self {
+            slots,
+            roots,
+            layout,
+            inlined: None,
+        })
+    }
+
+    // The scalar emitter determines the storage type, including promotions.
+    // Allocate after compilation so the shape pass need not duplicate it.
+    pub fn allocate_output(&mut self, kind: i32) -> Option<()> {
+        let shape = self.layout.as_ref()?.output;
+        let storage = match kind {
+            DOUBLE => SEXPTYPE::REALSXP,
+            INTEGER => SEXPTYPE::INTSXP,
+            LOGICAL => SEXPTYPE::LGLSXP,
+            _ => return None,
+        };
+        let mut output = Robj::alloc_vector(storage, shape.len() as usize);
+        if let Shape::Matrix { rows, cols } = shape {
+            output.set_attrib(dim_symbol(), r!([rows, cols])).ok()?;
+        }
+        let slot = self.slots.last_mut()?;
+        slot.kind = kind;
+        slot.len = shape.len();
+        slot.data = slot.writable_data(&output);
+        self.roots.push(output);
+        Some(())
+    }
+
+    pub fn result(mut self) -> Robj {
+        if self.layout.is_some() {
+            self.roots.pop().unwrap()
+        } else {
+            self.slots.last().unwrap().result()
+        }
+    }
+}

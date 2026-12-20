@@ -1,0 +1,9 @@
+^AGENTS\.md$
+^IMPLEMENTATION\.md$
+^\.git.*$
+^src/rust/target$
+^tools/(?!build-rust\.R$)
+^accelerate.*\.tar\.gz$
+^accelerate\.Rcheck$
+^accelerate_.*\.tgz$
+^\.previous-builds$

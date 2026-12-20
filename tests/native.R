@@ -1,0 +1,190 @@
+library(accelerate)
+
+# One registration function supplies multiple scalar addresses in a single DLL.
+# sourceCpp starts a child R session in its build directory.
+startup <- Sys.getenv("R_TESTS")
+if (file.exists(startup)) Sys.setenv(R_TESTS = normalizePath(startup))
+before <- names(getLoadedDLLs())
+header <- system.file("include", "accelerate.h", package = "accelerate", mustWork = TRUE)
+Rcpp::sourceCpp(code = sprintf('
+#include <Rcpp.h>
+#include "%s"
+
+// [[Rcpp::export]]
+double cpp_step(double x) { return 2.0 * x; }
+
+// [[Rcpp::export]]
+double cpp_shift(double x, double offset = 1.0) { return x + offset; }
+
+// [[Rcpp::export]]
+Rcpp::List cpp_functions() {
+    return Rcpp::List::create(
+        Rcpp::_["cpp_step"] = accelerate::scalar(&cpp_step),
+        Rcpp::_["cpp_shift"] = accelerate::scalar(&cpp_shift)
+    );
+}
+
+// [[Rcpp::export]]
+Rcpp::List step_provider() {
+    return Rcpp::List::create(Rcpp::_["cpp_step"] = accelerate::scalar(&cpp_step));
+}
+
+// [[Rcpp::export]]
+Rcpp::List wrong_arity() {
+    return Rcpp::List::create(
+        Rcpp::_["cpp_step"] = accelerate::scalar(&cpp_step),
+        Rcpp::_["cpp_shift"] = accelerate::scalar(&cpp_step)
+    );
+}
+', header))
+
+fails <- function(expr) inherits(try(force(expr), silent = TRUE), "try-error")
+stopifnot(fails(native_register(wrong_arity)),
+          fails(native_register(function() list())),
+          fails(native_register(1)),
+          is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))))
+local({
+    cpp_step <- function(x) x
+    cpp_shift <- get("cpp_shift", envir = .GlobalEnv)
+    stopifnot(fails(native_register(cpp_functions)))
+})
+
+x <- c(-2, 0, 0.125, 2)
+mapped <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) y[i] <- test_fun(x[i])
+    y
+}
+apply_fun <- function(x, fun) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) y[i] <- fun(x[i])
+    y
+}
+stats_of <- function(g) accelerate:::loop_stats(g)[[1L]]
+stopifnot(fails(accelerate(mapped, native = cpp_step)),
+          fails(accelerate(mapped, native = list(cpp_step))),
+          fails(accelerate(mapped, native = list(test_fun = 1))),
+          fails(accelerate(mapped, native = list(test_fun = cpp_step, test_fun = cpp_shift))),
+          fails(accelerate(mapped, native = list(test_fun = wrong_arity))))
+
+# No session registration is required to call an export under a local alias.
+direct <- accelerate(mapped, native = list(test_fun = cpp_step))
+shift <- accelerate(mapped, native = list(test_fun = cpp_shift))
+stopifnot(identical(direct(x), x * 2), identical(shift(x), x + 1),
+          identical(direct(x), x * 2), fails(mapped(x)), fails(accelerate(mapped)(x)),
+          !exists("test_fun", inherits = FALSE))
+local_fun <- accelerate(apply_fun, native = list(fun = cpp_step))
+stopifnot(identical(local_fun(x), x * 2), identical(local_fun(x, cpp_shift), x + 1),
+          identical(local_fun(x, function(z) z - 7), x - 7))
+
+# Standalone calls keep aliases out of the caller, including during retries.
+out <- numeric(length(x))
+accelerate(for (i in seq_along(x)) out[i] <- test_fun(x[i]),
+           native = list(test_fun = cpp_shift))
+stopifnot(identical(out, x + 1), !exists("test_fun", inherits = FALSE))
+test_fun <- "preserved"
+code <- accelerate:::prepare_loop(quote(for (i in seq_along(x)) out[i] <- test_fun(x[i])),
+                                 list(test_fun = step_provider), environment())
+eval(code, envir = environment())
+stopifnot(identical(out, 2 * x), identical(test_fun, "preserved"),
+          identical(accelerate:::stats(code[[2L]])[1:3], c(1, 1, 0)))
+values <- c(NA_real_, 1, 2, 3)
+accelerate({
+    quoted <- base::quote(test_fun(values[i]))
+    for (i in seq_along(values)) out[i] <- base::abs(test_fun(values[i]))
+}, native = list(test_fun = step_provider))
+stopifnot(identical(out, abs(values * 2)), identical(test_fun, "preserved"),
+          identical(quoted, quote(test_fun(values[i]))))
+rm(test_fun)
+
+# An inline scalar provider gives the alias a direct machine-code target.
+typed <- accelerate(mapped, native = list(test_fun = step_provider))
+stopifnot(identical(typed(x), x * 2), stats_of(typed)["runs"] == 1,
+          !"iterations" %in% names(stats_of(typed)),
+          identical(typed(c(NA_real_, x)), c(NA_real_, x * 2)),
+          stats_of(typed)["retries"] == 1,
+          is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))))
+# Registering an alias also makes the scalar available as an argument by identity.
+native_register(test_fun = step_provider)
+session_map <- accelerate(apply_fun)
+stopifnot(identical(session_map(x, cpp_step), x * 2),
+          stats_of(session_map)["runs"] == 1,
+          !"iterations" %in% names(stats_of(session_map)))
+native_register(cpp_functions)
+f <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) {
+        y[i] <- cpp_shift(cpp_step(x[i])) + cpp_shift(offset = 2, x = x[i])
+    }
+    y
+}
+g <- accelerate(f)
+counts <- function() accelerate:::loop_stats(g)[[1L]]
+stopifnot(identical(g(x), f(x)), identical(g(1:3), f(1:3)),
+          counts()["runs"] == 2, !"iterations" %in% names(counts()),
+          counts()["retries"] == 0)
+
+# Both session and local mappings reuse the address belonging to the export.
+native_register(test_fun = cpp_shift)
+accelerate(for (i in seq_along(x)) out[i] <- test_fun(x[i]))
+stopifnot(identical(out, x + 1), !exists("test_fun", inherits = FALSE))
+accelerate(for (i in seq_along(x)) out[i] <- test_fun(x[i]),
+           native = list(test_fun = cpp_step))
+stopifnot(identical(out, 2 * x), !exists("test_fun", inherits = FALSE))
+session_fun <- accelerate(mapped)
+override <- accelerate(mapped, native = list(test_fun = cpp_step))
+stopifnot(identical(session_fun(x), x + 1), identical(override(x), x * 2),
+          identical(accelerate(mapped)(x), x + 1),
+          stats_of(session_fun)["runs"] == 1, stats_of(override)["runs"] == 1,
+          fails(mapped(x)))
+native_register(list(test_fun = cpp_step))
+stopifnot(identical(accelerate(mapped)(x), 2 * x), identical(session_fun(x), x + 1))
+
+# Select and cache a different plan for each function argument.
+dynamic <- accelerate(apply_fun, native = list(fun = cpp_step))
+stopifnot(identical(dynamic(x), 2 * x),
+          identical(dynamic(x, fun = cpp_shift), x + 1),
+          identical(dynamic(x, cpp_step), 2 * x),
+          identical(dynamic(x, abs), abs(x)),
+          stats_of(dynamic)["runs"] == 3, stats_of(dynamic)["kernels"] == 2,
+          identical(dynamic(numeric(), stop("unused")), numeric()))
+unmapped <- accelerate(apply_fun)
+stopifnot(identical(unmapped(x, cpp_step), x * 2),
+          identical(unmapped(x, cpp_shift), x + 1), stats_of(unmapped)["runs"] == 2)
+calls <- 0L
+stopifnot(identical(unmapped(x, {calls <<- calls + 1L; cpp_shift}), x + 1),
+          calls == 1L, stats_of(unmapped)["runs"] == 2)
+
+# Promise reads are committed only when a call actually ran.
+local({
+    selected <- cpp_step
+    check <- accelerate(function(x, fun) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) if (x[i] > 0) out[i] <- fun(x[i])
+        selected <<- cpp_shift
+        fun(3)
+    })
+    stopifnot(identical(check(c(-2, -1), selected), 4))
+    selected <- cpp_step
+    stopifnot(identical(check(x, selected), 6), stats_of(check)["runs"] == 2)
+})
+
+# Replacing the R function invalidates the native call even with a cached loop.
+saved <- cpp_step
+cpp_step <- function(x) x + 100
+stopifnot(identical(g(x), f(x)), counts()["runs"] == 2)
+cpp_step <- saved
+stopifnot(identical(g(x), f(x)), counts()["runs"] == 3)
+
+# After unloading, both functions reach R's own invalid-symbol error.
+dlls <- setdiff(names(getLoadedDLLs()), before)
+dll <- grep("^sourceCpp_", dlls, value = TRUE)
+stopifnot(length(dll) == 1L)
+dyn.unload(getLoadedDLLs()[[dll]][["path"]])
+stopifnot(fails(f(x)), fails(g(x)), counts()["runs"] == 3,
+          fails(override(x)), fails(dynamic(x, cpp_step)),
+          stats_of(dynamic)["runs"] == 3)
+
+# Drop the unloaded test DLL's mappings when sourcing tests in one R session.
+rm(list = c("test_fun", "cpp_step", "cpp_shift"), envir = accelerate:::.registry)
+rm(list = "test_fun", envir = accelerate:::.aliases)

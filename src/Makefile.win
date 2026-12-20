@@ -1,0 +1,2 @@
+SHLIB_EXT = .dll
+include Makefile

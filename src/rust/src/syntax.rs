@@ -1,0 +1,479 @@
+use super::{
+    CALLABLE, FILLS, INDEX, READ_ELEMENTS, SEQUENCE_INPUT, VECTOR, WRITE, closure, functions,
+    runtime,
+};
+use extendr_api::prelude::*;
+mod parse_stats;
+mod scalar;
+pub use parse_stats::{StatArg, StatCall};
+pub use scalar::{Scalar, parse_scalar};
+
+pub enum Expr {
+    Literal(f64, i32),
+    Scalar(usize),
+    Element(usize, Vec<Expr>),
+    Size(String, usize),
+    Call(Box<functions::Target>, Vec<Expr>),
+    Stat(Box<StatCall>),
+    Helper(usize, Vec<Expr>),
+    Unary(String, Box<Expr>),
+    Binary(String, Box<Expr>, Box<Expr>),
+}
+
+pub enum Sequence {
+    Count(Expr),
+    Elements(usize),
+    Range(Expr, Expr),
+    Seq {
+        from: Expr,
+        to: Expr,
+        by: Option<Expr>,
+        seq_int: bool,
+    },
+}
+
+pub enum Stmt {
+    Block(Vec<Stmt>),
+    Output(Expr),
+    Set(usize, Vec<Expr>, Expr),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    For(usize, Sequence, Box<Stmt>),
+    While(Option<Expr>, Box<Stmt>),
+    Break,
+    Next,
+}
+
+pub struct Program {
+    pub body: Stmt,
+    pub vars: Vec<Symbol>,
+    pub ops: Vec<Symbol>,
+    pub stats: Vec<(Symbol, bool)>,
+    pub rmath: Option<runtime::Rmath>,
+    pub users: Vec<functions::UserBinding>,
+    pub helper: Option<closure::Site>,
+    pub scalar: Option<Scalar>,
+    pub roles: Vec<u8>,
+}
+
+impl Program {
+    pub fn draws(&self) -> bool {
+        self.rmath.as_ref().is_some_and(|math| math.draws)
+    }
+}
+
+struct Parser<'a> {
+    registry: &'a Environment,
+    users: Vec<functions::UserBinding>,
+    vars: Vec<Symbol>,
+    ops: Vec<Symbol>,
+    stats: Vec<(Symbol, bool)>,
+    rmath: Option<runtime::Rmath>,
+    calls_stats_r: bool,
+    allow_helper: bool,
+    helper: Option<closure::Site>,
+    roles: Vec<u8>,
+    nodes: usize,
+    formals: usize,
+    measured: u64,
+}
+
+const SCALAR: u8 = 64;
+
+impl<'a> Parser<'a> {
+    fn new(registry: &'a Environment, allow_helper: bool) -> Self {
+        Self {
+            nodes: 1,
+            formals: 0,
+            measured: 0,
+            registry,
+            vars: Vec::new(),
+            ops: Vec::new(),
+            stats: Vec::new(),
+            rmath: None,
+            calls_stats_r: false,
+            allow_helper,
+            helper: None,
+            users: Vec::new(),
+            roles: Vec::new(),
+        }
+    }
+
+    fn finish(mut self, body: Stmt, scalar: Option<Scalar>) -> Program {
+        for r in &mut self.roles {
+            *r &= !SCALAR;
+        }
+        Program {
+            scalar,
+            body,
+            vars: self.vars,
+            roles: self.roles,
+            ops: self.ops,
+            stats: self.stats,
+            rmath: self.rmath,
+            users: self.users,
+            helper: self.helper,
+        }
+    }
+
+    fn operator(&mut self, sym: Symbol) {
+        if !self.ops.contains(&sym) {
+            self.ops.push(sym);
+        }
+    }
+
+    // Walk unevaluated calls via extendr. Retain R's original symbols so
+    // lookup uses the same identities as the source expression.
+    fn call(&mut self, x: &Robj, depth: usize) -> Option<(String, Vec<Robj>)> {
+        if depth > 64 {
+            return None;
+        }
+        let mut call = x.as_language()?.iter();
+        let op = call.next()?.1.as_symbol()?;
+        let name = op.as_str().to_owned();
+        self.operator(op);
+        let sequence = matches!(name.as_str(), "seq" | "seq.int");
+        let mut named = [None, None, None];
+        let mut args = Vec::new();
+        for (tag, arg) in call {
+            self.nodes += 1;
+            if self.nodes > 512 {
+                return None;
+            }
+            if tag.is_empty() {
+                args.push(arg);
+            } else if sequence {
+                let i = ["from", "to", "by"].iter().position(|&s| s == tag)?;
+                if named[i].replace(arg).is_some() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        if sequence {
+            // R matches named arguments before filling positional slots.
+            let mut positional = args.into_iter();
+            let [from, to, by] = named.map(|arg| arg.or_else(|| positional.next()));
+            if positional.next().is_some() {
+                return None;
+            }
+            args = vec![from?, to?];
+            args.extend(by);
+        }
+        Some((name, args))
+    }
+
+    fn sequence(&mut self, x: &Robj, depth: usize) -> Option<Sequence> {
+        if x.is_symbol() {
+            return Some(Sequence::Elements(self.var(x, VECTOR | READ_ELEMENTS)?));
+        }
+        let (op, args) = self.call(x, depth)?;
+        let depth = depth + 1;
+        if op == "seq" {
+            // seq dispatches even on unclassed scalar arguments.
+            for name in ["seq.default", "seq.numeric", "seq.integer"] {
+                self.operator(Symbol::from_string(name));
+            }
+        }
+        Some(match (op.as_str(), args.as_slice()) {
+            ("seq_along", [arg]) => {
+                Sequence::Count(Expr::Size("length".into(), self.var(arg, VECTOR)?))
+            }
+            ("seq_len", [n]) => Sequence::Count(self.expr(n, depth)?),
+            (":", [from, to]) => Sequence::Range(self.expr(from, depth)?, self.expr(to, depth)?),
+            ("seq" | "seq.int", [from, to] | [from, to, _]) => Sequence::Seq {
+                from: self.expr(from, depth)?,
+                to: self.expr(to, depth)?,
+                by: if let Some(by) = args.get(2) {
+                    Some(self.expr(by, depth)?)
+                } else {
+                    None
+                },
+                seq_int: op == "seq.int",
+            },
+            _ => return None,
+        })
+    }
+
+    fn var(&mut self, x: &Robj, role: u8) -> Option<usize> {
+        let sym = x.as_symbol()?;
+        if sym.as_str().is_empty() || sym.as_str().starts_with("..") {
+            return None;
+        }
+        let id = match self.vars.iter().position(|s| *s == sym) {
+            Some(id) => id,
+            None => {
+                if self.vars.len() == 64 {
+                    return None;
+                }
+                self.vars.push(sym);
+                self.roles.push(0);
+                self.vars.len() - 1
+            }
+        };
+        let prev = &mut self.roles[id];
+        if ((*prev | role) & CALLABLE != 0 && *prev != 0 && *prev != role)
+            || (role & INDEX != 0 && *prev != 0)
+            || (*prev & INDEX != 0 && role != SCALAR)
+            || ((*prev | role) & SCALAR != 0 && (*prev | role) & VECTOR != 0)
+        {
+            return None;
+        }
+        *prev |= role;
+        Some(id)
+    }
+
+    fn element(&mut self, args: &[Robj], role: u8, depth: usize) -> Option<(usize, Vec<Expr>)> {
+        if !(2..=3).contains(&args.len()) {
+            return None;
+        }
+        let id = self.var(&args[0], VECTOR | role)?;
+        let indices = args[1..]
+            .iter()
+            .map(|x| self.expr(x, depth + 1))
+            .collect::<Option<_>>()?;
+        Some((id, indices))
+    }
+
+    fn expr(&mut self, x: &Robj, depth: usize) -> Option<Expr> {
+        if x.is_symbol() {
+            return Some(Expr::Scalar(self.var(x, SCALAR)?));
+        }
+        if !x.is_language() {
+            let (value, kind) = runtime::literal(x)?;
+            return Some(Expr::Literal(value, kind));
+        }
+        if let Some(record) = functions::lookup(x, self.registry) {
+            if record.data.elt(0).ok()?.is_null() {
+                return self.stat_call(x, record, depth);
+            }
+            let mut function = functions::resolve(record)?;
+            let args = function.arguments(x)?;
+            self.nodes += args.len();
+            if depth > 64 || self.nodes > 512 {
+                return None;
+            }
+            if function.qualified {
+                self.operator(Symbol::from_string("::"));
+            }
+            if function.can_signal() {
+                runtime::Rmath::register(&mut self.rmath, function.name.as_str());
+            }
+            match function.binding {
+                functions::Binding::Stats => {
+                    let binding = (function.name, function.qualified);
+                    if !self.stats.contains(&binding) {
+                        self.stats.push(binding);
+                    }
+                }
+                functions::Binding::User(binding) => {
+                    if !function.qualified && !binding.embedded {
+                        function.target.callable =
+                            Some(self.var(binding.name.as_robj(), CALLABLE)?);
+                    }
+                    self.users.push(binding);
+                }
+                functions::Binding::Base if !function.qualified => self.operator(function.name),
+                _ => {}
+            }
+            let args = args
+                .into_iter()
+                .map(|arg| match arg {
+                    functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
+                    functions::Argument::Default(value) => {
+                        Some(Expr::Literal(value, super::DOUBLE))
+                    }
+                })
+                .collect::<Option<_>>()?;
+            return Some(Expr::Call(Box::new(function.target), args));
+        }
+        if let Some((name, qualified, args)) = functions::intrinsic(x) {
+            self.nodes += args.len();
+            if depth > 64 || self.nodes > 512 {
+                return None;
+            }
+            let op = name.as_str().to_owned();
+            self.operator(if qualified {
+                Symbol::from_string("::")
+            } else {
+                name
+            });
+            let a = Box::new(self.expr(&args[0], depth + 1)?);
+            return Some(if let Some(b) = args.get(1) {
+                Expr::Binary(op, a, Box::new(self.expr(b, depth + 1)?))
+            } else {
+                Expr::Unary(op, a)
+            });
+        }
+        let op_count = self.ops.len();
+        let (op, args) = self.call(x, depth)?;
+        let depth = depth + 1;
+        Some(match (op.as_str(), args.as_slice()) {
+            ("(", [arg]) => self.expr(arg, depth)?,
+            ("[", _) => {
+                let (id, indices) = self.element(&args, READ_ELEMENTS, depth)?;
+                Expr::Element(id, indices)
+            }
+            ("length" | "nrow" | "ncol", [arg]) => {
+                let id = if self.formals == 0 {
+                    self.var(arg, VECTOR)?
+                } else {
+                    // A function argument can supply both its original dimensions
+                    // and the current element in the same expression.
+                    let id = self.var(arg, SCALAR)?;
+                    if id >= self.formals {
+                        return None;
+                    }
+                    self.measured |= 1 << id;
+                    id
+                };
+                Expr::Size(op, id)
+            }
+            ("+" | "-" | "!", [arg]) => Expr::Unary(op, Box::new(self.expr(arg, depth)?)),
+            (
+                "+" | "-" | "*" | "/" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "&&"
+                | "||",
+                [a, b],
+            ) => Expr::Binary(
+                op,
+                Box::new(self.expr(a, depth)?),
+                Box::new(self.expr(b, depth)?),
+            ),
+            _ if self.allow_helper
+                && !args.is_empty()
+                && !matches!(op.as_str(), "seq" | "seq.int") =>
+            {
+                // The closure is looked up at invocation time, separately
+                // from the loop's unmasked base operators.
+                self.ops.truncate(op_count);
+                let name = x.as_language()?.iter().next()?.1;
+                let id = self.var(&name, CALLABLE)?;
+                self.allow_helper = false;
+                let args = args
+                    .iter()
+                    .map(|a| self.expr(a, depth))
+                    .collect::<Option<Vec<_>>>()?;
+                self.helper = Some(closure::Site::new(id, &args, self.registry));
+                Expr::Helper(id, args)
+            }
+            _ => return None,
+        })
+    }
+
+    fn statement(&mut self, x: &Robj, depth: usize) -> Option<Stmt> {
+        let (op, args) = self.call(x, depth)?;
+        let depth = depth + 1;
+        Some(match (op.as_str(), args.as_slice()) {
+            ("{", _) => Stmt::Block(
+                args.iter()
+                    .map(|arg| self.statement(arg, depth))
+                    .collect::<Option<_>>()?,
+            ),
+            ("<-" | "=", [lhs, rhs]) => {
+                let (id, indices) = if lhs.is_symbol() {
+                    (self.var(lhs, SCALAR | WRITE)?, Vec::new())
+                } else {
+                    let (op, subs) = self.call(lhs, depth)?;
+                    if op != "[" {
+                        return None;
+                    }
+                    self.operator(Symbol::from_string("[<-"));
+                    self.element(&subs, WRITE, depth)?
+                };
+                Stmt::Set(id, indices, self.expr(rhs, depth)?)
+            }
+            ("if", [test, yes] | [test, yes, _]) => Stmt::If(
+                self.expr(test, depth)?,
+                Box::new(self.statement(yes, depth)?),
+                if let Some(no) = args.get(2) {
+                    Some(Box::new(self.statement(no, depth)?))
+                } else {
+                    None
+                },
+            ),
+            ("for", [index, seq, body]) => {
+                let id = self.var(index, INDEX | SCALAR | WRITE)?;
+                Stmt::For(
+                    id,
+                    self.sequence(seq, depth)?,
+                    Box::new(self.statement(body, depth)?),
+                )
+            }
+            ("while", [test, body]) => Stmt::While(
+                Some(self.expr(test, depth)?),
+                Box::new(self.statement(body, depth)?),
+            ),
+            ("repeat", [body]) => Stmt::While(None, Box::new(self.statement(body, depth)?)),
+            ("break", []) => Stmt::Break,
+            ("next", []) => Stmt::Next,
+            _ => return None,
+        })
+    }
+}
+
+pub fn parse(x: &Robj, registry: &Environment, allow_helper: bool) -> Option<Program> {
+    let mut parser = Parser::new(registry, allow_helper);
+    let body = parser.statement(x, 0)?;
+    if allow_helper {
+        parser.helper.as_ref()?;
+        if !parser.users.is_empty() || parser.calls_stats_r {
+            return None;
+        }
+        parser.calls_stats_r = true;
+        runtime::Rmath::protect(&mut parser.rmath);
+    }
+    // An R call must never run while a native RNG stream is open.
+    if parser.calls_stats_r && parser.rmath.as_ref().is_some_and(|m| m.draws) {
+        return None;
+    }
+    if parser.vars.is_empty() || !matches!(body, Stmt::For(..) | Stmt::While(..)) {
+        return None;
+    }
+    // Only force a simple input of the outer sequence. Expressions in
+    // nested loops may never be reached.
+    if let Stmt::For(_, sequence, _) = &body {
+        let input = match sequence {
+            Sequence::Elements(id) => Some(*id),
+            // seq and seq.int can take arguments in any named order.
+            // Leave evaluation to R if any argument needs user code.
+            Sequence::Seq { .. } => None,
+            Sequence::Count(e) | Sequence::Range(Expr::Literal(..), e) | Sequence::Range(e, _) => {
+                match e {
+                    Expr::Size(_, id) | Expr::Scalar(id) => Some(*id),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(id) = input {
+            parser.roles[id] |= SEQUENCE_INPUT;
+        }
+    }
+    // An unconditional y[i] store covers the sequence. Check the actual
+    // length at invocation time, since the same plan serves different sizes.
+    if let Stmt::For(
+        index,
+        Sequence::Count(bound) | Sequence::Range(Expr::Literal(1.0, _), bound),
+        statements,
+    ) = &body
+        && (matches!(bound, Expr::Size(op, _) if op == "length")
+            || matches!(bound, Expr::Scalar(_)))
+        && !parser
+            .ops
+            .iter()
+            .any(|op| matches!(op.as_str(), "break" | "next"))
+    {
+        let statements = match statements.as_ref() {
+            Stmt::Block(stmts) => stmts.as_slice(),
+            stmt => std::slice::from_ref(stmt),
+        };
+        for stmt in statements {
+            if let Stmt::Set(id, indices, _) = stmt
+                && matches!(indices.as_slice(), [Expr::Scalar(i)] if i == index)
+                && parser.roles[*id] & READ_ELEMENTS == 0
+            {
+                parser.roles[*id] |= FILLS;
+            }
+        }
+    }
+    Some(parser.finish(body, None))
+}

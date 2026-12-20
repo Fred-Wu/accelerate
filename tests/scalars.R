@@ -1,0 +1,163 @@
+library(accelerate)
+
+counts <- function(f) accelerate:::loop_stats(f)[[1L]]
+step <- function(s, demand) {
+    s <- s - demand
+    if (s <= 10) s <- s + 50
+    s
+}
+step_fast <- accelerate(step)
+stopifnot(identical(formals(step_fast), formals(step)),
+          identical(environment(step_fast), environment(step)),
+          counts(step_fast)["kernels"] == 0,
+          identical(step_fast(12, 3), 59),
+          identical(step_fast(demand = 5, s = 40), 35),
+          counts(step_fast)["kernels"] == 1, counts(step_fast)["runs"] == 2)
+
+# Independent scalar signatures preserve R's result types and branching.
+difference <- accelerate(function(x, y) x - y)
+stopifnot(identical(difference(9L, 3L), 6L), identical(difference(9, 3), 6),
+          counts(difference)["kernels"] == 2, counts(difference)["runs"] == 2)
+higher <- accelerate(function(x, y = 2) x > y)
+stopifnot(identical(higher(3), TRUE), identical(higher(1, 1), FALSE),
+          counts(higher)["runs"] == 2)
+absolute <- accelerate(function(x) if (x < 0) return(-x) else x)
+stopifnot(identical(absolute(-3), 3), identical(absolute(2), 2),
+          counts(absolute)["runs"] == 2)
+
+# The loop compiles the helper body with private scalar locals. Neither
+# the R closure nor the standalone scalar dispatcher runs per iteration.
+inventory <- function(x, fun) {
+    s <- 60
+    y <- numeric(length(x))
+    for (i in seq_along(x)) {
+        s <- fun(s, x[i])
+        y[i] <- s
+    }
+    y
+}
+x <- c(2, 15, 33, 7, 45)
+fast <- accelerate(inventory)
+increase <- function(s, demand) s + demand
+increase_fast <- accelerate(increase)
+stopifnot(identical(fast(x, step_fast), inventory(x, step)),
+          identical(fast(x, increase_fast), inventory(x, increase)),
+          identical(fast(x, step_fast), inventory(x, step)),
+          counts(fast)["kernels"] == 2, counts(fast)["inlined"] == 3 * length(x),
+          counts(fast)["direct"] == 0, counts(fast)["retries"] == 0,
+          counts(step_fast)["runs"] == 2, counts(increase_fast)["runs"] == 0,
+          identical(fast(x, step), inventory(x, step)),
+          counts(fast)["direct"] == length(x),
+          identical(fast(numeric(), stop("unused")), numeric()))
+
+local({
+    # A helper with overlapping argument and local names cannot change
+    # the loop's own bindings. Reassignment must change the selected code.
+    update <- accelerate(function(x, i) {
+        y <- x + i
+        x <- y * 2
+        return(x)
+    })
+    scan <- function(x) {
+        s <- 0
+        y <- numeric(length(x))
+        for (i in seq_along(x)) {
+            s <- update(s, x[i])
+            y[i] <- s
+        }
+        list(y, i, x)
+    }
+    g <- accelerate(scan)
+    stopifnot(identical(g(x), scan(x)), counts(g)["inlined"] == length(x))
+    update <- step_fast
+    stopifnot(identical(g(x), scan(x)), counts(g)["kernels"] == 2,
+              counts(g)["inlined"] == 2 * length(x))
+
+    out <- numeric(length(x))
+    s <- 60
+    accelerate(for (i in seq_along(x)) {
+        s <- step_fast(s, x[i])
+        out[i] <- s
+    })
+    stopifnot(identical(out, inventory(x, step)), identical(i, length(x)))
+})
+
+# A vector expression uses its own compiled traversal. Missing and named
+# arguments retain R's behavior even after compiling the same numeric type.
+stopifnot(identical(difference(c(7, 8), 2), c(5, 6)),
+          identical(difference(NA_real_, 2), NA_real_),
+          identical(difference(c(a = 5), 2), c(a = 3)),
+          counts(difference)["runs"] == 3)
+root <- accelerate(function(x) sqrt(x))
+warnings <- character()
+answer <- withCallingHandlers(root(-1), warning = function(w) {
+    warnings <<- c(warnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+})
+stopifnot(is.nan(answer), length(warnings) == 1, counts(root)["retries"] == 1)
+
+# Unused promises, nonlocal state and masked operators keep R semantics.
+first <- accelerate(function(x, y) x)
+stopifnot(identical(first(3, stop("unused")), 3))
+local({
+    total <- 0
+    change <- function(x) {
+        total <<- total + x
+        total
+    }
+    f <- accelerate(change)
+    stopifnot(identical(f, change), identical(f(3), 3), total == 3)
+    adjust <- accelerate(function(s, x) s + x)
+    stopifnot(identical(fast(x, adjust), inventory(x, increase)))
+    `+` <- function(a, b) a - b
+    stopifnot(identical(adjust(5, 3), 2),
+              identical(fast(x, adjust), inventory(x, function(s, x) s - x)))
+})
+copy <- unserialize(serialize(step_fast, NULL))
+stopifnot(identical(copy(12, 3), 59), identical(fast(x, copy), inventory(x, step)))
+
+# The same accelerated helper is eligible in the numerical loop forms.
+local({
+    step <- accelerate(function(s, x) s + x)
+    each <- function(x) {
+        s <- 0
+        for (v in x) s <- step(s, v)
+        s
+    }
+    reverse <- function(x) {
+        s <- 0
+        for (i in length(x):1) s <- step(s, x[i])
+        s
+    }
+    scan <- function(x) {
+        i <- 0L
+        s <- 0
+        while (i < length(x)) {
+            i <- i + 1L
+            s <- step(s, x[i])
+        }
+        s
+    }
+    until <- function(x) {
+        i <- 0L
+        s <- 0
+        repeat {
+            i <- i + 1L
+            s <- step(s, x[i])
+            if (i == length(x)) break
+        }
+        s
+    }
+    for (f in list(each, reverse, scan, until)) {
+        g <- accelerate(f)
+        stopifnot(identical(g(x), sum(x)), counts(g)["inlined"] == length(x),
+                  counts(g)["iterations"] == length(x), counts(g)["direct"] == 0)
+    }
+    positive <- accelerate(function(x) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] > 0) s <- step(s, x[i])
+        s
+    })
+    stopifnot(identical(positive(c(2, -3, 4)), 6), counts(positive)["inlined"] == 2,
+              counts(positive)["iterations"] == 3)
+})

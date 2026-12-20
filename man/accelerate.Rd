@@ -1,0 +1,217 @@
+\name{accelerate}
+\alias{accelerate}
+\title{Compile numerical loops and element-wise R functions}
+\usage{
+accelerate(f, native = NULL)
+}
+\arguments{
+  \item{f}{An R function, a literal \code{for} loop, or a braced block
+  containing a \code{for} loop.}
+  \item{native}{An optional named list of Rcpp or extendr exports or
+  scalar providers. For example, \code{list(test_fun = cpp_fun)} binds
+  \code{test_fun} to \code{cpp_fun} for this loop or returned function.}
+}
+\value{
+A standalone \code{for} loop runs immediately and returns invisible
+\code{NULL}. A block returns the value and visibility of its last expression.
+Assignments and the loop index remain in the calling environment.
+
+For a function input, the result is a function with the same argument
+names. Mapped function arguments get
+new defaults. Other mappings are held in a private environment with the
+original enclosing environment as its parent. The input function is unchanged.
+}
+\description{
+Compiles supported loops and scalar, vector and matrix expressions using
+Rust and Cranelift.
+Pass a \code{for} loop directly at the R console to execute it in the
+calling environment. A standalone call builds its own loop plan.
+For repeated execution, pass a function and call the returned function
+as usual. The first eligible invocation compiles code for the observed
+storage types and input access patterns. Later calls can reuse that
+machine code with different values, lengths and matrix dimensions.
+}
+\details{
+The compiler recognizes statement-level \code{for}, \code{while} and
+\code{repeat} loops, including nested loops, branches, \code{break} and
+\code{next}. The compiler supports \code{for (v in x)} over plain numeric
+or logical vectors, \code{seq_along(x)}, \code{seq_len(n)}, ascending and
+descending integer ranges such as \code{2:n} and \code{n:1}, and
+\code{seq(from, to, by)} or \code{seq.int(from, to, by)} with an optional
+step. For example, \code{seq(1, n, by = 2)} visits alternate positions.
+R handles empty sequences, direct iteration over a vector the loop modifies,
+and cases where the compiler cannot reproduce the sequence type or rounding.
+Use local scalars and preallocated, plain double, integer or logical
+vectors and matrices. Subscripts must select one in-bounds element.
+Supported expressions include arithmetic, powers (\code{^}), modulo
+(\code{\%\%}), integer division (\code{\%/\%}), comparisons and
+logical operators including \code{xor}. The compiler supports two-scalar
+\code{min} and \code{max} calls and the predicates \code{is.na},
+\code{is.nan}, \code{is.finite} and \code{is.infinite}.
+Scalar math calls include \code{abs}, \code{sqrt},
+\code{floor}, \code{ceiling}, \code{sign}, \code{trunc}, \code{round},
+\code{signif}, exponentials, logarithms with an optional base, trigonometric
+and hyperbolic functions, \code{sinpi}, \code{cospi} and \code{tanpi}.
+Special functions include \code{gamma}, \code{lgamma}, \code{digamma},
+\code{trigamma}, \code{psigamma}, \code{factorial}, \code{lfactorial},
+\code{beta}, \code{lbeta}, \code{choose}, \code{lchoose}, \code{besselI},
+\code{besselJ}, \code{besselK} and \code{besselY}.
+
+Loops can call scalar Rcpp and Rmath routines directly. Use the
+\code{d}, \code{p}, \code{q} or \code{r} prefix for \code{norm}, \code{lnorm},
+\code{unif}, \code{logis}, \code{cauchy}, \code{weibull}, \code{exp},
+\code{gamma}, \code{beta}, \code{chisq}, \code{f}, \code{t}, \code{pois},
+\code{binom}, \code{nbinom}, \code{geom}, \code{hyper}, \code{wilcox}
+and \code{signrank}. The studentized range supports \code{ptukey} and
+\code{qtukey}. Use scalar arguments with positional or exact argument
+names. Normal R conventions apply for \code{ncp}, gamma \code{rate} or
+\code{scale}, negative binomial \code{prob} or \code{mu}, and tail and
+log flags.
+
+For random generation, request one variate per call, for example
+\code{rnorm(1)} or \code{rpois(1, lambda)}. Compiled draws use R's
+generator and advance the seed on successful completion. Multiple
+variates per call, Box-Muller normals and user-defined generators use
+ordinary R execution.
+
+Compiled loops can also invoke \code{stats} for \code{pbirthday},
+\code{qbirthday}, \code{nextn}, \code{psmirnov} and \code{qsmirnov}
+on a scalar input. These calls evaluate the original R functions.
+Simulation and vector summaries use ordinary R execution.
+
+Mappings in \code{native} are local to the standalone call or the
+returned function. A standalone mapping applies at function call sites
+without assigning the mapped name in the caller. Local mappings take
+precedence over session mappings from \code{\link{native_register}}.
+For \code{f(x, fun)}, \code{native = list(fun = cpp_fun)} supplies
+\code{cpp_fun} as the default. An explicit argument such as
+\code{g(x, another_fun)} takes precedence. Each combination of registered
+functions can reuse its own compiled loop.
+
+Rcpp and extendr exports use their generated R interface unless a scalar
+provider supplies a direct address. A provider can be supplied locally
+in \code{native} or registered for the session. See
+\code{\link{native_register}} for both forms.
+
+A function without loops can use scalar, vector or matrix arguments,
+local assignments, supported deterministic math and distribution calls,
+and a final expression or tail \code{return()}. For example,
+\code{function(x, a) sqrt(x * x + a)} can run in one pass over \code{x}.
+The result has logical, integer or double storage according to the
+expression. Matrices retain their dimensions.
+
+Element-wise arithmetic, comparisons and logical operations support
+scalars and equal-length vectors. A shorter vector can be recycled an
+exact number of times, including down the columns of a matrix. Two
+matrices must have identical dimensions. Use \code{length()}, \code{nrow()}
+and \code{ncol()} on input arguments. Conditions in \code{if} must be
+scalar and both branches must agree on result shape and storage type.
+R handles names, dimension names, incompatible shapes, partial recycling,
+reductions and matrix products.
+
+A function can combine compiled arithmetic with ordinary R or package
+calls. For example, in \code{function(x, b, y) (y - x \%*\% b)^2},
+R computes the matrix product and the compiler can combine subtraction
+and squaring in one pass. A later expression can run natively even when
+an earlier expression requires R. The compiler leaves arguments to
+ordinary R closures intact because those functions may inspect the
+original expressions or skip evaluation.
+
+A loop can pass individual elements to the same accelerated function.
+Pass it as an argument to the loop or refer to it by name. For one
+eligible call site with positional arguments the loop compiler can
+inline the helper body. A standalone call to the same function uses
+its own compiled code.
+
+Loops can also call ordinary R functions, including functions exported by
+packages. For \code{seq_along(x)} and \code{seq_len(n)}, compiled code can
+pass scalar doubles to an ordinary R helper, for example
+\code{s <- step(s, x[i])}. R evaluates the original helper. The compiled
+loop handles indices, state updates and output writes. This path supports
+one helper call site with positional arguments and a double or logical
+result. The compiler checks the current closure at loop entry. Helpers that
+inspect promises, use nonlocal state or have observable side effects
+keep the original R loop. Eligible numerical inner loops can still run as
+machine code.
+For \code{for (i in seq_along(x))}
+loops with a numerical condition guarding the body, the compiler can search
+for the next matching index between R calls. Frequent calls can leave
+little room for improvement over R's own byte compiler.
+
+Surrounding code runs in R. Unsupported syntax, masked operators,
+classed inputs, unsafe argument evaluation, changes in storage type,
+missing values and exceptional calculations can cause the original
+numerical work to run in R. R calls with observable effects are never replayed.
+The cache is local to the returned function and the
+current R process. Create a fresh accelerated function after serialization
+to enable native execution again.
+
+This is an experimental compiler. Compilation and input checks can outweigh
+the benefit for short loops. Compare results and timings on representative
+inputs before relying on acceleration.
+}
+\examples{
+transform_values <- accelerate(function(x, a) sqrt(x * x + a))
+x <- matrix(1:6, nrow = 2)
+a <- c(1, 2)
+stopifnot(identical(transform_values(x, a), sqrt(x * x + a)),
+          identical(transform_values(a, 1), sqrt(a * a + 1)))
+
+step <- function(s, demand) {
+    s <- s - demand
+    if (s <= 10) s <- s + 50
+    s
+}
+step_fast <- accelerate(step)
+stopifnot(identical(step_fast(12, 3), 59))
+inventory <- accelerate(function(orders, fun) {
+    stock <- 60
+    for (order in orders) stock <- fun(stock, order)
+    stock
+})
+stopifnot(identical(inventory(c(20, 15, 16, 9), step_fast), 50))
+
+
+x <- c(2, 4, -1, 6)
+y <- numeric(length(x))
+accelerate(for (i in seq_along(x)) {
+    y[i] <- 2 * x[i] + 1
+})
+stopifnot(identical(y, 2 * x + 1), identical(i, 4L))
+
+counts <- 0:5
+mass <- numeric(length(counts))
+accelerate(for (i in seq_along(counts)) {
+    mass[i] <- stats::dpois(counts[i], lambda = 2)
+})
+stopifnot(identical(mass, stats::dpois(counts, 2)))
+
+values <- c(NA_real_, 3, Inf, -2, 0.25)
+total <- 0
+accelerate(for (i in seq_along(values)) {
+    if (!is.finite(values[i])) next
+    total <- total + min(1, max(-1, values[i]))
+})
+stopifnot(identical(total, 0.25))
+
+result <- accelerate({
+    total <- 0
+    for (v in x) total <- total + v
+    total
+})
+stopifnot(identical(result, sum(x)))
+
+running <- function(x, threshold) {
+    y <- numeric(length(x))
+    s <- 0
+    for (i in seq_along(x)) {
+        if (x[i] > threshold) s <- s + x[i] else s <- 0
+        y[i] <- s
+    }
+    y
+}
+fast <- accelerate(running)
+x <- c(1, 2, -1, 4, 5)
+fast(x, 0)
+stopifnot(identical(fast(x, 0), running(x, 0)))
+}

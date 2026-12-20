@@ -1,0 +1,15 @@
+/AGENTS.md
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store
+/src/*.o
+/src/*.so
+/src/*.dll
+/src/*.a
+/src/rust/target/
+/*.Rcheck/
+/*.tar.gz
+
+/*.tgz
+/.previous-builds/

@@ -1,0 +1,353 @@
+use super::bounds::Limits;
+use super::{
+    Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
+    size_offset,
+};
+use crate::{DOUBLE, INTEGER, LOGICAL, WRITE, syntax::Sequence};
+use std::mem::offset_of;
+
+// The counter always counts positions. These values are computed once at
+// loop entry, before the body can change a bound or step.
+#[derive(Clone, Copy)]
+enum Items {
+    Indices {
+        first: Value,
+        stride: Value,
+        last: Option<Value>,
+        bound: Option<(usize, usize)>,
+    },
+    Elements(usize),
+    Steps {
+        from: Value,
+        to: Value,
+        by: Value,
+        ascending: Value,
+        equal: Value,
+    },
+}
+
+impl Emitter<'_, '_> {
+    pub(super) fn for_loop(&mut self, id: usize, sequence: &Sequence, body: &Stmt) -> Option<()> {
+        let (len, items) = self.sequence(sequence)?;
+        // A guard search can resume partway through a sequence.
+        let start = self.dim(id, offset_of!(Slot, start));
+        // Empty sequences already use R. Checking the initial position
+        // once lets the body dominate normal exits, including its writes.
+        let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
+        self.guard(valid);
+        let emit = |this: &mut Self| this.emit_for(id, body, start, len, items);
+        let body = std::slice::from_ref(body);
+        match items {
+            Items::Indices {
+                first, last, bound, ..
+            } => {
+                let limits = last.map_or(Limits::Count(len), |end| Limits::Range(first, end));
+                self.bounded_loop(id, body, bound, limits, emit)
+            }
+            Items::Steps { from, to, by, .. } => {
+                self.bounded_loop(id, body, None, Limits::Steps { from, to, by, len }, emit)
+            }
+            Items::Elements(_) => emit(self),
+        }
+    }
+
+    fn emit_for(
+        &mut self,
+        id: usize,
+        body: &Stmt,
+        start: Value,
+        len: Value,
+        items: Items,
+    ) -> Option<()> {
+        let counter = self.b.declare_var(I64);
+        self.b.def_var(counter, start);
+        let (top, end) = self.start_loop();
+        let advance = self.b.create_block();
+        let k = self.b.use_var(counter);
+        let next = self.b.ins().iadd_imm_s(k, 1);
+        self.b.def_var(counter, next);
+
+        match items {
+            Items::Indices {
+                first,
+                stride,
+                bound,
+                ..
+            } => {
+                let value = self.index_at(first, stride, k);
+                self.locals[id].index = Some(LoopIndex {
+                    one_based: value,
+                    bound,
+                });
+            }
+            Items::Elements(source) => {
+                let address = self.element_address(source, k);
+                let value = self.load_element(source, address);
+                self.assign(id, &[], value)?;
+            }
+            Items::Steps {
+                from,
+                to,
+                by,
+                ascending,
+                equal,
+            } => {
+                // R uses from + k * by, avoiding cumulative rounding error.
+                let position = self.b.ins().fcvt_from_sint(F64, k);
+                let delta = self.b.ins().fmul(position, by);
+                let value = self.b.ins().fadd(from, delta);
+                // R clips only an overshoot. On a tie fmin/fmax can change
+                // the sign of zero. If both endpoints are zero R returns to.
+                let above = self.b.ins().fcmp(F::GreaterThan, value, to);
+                let below = self.b.ins().fcmp(F::LessThan, value, to);
+                let overshot = self.b.ins().select(ascending, above, below);
+                let use_end = self.b.ins().bor(equal, overshot);
+                let value = self.b.ins().select(use_end, to, value);
+                self.assign(id, &[], Number(value, DOUBLE))?;
+            }
+        }
+        // Both fallthrough and next test the advanced counter. Break
+        // goes straight to the end with the current one-based index.
+        self.loop_body(body, advance, end)?;
+        self.b.switch_to_block(advance);
+        let more = self.b.ins().icmp(I::UnsignedLessThan, next, len);
+        self.b.ins().brif(more, top, &[], end, &[]);
+        self.b.switch_to_block(end);
+        if let Items::Indices { first, stride, .. } = items {
+            self.locals[id].index = None;
+            // The counter advances before the body, including on break/next.
+            let next = self.b.use_var(counter);
+            let last = self.b.ins().iadd_imm_s(next, -1);
+            let value = self.index_at(first, stride, last);
+            self.assign_integer(id, value)?;
+        }
+        Some(())
+    }
+
+    fn index_at(&mut self, first: Value, stride: Value, k: Value) -> Value {
+        let delta = self.b.ins().imul(k, stride);
+        self.b.ins().iadd(first, delta)
+    }
+
+    fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
+        let (n, items) = match sequence {
+            Sequence::Count(limit) => {
+                let (n, bound) = if let Expr::Size(op, source) = limit {
+                    self.read(*source);
+                    let offset = size_offset(op)?;
+                    (self.dim(*source, offset), Some((*source, offset)))
+                } else {
+                    let count = self.expr(limit)?;
+                    (self.exact_integer(count)?, None)
+                };
+                let one = self.b.ins().iconst(I64, 1);
+                (
+                    n,
+                    Items::Indices {
+                        first: one,
+                        stride: one,
+                        last: None,
+                        bound,
+                    },
+                )
+            }
+            Sequence::Elements(source) => {
+                // R retains the sequence as it was at loop entry.
+                if self.locals[*source].role & WRITE != 0 {
+                    return None;
+                }
+                self.read(*source);
+                (
+                    self.dim(*source, offset_of!(Slot, len)),
+                    Items::Elements(*source),
+                )
+            }
+            Sequence::Range(from, to)
+            | Sequence::Seq {
+                from, to, by: None, ..
+            } => {
+                let from = self.expr(from)?;
+                let to = self.expr(to)?;
+                self.range(from, to)?
+            }
+            Sequence::Seq {
+                from,
+                to,
+                by: Some(by),
+                seq_int,
+            } => {
+                let from = self.expr(from)?;
+                let to = self.expr(to)?;
+                // seq.int with a literal unit step and distinct, integral
+                // endpoints returns integers even for double arguments.
+                let step = self.expr(by)?;
+                let unit = match by {
+                    Expr::Literal(1.0, INTEGER | DOUBLE) => Some(I::SignedLessThan),
+                    Expr::Unary(op, n)
+                        if op == "-" && matches!(**n, Expr::Literal(1.0, INTEGER | DOUBLE)) =>
+                    {
+                        Some(I::SignedGreaterThan)
+                    }
+                    _ => None,
+                };
+                if *seq_int
+                    && let Some(cc) = unit
+                    && (from.1 == DOUBLE || to.1 == DOUBLE || step.1 == DOUBLE)
+                {
+                    let a = self.endpoint(from)?;
+                    let b = self.endpoint(to)?;
+                    let valid = self.b.ins().icmp(cc, a, b);
+                    self.guard(valid);
+                    self.integer_range(a, b)
+                } else {
+                    self.stepped(from, to, step, *seq_int)?
+                }
+            }
+        };
+        // R assigns NULL to the variable of an empty loop. Keep the original
+        // loop for that case and for long sequences outside the slot layout.
+        self.guard(n);
+        let fits = self
+            .b
+            .ins()
+            .icmp_imm_s(I::UnsignedLessThanOrEqual, n, i32::MAX as i64);
+        self.guard(fits);
+        Some((n, items))
+    }
+
+    fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
+        if kind == LOGICAL {
+            return None;
+        }
+        let i = self.b.ins().fcvt_to_sint_sat(I32, x);
+        if kind == DOUBLE {
+            let back = self.b.ins().fcvt_from_sint(F64, i);
+            let exact = self.b.ins().fcmp(F::Equal, back, x);
+            self.guard(exact);
+            let valid = self.b.ins().icmp_imm_s(I::NotEqual, i, i32::MIN as i64);
+            self.guard(valid);
+        }
+        Some(self.b.ins().sextend(I64, i))
+    }
+
+    fn range(&mut self, from: Number, to: Number) -> Option<(Value, Items)> {
+        let first = self.endpoint(from)?;
+        let last = self.endpoint(to)?;
+        Some(self.integer_range(first, last))
+    }
+
+    fn integer_range(&mut self, first: Value, last: Value) -> (Value, Items) {
+        let distance = self.b.ins().isub(last, first);
+        let ascending = self
+            .b
+            .ins()
+            .icmp_imm_s(I::SignedGreaterThanOrEqual, distance, 0);
+        let up = self.b.ins().iconst(I64, 1);
+        let down = self.b.ins().iconst(I64, -1);
+        let stride = self.b.ins().select(ascending, up, down);
+        let distance = self.b.ins().iabs(distance);
+        let len = self.b.ins().iadd_imm_s(distance, 1);
+        (
+            len,
+            Items::Indices {
+                first,
+                stride,
+                last: Some(last),
+                bound: None,
+            },
+        )
+    }
+
+    fn stepped(
+        &mut self,
+        from: Number,
+        to: Number,
+        by: Number,
+        seq_int: bool,
+    ) -> Option<(Value, Items)> {
+        if [from.1, to.1, by.1].contains(&LOGICAL) {
+            return None;
+        }
+        let kind = from.1.max(to.1).max(by.1);
+        let (a, b, step) = (from.0, to.0, by.0);
+        let zero = self.b.ins().f64const(0.);
+        let distance = self.b.ins().fsub(b, a);
+        let steps = self.b.ins().fdiv(distance, step);
+        let valid = self.b.ins().fcmp(F::GreaterThanOrEqual, steps, zero);
+        self.guard(valid);
+        let limit = self.b.ins().f64const(i32::MAX as f64);
+        let fits = self.b.ins().fcmp(F::LessThan, steps, limit);
+        self.guard(fits);
+        let mut count = steps;
+        let equal = self.b.ins().fcmp(F::Equal, a, b);
+        if kind == DOUBLE {
+            // R has special storage and endpoint rules for nearly coincident
+            // bounds, and seq.int can return integers for unit double strides.
+            let abs_step = self.b.ins().fabs(step);
+            let max = self.b.ins().f64const(f64::MAX);
+            let finite = self.b.ins().fcmp(F::LessThanOrEqual, abs_step, max);
+            self.guard(finite);
+            if seq_int {
+                let one = self.b.ins().f64const(1.);
+                let nonunit = self.b.ins().fcmp(F::NotEqual, abs_step, one);
+                self.guard(nonunit);
+            }
+            let aa = self.b.ins().fabs(a);
+            let bb = self.b.ins().fabs(b);
+            let scale = self.b.ins().fmax(aa, bb);
+            let epsilon = self.b.ins().f64const(100. * f64::EPSILON);
+            let threshold = self.b.ins().fmul(scale, epsilon);
+            let gap = self.b.ins().fabs(distance);
+            let mut valid = self.b.ins().fcmp(F::GreaterThan, gap, threshold);
+            if from.1 == DOUBLE && to.1 == DOUBLE {
+                valid = self.b.ins().bor(valid, equal);
+            }
+            self.guard(valid);
+            // seq.default and seq.int allow roundoff at the last position.
+            let fuzz = self.b.ins().f64const(1e-10);
+            count = self.b.ins().fadd(count, fuzz);
+        }
+        let count = self.b.ins().fcvt_to_sint_sat(I64, count);
+        if seq_int && kind == DOUBLE {
+            // Depending on the R build, seq.int may fuse k * by + from.
+            // Both evaluations agree when every k * by is exact. Each low
+            // zero in the binary significand leaves room for one bit of k.
+            let bits = self.b.ins().bitcast(I64, MEM, step);
+            let spare = self.b.ins().ctz(bits);
+            let leading = self.b.ins().clz(count);
+            let width = self.b.ins().iconst(I64, 64);
+            let needed = self.b.ins().isub(width, leading);
+            let exact = self
+                .b
+                .ins()
+                .icmp(I::UnsignedGreaterThanOrEqual, spare, needed);
+            self.guard(exact);
+        }
+        let len = self.b.ins().iadd_imm_s(count, 1);
+        if kind == INTEGER {
+            let first = self.b.ins().fcvt_to_sint_sat(I64, a);
+            let stride = self.b.ins().fcvt_to_sint_sat(I64, step);
+            let last = self.index_at(first, stride, count);
+            return Some((
+                len,
+                Items::Indices {
+                    first,
+                    stride,
+                    last: Some(last),
+                    bound: None,
+                },
+            ));
+        }
+        let ascending = self.b.ins().fcmp(F::GreaterThan, step, zero);
+        Some((
+            len,
+            Items::Steps {
+                from: a,
+                to: b,
+                by: step,
+                ascending,
+                equal,
+            },
+        ))
+    }
+}

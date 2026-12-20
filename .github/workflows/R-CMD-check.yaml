@@ -1,0 +1,125 @@
+name: R-CMD-check
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.os }} / R ${{ matrix.r }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep Intel and Apple Silicon coverage as macos-latest moves.
+        os: [macos-15-intel, macos-15, macos-26-intel, macos-26, ubuntu-latest, windows-latest]
+        # R 4.6 introduced the binding API. Add oldrel-1 once it meets that minimum.
+        r: [release, devel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: ${{ runner.os == 'Linux' }}
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck
+          needs: check
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          # Use the GNU Rust toolchain with Rtools on Windows.
+          toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+          components: ${{ matrix.os == 'ubuntu-latest' && matrix.r == 'release' && 'rustfmt,clippy' || '' }}
+      - name: Verify toolchain and bundled Rust sources
+        run: Rscript tools/ci/prepare-build.R
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--no-manual", "--as-cran")'
+          error-on: '"warning"'
+          upload-results: true
+          artifact-name: check-${{ matrix.os }}-${{ matrix.r }}
+      - name: Check Rust formatting, lints and tests
+        if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
+        run: Rscript tools/build-rust.R --test
+
+  minimum-dependencies:
+    name: ${{ matrix.os }} / R ${{ matrix.r }} / minimum dependencies
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, windows-latest, macos-15-intel, macos-15]
+        r: ['4.6.0']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: ${{ runner.os == 'Linux' }}
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck
+          dependencies: '"hard"'
+          install-pandoc: false
+          install-quarto: false
+          needs: check
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: ${{ runner.os == 'Windows' && '1.97.0-x86_64-pc-windows-gnu' || '1.97.0' }}
+      - name: Verify minimum versions and bundled Rust sources
+        run: Rscript tools/ci/prepare-build.R --minimum
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--no-manual", "--as-cran")'
+          error-on: '"warning"'
+          upload-results: true
+          artifact-name: check-minimum-${{ matrix.os }}-${{ matrix.r }}
+
+  linux-toolchains:
+    name: ${{ matrix.distro }} / ${{ matrix.compiler }} / R-devel
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, fedora]
+        compiler: [gcc, clang]
+        include:
+          - distro: debian
+            image: ghcr.io/r-hub/containers/debian-clang:latest
+          - distro: fedora
+            image: ghcr.io/r-hub/containers/gcc16:latest
+    container:
+      image: ${{ matrix.image }}
+    env:
+      CI_COMPILER: ${{ matrix.compiler }}
+      R_MAKEVARS_USER: /tmp/accelerate-ci.Makevars
+      R_LIBS_USER: /tmp/accelerate-ci-library
+      NOT_CRAN: 'true'
+      _R_CHECK_CRAN_INCOMING_: 'false'
+      _R_CHECK_SYSTEM_CLOCK_: 'false'
+      _R_CHECK_FORCE_SUGGESTS_: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up compiler and system dependencies
+        run: bash tools/ci/setup-linux.sh
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Install R check dependencies and report compiler
+        shell: Rscript {0}
+        run: |
+          options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = 1200)
+          install.packages(c("rcmdcheck", "Rcpp"), type = "source", Ncpus = 2L)
+          stopifnot(requireNamespace("rcmdcheck", quietly = TRUE),
+                    requireNamespace("Rcpp", quietly = TRUE))
+          sessionInfo()
+      - name: Verify toolchain and bundled Rust sources
+        run: Rscript tools/ci/prepare-build.R
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--no-manual", "--as-cran")'
+          error-on: '"warning"'
+          upload-results: true
+          artifact-name: check-${{ matrix.distro }}-${{ matrix.compiler }}
