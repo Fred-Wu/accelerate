@@ -214,16 +214,8 @@ fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
 }
 
 #[extendr]
-fn scalar_plan(
-    expr: Robj,
-    params: List,
-    registry: Environment,
-    dispatch: Robj,
-    #[extendr(default = "FALSE")] fused: bool,
-) -> Robj {
-    make_plan(syntax::parse_scalar(
-        &expr, &params, &registry, dispatch, fused,
-    ))
+fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
+    make_plan(syntax::parse_scalar(&expr, &params, &registry, dispatch))
 }
 
 fn make_plan(parsed: Option<syntax::Program>) -> Robj {
@@ -312,8 +304,7 @@ fn scalar_result(
     let saved = operands.into_option();
     let inputs = saved.as_ref().map_or(&[][..], List::as_slice);
     let Some(mut call) = runtime::Invocation::prepare_function(program, &frame, inputs) else {
-        // The first operation of a mixed block already has its operands.
-        // Later promises must stay in their original evaluation order.
+        // Saved operands have already run. Resume with those exact values.
         if !inputs.is_empty() {
             return ().into();
         }
@@ -321,11 +312,10 @@ fn scalar_result(
     };
     match execute(plan, &mut call) {
         Ok(true) => {
-            if !scalar.definitions.is_empty() || !inputs.is_empty() {
+            // An expression in a larger R body must finish its argument
+            // reads before the following statement can rebind their sources.
+            if scalar.dispatch.is_null() {
                 call.commit_inputs(program, &frame);
-            }
-            if !scalar.definitions.is_empty() {
-                call.retain_locals(program, scalar, &frame);
             }
             call.result()
         }

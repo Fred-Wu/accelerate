@@ -21,7 +21,7 @@ seek <- function(ptr, frame, start, end) .Call(wrap__seek, ptr, frame, start, en
 
 callback_plan <- function(expr, registry, direct) .Call(wrap__callback_plan, expr, registry, direct)
 
-scalar_plan <- function(expr, params, registry, dispatch, fused = FALSE) .Call(wrap__scalar_plan, expr, params, registry, dispatch, fused)
+scalar_plan <- function(expr, params, registry, dispatch) .Call(wrap__scalar_plan, expr, params, registry, dispatch)
 
 base_visible <- function(names, frame, leading = NULL) .Call(wrap__base_visible, names, frame, leading)
 

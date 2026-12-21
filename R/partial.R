@@ -1,28 +1,27 @@
-# In a result block we can see all later uses of each local variable.
-partial_body <- function(expr, registry, terminal = fusion_allowed(expr)) {
+# Keep statements, assignments and control flow in the original function.
+# Each numerical expression gets its own plan with only the inputs it reads.
+partial_body <- function(expr, registry) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     if (!is.symbol(head)) return(partial_expression(expr, registry))
     name <- as.character(head)
     if (name == "{") {
-        if (terminal) expr <- fuse_block(expr, registry)
         for (i in seq_along(expr)[-1L]) {
-            if (is.call(expr[[i]]))
-                expr[[i]] <- partial_body(expr[[i]], registry, terminal && i == length(expr))
+            if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
         }
     } else if (name == "if") {
         if (length(expr) >= 3L) {
             if (is.call(expr[[2L]])) expr[[2L]] <- partial_expression(expr[[2L]], registry)
             for (i in 3L:length(expr)) {
-                if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry, terminal)
+                if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
             }
         }
     } else if (name %in% c("<-", "=")) {
         if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]]))
-            expr[[3L]] <- partial_body(expr[[3L]], registry, FALSE)
+            expr[[3L]] <- partial_body(expr[[3L]], registry)
     } else if (name == "return") {
         if (length(expr) == 2L && is.call(expr[[2L]]))
-            expr[[2L]] <- partial_body(expr[[2L]], registry, terminal)
+            expr[[2L]] <- partial_body(expr[[2L]], registry)
     } else if (!name %in% c("for", "while", "repeat", "<<-")) {
         return(partial_expression(expr, registry))
     }
@@ -39,11 +38,14 @@ partial_expression <- function(expr, registry) {
         is.symbol(expr[[2L]])) return(expr)
     # A nested block or non-local exit must keep the caller's assignments
     # and return target. The statement visitor handles these at top level.
-    if (any(all.names(expr) %in% c("{", "return", "break", "next", "...", "on.exit")))
+    symbols <- all.names(expr)
+    if (any(symbols %in% c("{", "return", "break", "next", "...", "on.exit")))
         return(expr)
+    # A compiled expression in a continuing R frame commits its input
+    # reads. Leave branch selection to R and compile the surrounding math.
     inputs <- all.vars(expr)
-    if (length(inputs)) {
-        ptr <- scalar_plan(expr, lapply(inputs, as.name), registry, dispatch_scalar)
+    if (length(inputs) && !any(symbols %in% c("if", "&&", "||"))) {
+        ptr <- scalar_plan(expr, lapply(inputs, as.name), registry, NULL)
         if (!is.null(ptr)) return(as.call(list(dispatch_scalar, ptr, expr)))
     }
 
@@ -152,9 +154,9 @@ operand_plan <- function(expr, operators, registry, used = all.names(expr)) {
         template[positions + 1L] <- retry[positions + 1L] <- lapply(keys, as.name)
     }
     params <- union(names(inputs), all.vars(template))
-    ptr <- scalar_plan(template, lapply(params, as.name), registry, dispatch_scalar)
+    ptr <- scalar_plan(template, lapply(params, as.name), registry, NULL)
     if (is.null(ptr)) return(NULL)
-    list(ptr = ptr, template = template, inputs = inputs, params = params,
+    list(ptr = ptr, template = template, inputs = inputs,
          retry = retry, operators = operators, leading = leading)
 }
 
@@ -164,19 +166,11 @@ visible_primitives <- function(operators, leading = NULL) {
 
 # Each saved operand runs in the caller, once, in argument order. The
 # original frame supplies any remaining inputs after these reads.
-dispatch_operands <- function(ptr, fallback, ..., rest) {
+dispatch_operands <- function(ptr, fallback, ...) {
     values <- list(...)
     frame <- parent.frame()
     result <- scalar_result(ptr, frame, values)
-    if (is.null(result)) {
-        first <- eval(fallback$expr, envir = values, enclos = frame)
-        if (missing(rest)) return(first)
-        assign(fallback$target, first, envir = frame)
-        if (!is.null(fallback$output)) return(invisible(rest))
-        return(rest)
-    }
+    if (is.null(result)) return(eval(fallback$expr, envir = values, enclos = frame))
     if (inherits(result, "condition")) stop(result)
-    if (!is.null(fallback$output))
-        return(invisible(assign(fallback$output, result, envir = frame)))
     result
 }

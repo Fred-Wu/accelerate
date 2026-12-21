@@ -2,11 +2,10 @@
 //! Input shapes are validated before the cache is consulted. No cached
 //! object retains an R data pointer or a particular matrix extent.
 use super::{
-    DELAYED, FORCED, Invocation, Layout, Program, R_MakeDelayedBinding, R_getRegisteredNamespace,
-    Shape, Slot, UNBOUND, VALUE, binding, ffi, literal, peek, value,
+    DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, UNBOUND, VALUE, binding, ffi,
+    literal, peek, value,
 };
 use crate::shape::Access;
-use crate::syntax::Scalar;
 use crate::{DOUBLE, INTEGER, LOGICAL};
 use extendr_api::prelude::*;
 use extendr_ffi::SEXPTYPE;
@@ -18,8 +17,7 @@ impl Invocation {
         operands: &[Robj],
     ) -> Option<Self> {
         let arity = program.scalar.as_ref()?.arity;
-        // A partial block runs in an existing frame. A private local must
-        // never replace an existing binding, including an active setter.
+        // Compiled local variables must never shadow an existing binding.
         if operands.len() > arity
             || program.vars[arity..]
                 .iter()
@@ -92,32 +90,6 @@ impl Invocation {
         for (name, slot) in program.vars.iter().zip(&self.slots) {
             if slot.delayed {
                 value(name, frame);
-            }
-        }
-    }
-
-    // A preceding R call may have saved parent.frame(). Give observers
-    // access to the original values without allocating intermediate vectors
-    // on the normal path. Each promise shares the same input snapshot.
-    pub fn retain_locals(&self, program: &Program, scalar: &Scalar, frame: &Environment) {
-        let parent = if program.stats.is_empty() {
-            base_env()
-        } else {
-            // eligible() checked this namespace and its exports before entry.
-            unsafe { Robj::from_sexp(R_getRegisteredNamespace(c"stats".as_ptr())) }
-                .as_environment()
-                .unwrap()
-        };
-        let snapshot = Environment::new_with_capacity(parent, program.vars.len());
-        for (name, input) in program.vars[..scalar.arity].iter().zip(&self.roots) {
-            snapshot.set_local(name.clone(), input.clone());
-        }
-        for (name, expr) in program.vars[scalar.arity..].iter().zip(&scalar.definitions) {
-            // Definitions can refer to earlier temporaries. Resolve those
-            // against the snapshot even if an observer rebinds a variable.
-            unsafe {
-                R_MakeDelayedBinding(name.get(), expr.get(), snapshot.get(), snapshot.get());
-                R_MakeDelayedBinding(name.get(), name.get(), snapshot.get(), frame.get());
             }
         }
     }

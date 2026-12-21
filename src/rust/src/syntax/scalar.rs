@@ -5,17 +5,17 @@ use extendr_api::prelude::*;
 
 pub struct Scalar {
     pub arity: usize,
+    // Whole functions retain their dispatcher for inlining. An expression
+    // evaluated in a continuing R frame has no function dispatcher.
     pub dispatch: Robj,
     pub initial_inputs: Vec<usize>,
-    pub definitions: Vec<Robj>,
 }
 
 pub fn parse_scalar(
-    expr: &Robj,
+    body: &Robj,
     params: &List,
     registry: &Environment,
     dispatch: Robj,
-    fused: bool,
 ) -> Option<Program> {
     let mut parser = Parser::new(registry, false);
     let arity = params.len();
@@ -28,7 +28,7 @@ pub fn parse_scalar(
         }
     }
     parser.formals = arity;
-    let body = parser.tail(expr, 0)?;
+    let body = parser.tail(body, 0)?;
     // Element-wise expressions share this scalar body. Explicit subscripts,
     // mutations of measured inputs and effects require the original context.
     if parser.calls_stats_r
@@ -50,33 +50,6 @@ pub fn parse_scalar(
     {
         return None;
     }
-    // A fused block has one definition per private slot, in source order.
-    // Retain only pure right-hand sides, with eager R operands replaced by
-    // parameters. The original function frame may outlive the call.
-    let mut definitions = Vec::new();
-    if fused {
-        // Committing an eager read is only valid on a straight-line path.
-        if parser
-            .ops
-            .iter()
-            .any(|s| matches!(s.as_str(), "if" | "&&" | "||"))
-        {
-            return None;
-        }
-        let block = expr.as_language()?;
-        let mut statements = block.iter().skip(1);
-        for local in &parser.vars[arity..] {
-            let assignment = statements.next()?.1.as_language()?;
-            let mut parts = assignment.iter().skip(1);
-            if parts.next()?.1.as_symbol()? != *local {
-                return None;
-            }
-            definitions.push(parts.next()?.1);
-        }
-        if statements.count() != 1 {
-            return None;
-        }
-    }
     parser.roles.push(WRITE);
     let mut initial_inputs = Vec::new();
     if let Some(expr) = first_expression(&body) {
@@ -92,7 +65,6 @@ pub fn parse_scalar(
             arity,
             dispatch,
             initial_inputs,
-            definitions,
         }),
     ))
 }

@@ -138,7 +138,7 @@ rewrite_r_loop <- function(expr, op, state) {
 
 # The original expression remains a promise in the function's own frame.
 # NULL signals an unsupported binding, input, or numerical result.
-dispatch_scalar <- function(ptr, original, output = NULL) {
+dispatch_scalar <- function(ptr, original) {
     frame <- parent.frame()
     value <- scalar_result(ptr, frame)
     # A symbol requests the next argument that R must evaluate before the
@@ -147,12 +147,8 @@ dispatch_scalar <- function(ptr, original, output = NULL) {
         eval(value, envir = frame)
         value <- scalar_result(ptr, frame)
     }
-    if (is.null(value)) {
-        if (!is.null(output)) return(invisible(original))
-        return(original)
-    }
+    if (is.null(value)) return(original)
     if (inherits(value, "condition")) stop(value)
-    if (!is.null(output)) return(invisible(assign(output, value, envir = frame)))
     value
 }
 

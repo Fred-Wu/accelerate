@@ -30,8 +30,8 @@ for (f in list(function(x) t(x), function(x) tcrossprod(x), function(x) rowSums(
     stopifnot(identical(body(accelerate(f)), body(f)))
 }
 
-# R handles cross-products, the solver and the matrix product. Subtraction
-# and squaring share a single traversal and reuse it on the next call.
+# R handles the matrix operations and binds the residual. Subtraction
+# and squaring each compile once and reuse their own code on the next call.
 residuals_sq <- function(x, y) {
     a <- crossprod(x)
     b <- crossprod(x, y)
@@ -39,11 +39,11 @@ residuals_sq <- function(x, y) {
     residual <- y - x %*% beta
     residual * residual
 }
-g <- check(residuals_sq, x, y, expected = 1)
-stopifnot(identical(g(x, y), residuals_sq(x, y)), identical(runs(g), 2),
+g <- check(residuals_sq, x, y, expected = c(1, 1))
+stopifnot(identical(g(x, y), residuals_sq(x, y)), identical(runs(g), c(2, 2)),
           all(vapply(plans(g), `[[`, numeric(1), "kernels") == 1))
 if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
-    stopifnot(plans(g)[[1L]]["simd_elements"] == 2 * length(y))
+    stopifnot(all(vapply(plans(g), `[[`, numeric(1), "simd_elements") == 2 * length(y)))
 check(function(x, y) sum((y - x %*% solve(crossprod(x), crossprod(x, y)))^2),
       x, y, expected = 1)
 check(function(x) crossprod(x + 1, x * 2), x, expected = c(1, 1))
@@ -175,14 +175,30 @@ local({
     }, c(a = 1, b = 2), expected = c(0, 1))
 })
 
-# Adjacent assignments share a traversal even after R produced an input.
-# Reusing a temporary, returning explicitly and changing shapes need no
-# extra intermediate arrays. A named result can feed an ordinary R call.
+# A compact expression compiles once. Separate R assignments retain
+# ordinary values even when only an external helper inspects the frame.
+local({
+    probe <- function() substitute(a, parent.frame())
+    separate <- function(x) {
+        a <- x + 1
+        b <- a * a
+        list(value = b, expr = probe())
+    }
+    input <- c(2, 3, 4)
+    g <- check(separate, input, expected = c(1, 1))
+    stopifnot(identical(g(input)$expr, c(3, 4, 5)))
+    compact <- check(function(x) sum((x + 1)^2), input, expected = 1)
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(plans(compact)[[1L]]["simd_elements"] == 2)
+})
+
+# Every right-hand side has its own plan, including after R supplies
+# a value or when the expression is inside a branch or return().
 check(function(x, beta, y) {
     fitted <- x %*% beta
     residual <- y - fitted
     residual * residual
-}, x, 1 / seq_len(ncol(x)), y, expected = 1)
+}, x, 1 / seq_len(ncol(x)), y, expected = c(1, 1))
 chain <- function(x, scale) {
     z <- rev(x)
     delta <- x - z
@@ -190,26 +206,26 @@ chain <- function(x, scale) {
     return(scaled * scaled + delta)
 }
 for (input in list(1:6, matrix(as.double(1:6), 3L), numeric(), matrix(numeric(), 0, 3)))
-    check(chain, input, 2, expected = 1)
+    check(chain, input, 2, expected = c(1, 1, 1))
 check(function(x) {
     centered <- x - mean(x)
     square <- centered * centered
     sum(square)
-}, 1:8, expected = 1)
+}, 1:8, expected = c(1, 1))
 check(function(x) {
     scaled <- x * 2
     shifted <- scaled + 1
     z <- rev(shifted)
     delta <- z - shifted
     delta * delta
-}, 1:8, expected = c(1, 1))
+}, 1:8, expected = rep(1, 4))
 check(function(x) {
     z <- rev(x)
     if (length(z) > 0L) {
         v <- z + 1
         v * v
     } else 0
-}, 1:8, expected = c(1, 1))
+}, 1:8, expected = c(1, 1, 1))
 
 # Private parameters cannot shadow user inputs. A later independent input
 # still comes from the caller, including on a failed guard.
@@ -218,15 +234,15 @@ collision <- function(x, lhs, rhs) {
     rhs.1 <- lhs.1 * rhs
     rhs.1 + lhs.1
 }
-check(collision, 1:6, 2, 1:2, expected = 1)
-check(collision, 1:6, 2, c(NA_real_, 3), expected = 0)
-check(collision, 1:6, 2, setNames(1:6, letters[1:6]), expected = 0)
+check(collision, 1:6, 2, 1:2, expected = c(1, 1, 1))
+check(collision, 1:6, 2, c(NA_real_, 3), expected = c(1, 0, 0))
+check(collision, 1:6, 2, setNames(1:6, letters[1:6]), expected = c(1, 0, 0))
 for (f in list(function(x) { a <- x * 2; b <- a + 1 },
                function(x) { a <- rev(x) * 2; b <- a + 1 })) {
     g <- accelerate(f)
     for (v in list(1:5, c(1, NA_real_), c(a = 2, b = 3)))
         stopifnot(identical(withVisible(g(v)), withVisible(f(v))))
-    stopifnot(identical(runs(g), 1))
+    stopifnot(identical(runs(g), c(1, 1)))
 }
 
 # An intermediate used beyond a chain must remain available in R.
@@ -256,7 +272,7 @@ local({
     }
     g <- accelerate(f)
     stopifnot(identical(g(1:3), (1:3 + 2)^2), identical(observed, 1:3 + 2),
-              identical(runs(g), 0))
+              identical(runs(g), c(1, 0)))
 })
 
 # A helper can save its caller's environment. Reading a temporary later
@@ -275,7 +291,7 @@ local({
         b * a
     }
     g <- accelerate(f)
-    stopifnot(identical(g(1:4, 2), (1:4 + 2)^2 * 2), identical(runs(g), 1))
+    stopifnot(identical(g(1:4, 2), (1:4 + 2)^2 * 2), identical(runs(g), c(1, 1, 1)))
     frame$x <- 10
     stopifnot(identical(frame$a, 1:4 + 2))
     frame$a <- 0
@@ -310,7 +326,7 @@ local({
                       list(matrix(1:6, 2), matrix(1:6, 3)))) {
         stopifnot(identical(observe(g, args), observe(f, args), num.eq = FALSE))
     }
-    stopifnot(identical(runs(g), 1), plans(g)[[1L]]["retries"] == 1)
+    stopifnot(identical(runs(g), c(2, 2)), plans(g)[[2L]]["retries"] == 1)
     events <- character()
     `+` <- function(x, y) 5
     stopifnot(identical(g(stop("skip"), stop("skip")), sqrt(5) * 5),
@@ -329,10 +345,10 @@ local({
         b <- a + 2
         b * a
     }
-    check(f, 1:5, expected = 0)
+    check(f, 1:5, expected = c(0, 0, 1))
 })
 
-# Once a fused region has read an input, a later R call cannot change the
+# Once an expression has read an input, a later R call cannot change the
 # value of that argument by rebinding its source in the caller.
 local({
     source_value <- 1:3
@@ -345,7 +361,18 @@ local({
     }
     g <- accelerate(f)
     stopifnot(identical(g(source_value), list((1:3 + 1)^2, 1:3)),
-              identical(runs(g), 1), identical(source_value, 99))
+              identical(runs(g), c(1, 1)), identical(source_value, 99))
+
+    # A skipped read must still see the changed value on its first use.
+    source_value <- TRUE
+    skipped <- accelerate(function(x, y) {
+        a <- x + (FALSE && y)
+        change()
+        list(a, y)
+    })
+    input <- c(1, 2)
+    stopifnot(identical(skipped(input, source_value), list(input, 99)),
+              identical(runs(skipped), 1))
 })
 
 # R supplies the fitted values. Further input reads and arithmetic consume
@@ -359,7 +386,7 @@ local({
     check(function(x, y, beta, weight) {
         weighted <- (y - x %*% beta) * weight
         weighted * weighted
-    }, x, y, 1 / seq_len(ncol(x)), weight, expected = 1)
+    }, x, y, 1 / seq_len(ncol(x)), weight, expected = c(1, 1))
     check(function(x, y, beta, weight) {
         weight * (y - x %*% beta)
     }, x, y, 1 / seq_len(ncol(x)), weight, expected = 1)

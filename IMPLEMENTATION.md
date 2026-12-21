@@ -391,16 +391,12 @@ Each compiled region uses the scalar parser, shape inference and JIT
 with its own inputs and cache. R evaluates the surrounding statements in
 the original frame.
 
-`R/fusion.R` walks a block backwards from its result or a named assignment.
-It joins consecutive, dependent numerical statements into one scalar
-program. Each intermediate has one definition. A later use outside the
-region keeps the value in R. Branches, loops and intervening R calls
-separate regions. Functions that explicitly capture their frame or use
-`on.exit()` retain separate assignments.
-
-For example, in the following block R evaluates the matrix product once.
-The compiled loop subtracts and squares at each position, allocating one
-result with the inferred dimensions.
+Each supported expression is compiled in the position where it appears.
+R performs the assignment and stores the resulting value in the caller's
+frame. A later statement sees the same binding, including when a helper
+inspects its caller. For example, in this block R evaluates the matrix
+product once, the first compiled expression performs the subtraction,
+and the second squares the stored residual. R evaluates `sum()`.
 
 ```r
 residual <- y - x %*% beta
@@ -408,14 +404,11 @@ squared <- residual * residual
 sum(squared)
 ```
 
-The named result becomes available to `sum()` in the caller. The same
-traversal applies when the last expression returns the square directly or
-the matrix product was assigned earlier. A leading eager primitive can
-accept operands computed by R. Its saved values occupy the first parameter
-slots. Other inputs and operator bindings come from the original frame.
-If a shape or numerical guard fails, R evaluates the first operation on
-the saved values with the originally resolved primitives. It then resumes
-the remaining statements in the caller.
+A compact expression such as `(y - x %*% beta)^2` uses one compiled
+traversal of the operands supplied by R. Saved values occupy the first
+parameter slots. Other inputs and operator bindings come from the original
+frame. If a shape or numerical guard fails, R evaluates the arithmetic
+on the saved values with the originally resolved primitives.
 
 For `((y - fit$fitted.values) * weight + y) / weight`, the dispatcher
 reads `y` and evaluates the field access once in R. The compiler reads
@@ -430,13 +423,10 @@ cannot run user code. Active bindings and effectful promises keep the
 original expression. A retry uses the resolved outer primitives and looks
 up operators inside later operands at their original evaluation points.
 
-`runtime/buffers.rs` checks that private locals are unbound. On success
-it records reads of direct argument promises and keeps references to the
-inputs in a private environment. If an earlier R call retained the caller's
-frame, delayed bindings can reconstruct intermediate values on demand
-from these inputs and the pure expressions in `syntax/scalar.rs`.
-This preserves access to locals without allocating an array per statement
-or repeating calls that produced the operands.
+On successful execution, `runtime/buffers.rs` commits the reads of
+direct argument promises before the next statement can change their
+sources. R controls conditional reads in `if`, `&&` and `||` so skipped
+arguments remain lazy.
 
 The visitor can enter arguments of eager base primitives such as `sum`.
 `base_visible()` checks bindings before any argument evaluation so a mask
@@ -582,9 +572,9 @@ forms, cache selection, lexical scope and fallback.
 `tests/shapes.R` compares scalar, vector and matrix results with R and
 checks SIMD counts, odd lengths, shared and distinct inputs, cache reuse,
 recycling, lazy inputs and conditions.
-`tests/partial.R` checks mixed R and native execution, fused traversal counts,
-intermediate bindings, nested expressions, order of evaluation, masked calls
-and retries after observable operations.
+`tests/partial.R` checks native execution counts for individual expressions
+in mixed R code, intermediate bindings, nested expressions, evaluation
+order, masked calls and retries after observable operations.
 `tests/callbacks.R` checks argument evaluation, call order, changes to
 bindings, recursion and resumption after a numerical guard fails.
 `tests/fallback.R` checks values, warnings, errors, side effects and
