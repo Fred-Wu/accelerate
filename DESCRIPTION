@@ -28,7 +28,7 @@ Copyright: 2026 Jianyun Wu. The bundled Rust crates retain their respective
 Encoding: UTF-8
 Depends: R (>= 4.6.0)
 Imports: compiler
-LinkingTo: Rcpp
+LinkingTo: Rcpp (>= 1.1.1-1.1)
 Suggests: Rcpp
 SystemRequirements: Cargo (>= 1.97), rustc (>= 1.97), C++17, 64-bit platform
 NeedsCompilation: yes
