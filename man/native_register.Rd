@@ -36,8 +36,9 @@ Only register deterministic functions without side effects. The native
 function must not use the R API, signal conditions, throw exceptions or panic.
 A numerical loop can discard its work and run again in R.
 
-Registration lasts for the current R session. After rebuilding the
-library, repeat registration and create a new accelerated function.
+Registration lasts until the session ends or you remove the mapping
+with \code{\link{native_unregister}}. After rebuilding the library,
+repeat registration and create a new accelerated function.
 }
 \value{Invisible \code{NULL}.}
 \examples{
@@ -112,5 +113,6 @@ both <- function(x) {
 }
 g <- accelerate(both)
 stopifnot(identical(g(1:3), both(1:3)))
+native_unregister("test_fun", "cpp_step", "rust_step")
 }
 }

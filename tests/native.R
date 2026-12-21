@@ -176,15 +176,63 @@ stopifnot(identical(g(x), f(x)), counts()["runs"] == 2)
 cpp_step <- saved
 stopifnot(identical(g(x), f(x)), counts()["runs"] == 3)
 
+# Validate the entire request before removing any session mappings.
+stopifnot(fails(native_unregister("test_fun", NA_character_)),
+          fails(native_unregister("test_fun", "")), fails(native_unregister(NULL)),
+          fails(native_unregister(1)), identical(accelerate(mapped)(x), 2 * x))
+
+# Removing an alias leaves the provider registered and the library loaded.
+native_unregister("test_fun")
+native_unregister("test_fun")
+stopifnot(fails(accelerate(mapped)(x)), identical(cpp_step(3), 6),
+          identical(session_fun(x), x + 1), identical(override(x), 2 * x),
+          identical(typed(x), 2 * x),
+          !is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))))
+
+# Remove one scalar from a multi-function provider. A previously compiled
+# loop keeps running, and the other scalar remains available to new plans.
+native_unregister("cpp_step")
+stopifnot(is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))),
+          !is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_shift(v)))),
+          identical(g(x), f(x)), counts()["runs"] == 4)
+
+# Re-registration and removal by name also work for an overridden built-in.
+native_register(cpp_functions)
+native_register(sqrt = cpp_step, test_fun = cpp_shift)
+root <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) y[i] <- sqrt(x[i])
+    y
+}
+masked <- accelerate(root)
+stopifnot(identical(masked(x), 2 * x), stats_of(masked)["runs"] == 1)
+native_unregister(c("sqrt", "test_fun"))
+restored <- accelerate(root)
+stopifnot(identical(restored(c(4, 9)), c(2, 3)), stats_of(restored)["runs"] == 1,
+          identical(masked(x), 2 * x), fails(accelerate(mapped)(x)))
+native_register(test_fun = cpp_step)
+native_unregister("test_fun", "cpp_shift")
+stopifnot(fails(accelerate(mapped)(x)),
+          is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_shift(v)))),
+          !is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))))
+
+# Clearing all registrations leaves local mappings and built-ins intact.
+native_register(test_fun = cpp_step, sqrt = cpp_step)
+native_unregister()
+stopifnot(is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))),
+          fails(accelerate(mapped)(x)), identical(typed(x), 2 * x),
+          identical(accelerate(root)(c(4, 9)), c(2, 3)),
+          identical(accelerate(mapped, native = list(test_fun = cpp_step))(x), 2 * x))
+native_register(cpp_functions)
+
 # After unloading, both functions reach R's own invalid-symbol error.
 dlls <- setdiff(names(getLoadedDLLs()), before)
 dll <- grep("^sourceCpp_", dlls, value = TRUE)
 stopifnot(length(dll) == 1L)
 dyn.unload(getLoadedDLLs()[[dll]][["path"]])
-stopifnot(fails(f(x)), fails(g(x)), counts()["runs"] == 3,
+stopifnot(fails(f(x)), fails(g(x)), counts()["runs"] == 4,
           fails(override(x)), fails(dynamic(x, cpp_step)),
           stats_of(dynamic)["runs"] == 3)
 
 # Drop the unloaded test DLL's mappings when sourcing tests in one R session.
-rm(list = c("test_fun", "cpp_step", "cpp_shift"), envir = accelerate:::.registry)
-rm(list = "test_fun", envir = accelerate:::.aliases)
+native_unregister("cpp_step", "cpp_shift")

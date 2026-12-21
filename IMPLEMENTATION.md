@@ -269,6 +269,15 @@ sites. The compiler matches the function to its registry entry by identity.
 R callbacks and fallback see the same export, and the caller's variable
 of the same name stays untouched.
 
+Use `native_unregister("test_fun")` to remove an alias. For a provider,
+pass one or more export names. A bare name removes its qualified entries
+as well. A qualified name removes only that package entry.
+`native_unregister()` clears all user registrations.
+Each change rebuilds the session lookup table from the built-ins and
+remaining registrations. Existing accelerated functions retain their plans.
+Unregistering leaves the provider library loaded. When the last reference
+to a plan is gone, its finalizer can release the generated machine code.
+
 For `f(x, fun)`, `accelerate(f, native = list(fun = cpp_fun))` sets the
 default for `fun`. An explicit function argument takes precedence.
 At loop entry, `native_matches()` checks the actual function identities

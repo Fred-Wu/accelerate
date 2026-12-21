@@ -2,4 +2,5 @@
 
 export(accelerate)
 export(native_register)
+export(native_unregister)
 useDynLib(accelerate, .registration = TRUE)

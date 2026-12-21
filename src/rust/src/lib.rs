@@ -173,7 +173,7 @@ fn native_matches(frame: Environment, parameters: List, functions: List) -> Robj
 }
 
 #[extendr]
-fn plan(expr: Robj, #[extendr(default = ".registry")] registry: Environment) -> Robj {
+fn plan(expr: Robj, #[extendr(default = ".session$registry")] registry: Environment) -> Robj {
     make_plan(syntax::parse(&expr, &registry, false))
 }
 

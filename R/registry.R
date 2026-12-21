@@ -1,7 +1,10 @@
 # Entries live in the current accelerate namespace. Keep the original R function
 # for binding checks and the provider's native symbol for DLL lifetime checks.
 .registry <- new.env(parent = emptyenv())
-.aliases <- new.env(parent = emptyenv())
+.session <- new.env(parent = emptyenv())
+.session$entries <- list()
+.session$aliases <- character()
+.session$registry <- .registry
 
 .onLoad <- function(libname, pkgname) {
     providers <- rcpp_providers()
@@ -105,7 +108,7 @@ native_records <- function(native, envir) {
         anyDuplicated(keys) || any(grepl("::", keys, fixed = TRUE)))
         stop("native must be a list with unique, nonempty function names", call. = FALSE)
 
-    registered <- as.list(.registry, all.names = TRUE)
+    registered <- as.list(.session$registry, all.names = TRUE)
     records <- lapply(keys, function(key) {
         f <- native[[key]]
         if (!is.function(f) || is.primitive(f))
@@ -129,52 +132,79 @@ native_records <- function(native, envir) {
     records
 }
 
+# Publish a fresh lookup table. Existing plans retain their own mappings,
+# and removing a user override automatically restores a built-in entry.
+set_registrations <- function(entries, aliases) {
+    registry <- .registry
+    if (length(entries)) {
+        registry <- list2env(as.list(.registry, all.names = TRUE), parent = emptyenv())
+        list2env(entries, envir = registry)
+    }
+    .session$entries <- entries
+    .session$aliases <- aliases
+    .session$registry <- registry
+    invisible(NULL)
+}
+
 #' @export
 native_register <- function(..., envir = parent.frame()) {
     supplied <- list(...)
     if (!length(supplied)) stop("Supply a native function or provider", call. = FALSE)
+    provider <- FALSE
     if (length(supplied) == 1L && is.null(names(supplied))) {
         item <- supplied[[1L]]
-        if (is.function(item) && !length(formals(item))) {
-            records <- provider_records(item, envir)
-            exports <- if (isNamespace(envir)) getNamespaceExports(envir)
-            for (key in names(records)) {
-                .registry[[key]] <- records[[key]]
-                if (exists(key, .aliases, inherits = FALSE)) rm(list = key, envir = .aliases)
-                if (key %in% exports)
-                    .registry[[paste0(getNamespaceName(envir), "::", key)]] <- records[[key]]
-            }
-            return(invisible(NULL))
-        }
+        provider <- is.function(item) && !length(formals(item))
         if (is.list(item)) {
             supplied <- item
-        } else {
+        } else if (!provider) {
             name <- substitute(list(...))[[2L]]
             if (!is.symbol(name)) stop("Supply a name for the native function", call. = FALSE)
             names(supplied) <- as.character(name)
         }
     }
-    records <- native_records(supplied, envir)
-    for (key in names(records)) {
-        .registry[[key]] <- records[[key]]
-        .aliases[[key]] <- TRUE
+    records <- if (provider) provider_records(item, envir) else native_records(supplied, envir)
+    keys <- names(records)
+    entries <- .session$entries
+    entries[keys] <- records
+    if (provider) {
+        aliases <- setdiff(.session$aliases, keys)
+        # Qualified exports remain distinct when packages share a name.
+        exports <- if (isNamespace(envir)) intersect(keys, getNamespaceExports(envir))
+        if (length(exports))
+            entries[paste0(getNamespaceName(envir), "::", exports)] <- records[exports]
+    } else {
+        aliases <- union(.session$aliases, keys)
     }
-    invisible(NULL)
+    set_registrations(entries, aliases)
+}
+
+#' @export
+native_unregister <- function(...) {
+    supplied <- list(...)
+    entries <- .session$entries
+    if (!length(supplied)) return(set_registrations(list(), character()))
+    valid <- function(x) is.character(x) && !anyNA(x) && all(nzchar(x))
+    if (!all(vapply(supplied, valid, logical(1))))
+        stop("Supply registration names as character strings", call. = FALSE)
+    keys <- unlist(supplied, use.names = FALSE)
+    # The bare export name also selects its package-qualified entries.
+    remove <- names(entries) %in% keys | sub("^[^:]+::", "", names(entries)) %in% keys
+    set_registrations(entries[!remove], setdiff(.session$aliases, keys))
 }
 
 # Share the same session and local mappings between functions and loops.
 native_bindings <- function(expr, native, envir, params = NULL) {
     records <- list()
-    if (length(.aliases)) {
+    if (length(.session$aliases)) {
         used <- c(all.names(expr), all.names(params))
-        keys <- intersect(ls(.aliases, all.names = TRUE), used)
-        if (length(keys)) records <- mget(keys, .registry, inherits = FALSE)
+        keys <- intersect(.session$aliases, used)
+        if (length(keys)) records <- mget(keys, .session$registry, inherits = FALSE)
     }
     local <- native_records(native, envir)
     records[names(local)] <- local
-    if (!length(records)) return(list(functions = list(), registry = .registry))
+    if (!length(records)) return(list(functions = list(), registry = .session$registry))
 
-    registry <- list2env(as.list(.registry, all.names = TRUE), parent = emptyenv())
+    registry <- list2env(as.list(.session$registry, all.names = TRUE), parent = emptyenv())
     functions <- lapply(records, `[[`, "fun")
     for (key in names(records)) registry[[key]] <- records[[key]]
     list(functions = functions, registry = registry)
