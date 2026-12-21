@@ -110,8 +110,6 @@ system.time({
     ols_fast <- accelerate(ols)
     accelerated <- ols_fast(x, y)
 })
-
-stopifnot(isTRUE(all.equal(original, accelerated, tolerance = 1e-10)))
 ```
 
 <details>
