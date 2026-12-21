@@ -1,4 +1,5 @@
 #define RCPP_NO_MODULES
+#define RCPP_USE_GLOBAL_ROSTREAM
 #include <Rcpp.h>
 #include <R_ext/Utils.h>
 #include <Rmath.h>

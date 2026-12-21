@@ -38,6 +38,8 @@ jobs:
           error-on: '"warning"'
           upload-results: true
           artifact-name: check-${{ matrix.os }}-${{ matrix.r }}
+      - name: Require a clean compiled-code check
+        run: Rscript tools/ci/check-compiled.R
       - name: Check Rust formatting, lints and tests
         if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
         run: Rscript tools/build-rust.R --test
@@ -82,6 +84,8 @@ jobs:
           error-on: '"warning"'
           upload-results: true
           artifact-name: check-minimum-${{ matrix.os }}-${{ matrix.r }}
+      - name: Require a clean compiled-code check
+        run: Rscript tools/ci/check-compiled.R
 
   linux-toolchains:
     name: ${{ matrix.distro }} / ${{ matrix.compiler }} / R-devel
@@ -130,3 +134,5 @@ jobs:
           error-on: '"warning"'
           upload-results: true
           artifact-name: check-${{ matrix.distro }}-${{ matrix.compiler }}
+      - name: Require a clean compiled-code check
+        run: Rscript tools/ci/check-compiled.R

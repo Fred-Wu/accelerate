@@ -1,0 +1,6 @@
+# R CMD build runs clean before configure.win generates the rextendr rules.
+-include Makevars.win
+
+# The source archive omits prebuilt Windows import libraries.
+export RUSTFLAGS += --cfg windows_raw_dylib
+PKG_LIBS += -ldbghelp -lsynchronization

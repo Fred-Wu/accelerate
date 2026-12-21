@@ -1,5 +1,13 @@
 library(accelerate)
 
+# Verify registration through the generated entry point, including the
+# package's requirement that callers use native symbols.
+dll <- getLoadedDLLs()[["accelerate"]]
+providers <- getDLLRegisteredRoutines(dll)[[".Call"]][["wrap__rcpp_providers"]]
+stopifnot(!dll[["dynamicLookup"]], length(.Call(providers)) > 0L,
+          inherits(try(.Call("wrap__rcpp_providers", PACKAGE = "accelerate"),
+                       silent = TRUE), "try-error"))
+
 # One registration function supplies multiple scalar addresses in a single DLL.
 # sourceCpp starts a child R session in its build directory.
 startup <- Sys.getenv("R_TESTS")

@@ -3,11 +3,9 @@
 .RData
 .Rproj.user/
 .DS_Store
-/src/*.o
-/src/*.so
-/src/*.dll
 /src/*.a
-/src/rust/target/
+/src/symbols.rds
+/src/vendor/
 /*.Rcheck/
 /*.tar.gz
 

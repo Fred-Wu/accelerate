@@ -33,8 +33,9 @@ verify("Rcpp", packageVersion("Rcpp"), rcpp_min)
 verify("rustc", strsplit(rust[1], " ")[[1]][2], rust_min)
 verify("cargo", strsplit(cargo[1], " ")[[1]][2], rust_min)
 
-# Check the package with its bundled source archive and an isolated target.
-stopifnot(file.exists("src/rust/vendor.tar.xz"))
+# The generated Makevars uses both files for offline builds. Standalone
+# Cargo tests use a separate target outside the source tree.
+stopifnot(file.exists("src/rust/vendor.tar.xz"), file.exists("src/rust/vendor-config.toml"))
 if (nzchar(Sys.getenv("GITHUB_ENV"))) {
     tmp <- normalizePath(Sys.getenv("RUNNER_TEMP"), winslash = "/", mustWork = TRUE)
     cat("CARGO_NET_OFFLINE=true\nCARGO_TARGET_DIR=", file.path(tmp, "accelerate-target"),

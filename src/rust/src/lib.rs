@@ -423,7 +423,7 @@ fn stats(ptr: Robj) -> Robj {
 }
 
 extendr_module! {
-    mod accelerate;
+    mod accelerate_native;
     fn rcpp_providers;
     fn user_target;
     fn native_matches;
@@ -438,9 +438,5 @@ extendr_module! {
     fn stats;
 }
 
-// R loads the Rust cdylib directly and looks up this initializer by name.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn R_init_accelerate(info: *mut extendr_ffi::DllInfo) {
-    R_init_accelerate_extendr(info);
-    unsafe { extendr_ffi::R_forceSymbols(info, extendr_ffi::Rboolean::TRUE) };
-}
+// Keep the metadata name expected by rextendr's document binary.
+pub use get_accelerate_native_metadata as get_accelerate_metadata;

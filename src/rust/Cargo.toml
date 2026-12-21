@@ -7,7 +7,8 @@ license = "MIT"
 publish = false
 
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "staticlib"]
+name = "accelerate"
 
 [[bin]]
 name = "document"
@@ -23,3 +24,10 @@ cranelift-module = "0.138.2"
 
 [build-dependencies]
 cc = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.dev]
+debug = 0

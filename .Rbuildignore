@@ -2,7 +2,11 @@
 ^IMPLEMENTATION\.md$
 ^\.git.*$
 ^src/rust/target$
-^tools/(?!build-rust\.R$)
+^src/\.cargo$
+^src/vendor$
+^src/rust/vendor$
+^src/Makevars(\.win)?$
+^tools/(?!(config|msrv)\.R$)
 ^accelerate.*\.tar\.gz$
 ^accelerate\.Rcheck$
 ^accelerate_.*\.tgz$

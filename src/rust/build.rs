@@ -28,12 +28,46 @@ fn main() {
     println!("cargo:rerun-if-changed={r}/Rmath.h");
     println!("cargo:rerun-if-changed={rcpp}/Rcpp/Rmath.h");
     println!("cargo:rerun-if-changed={rcpp}/Rcpp/sugar/functions/math.h");
-    cc::Build::new()
+    let mut bridge = cc::Build::new();
+    bridge
         .cpp(true)
         .std("c++17")
         .include(r)
         .flag("-isystem")
         .flag(rcpp)
-        .file("src/rcpp.cpp")
-        .compile("accelerate_rcpp");
+        .file("src/rcpp.cpp");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // cc defaults to the installed SDK version, which can exceed the
+        // deployment target of both the Rust archive and R's linker.
+        let deployment = Command::new(std::env::var_os("RUSTC").unwrap())
+            .arg("--target")
+            .arg(std::env::var_os("TARGET").unwrap())
+            .args(["--print", "deployment-target"])
+            .output()
+            .expect("querying the Rust deployment target");
+        let deployment = String::from_utf8(deployment.stdout).expect("macOS deployment target");
+        let (key, version) = deployment
+            .trim()
+            .split_once('=')
+            .expect("deployment target");
+        bridge.env(key, version);
+
+        // R can select GNU C++ on macOS. Cargo also links the bridge into
+        // extendr's document executable, where cc otherwise assumes libc++.
+        let compiler = bridge.get_compiler();
+        if compiler.is_like_gnu() {
+            let output = compiler
+                .to_command()
+                .arg("-print-file-name=libstdc++.dylib")
+                .output()
+                .expect("locating the GNU C++ runtime");
+            let path = String::from_utf8(output.stdout).expect("GNU C++ runtime path");
+            let dir = std::path::Path::new(path.trim())
+                .parent()
+                .expect("GNU C++ library directory");
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            bridge.cpp_link_stdlib("stdc++");
+        }
+    }
+    bridge.compile("accelerate_rcpp");
 }
