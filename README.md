@@ -1,31 +1,16 @@
 # accelerate
 
-**accelerate** can speed up element-wise calculations and numerical loops
-in [R](https://www.r-project.org/). You can use ordinary R syntax to work
-with whole vectors and matrices or process one element at a time as you
-would in C++ or [Rust](https://rust-lang.org/).
+**accelerate** can speed up element-wise calculations and numerical loops in [R](https://www.r-project.org/). You can use ordinary R syntax to work with whole vectors and matrices or process one element at a time as you would in C++ or [Rust](https://rust-lang.org/).
 
-In R, calling a function separately for each element is often slower than
-making one vectorised call for the whole vector. Some calculations are
-hard to vectorise, especially when each step depends on the previous
-result.
+In R, calling a function separately for each element is often slower than making one vectorised call for the whole vector. Some calculations are hard to vectorise, especially when each step depends on the previous result.
 
-The package's [Rust](https://rust-lang.org/) compiler uses
-[Cranelift](https://cranelift.dev/) to turn supported R code into machine
-code at runtime.
+The package's [Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/) to turn supported R code into machine code at runtime.
 
-The compiler supports `for`, `while` and `repeat` loops and scalar R
-functions. Later calls can reuse the compiled code. Compiled loops
-automatically delegate common math and statistics calls to
-[Rcpp](https://www.rcpp.org/). R handles unsupported operations.
+The compiler supports `for`, `while` and `repeat` loops and scalar R functions. Later calls can reuse the compiled code. Compiled loops automatically delegate common math and statistics calls to [Rcpp](https://www.rcpp.org/). R handles unsupported operations.
 
 ## Installation
 
-Installing from GitHub with [devtools](https://devtools.r-lib.org/)
-requires 64-bit R 4.6.0 or later, [Cargo](https://doc.rust-lang.org/cargo/)
-and [rustc](https://doc.rust-lang.org/rustc/) 1.97 or later,
-and R build tools with a C++17 compiler.
-The package includes the [Rust](https://rust-lang.org/) dependencies.
+Installing from GitHub with [devtools](https://devtools.r-lib.org/) requires 64-bit R 4.6.0 or later, [Cargo](https://doc.rust-lang.org/cargo/) and [rustc](https://doc.rust-lang.org/rustc/) 1.97 or later, and R build tools with a C++17 compiler. The package includes the [Rust](https://rust-lang.org/) dependencies.
 
 ```r
 # install.packages("devtools")  # Run once if needed
@@ -35,18 +20,11 @@ library(accelerate)
 
 ## Usage and benchmark
 
-Pass a function to `accelerate()`, then call the returned function with the
-same arguments. You can also pass a `for` loop directly to `accelerate()`
-at the R console.
+Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-This ordinary least squares (OLS) example uses nested R loops and individual
-matrix elements to form and solve the normal equations. The design matrix
-has 1,000,000 rows and 50 columns, including the intercept.
+This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **59.3× faster** and
-returned identical coefficients. The last three rows show timings for
-standard R and [Matrix](https://cran.r-project.org/package=Matrix)
-routines on the same data.
+In this run, `accelerate()` made the same loops **59.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
 
 | Method | Elapsed time |
 | ------ | -----------: |
@@ -56,14 +34,9 @@ routines on the same data.
 | [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()` | 0.082 s |
 | [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR | 1.022 s |
 
-Each method ran once without warm-up on an Apple M1 Max with macOS,
-R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes
-compilation. Timings exclude data generation and conversion to dense
-[Matrix](https://cran.r-project.org/package=Matrix) objects. The largest
-absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
-The example assumes a well-conditioned, full-rank design because it solves
-the normal equations without pivoting.
+The example assumes a well-conditioned, full-rank design because it solves the normal equations without pivoting.
 
 ```r
 ols <- function(x, y) {
@@ -133,8 +106,7 @@ system.time(qr_fit <- stats::lm.fit(x, y)$coefficients)
 
 </details>
 
-For additional loop benchmarks, run
-`Rscript --vanilla tools/benchmark-sequential.R` from the project directory.
+For additional loop benchmarks, run `Rscript --vanilla tools/benchmark-sequential.R` from the project directory.
 
 ## Supported loops and operations
 
@@ -152,38 +124,21 @@ For additional loop benchmarks, run
 | Comparisons                             | `==`, `!=`, `<`, `<=`, `>`, `>=`                                    |
 | Logic                                   | `!`, `&`, `\|`, `&&`, `\|\|`                                             |
 
-Use plain logical, integer or double inputs. Preallocate output vectors
-and matrices, and select one in-bounds element at a time.
+Use plain logical, integer or double inputs. Preallocate output vectors and matrices, and select one in-bounds element at a time.
 
 ### Functions inside loops
 
 The compiler recognizes `length()`, `nrow()` and `ncol()` for dimensions.
 
-Write calls such as `sqrt(x[i])` and
-[`stats::pnorm(x[i])`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/Normal.html)
-as usual. For `sqrt()` and `exp()`, the compiled loop calls the scalar routines
-behind [Rcpp Sugar](https://cran.r-project.org/web/packages/Rcpp/vignettes/Rcpp-sugar.pdf).
-For `dnorm()` and `pnorm()`, it calls [Rcpp](https://www.rcpp.org/)'s
-interfaces to R's math library
-([Rmath](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines)).
-These functions require no registration.
-See `?accelerate` for the full list of supported calls.
+Write calls such as `sqrt(x[i])` and [`stats::pnorm(x[i])`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/Normal.html) as usual. For `sqrt()` and `exp()`, the compiled loop calls the scalar routines behind [Rcpp Sugar](https://cran.r-project.org/web/packages/Rcpp/vignettes/Rcpp-sugar.pdf). For `dnorm()` and `pnorm()`, it calls [Rcpp](https://www.rcpp.org/)'s interfaces to R's math library ([Rmath](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines)). These functions require no registration. See `?accelerate` for the full list of supported calls.
 
-The original loop can run in R when inputs have classes or names, values
-are missing, assignments change storage type, or a sequence requires
-R's rounding rules. R also handles direct iteration over a vector that
-the loop modifies.
+The original loop can run in R when inputs have classes or names, values are missing, assignments change storage type, or a sequence requires R's rounding rules. R also handles direct iteration over a vector that the loop modifies.
 
 ### Use an [Rcpp](https://www.rcpp.org/) function in a loop
 
-On each iteration, `cpp_step()` takes two `double` values and returns one
-`double`. It adds positive values to the running total and resets the
-total to zero otherwise.
+On each iteration, `cpp_step()` takes two `double` values and returns one `double`. It adds positive values to the running total and resets the total to zero otherwise.
 
-The C++ helper `accelerate::scalar(&cpp_step)` supplies the function
-address and argument count so the compiled loop can call `cpp_step()`
-directly. `Rcpp::depends(accelerate)` makes the package's `accelerate.h`
-header available to [Rcpp](https://www.rcpp.org/).
+The C++ helper `accelerate::scalar(&cpp_step)` supplies the function address and argument count so the compiled loop can call `cpp_step()` directly. `Rcpp::depends(accelerate)` makes the package's `accelerate.h` header available to [Rcpp](https://www.rcpp.org/).
 
 ```r
 Rcpp::sourceCpp(code = '
@@ -214,9 +169,7 @@ fast_total(c(2, 3, -1, 4, 5))
 # [1] 9
 ```
 
-Here, `native` maps `update_total()` to `cpp_step()` only for `fast_total()`.
-To reuse the mapping for subsequent calls to `accelerate()` in the same
-R session, register it once with `native_register()`.
+Here, `native` maps `update_total()` to `cpp_step()` only for `fast_total()`. To reuse the mapping for subsequent calls to `accelerate()` in the same R session, register it once with `native_register()`.
 
 ```r
 native_register(update_total = cpp_functions)
@@ -225,16 +178,10 @@ fast_total(c(2, 3, -1, 4, 5))
 # [1] 9
 ```
 
-Use `accelerate::scalar()` for deterministic functions that take one or
-more `double` arguments and return a single `double`. These functions must
-have no side effects, call no R APIs and never throw exceptions.
-See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
+Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-See [release notes](NEWS.md) for the version history and
-[implementation details](IMPLEMENTATION.md) for the compiler design.
+See [release notes](NEWS.md) for the version history and [implementation details](IMPLEMENTATION.md) for the compiler design.
 
 ## Development Note
 
-This package was developed with assistance from GPT models using OpenAI's
-Codex. The overall feature design and logic decisions are mine; GPT models
-were used to generate and iterate on the implementation.
+This package was developed with assistance from GPT models using OpenAI's Codex. The overall feature design and logic decisions are mine; GPT models were used to generate and iterate on the implementation.
