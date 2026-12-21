@@ -1,13 +1,17 @@
 # accelerate
 
-**accelerate** brings the performance benefits of native compilation to
-numerical computing in [R](https://www.r-project.org/) while preserving
-standard R syntax and programming patterns.
+**accelerate** can speed up [R](https://www.r-project.org/) loops that
+perform numerical calculations one value at a time. This is especially
+useful when each step depends on the previous result, as it does when
+you update an account balance after each transaction.
 
-Arithmetic, loops and element-wise operations can be slow when R processes
-one value at a time. To speed them up, the package's
-[Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/)
-to turn supported R code into machine code at runtime.
+For vectors and matrices, **accelerate** can combine several element-wise
+operations into one pass. For example, it can compute `(x - y)^2` without
+allocating a separate vector or matrix for `x - y`.
+
+The package's [Rust](https://rust-lang.org/) compiler uses
+[Cranelift](https://cranelift.dev/) to turn supported R code into machine
+code at runtime.
 
 The compiler supports `for`, `while` and `repeat` loops and scalar R
 functions. Later calls can reuse the compiled code. Compiled loops
