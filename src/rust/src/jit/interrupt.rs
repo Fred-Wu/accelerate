@@ -1,0 +1,79 @@
+use super::{
+    AbiParam, Block, Emitter, FunctionBuilder, FunctionBuilderContext, I, I64, InstBuilder,
+    JITModule, MEM, Module, Run, offset_of,
+};
+use cranelift_codegen::{ir::Signature, isa::CallConv};
+use cranelift_module::FuncId;
+
+unsafe extern "C" {
+    #[allow(improper_ctypes, reason = "SEXP is an opaque pointer")]
+    fn accelerate_check_interrupt() -> extendr_ffi::SEXP;
+}
+
+pub(super) fn declare(module: &mut JITModule) -> Option<FuncId> {
+    let mut sig = Signature::new(CallConv::PreserveAll);
+    sig.params.push(AbiParam::new(I64));
+    module.declare_anonymous_function(&sig).ok()
+}
+
+// Save live registers only on a poll. A normal C call inside the loop
+// can force the accumulator onto the stack on every iteration.
+pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<()> {
+    let mut ctx = module.make_context();
+    let native = ctx.func.signature.call_conv;
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(id)
+        .signature
+        .clone();
+    let mut context = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut context);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let run = b.block_params(entry)[0];
+    let mut sig = Signature::new(native);
+    sig.returns.push(AbiParam::new(I64));
+    let sig = b.import_signature(sig);
+    let addr = b
+        .ins()
+        .iconst(I64, accelerate_check_interrupt as *const () as i64);
+    let call = b.ins().call_indirect(sig, addr, &[]);
+    let result = b.inst_results(call)[0];
+    b.ins()
+        .store(MEM, result, run, offset_of!(Run, condition) as i32);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(id, &mut ctx).ok()
+}
+
+impl Emitter<'_, '_> {
+    // Share the counter across nested loops. Every back edge, including
+    // next, reaches a header even when the loop has no finite bound.
+    pub(super) fn loop_header(&mut self) -> Block {
+        self.has_loops = true;
+        let top = self.b.create_block();
+        self.b.ins().jump(top, &[]);
+        self.b.switch_to_block(top);
+        let count = self.b.use_var(self.poll_count);
+        let next = self.b.ins().iadd_imm_s(count, 1);
+        self.b.def_var(self.poll_count, next);
+        let skip = self.b.ins().band_imm_s(next, 0xffff);
+        let check = self.b.create_block();
+        let resume = self.b.create_block();
+        self.b.set_cold_block(check);
+        self.b.ins().brif(skip, resume, &[], check, &[]);
+        self.b.switch_to_block(check);
+        self.b.ins().call(self.check, &[self.run]);
+        let result = self
+            .b
+            .ins()
+            .load(I64, MEM, self.run, offset_of!(Run, condition) as i32);
+        let nil = unsafe { extendr_ffi::R_NilValue };
+        let ok = self.b.ins().icmp_imm_s(I::Equal, result, nil as i64);
+        self.b.ins().brif(ok, resume, &[], self.bail, &[]);
+        self.b.switch_to_block(resume);
+        top
+    }
+}

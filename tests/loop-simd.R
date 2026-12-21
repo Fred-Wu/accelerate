@@ -15,13 +15,14 @@ local({
     }
     g <- accelerate(linear)
     total <- 0
-    for (n in c(1L, 2L, 7L, 8L, 0L, 9L)) {
+    # The long case keeps packed values live across two interrupt checks.
+    for (n in c(1L, 2L, 7L, 8L, 0L, 9L, 262145L)) {
         x <- as.double(seq_len(n))
         stopifnot(equal(g(x, 2), linear(x, 2)))
         total <- total + paired(n)
         stopifnot(counts(g)["simd_elements"] == total)
     }
-    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 5,
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 6,
               counts(g)["retries"] == 1)
 
     # Fully paired, odd and reverse traversals retain the last scalar local.

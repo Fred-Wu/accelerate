@@ -167,7 +167,9 @@ impl Function {
             self.adapt(&mut args)?;
         }
         if args.len()
-            != self.target.native.args.len() + usize::from(self.target.draw_kind.is_some())
+            != self.target.native.args.len()
+                + usize::from(self.target.draw_kind.is_some())
+                + usize::from(self.target.native.finish_draw.is_some())
         {
             return None;
         }
@@ -218,6 +220,10 @@ impl Function {
                         .iter()
                         .position(|(key, _)| key == "ncp" || key == "base")?;
                     if supplied(&args[index]) {
+                        if alt.finish_draw.is_some() {
+                            // Force ncp before the first draw, then df, df2 or shape2.
+                            args.swap(index - 1, index);
+                        }
                         self.target.native = alt;
                     } else {
                         args.remove(index);

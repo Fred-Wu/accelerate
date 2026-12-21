@@ -1,13 +1,29 @@
 #define RCPP_NO_MODULES
 #include <Rcpp.h>
+#include <R_ext/Utils.h>
 #include <Rmath.h>
 #include <cmath>
 #include <limits>
 #include <cstdint>
 #include <type_traits>
 
+// Called by generated code. Keep R's nonlocal jump inside this call, so
+// Rust can restore any borrowed output buffers before R handles the signal.
+extern "C" SEXP accelerate_check_interrupt() {
+    SEXP classes = PROTECT(Rf_mkString("condition"));
+    SEXP result = R_tryCatch(
+        [](void *) -> SEXP {
+            R_CheckUserInterrupt();
+            return R_NilValue;
+        }, nullptr, classes,
+        [](SEXP condition, void *) { return condition; }, nullptr, nullptr, nullptr);
+    UNPROTECT(1);
+    return result;
+}
+
 namespace {
-using Add = void (*)(void *, const char *, std::uintptr_t, const char *, bool);
+using FinishDraw = double (*)(double, double);
+using Add = void (*)(void *, const char *, std::uintptr_t, const char *, bool, FinishDraw);
 
 // Sugar's result type carries the scalar function as a template argument.
 // decltype selects it at build time without constructing an R vector.
@@ -46,18 +62,24 @@ double floor_divide(double x, double y) {
     return integral + correction + 0.0;
 }
 
-// R combines scalar draws for the three noncentral variants without an
-// Rmath entry point. Sequence the draws in the same order as stats.
-double random_nbeta(double a, double b, double ncp) {
-    const double x = R::rnchisq(2 * a, ncp);
+// stats forces the denominator's parameter between the two draws. It can
+// itself consume random numbers, so let the caller evaluate it at that point.
+double random_nbeta(double a, double ncp) {
+    return R::rnchisq(2 * a, ncp);
+}
+double finish_nbeta(double x, double b) {
     return x / (x + R::rchisq(2 * b));
 }
-double random_nt(double df, double ncp) {
-    const double x = R::rnorm(ncp, 1);
+double random_nt(double ncp) {
+    return R::rnorm(ncp, 1);
+}
+double finish_nt(double x, double df) {
     return x / std::sqrt(R::rchisq(df) / df);
 }
-double random_nf(double df1, double df2, double ncp) {
-    const double x = R::rnchisq(df1, ncp) / df1;
+double random_nf(double df1, double ncp) {
+    return R::rnchisq(df1, ncp) / df1;
+}
+double finish_nf(double x, double df2) {
     return x / (R::rchisq(df2) / df2);
 }
 
@@ -67,10 +89,11 @@ struct Registry {
 
     // In these Rcpp signatures int denotes an R logical flag.
     template<class... Args>
-    void register_function(const char *name, double (*fn)(Args...), bool stats = false) const {
+    void register_function(const char *name, double (*fn)(Args...), bool stats = false,
+                           FinishDraw finish = nullptr) const {
         static_assert(((std::is_same_v<Args, double> || std::is_same_v<Args, int>) && ...));
         const char signature[] = {(std::is_same_v<Args, double> ? 'd' : 'l')..., 0};
-        add(context, name, reinterpret_cast<std::uintptr_t>(fn), signature, stats);
+        add(context, name, reinterpret_cast<std::uintptr_t>(fn), signature, stats, finish);
     }
 };
 }
@@ -189,7 +212,7 @@ extern "C" void accelerate_register_rcpp(void *context, Add add) {
     DRAW(signrank);
 #undef DRAW
     registry.register_function("rnbinom_mu", &Rf_rnbinom_mu, true);
-    registry.register_function("rnbeta", &random_nbeta, true);
-    registry.register_function("rnt", &random_nt, true);
-    registry.register_function("rnf", &random_nf, true);
+    registry.register_function("rnbeta", &random_nbeta, true, &finish_nbeta);
+    registry.register_function("rnt", &random_nt, true, &finish_nt);
+    registry.register_function("rnf", &random_nf, true, &finish_nf);
 }

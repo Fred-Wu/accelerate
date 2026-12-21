@@ -230,8 +230,9 @@ The count argument must equal one. The generated loop calls `GetRNGstate`
 on the first executed draw and `PutRNGstate` after the final successful
 guard. Skipped calls leave the seed untouched. A failed numerical guard
 discards private output and leaves the original seed for R to reload.
-The compiler preserves discrete result types and the order of draws in
-noncentral beta, F and Student's t calculations. Box-Muller and user
+The compiler preserves discrete result types. For noncentral beta, F and
+Student's t, it evaluates `shape2`, `df2` or `df` between the two draws,
+including any random calls in that argument. Box-Muller and user
 generators can keep state outside `.Random.seed` and use R execution.
 The conditional search optimization excludes random draws.
 
@@ -522,8 +523,11 @@ number of R calls are unrestricted.
   can select R execution. Body inspection and call-stack introspection may
   observe the transformation. Keep an original function for those uses.
 - The syntax limits are 512 nodes, 64 variables and depth 64 per plan.
-  Native loops have no cumulative iteration budget. R can process a pending
-  interrupt when control returns from native code.
+  Native loops have no cumulative iteration budget. All loop headers in
+  a kernel share a counter. Every 65,536 visits, a generated helper saves
+  the live registers and calls R's interrupt check under `R_tryCatch`.
+  An interrupt or time limit exits the kernel, restores reused buffers
+  and signals the condition in R without replaying the loop.
 
 ### Subscript checks by loop form
 
@@ -574,6 +578,8 @@ visibility, control flow, fallback and callback errors.
 execution path, and exercises named arguments, masking and warnings.
 `tests/random.R` compares values, storage types, warnings, saved seeds and
 subsequent draws for compiled execution, skipped draws and retries.
+`tests/interrupts.R` checks that time limits stop native loops, preserve
+the saved seed and leave cached kernels available for the next invocation.
 `tests/native.R` compiles Rcpp exports and checks session and local
 mappings in loops and functions, argument defaults, switching functions
 between calls, lazy evaluation, replacement and library unloading.

@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn R_altrep_class_package(x: SEXP) -> SEXP;
     fn R_getVar(sym: SEXP, env: SEXP, inherits: Rboolean) -> SEXP;
     fn R_getRegisteredNamespace(name: *const std::ffi::c_char) -> SEXP;
+    fn Rf_inherits(x: SEXP, class: *const std::ffi::c_char) -> Rboolean;
     fn R_tryCatch(
         run: Entry,
         data: *mut c_void,
@@ -45,15 +46,16 @@ unsafe extern "C" {
     fn signrank_free();
 }
 
+// An Rmath warning or error leaves the run incomplete, so R can replay
+// the original expression. An interrupt must reach the caller immediately.
 unsafe extern "C" fn caught(condition: SEXP, _: *mut c_void) -> SEXP {
-    condition
-}
-
-// The generated entry is called directly by R. Conditions leave the
-// generated code before control returns to Rust.
-pub unsafe fn run_protected(entry: Entry, data: *mut c_void, classes: &Robj) -> SEXP {
-    let null = std::ptr::null_mut();
-    unsafe { R_tryCatch(entry, data, classes.get(), caught, null, None, null) }
+    unsafe {
+        if Rf_inherits(condition, c"interrupt".as_ptr()) == Rboolean::TRUE {
+            condition
+        } else {
+            ffi::R_NilValue
+        }
+    }
 }
 
 pub struct Rmath {
@@ -80,16 +82,12 @@ impl Rmath {
         math.signrank |= name.ends_with("signrank");
     }
 
-    // A scalar can warn and still return a number. Let the original R loop
-    // deliver that warning once, in order, with the right call and handlers.
-    pub unsafe fn run(
-        &self,
-        entry: Entry,
-        data: *mut c_void,
-        helper: Option<&Self>,
-    ) -> Result<bool, Robj> {
+    // R calls the generated entry directly. Its own interrupt checks
+    // return conditions (including time limits) without invoking caught.
+    pub unsafe fn run(&self, entry: Entry, data: *mut c_void, helper: Option<&Self>) -> SEXP {
         unsafe {
-            let result = run_protected(entry, data, &self.classes);
+            let null = std::ptr::null_mut();
+            let result = R_tryCatch(entry, data, self.classes.get(), caught, null, None, null);
             // These distributions cache scratch space across scalar calls.
             if self.wilcox || helper.is_some_and(|m| m.wilcox) {
                 wilcox_free();
@@ -97,14 +95,7 @@ impl Rmath {
             if self.signrank || helper.is_some_and(|m| m.signrank) {
                 signrank_free();
             }
-            if result == ffi::R_NilValue {
-                return Ok(true);
-            }
-            let condition = Robj::from_sexp(result);
-            if condition.inherits("warning") || condition.inherits("error") {
-                return Ok(false);
-            }
-            Err(condition)
+            result
         }
     }
 }

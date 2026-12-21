@@ -171,6 +171,6 @@ dispatch_operands <- function(ptr, fallback, ...) {
     frame <- parent.frame()
     result <- scalar_result(ptr, frame, values)
     if (is.null(result)) return(eval(fallback$expr, envir = values, enclos = frame))
-    if (inherits(result, "condition")) stop(result)
+    if (inherits(result, "condition")) signal_failure(result)
     result
 }

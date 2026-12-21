@@ -73,9 +73,7 @@ impl Emitter<'_, '_> {
             let more = self.b.ins().icmp(I::UnsignedLessThan, tail, len);
             self.loop_test(more, end);
         }
-        let top = self.b.create_block();
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(top);
+        let top = self.loop_header();
         let advance = self.b.create_block();
         let k = self.b.use_var(counter);
         let next = self.b.ins().iadd_imm_s(k, 1);

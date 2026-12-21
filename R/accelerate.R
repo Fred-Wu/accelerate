@@ -142,6 +142,14 @@ rewrite_r_loop <- function(expr, op, state) {
     return(expr)
 }
 
+# R interrupts have no error message. Give the caller's interrupt handlers
+# the original condition and use R's top-level abort if none handles it.
+signal_failure <- function(condition) {
+    if (!inherits(condition, "interrupt")) stop(condition)
+    signalCondition(condition)
+    invokeRestart("abort")
+}
+
 # The original expression remains a promise in the function's own frame.
 # NULL keeps the original R fallback. Returning the plan requests its
 # statement-level alternative in the same frame as the original body.
@@ -156,7 +164,7 @@ dispatch_scalar <- function(ptr, original, statements) {
     }
     if (is.null(value)) return(original)
     if (!missing(statements) && identical(value, ptr)) return(statements)
-    if (inherits(value, "condition")) stop(value)
+    if (inherits(value, "condition")) signal_failure(value)
     value
 }
 
@@ -172,7 +180,7 @@ dispatch_loop <- function(ptr, original) {
         eval(result, envir = frame)
         result <- needs_r(ptr, frame, FALSE)
     }
-    if (!is.logical(result)) stop(result)
+    if (!is.logical(result)) signal_failure(result)
     if (result) original
 }
 

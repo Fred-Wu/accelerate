@@ -34,10 +34,15 @@ for (expr in alist(rnorm(1), runif(1), rlnorm(1), rlogis(1), rcauchy(1),
                    rhyper(1, 6, 8, 5), rwilcox(1, 3, 4), rsignrank(1, 4),
                    rbeta(1, 2, 3, ncp = 0.5), rchisq(1, 3, ncp = 0.5),
                    rf(1, 4, 7, ncp = 0.5), rt(1, 5, ncp = 0.5),
+                   rf(1, 5, 3 + runif(1), ncp = 1),
+                   stats::rt(df = 3 + runif(1), ncp = runif(1), n = 1),
+                   rbeta(1, 2 + runif(1), 3 + runif(1), ncp = 0),
+                   rf(1, 2 + runif(1), 3 + abs(rt(1, 5 + runif(1), 2)), runif(1)),
                    stats::rnorm(n = 1L, sd = x[i]), rnorm(1) + runif(1) * rt(1, 5))) {
     check(expr)
 }
 check(quote(rnorm(1) + x[i]), c(1, 2, NA_real_, 4), retry = TRUE)
+check(quote(rbeta(1, 2, x[i] + runif(1), ncp = 1)), c(1, NA_real_), retry = TRUE)
 check(quote(rpois(1, x[i])), c(2, 3, -1, 2), retry = TRUE)
 check(quote(runif(1) + dpois(x[i], 2)), c(1, 0.5, 3), retry = TRUE)
 

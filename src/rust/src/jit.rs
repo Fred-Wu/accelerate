@@ -5,6 +5,7 @@ mod dependence;
 mod emit_stats;
 mod helper;
 mod integer;
+mod interrupt;
 mod map;
 mod offsets;
 mod sequence;
@@ -15,7 +16,7 @@ use super::shape::Access;
 use super::syntax::{Expr, Program, Stmt};
 use super::{DOUBLE, INDEX, INTEGER, LOGICAL, Slot, UNBOUND, VECTOR, WRITE};
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, Value,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Value,
     condcodes::{FloatCC as F, IntCC as I},
     types::{F64, I32, I64},
 };
@@ -29,6 +30,7 @@ use std::rc::Rc;
 struct Run {
     slots: *mut Slot,
     completed: i32,
+    condition: extendr_ffi::SEXP,
     counts: Counts,
 }
 
@@ -57,16 +59,18 @@ impl Kernel {
         let mut run = Run {
             slots: slots.as_mut_ptr(),
             completed: 0,
+            condition: unsafe { extendr_ffi::R_NilValue },
             counts: Counts::default(),
         };
         let data = std::ptr::from_mut(&mut run).cast();
         unsafe {
-            if let Some(math) = math {
-                if !math.run(self.entry, data, helper)? {
-                    return Ok(None);
-                }
+            let condition = if let Some(math) = math {
+                math.run(self.entry, data, helper)
             } else {
-                (self.entry)(data);
+                (self.entry)(data)
+            };
+            if condition != extendr_ffi::R_NilValue {
+                return Err(extendr_api::Robj::from_sexp(condition));
             }
         }
         Ok((run.completed != 0).then_some(run.counts))
@@ -99,16 +103,15 @@ pub fn compile(
     let id = module
         .declare_function("accelerate", Linkage::Local, &ctx.func.signature)
         .ok()?;
+    let poll = interrupt::declare(&mut module)?;
+    let check = module.declare_func_in_func(poll, &mut ctx.func);
     let mut context = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut context);
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
-    let base = b
-        .ins()
-        .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
-    let mut emitter = Emitter::new(&mut b, base, &program.roles, types, access);
+    let mut emitter = Emitter::new(&mut b, run, check, &program.roles, types, access);
     emitter.inlined = inlined;
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
@@ -124,10 +127,14 @@ pub fn compile(
     } else {
         Some(emitter.map(&program.body, access)?)
     };
-    emitter.finish(run);
+    let has_loops = emitter.has_loops;
+    emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
-    if module.define_function(id, &mut ctx).is_err() || module.finalize_definitions().is_err() {
+    if module.define_function(id, &mut ctx).is_err()
+        || (has_loops && interrupt::define(&mut module, poll).is_none())
+        || module.finalize_definitions().is_err()
+    {
         unsafe { module.free_memory() }
         return None;
     }
@@ -203,6 +210,10 @@ struct Emitter<'a, 'b> {
     prechecked: Vec<bounds::Access>,
     checked_path: bool,
     offsets: offsets::Offsets,
+    run: Value,
+    check: FuncRef,
+    has_loops: bool,
+    poll_count: Variable,
     drawing: Variable,
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
@@ -232,14 +243,20 @@ fn size_offset(op: &str) -> Option<usize> {
 impl<'a, 'b> Emitter<'a, 'b> {
     fn new(
         b: &'a mut FunctionBuilder<'b>,
-        base: Value,
+        run: Value,
+        check: FuncRef,
         roles: &[u8],
         kinds: &[i32],
         access: &[Access],
     ) -> Self {
+        let base = b
+            .ins()
+            .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
         let bail = b.create_block();
         b.set_cold_block(bail);
         let zero = b.ins().iconst(I32, 0);
+        let poll_count = b.declare_var(I32);
+        b.def_var(poll_count, zero);
         let drawing = b.declare_var(I32);
         b.def_var(drawing, zero);
         let simd_elements = b.declare_var(I64);
@@ -272,6 +289,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             prechecked: Vec::new(),
             checked_path: false,
             offsets: offsets::Offsets::default(),
+            run,
+            check,
+            has_loops: false,
+            poll_count,
             drawing,
             uses_rng: false,
             counts: None,
@@ -290,7 +311,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
-    fn finish(mut self, run: Value) {
+    fn finish(mut self) {
+        let run = self.run;
         let packed = self.b.use_var(self.simd_elements);
         self.b.ins().store(
             MEM,
@@ -343,13 +365,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
             .store(MEM, ok, run, offset_of!(Run, completed) as i32);
         self.b.ins().jump(self.bail, &[]);
         self.b.switch_to_block(self.bail);
-        // R_tryCatch expects a valid R object. Only the success path sets
-        // completed, so a failed guard can use this same return block.
-        let nil = self
+        // Only a successful invocation sets completed. A failed guard
+        // returns NULL, while an interrupt returns the original condition.
+        let result = self
             .b
             .ins()
-            .iconst(I64, unsafe { extendr_ffi::R_NilValue } as i64);
-        self.b.ins().return_(&[nil]);
+            .load(I64, MEM, run, offset_of!(Run, condition) as i32);
+        self.b.ins().return_(&[result]);
     }
 
     fn guard(&mut self, ok: Value) {
@@ -886,11 +908,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn start_loop(&mut self) -> (Block, Block) {
-        let top = self.b.create_block();
-        let end = self.b.create_block();
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(top);
-        (top, end)
+        (self.loop_header(), self.b.create_block())
     }
 
     fn loop_test(&mut self, test: Value, end: Block) {

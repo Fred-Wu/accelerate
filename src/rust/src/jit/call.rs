@@ -51,6 +51,12 @@ impl Emitter<'_, '_> {
             self.guard(single);
         }
         let args = &args[offset..];
+        let (args, deferred) = if let Some(finish) = native.finish_draw {
+            let (arg, first) = args.split_last()?;
+            (first, Some((finish, arg)))
+        } else {
+            (args, None)
+        };
         let mut result_kind = if target.preserve_integer {
             INTEGER
         } else {
@@ -104,6 +110,12 @@ impl Emitter<'_, '_> {
         let address = self.b.ins().iconst(I64, native.address as i64);
         let call = self.b.ins().call_indirect(sig, address, &params);
         let value = self.b.inst_results(call)[0];
+        let value = if let Some((finish, arg)) = deferred {
+            let param = self.expr(arg)?.0;
+            self.r_api(finish as *const (), &[value, param], Some(F64))?
+        } else {
+            value
+        };
         Some(self.checked(value, result_kind))
     }
 }

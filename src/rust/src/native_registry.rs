@@ -13,9 +13,18 @@ pub enum Kind {
 pub struct Native {
     pub address: usize,
     pub args: Vec<Kind>,
+    pub finish_draw: Option<FinishDraw>,
 }
 
-type Add = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *const c_char, bool);
+type FinishDraw = unsafe extern "C" fn(f64, f64) -> f64;
+type Add = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    usize,
+    *const c_char,
+    bool,
+    Option<FinishDraw>,
+);
 
 unsafe extern "C" {
     #[allow(improper_ctypes, reason = "SEXP is an opaque pointer")]
@@ -32,6 +41,7 @@ unsafe extern "C" fn add(
     address: usize,
     signature: *const c_char,
     stats: bool,
+    finish_draw: Option<FinishDraw>,
 ) {
     let providers = unsafe { &mut *context.cast::<Providers>() };
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
@@ -45,7 +55,15 @@ unsafe extern "C" fn add(
         })
         .collect::<Option<Vec<_>>>();
     if let Some(args) = args {
-        providers.push((name.into_owned(), Native { address, args }, stats));
+        providers.push((
+            name.into_owned(),
+            Native {
+                address,
+                args,
+                finish_draw,
+            },
+            stats,
+        ));
     }
 }
 
@@ -83,6 +101,7 @@ pub fn scalar(ptr: &Robj, arity: i32) -> Option<Native> {
         Some(Native {
             address,
             args: vec![Kind::Double; arity as usize],
+            finish_draw: None,
         })
     }
 }

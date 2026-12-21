@@ -89,7 +89,7 @@ advance_scan <- function(ptr, cursor, index) {
         return(FALSE)
     }
     hit <- seek(ptr, frame, start, n)
-    if (!is.integer(hit)) stop(hit)
+    if (!is.integer(hit)) signal_failure(hit)
     # A failed guard returns start. Keep every unexamined iteration.
     if (hit == start) return(TRUE)
     cursor$start <- hit
