@@ -196,7 +196,7 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 ## Validation
 
-`.github/workflows/R-CMD-check.yaml` runs on pushes, pull requests and manual dispatches. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs. The workflow has read-only repository access.
+`.github/workflows/R-CMD-check.yaml` runs only on pull requests. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs. The workflow has read-only repository access.
 
 | Group | Platforms | Toolchains |
 | --- | --- | --- |
