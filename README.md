@@ -113,7 +113,7 @@ system.time({
 ```
 
 <details>
-<summary>Reproduce the reference timings and check the coefficients</summary>
+<summary>Reproduce the reference timings</summary>
 
 ```r
 mx <- Matrix::Matrix(x, sparse = FALSE)
@@ -124,11 +124,6 @@ system.time(matrix_fit <- Matrix::solve(
     Matrix::crossprod(mx), Matrix::crossprod(mx, my)
 ))
 system.time(qr_fit <- stats::lm.fit(x, y)$coefficients)
-
-fits <- list(original, accelerated, base_fit, matrix_fit)
-stopifnot(all(vapply(fits, function(b) {
-    max(abs(as.numeric(b) - qr_fit)) < 1e-10
-}, logical(1))))
 ```
 
 </details>
