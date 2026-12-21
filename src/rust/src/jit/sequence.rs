@@ -59,16 +59,23 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
-        let counter = self.b.declare_var(I64);
-        self.b.def_var(counter, start);
+        let counter = self.counter(start);
         let end = self.b.create_block();
-        if let Items::Indices { first, stride, .. } = items
+        let prefix = if let Items::Indices { last: None, .. } = items
+            && let Some(plan) = self.reduction(id, body)
+        {
+            Some(self.reduction_prefix(plan, start, len)?)
+        } else if let Items::Indices { first, stride, .. } = items
             && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
         {
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
             let processed = self.indexed_prefix(pairs, initial, stride, count)?;
-            let tail = self.b.ins().iadd(start, processed);
+            Some(self.b.ins().iadd(start, processed))
+        } else {
+            None
+        };
+        if let Some(tail) = prefix {
             self.b.def_var(counter, tail);
             let more = self.b.ins().icmp(I::UnsignedLessThan, tail, len);
             self.loop_test(more, end);
@@ -139,6 +146,10 @@ impl Emitter<'_, '_> {
     fn index_at(&mut self, first: Value, stride: Value, k: Value) -> Value {
         let delta = self.b.ins().imul(k, stride);
         self.b.ins().iadd(first, delta)
+    }
+
+    pub(super) fn sequence_len(&mut self, sequence: &Sequence) -> Option<Value> {
+        Some(self.sequence(sequence)?.0)
     }
 
     fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {

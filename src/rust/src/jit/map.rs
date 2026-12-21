@@ -93,7 +93,7 @@ impl Emitter<'_, '_> {
         Some(result.kind)
     }
 
-    fn counter(&mut self, initial: Value) -> Variable {
+    pub(super) fn counter(&mut self, initial: Value) -> Variable {
         let counter = self.b.declare_var(I64);
         self.b.def_var(counter, initial);
         counter

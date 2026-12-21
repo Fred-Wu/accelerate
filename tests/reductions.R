@@ -1,0 +1,128 @@
+library(accelerate)
+
+local({
+    counts <- function(g) accelerate:::loop_stats(g)[[1L]]
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    lanes <- function(n) if (packed) n else 0
+    equal <- function(a, b) identical(a, b, num.eq = FALSE)
+
+    # Splitting this sum between odd and even rows changes the answer.
+    dot <- function(x, y, s) {
+        for (i in seq_along(x)) s <- s + x[i] * y[i]
+        list(s, i)
+    }
+    g <- accelerate(dot)
+    x <- c(1e16, 1, -1e16, 1, -0, 2, 3)
+    for (n in c(1L, 4L, 7L)) {
+        a <- x[seq_len(n)]
+        b <- rep(1, n)
+        stopifnot(equal(g(a, b, 0), dot(a, b, 0)))
+    }
+    stopifnot(counts(g)["runs"] == 3, counts(g)["kernels"] == 1,
+              counts(g)["simd_elements"] == lanes(10))
+    # An out-of-bounds vector read yields NA in R.
+    b <- c(1, 2)
+    stopifnot(equal(g(x, b, 1), dot(x, b, 1)), counts(g)["retries"] == 1)
+
+    # A complete group must preserve the final bindings of both counters
+    # and the accumulator. Vary both dimensions without recompiling.
+    columns <- function(x, y) {
+        out <- numeric(ncol(x))
+        for (k in seq_len(ncol(x))) {
+            s <- 0.5
+            for (i in seq_len(nrow(x))) {
+                s <- s + x[i, k] * y[i]
+            }
+            out[k] <- s
+        }
+        list(out, s, i, k)
+    }
+    g <- accelerate(columns)
+    total <- 0
+    for (p in c(1L, 3L, 4L, 5L, 6L, 7L, 8L)) {
+        n <- if (p == 8L) 3L else 7L
+        a <- matrix(rep(x, length.out = n * p), n, p)
+        b <- seq_len(n) + 0.25
+        stopifnot(equal(g(a, b), columns(a, b)))
+        total <- total + n * p - (p %% 4L) * (n %% 2L)
+        stopifnot(counts(g)["simd_elements"] == lanes(total))
+    }
+    stopifnot(counts(g)["runs"] == 7, counts(g)["kernels"] == 1)
+
+    # Both packed registers and the scalar tail must trigger a retry.
+    for (k in c(1L, 2L, 3L, 4L, 5L)) {
+        a <- matrix(1, 3L, 5L)
+        a[3L, k] <- if (k %% 2L) NA_real_ else NaN
+        stopifnot(equal(g(a, b), columns(a, b)))
+    }
+    stopifnot(counts(g)["retries"] == 5, counts(g)["simd_elements"] == lanes(total))
+
+    # A failed guard in a later group must discard earlier output stores.
+    a <- matrix(1, 3L, 8L)
+    a[2L, 8L] <- Inf
+    b <- c(1, 0, 1)
+    stopifnot(equal(g(a, b), columns(a, b)), counts(g)["retries"] == 6)
+
+    # Products use the same ordered traversal, including signed zero.
+    products <- function(x) {
+        out <- numeric(ncol(x))
+        for (k in seq_len(ncol(x))) {
+            s <- 1
+            for (i in seq_len(nrow(x))) s <- s * x[i, k]
+            out[k] <- s
+        }
+        out
+    }
+    g <- accelerate(products)
+    a <- matrix(rep(c(-0, -2, 3, 1e-200, 1e-200, 1e200), 5L), 3L)
+    stopifnot(equal(g(a), products(a)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == lanes(28))
+
+    # Same triangular bounds and shared column as the README's OLS loop.
+    gram <- function(x) {
+        n <- nrow(x)
+        p <- ncol(x)
+        a <- matrix(0, p, p)
+        for (j in seq_len(p)) {
+            for (k in seq_len(j)) {
+                s <- 0
+                for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
+                a[k, j] <- s
+            }
+        }
+        list(a, s, i, k, j)
+    }
+    a <- matrix(sin(seq_len(81L)), 9L)
+    g <- accelerate(gram)
+    stopifnot(equal(g(a), gram(a)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == lanes(9 * 45 - sum((1:9) %% 4)))
+
+    # A different row count per column prevents grouping.
+    triangular <- function(x) {
+        out <- numeric(ncol(x))
+        for (k in seq_len(ncol(x))) {
+            s <- 0
+            for (i in seq_len(k)) s <- s + x[i, k] ^ 2
+            out[k] <- s
+        }
+        out
+    }
+    g <- accelerate(triangular)
+    stopifnot(equal(g(a), triangular(a)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == lanes(40))
+
+    # Each result changes a column read by the next iteration.
+    updates <- function(x) {
+        for (j in seq_len(1L)) {
+            for (k in seq_len(ncol(x))) {
+                s <- 1
+                for (i in seq_len(nrow(x))) s <- s + x[i, k] * x[i, j]
+                x[k, j] <- s
+            }
+        }
+        x
+    }
+    g <- accelerate(updates)
+    stopifnot(equal(g(a), updates(a)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == lanes(72))
+})
