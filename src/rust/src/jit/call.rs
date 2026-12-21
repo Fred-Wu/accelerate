@@ -1,7 +1,5 @@
-use super::{
-    AbiParam, DOUBLE, Emitter, Expr, F, F64, I, I32, I64, INTEGER, InstBuilder, MEM, Number, Value,
-};
-use crate::functions::{Adjustment, NearZero, Target};
+use super::{AbiParam, DOUBLE, Emitter, Expr, F, F64, I32, I64, INTEGER, InstBuilder, Number};
+use crate::functions::{Adjustment, Target};
 use crate::native_registry::Kind;
 use cranelift_codegen::ir::Signature;
 
@@ -106,42 +104,6 @@ impl Emitter<'_, '_> {
         let address = self.b.ins().iconst(I64, native.address as i64);
         let call = self.b.ins().call_indirect(sig, address, &params);
         let value = self.b.inst_results(call)[0];
-        if let Some(rule) = target.rounding {
-            self.check_rounding(rule, params[0], value);
-        }
         Some(self.checked(value, result_kind))
-    }
-
-    // Only publish a native result when both R execution paths agree.
-    // Compare the bits as a later division can distinguish +0 from -0.
-    fn check_rounding(&mut self, rule: NearZero, x: Value, result: Value) {
-        let (limit, approx) = match rule {
-            NearZero::Identity(limit) => {
-                let zero = self.b.ins().f64const(0.);
-                (limit, self.b.ins().fadd(x, zero))
-            }
-            NearZero::Exp => {
-                let one = self.b.ins().f64const(1.);
-                (f64::EPSILON.sqrt(), self.b.ins().fadd(one, x))
-            }
-            NearZero::Cos => {
-                let one = self.b.ins().f64const(1.);
-                let half = self.b.ins().f64const(0.5);
-                let square = self.b.ins().fmul(x, x);
-                let offset = self.b.ins().fmul(square, half);
-                (
-                    (12. * f64::EPSILON).sqrt().sqrt(),
-                    self.b.ins().fsub(one, offset),
-                )
-            }
-        };
-        let magnitude = self.b.ins().fabs(x);
-        let limit = self.b.ins().f64const(limit);
-        let outside = self.b.ins().fcmp(F::GreaterThan, magnitude, limit);
-        let actual = self.b.ins().bitcast(I64, MEM, result);
-        let expected = self.b.ins().bitcast(I64, MEM, approx);
-        let same = self.b.ins().icmp(I::Equal, actual, expected);
-        let safe = self.b.ins().bor(outside, same);
-        self.guard(safe);
     }
 }

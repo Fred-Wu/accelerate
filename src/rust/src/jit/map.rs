@@ -1,5 +1,5 @@
-//! Emit one column-major pass over the result. Every iteration evaluates
-//! the original scalar program with fresh parameters and local variables.
+//! Emit one column-major pass for a single element-wise expression.
+//! Assignments between expressions are evaluated in the R frame.
 use super::simd::{Input, Output, Plan};
 use super::{
     Access, DOUBLE, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable,
@@ -88,7 +88,7 @@ impl Emitter<'_, '_> {
         self.b.def_var(position, next);
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(end);
-        // Only the output buffer escapes. No per-element local is committed.
+        // Only the output buffer escapes this traversal.
         self.locals.clear();
         Some(result.kind)
     }

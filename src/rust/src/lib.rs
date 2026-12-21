@@ -215,7 +215,16 @@ fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
 
 #[extendr]
 fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
-    make_plan(syntax::parse_scalar(&expr, &params, &registry, dispatch))
+    let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch);
+    let assignments = parsed
+        .as_ref()
+        .and_then(|p| p.scalar.as_ref())
+        .is_some_and(|s| s.has_assignments);
+    let mut ptr = make_plan(parsed);
+    if assignments && ptr.set_attrib("has_assignments", true).is_err() {
+        return ().into();
+    }
+    ptr
 }
 
 fn make_plan(parsed: Option<syntax::Program>) -> Robj {
@@ -303,12 +312,16 @@ fn scalar_result(
     }
     let saved = operands.into_option();
     let inputs = saved.as_ref().map_or(&[][..], List::as_slice);
-    let Some(mut call) = runtime::Invocation::prepare_function(program, &frame, inputs) else {
+    let mut call = match runtime::Invocation::prepare_function(program, &frame, inputs) {
+        Some(runtime::FunctionCall::Compiled(call)) => call,
+        // Return the plan to request the statement alternative in its R frame.
+        Some(runtime::FunctionCall::Statements) => return ptr,
         // Saved operands have already run. Resume with those exact values.
-        if !inputs.is_empty() {
-            return ().into();
+        None if !inputs.is_empty() => return ().into(),
+        None => {
+            return runtime::function_promise(program, &frame)
+                .map_or_else(|| ().into(), Into::into);
         }
-        return runtime::function_promise(program, &frame).map_or_else(|| ().into(), Into::into);
     };
     match execute(plan, &mut call) {
         Ok(true) => {

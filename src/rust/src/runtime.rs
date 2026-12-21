@@ -1,6 +1,7 @@
 mod arguments;
 mod buffers;
 pub use arguments::function_promise;
+pub use buffers::FunctionCall;
 
 use super::{
     CALLABLE, DOUBLE, FILLS, INDEX, INTEGER, LOGICAL, READ_ELEMENTS, SEQUENCE_INPUT, Slot, VECTOR,

@@ -17,6 +17,9 @@ double cpp_step(double x) { return 2.0 * x; }
 double cpp_shift(double x, double offset = 1.0) { return x + offset; }
 
 // [[Rcpp::export]]
+Rcpp::NumericVector cpp_exp(Rcpp::NumericVector x) { return Rcpp::exp(x); }
+
+// [[Rcpp::export]]
 Rcpp::List cpp_functions() {
     return Rcpp::List::create(
         Rcpp::_["cpp_step"] = accelerate::scalar(&cpp_step),
@@ -61,6 +64,24 @@ apply_fun <- function(x, fun) {
     y
 }
 stats_of <- function(g) accelerate:::loop_stats(g)[[1L]]
+
+# A tiny final input must not restart a vector expression in R. Check the
+# delegated result directly, since rounding can disappear in the final sum.
+local({
+    z <- c(1, 0.2, 0, 1e-8)
+    e <- accelerate(function(x) exp(-x))
+    g <- accelerate(function(x) sqrt(x) * pnorm(x) + exp(-x))
+    expected <- cpp_exp(-z)
+    stopifnot(identical(e(z), expected, num.eq = FALSE),
+              stats_of(e)["runs"] == 1, stats_of(e)["retries"] == 0)
+    first <- g(z)
+    second <- g(z)
+    counts <- stats_of(g)
+    stopifnot(identical(first, sqrt(z) * pnorm(z) + expected),
+              identical(first, second), counts["kernels"] == 1,
+              counts["runs"] == 2, counts["retries"] == 0)
+})
+
 stopifnot(fails(accelerate(mapped, native = cpp_step)),
           fails(accelerate(mapped, native = list(cpp_step))),
           fails(accelerate(mapped, native = list(test_fun = 1))),

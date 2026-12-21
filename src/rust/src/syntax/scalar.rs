@@ -5,6 +5,7 @@ use extendr_api::prelude::*;
 
 pub struct Scalar {
     pub arity: usize,
+    pub has_assignments: bool,
     // Whole functions retain their dispatcher for inlining. An expression
     // evaluated in a continuing R frame has no function dispatcher.
     pub dispatch: Robj,
@@ -50,6 +51,11 @@ pub fn parse_scalar(
     {
         return None;
     }
+    // Exclude the implicit output slot from user assignments.
+    let has_assignments = parser.roles.iter().any(|role| role & WRITE != 0);
+    if has_assignments && dispatch.is_null() {
+        return None;
+    }
     parser.roles.push(WRITE);
     let mut initial_inputs = Vec::new();
     if let Some(expr) = first_expression(&body) {
@@ -63,6 +69,7 @@ pub fn parse_scalar(
         body,
         Some(Scalar {
             arity,
+            has_assignments,
             dispatch,
             initial_inputs,
         }),

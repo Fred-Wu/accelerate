@@ -204,8 +204,10 @@ scales, adds one for factorials and converts Bessel scaling flags to
 Rmath's numerical codes.
 
 The compiler preserves the integer result type of `abs` on integer
-and logical inputs. Elementary calls with special rounding near zero
-retry in R if the scalar result disagrees with R's approximation.
+and logical inputs. Compiled calls use the scalar routine's rounding
+and sign of zero. For example, `exp(-x)` can differ from R's vector
+approximation `1 - x` for very small `x`. The compiled calculation
+continues with the scalar result.
 
 Each invocation checks the current bindings, including unqualified names
 from `stats`. Qualified calls use the specified namespace. A NaN result
@@ -301,11 +303,21 @@ original function again.
 
 ## Scalar, vector and matrix functions
 
-`syntax/scalar.rs` parses a loop-free numerical function once. Its parameters,
-local assignments, conditions and final expression or tail `return()` form
-the scalar program shared by standalone calls, element-wise execution and
-inlined helpers. A final conditional requires values from both branches.
-Free variables, random draws and observable effects keep R evaluation.
+`syntax/scalar.rs` records the parameters, assignments, branches and result
+of a loop-free numerical function. Scalar calls and helpers inlined into
+explicit loops use the full scalar program. A final conditional requires
+values from both branches. Free variables, random draws and observable
+effects keep R evaluation.
+
+For a function with assignments, `R/accelerate.R` also prepares a version
+with a separate plan for each eligible expression. When an input is a
+vector or matrix, `runtime/buffers.rs` selects this version before running
+any numerical code. R evaluates the statements in the function's frame
+and binds each intermediate result. For example, `p <- pnorm(x)` followed
+by `sqrt(x) * p + exp(-x)` makes two passes and stores `p` as an R vector
+or matrix. The single expression `sqrt(x) * pnorm(x) + exp(-x)` makes one
+pass. Each plan caches its own code. A failed numerical check retries
+only the affected expression.
 
 ### Choosing a traversal
 
@@ -317,9 +329,8 @@ Free variables, random draws and observable effects keep R evaluation.
    bindings. Arbitrary argument expressions keep their original evaluation
    context.
 2. `shape.rs` defines scalar, vector and matrix shapes. `shape/infer.rs`
-   follows the parsed statements, tracking the shape of each local. It
-   checks every intermediate expression. Element-wise operators accept
-   scalars, conforming matrices and exact vector recycling. A matrix and
+   checks the operands and result of one expression at a time. Element-wise
+   operators accept scalars, conforming matrices and exact vector recycling. A matrix and
    vector combine in column-major order. Numerical library calls check
    their argument shapes separately and require scalar option flags.
    A branch condition must be scalar and both paths must agree on shapes.
@@ -334,10 +345,9 @@ Free variables, random draws and observable effects keep R evaluation.
    share reads this way, including a single cursor for a recycled input.
    The runtime checks object identity on each call and caches only the
    relationship between argument slots.
-4. `jit/map.rs` emits one pass over the output and invokes the existing
-   scalar emitter at compile time for the body. Each position starts with
-   fresh locals. The emitter determines output storage from the scalar
-   operations. The runtime allocates one private R result with the inferred
+4. `jit/map.rs` generates a loop for one expression. At compile time, the
+   scalar emitter generates the element calculation and determines its
+   storage type. The runtime allocates one private R result with the inferred
    dimensions. A failed guard discards it and R evaluates the original code.
    Empty output can skip the body only when doing so preserves evaluation
    of scalar expressions.
@@ -570,8 +580,8 @@ between calls, lazy evaluation, replacement and library unloading.
 `tests/scalars.R` checks standalone scalar results, inlining across loop
 forms, cache selection, lexical scope and fallback.
 `tests/shapes.R` compares scalar, vector and matrix results with R and
-checks SIMD counts, odd lengths, shared and distinct inputs, cache reuse,
-recycling, lazy inputs and conditions.
+checks separate assignments, compact expressions, SIMD counts, odd lengths,
+shared and distinct inputs, cache reuse, recycling, lazy inputs and conditions.
 `tests/partial.R` checks native execution counts for individual expressions
 in mixed R code, intermediate bindings, nested expressions, evaluation
 order, masked calls and retries after observable operations.

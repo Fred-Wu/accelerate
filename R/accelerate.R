@@ -18,7 +18,13 @@ accelerate <- function(f, native = NULL) {
     if (!state$r_loop && identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
                            bindings$registry, dispatch_scalar)
-        if (!is.null(ptr)) rewritten <- as.call(list(dispatch_scalar, ptr, original))
+        if (!is.null(ptr)) {
+            rewritten <- as.call(list(dispatch_scalar, ptr, original))
+            # Keep the complete body for scalar execution and inlining.
+            # Array inputs evaluate assignments in the function's own frame.
+            if (isTRUE(attr(ptr, "has_assignments")))
+                rewritten[[4L]] <- partial_body(original, bindings$registry)
+        }
     }
     if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
     if (!identical(original, rewritten)) {
@@ -137,8 +143,9 @@ rewrite_r_loop <- function(expr, op, state) {
 }
 
 # The original expression remains a promise in the function's own frame.
-# NULL signals an unsupported binding, input, or numerical result.
-dispatch_scalar <- function(ptr, original) {
+# NULL keeps the original R fallback. Returning the plan requests its
+# statement-level alternative in the same frame as the original body.
+dispatch_scalar <- function(ptr, original, statements) {
     frame <- parent.frame()
     value <- scalar_result(ptr, frame)
     # A symbol requests the next argument that R must evaluate before the
@@ -148,6 +155,7 @@ dispatch_scalar <- function(ptr, original) {
         value <- scalar_result(ptr, frame)
     }
     if (is.null(value)) return(original)
+    if (!missing(statements) && identical(value, ptr)) return(statements)
     if (inherits(value, "condition")) stop(value)
     value
 }
@@ -193,6 +201,13 @@ loop_stats <- function(f) {
             if (length(result) == 5L) labels <- c(labels, "simd_elements")
             if (length(result) == 7L) labels <- c(labels, "iterations", "direct", "inlined")
             names(result) <- labels
+            if (identical(x[[1L]], dispatch_scalar) && length(x) == 4L) {
+                children <- visit(x[[4L]])
+                if (any(vapply(children, `[[`, numeric(1L), "kernels") > 0)) {
+                    if (result[["kernels"]] == 0) return(children)
+                    return(c(list(result), children))
+                }
+            }
             if (operands) {
                 children <- unlist(lapply(as.list(x)[-(1:3)], visit), recursive = FALSE)
                 return(c(children, list(result)))

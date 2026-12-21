@@ -1,4 +1,4 @@
-//! Walk the existing scalar program before allocating a result. Every
+//! Walk one element-wise expression before allocating a result. Every
 //! intermediate must obey R's shape rules, even if a later operation would
 //! hide an incompatible length or flatten two different matrix shapes.
 use super::{Layout, Shape};
@@ -6,8 +6,8 @@ use crate::functions::{Adjustment, Target};
 use crate::native_registry::Kind;
 use crate::syntax::{Expr, Program, Stmt};
 
-struct Inference {
-    values: Vec<Option<Shape>>,
+struct Inference<'a> {
+    inputs: &'a [Shape],
     used: u64,
     // An empty output skips the entire kernel. Scalar calculations might
     // still signal a condition, e.g. numeric(0) + sqrt(-1).
@@ -16,17 +16,12 @@ struct Inference {
 
 impl Layout {
     pub fn infer(program: &Program, inputs: &[Shape]) -> Option<Self> {
-        let mut values = vec![None; program.roles.len()];
-        for (slot, &shape) in values.iter_mut().zip(inputs) {
-            *slot = Some(shape);
-        }
         let mut state = Inference {
-            values,
+            inputs,
             used: 0,
             can_skip: true,
         };
-        state.statement(&program.body)?;
-        let output = state.values.last().copied().flatten()?;
+        let output = state.output(&program.body)?;
         if output.len() == 0 && !state.can_skip {
             return None;
         }
@@ -39,40 +34,24 @@ impl Layout {
     }
 }
 
-impl Inference {
-    fn statement(&mut self, stmt: &Stmt) -> Option<()> {
+impl Inference<'_> {
+    // A map may contain braces or a final conditional. Assignments belong
+    // to separate statements, each with its own inputs and output shape.
+    fn output(&mut self, stmt: &Stmt) -> Option<Shape> {
         match stmt {
-            Stmt::Output(expr) => {
-                let result = self.expr(expr)?;
-                *self.values.last_mut()? = Some(result);
-            }
-            Stmt::Set(id, indices, expr) if indices.is_empty() => {
-                self.values[*id] = Some(self.expr(expr)?);
-            }
-            Stmt::Block(body) => {
-                for stmt in body {
-                    self.statement(stmt)?;
-                }
-            }
-            Stmt::If(test, yes, no) => {
+            Stmt::Output(expr) => self.expr(expr),
+            Stmt::Block(body) if body.len() == 1 => self.output(&body[0]),
+            Stmt::If(test, yes, Some(no)) => {
                 // R's if selects one branch for the entire call.
                 if self.expr(test)? != Shape::Scalar {
                     return None;
                 }
                 self.can_skip = false;
-                let before = self.values.clone();
-                self.statement(yes)?;
-                let left = std::mem::replace(&mut self.values, before);
-                if let Some(no) = no {
-                    self.statement(no)?;
-                }
-                if left != self.values {
-                    return None;
-                }
+                let left = self.output(yes)?;
+                (self.output(no)? == left).then_some(left)
             }
-            _ => return None,
+            _ => None,
         }
-        Some(())
     }
 
     fn expr(&mut self, expr: &Expr) -> Option<Shape> {
@@ -80,10 +59,10 @@ impl Inference {
             Expr::Literal(..) => return Some(Shape::Scalar),
             Expr::Scalar(id) => {
                 self.used |= 1 << id;
-                return self.values[*id];
+                return self.inputs.get(*id).copied();
             }
             Expr::Size(op, id) => {
-                if op != "length" && !matches!(self.values[*id]?, Shape::Matrix { .. }) {
+                if op != "length" && !matches!(self.inputs.get(*id)?, Shape::Matrix { .. }) {
                     return None;
                 }
                 return Some(Shape::Scalar);

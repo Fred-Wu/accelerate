@@ -90,7 +90,10 @@ impl Site {
             let program = &plan.program;
             let scalar = program.scalar.as_ref()?;
             let original = parts.next()?;
-            if parts.next().is_some()
+            // Only functions with assignments carry an extra argument for
+            // array calls. Inlining checks reads in the original scalar body.
+            if parts.next().is_some() != scalar.has_assignments
+                || parts.next().is_some()
                 || unsafe { scalar.dispatch.get() != head.get() }
                 || scalar.arity != self.inputs.len()
                 || program.vars[..scalar.arity] != check.locals

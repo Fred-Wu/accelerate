@@ -57,8 +57,13 @@ Special functions include \code{gamma}, \code{lgamma}, \code{digamma},
 \code{beta}, \code{lbeta}, \code{choose}, \code{lchoose}, \code{besselI},
 \code{besselJ}, \code{besselK} and \code{besselY}.
 
-Loops can call scalar Rcpp and Rmath routines directly. Use the
-\code{d}, \code{p}, \code{q} or \code{r} prefix for \code{norm}, \code{lnorm},
+Compiled expressions and loops use the results returned by their scalar
+math routines, including those from Rcpp and Rmath. For inputs near zero,
+rounding and the sign of zero can differ from R's vector functions. These
+differences can affect comparisons and division by zero.
+
+For distributions, use the \code{d}, \code{p}, \code{q} or \code{r}
+prefix for \code{norm}, \code{lnorm},
 \code{unif}, \code{logis}, \code{cauchy}, \code{weibull}, \code{exp},
 \code{gamma}, \code{beta}, \code{chisq}, \code{f}, \code{t}, \code{pois},
 \code{binom}, \code{nbinom}, \code{geom}, \code{hyper}, \code{wilcox}
@@ -99,6 +104,12 @@ and a final expression or tail \code{return()}. For example,
 \code{function(x, a) sqrt(x * x + a)} can run in one pass over \code{x}.
 The result has logical, integer or double storage according to the
 expression. Matrices retain their dimensions.
+
+For vectors and matrices, each assignment stores its result before the
+next statement runs. For example, \code{p <- pnorm(x)} followed by
+\code{sqrt(x) * p + exp(-x)} uses two passes and stores \code{p}.
+Writing \code{sqrt(x) * pnorm(x) + exp(-x)} as one expression uses one
+pass. The faster form depends on the operations and input size.
 
 Element-wise arithmetic, comparisons and logical operations support
 scalars and equal-length vectors. A shorter vector can be recycled an

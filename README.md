@@ -27,51 +27,112 @@ library(accelerate)
 
 ## Usage and benchmark
 
-This loop adds positive values to a running total and resets it to zero
-whenever the input is zero or negative. Both versions process the same
-input once. The accelerated timing includes compilation.
+Pass a function to `accelerate()`, then call the returned function with the
+same arguments. You can also pass a `for` loop directly to `accelerate()`
+at the R console.
+
+This ordinary least squares (OLS) example uses nested R loops and individual
+matrix elements to form and solve the normal equations. The design matrix
+has 1,000,000 rows and 50 columns, including the intercept.
+
+In this run, `accelerate()` made the same loops **59.3× faster** and
+returned identical coefficients. The last three rows show timings for
+standard R and [Matrix] routines on the same data.
+
+| Method | Elapsed time |
+| ------ | -----------: |
+| Plain R loops | 77.740 s |
+| `accelerate(ols)` and first call | 1.310 s |
+| Base R `crossprod()` and `solve()` | 0.089 s |
+| [Matrix] `crossprod()` and `solve()` | 0.082 s |
+| [`stats::lm.fit()`][lm.fit] using QR | 1.022 s |
+
+Each method ran once without warm-up on an Apple M1 Max with macOS,
+R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes
+compilation. Timings exclude data generation and conversion to dense
+[Matrix] objects. The largest absolute difference from the `lm.fit()`
+coefficients was less than `2e-14`.
+
+The example assumes a well-conditioned, full-rank design because it solves
+the normal equations without pivoting.
 
 ```r
-positive_run <- function(x) {
-    out <- numeric(length(x))
-    total <- 0
-    for (i in seq_along(x)) {
-        if (x[i] > 0) {
-            total <- total + x[i]
-        } else {
-            total <- 0
+ols <- function(x, y) {
+    n <- nrow(x)
+    p <- ncol(x)
+    rhs <- p + 1L
+    a <- matrix(0, p, rhs)
+
+    # Store the upper triangle of X'X and the last column X'y.
+    for (j in seq_len(p)) {
+        for (k in seq_len(j)) {
+            s <- 0
+            for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
+            a[k, j] <- s
         }
-        out[i] <- total
+        v <- 0
+        for (r in seq_len(n)) v <- v + x[r, j] * y[r]
+        a[j, rhs] <- v
     }
-    out
+
+    # Eliminate one column at a time using symmetry.
+    for (k in seq_len(p - 1L)) {
+        for (i in (k + 1L):p) {
+            mult <- a[k, i] / a[k, k]
+            for (j in i:rhs) a[i, j] <- a[i, j] - mult * a[k, j]
+        }
+    }
+
+    # Solve for the coefficients by back substitution.
+    b <- numeric(p)
+    for (i in p:1L) {
+        s <- a[i, rhs]
+        if (i < p) {
+            for (j in (i + 1L):p) s <- s - a[i, j] * b[j]
+        }
+        b[i] <- s / a[i, i]
+    }
+    b
 }
 
-x <- rep(c(2, 3, -1, 4, 5, 0), length.out = 1e7)
+set.seed(123)
+n <- 1000000L
+p <- 50L
+x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
+y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
-system.time(original <- positive_run(x))
+system.time(original <- ols(x, y))
 system.time({
-    positive_run_fast <- accelerate(positive_run)
-    accelerated <- positive_run_fast(x)
+    ols_fast <- accelerate(ols)
+    accelerated <- ols_fast(x, y)
 })
 
-stopifnot(identical(original, accelerated))
-head(accelerated)
-# [1] 2 5 0 4 9 0
+stopifnot(isTRUE(all.equal(original, accelerated, tolerance = 1e-10)))
 ```
 
-One run on an Apple M1 Max with R 4.6.1 on macOS gave identical results
-for all 10 million elements. Neither version had a warm-up run.
+<details>
+<summary>Reproduce the reference timings and check the coefficients</summary>
 
-| Version                              | Elapsed time | Speedup |
-| ------------------------------------ | -----------: | ------: |
-| Plain R                              |      0.764 s |     1× |
-| `accelerate` including compilation |      0.024 s |  31.8× |
+```r
+mx <- Matrix::Matrix(x, sparse = FALSE)
+my <- Matrix::Matrix(matrix(y, n, 1L), sparse = FALSE)
 
-You can also pass a `for` loop directly to `accelerate()` at the R console.
+system.time(base_fit <- solve(crossprod(x), crossprod(x, y)))
+system.time(matrix_fit <- Matrix::solve(
+    Matrix::crossprod(mx), Matrix::crossprod(mx, my)
+))
+system.time(qr_fit <- stats::lm.fit(x, y)$coefficients)
 
-Run `Rscript --vanilla tools/benchmark-sequential.R` from the project
-directory to compare eight workloads, including separate timings for
-ordinary R helpers, compiled R helpers and registered [Rcpp] functions.
+fits <- list(original, accelerated, base_fit, matrix_fit)
+stopifnot(all(vapply(fits, function(b) {
+    max(abs(as.numeric(b) - qr_fit)) < 1e-10
+}, logical(1))))
+```
+
+</details>
+
+For additional loop benchmarks, run
+`Rscript --vanilla tools/benchmark-sequential.R` from the project directory.
 
 ## Supported loops and operations
 
@@ -170,6 +231,8 @@ See [release notes](NEWS.md) for the version history and
 [Rust]: https://rust-lang.org/
 [Cranelift]: https://cranelift.dev/
 [Rcpp]: https://www.rcpp.org/
+[Matrix]: https://cran.r-project.org/package=Matrix
+[lm.fit]: https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html
 [devtools]: https://devtools.r-lib.org/
 [Cargo]: https://doc.rust-lang.org/cargo/
 [rustc]: https://doc.rust-lang.org/rustc/

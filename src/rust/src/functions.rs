@@ -2,29 +2,6 @@
 use crate::{native_registry::Native, runtime};
 use extendr_api::prelude::*;
 
-// R's interpreter uses small-argument approximations for some elementary
-// functions. Its byte compiler can instead use the system result.
-#[derive(Clone, Copy)]
-pub enum NearZero {
-    Identity(f64),
-    Exp,
-    Cos,
-}
-
-fn near_zero(name: &str) -> Option<NearZero> {
-    use NearZero::*;
-    const EPS: f64 = f64::EPSILON;
-    Some(match name {
-        "exp" => Exp,
-        "cos" => Cos,
-        "log1p" | "expm1" => Identity(EPS),
-        "sin" | "asin" => Identity((3. * EPS).sqrt()),
-        "tan" | "atan" => Identity((1.5 * EPS).sqrt()),
-        "sinh" | "asinh" | "tanh" | "atanh" => Identity(0.),
-        _ => return None,
-    })
-}
-
 // R's public argument conventions can differ from the scalar library ABI.
 pub enum Adjustment {
     ScaleFromRate(usize),
@@ -36,7 +13,6 @@ pub struct Target {
     pub native: Native,
     pub draw_kind: Option<i32>,
     pub adjustment: Option<Adjustment>,
-    pub rounding: Option<NearZero>,
     pub preserve_integer: bool,
     pub arithmetic: bool,
     pub power: bool,
@@ -322,27 +298,25 @@ pub fn resolve(record: Record) -> Option<Function> {
         .collect();
     let package = record.elt(2).ok()?;
     let mut alternative = None;
-    let (binding, rounding) = if let Some(pkg) = package.as_str() {
+    let binding = if let Some(pkg) = package.as_str() {
         alternative = native_target(&record.elt(3).ok()?);
         if namespace.is_some_and(|p| p.as_str() != pkg) {
             return None;
         }
-        let binding = if pkg == "stats" {
+        if pkg == "stats" {
             Binding::Stats
         } else {
             Binding::Base
-        };
-        (binding, near_zero(name.as_str()))
+        }
     } else {
-        let user = UserBinding {
+        Binding::User(UserBinding {
             embedded,
             name: name.clone(),
             namespace,
             function: record.elt(3).ok()?,
             owner: record.elt(4).ok()?,
             export: record.elt(5).ok()?,
-        };
-        (Binding::User(user), None)
+        })
     };
     let draw_kind = if matches!(binding, Binding::Stats) && name.as_str().starts_with('r') {
         Some(match name.as_str() {
@@ -360,7 +334,6 @@ pub fn resolve(record: Record) -> Option<Function> {
             draw_kind,
             adjustment: None,
             callable: None,
-            rounding,
             power: matches!(binding, Binding::Base) && name.as_str() == "^",
             arithmetic: matches!(binding, Binding::Base)
                 && matches!(name.as_str(), "^" | "%%" | "%/%"),

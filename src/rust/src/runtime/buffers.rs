@@ -10,13 +10,19 @@ use crate::{DOUBLE, INTEGER, LOGICAL};
 use extendr_api::prelude::*;
 use extendr_ffi::SEXPTYPE;
 
+pub enum FunctionCall {
+    Compiled(Invocation),
+    Statements,
+}
+
 impl Invocation {
     pub fn prepare_function(
         program: &Program,
         frame: &Environment,
         operands: &[Robj],
-    ) -> Option<Self> {
-        let arity = program.scalar.as_ref()?.arity;
+    ) -> Option<FunctionCall> {
+        let scalar = program.scalar.as_ref()?;
+        let arity = scalar.arity;
         // Compiled local variables must never shadow an existing binding.
         if operands.len() > arity
             || program.vars[arity..]
@@ -47,6 +53,10 @@ impl Invocation {
             let shape = slot.describe(&x)?;
             if shape == Shape::Scalar {
                 slot.scalar = literal(&x)?.0;
+            } else if scalar.has_assignments {
+                // R binds each array result before the next expression.
+                // Later arguments need only be inspected if they are read.
+                return Some(FunctionCall::Statements);
             }
             shapes.push(shape);
             roots.push(x);
@@ -76,12 +86,12 @@ impl Invocation {
             }
             Some(layout)
         };
-        Some(Self {
+        Some(FunctionCall::Compiled(Self {
             slots,
             roots,
             layout,
             inlined: None,
-        })
+        }))
     }
 
     // A successful straight-line region has read every argument. Preserve
