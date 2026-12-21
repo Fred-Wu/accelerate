@@ -80,21 +80,18 @@ fuse_operands <- function(original, template, remaining, output, registry) {
     op <- eager_operator(rhs)
     if (is.null(op) || any(all.names(rhs) %in%
         c("{", "return", "break", "next", "...", "<-", "=", "<<-"))) return(NULL)
-    used <- all.names(original)
-    private <- make.unique(c(used, "lhs", "rhs"))[length(used) + 1:2]
-    region <- operand_plan(rhs, op, registry, lapply(private, as.name))
+    region <- operand_plan(rhs, op, registry, all.names(original))
     if (is.null(region)) return(NULL)
-    private <- private[seq_along(region$inputs)]
-    params <- lapply(c(private, remaining), as.name)
+    params <- lapply(union(region$params, remaining), as.name)
     template[[2L]][[3L]] <- region$template
     ptr <- scalar_plan(template, params, registry, dispatch_scalar, fused = TRUE)
     if (is.null(ptr)) return(NULL)
 
     inputs <- lapply(region$inputs, partial_expression, registry = registry)
-    fallback <- list(expr = region$template, ops = mget(region$operators, baseenv()),
-                     params = private, target = as.character(stmt[[2L]]), output = output)
+    fallback <- list(expr = region$retry, target = as.character(stmt[[2L]]), output = output)
     rest <- original[-2L]
     inner <- as.call(c(list(dispatch_operands, ptr, fallback), inputs, list(rest = rest)))
     operators <- c(as.character(stmt[[1L]]), region$operators)
-    as.call(list(base::`if`, as.call(list(visible_primitives, operators)), inner, original))
+    guard <- as.call(list(visible_primitives, operators, region$leading))
+    as.call(list(base::`if`, guard, inner, original))
 }

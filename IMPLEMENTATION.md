@@ -102,6 +102,8 @@ The package ships private extendr wrappers generated from
    and any inlined helper. `jit.rs` emits typed
    Cranelift instructions on the first eligible call. Each plan caches up
    to eight signatures, including signatures rejected by type checking.
+   When a new sharing pattern meets a full cache, the runtime can reuse
+   a general kernel or replace a shared-input kernel with a general one.
    Bounds and dimensions are checked per invocation. Machine code receives
    pointers valid for that invocation only. The external pointer finalizer
    frees the code. A serialized function can run its original R loops after
@@ -326,6 +328,12 @@ Free variables, random draws and observable effects keep R evaluation.
    counter, and a dimension query alone needs no data pointer. Only the
    access modes enter the cache alongside storage types. The invocation
    supplies lengths, dimensions and borrowed input addresses on every call.
+   When two arguments reference the same R object with the same access
+   mode, the later argument uses the earlier argument's loaded value.
+   Each argument retains its own local variable. Scalar and SIMD iterations
+   share reads this way, including a single cursor for a recycled input.
+   The runtime checks object identity on each call and caches only the
+   relationship between argument slots.
 4. `jit/map.rs` emits one pass over the output and invokes the existing
    scalar emitter at compile time for the body. Each position starts with
    fresh locals. The emitter determines output storage from the scalar
@@ -394,6 +402,19 @@ slots. Other inputs and operator bindings come from the original frame.
 If a shape or numerical guard fails, R evaluates the first operation on
 the saved values with the originally resolved primitives. It then resumes
 the remaining statements in the caller.
+
+For `((y - fit$fitted.values) * weight + y) / weight`, the dispatcher
+reads `y` and evaluates the field access once in R. The compiler reads
+`weight` and the later reference to `y` from the caller. One traversal
+writes the final result. A later arithmetic operand such as `y + weight`
+can also use the same traversal. An intervening call with possible effects
+keeps its original evaluation point.
+
+In `weight * (y - f(x))`, R reads `weight` before resolving the subtraction.
+The planner saves this leading value when a binding check proves the read
+cannot run user code. Active bindings and effectful promises keep the
+original expression. A retry uses the resolved outer primitives and looks
+up operators inside later operands at their original evaluation points.
 
 `runtime/buffers.rs` checks that private locals are unbound. On success
 it records reads of direct argument promises and keeps references to the
@@ -543,8 +564,8 @@ between calls, lazy evaluation, replacement and library unloading.
 `tests/scalars.R` checks standalone scalar results, inlining across loop
 forms, cache selection, lexical scope and fallback.
 `tests/shapes.R` compares scalar, vector and matrix results with R and
-checks SIMD counts, odd lengths, cache reuse, recycling, lazy inputs and
-conditions.
+checks SIMD counts, odd lengths, shared and distinct inputs, cache reuse,
+recycling, lazy inputs and conditions.
 `tests/partial.R` checks mixed R and native execution, fused traversal counts,
 intermediate bindings, nested expressions, order of evaluation, masked calls
 and retries after observable operations.

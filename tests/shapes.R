@@ -34,7 +34,8 @@ for (y in list(2, c(10, 20), c(10, 20, 30), x, m)) {
     stopifnot(identical(g(m, y), combine(m, y)),
               identical(g(y, m), combine(y, m)))
 }
-stopifnot(counts(g)["runs"] == 10, counts(g)["kernels"] == 5)
+# m and m share a load. Independent inputs use the normal linear kernel.
+stopifnot(counts(g)["runs"] == 10, counts(g)["kernels"] == 6)
 native(function(x, y, z) (x + y) * z, 1:2, 1:4, 1:8)
 native(function(x) x / length(x), m)
 native(function(x) x * nrow(x) + ncol(x), m)
@@ -241,4 +242,54 @@ local({
     y <- c(1, 2)
     stopifnot(identical(fast(x, y), x + y), identical(fast(1:8, 2L), 1:8 + 2L),
               counts(fast)["runs"] == 2, counts(fast)["simd_elements"] == 0)
+})
+
+# Sharing an input load must leave the argument slots independent. Check
+# identity again on every call, including equal data in distinct objects.
+local({
+    f <- function(x, y) {
+        x <- x + 1
+        x * y + y
+    }
+    g <- accelerate(f)
+    a <- as.double(1:7)
+    b <- a + 0
+    stopifnot(identical(g(a, a), f(a, a)), counts(g)["kernels"] == 1,
+              identical(g(a, b), f(a, b)), counts(g)["kernels"] == 2)
+    b[1L] <- 37
+    m <- matrix(as.double(1:15), 5, 3)
+    stopifnot(identical(g(a, b), f(a, b)), identical(g(m, m), f(m, m)),
+              identical(g(b, b), f(b, b)), counts(g)["kernels"] == 2,
+              counts(g)["runs"] == 5, identical(a, as.double(1:7)))
+
+    # An aliased, recycled integer input shares its owner's cursor even
+    # when the common length changes. NA must still cause a clean retry.
+    h <- function(x, a, b) x + a - b
+    fast <- accelerate(h)
+    x <- matrix(1:12, 3L, 4L)
+    for (v in list(1:3, 1:4, 1:6)) {
+        stopifnot(identical(fast(x, v, v), h(x, v, v)))
+    }
+    stopifnot(counts(fast)["kernels"] == 1, counts(fast)["runs"] == 3)
+    v <- c(1L, NA_integer_, 2L)
+    stopifnot(identical(fast(x, v, v), h(x, v, v)), counts(fast)["retries"] == 1)
+    a <- 1:3
+    b <- 4:6
+    stopifnot(identical(fast(x, a, b), h(x, a, b)), counts(fast)["runs"] == 4)
+})
+
+# Input sharing patterns cannot crowd the general traversal out of the
+# cache. The general kernel can read each input from its original slot.
+local({
+    f <- function(a, b, c, d) a + b * c - d
+    g <- accelerate(f)
+    inputs <- lapply(1:4, function(i) seq(1, 10, length.out = 13L) + i)
+    patterns <- list(c(1,1,1,1), c(1,1,1,2), c(1,1,2,1), c(1,1,2,2),
+                     c(1,1,2,3), c(1,2,1,1), c(1,2,1,2), c(1,2,1,3),
+                     c(1,2,3,4), c(1,2,3,1), c(1,1,1,1))
+    for (ids in patterns) {
+        args <- inputs[ids]
+        stopifnot(identical(do.call(g, args), do.call(f, args), num.eq = FALSE))
+    }
+    stopifnot(counts(g)["runs"] == length(patterns))
 })

@@ -285,6 +285,16 @@ pub fn stats_binding(sym: &Symbol, qualified: bool, frame: &Environment) -> bool
     }
 }
 
+// A leading argument is evaluated before an inner primitive is resolved.
+// Only plain reads can share the enclosing operator visibility check.
+pub fn simple_read(name: &Symbol, frame: &Environment) -> bool {
+    match binding(name, frame) {
+        VALUE | FORCED => true,
+        DELAYED => peek(name, frame).is_some(),
+        _ => false,
+    }
+}
+
 pub fn unmasked(ops: &[Symbol], frame: &Environment) -> bool {
     // The frame roots its entire parent chain. Inspect bindings without
     // allocating an extendr handle for every environment on the search path.

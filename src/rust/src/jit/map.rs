@@ -33,6 +33,9 @@ impl Emitter<'_, '_> {
                     let address = self.element_address(id, index);
                     self.load_element(id, address)
                 }
+                Some(Access::Shared(owner)) => {
+                    Number(self.scalar_value(locals[usize::from(*owner)]), source.kind)
+                }
                 _ => Number(self.scalar_value(source), source.kind),
             };
             let mut local = Local::new(self.b, source.role, value, clean);

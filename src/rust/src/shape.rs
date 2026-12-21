@@ -14,6 +14,8 @@ pub enum Access {
     Scalar,
     Linear,
     Recycle,
+    // Reuse this earlier parameter's value for the current position.
+    Shared(u8),
     Dimensions,
 }
 

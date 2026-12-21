@@ -75,26 +75,51 @@ impl Cache {
         program: &syntax::Program,
         call: &mut runtime::Invocation,
     ) -> Result<bool, Robj> {
+        const CAPACITY: usize = 8;
         let access = call
             .layout
-            .as_ref()
-            .map_or(&[][..], |layout| layout.inputs.as_slice());
+            .as_mut()
+            .map_or(&mut [][..], |layout| layout.inputs.as_mut_slice());
         let slots = &call.slots;
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
         let key: Vec<_> = slots.iter().map(|s| s.kind).collect();
-        let index = match self.entries.iter().position(|entry| {
-            entry.types == key
-                && entry.access == access
-                && match (&entry.helper, helper) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-                    _ => false,
+        let find = |modes: &[shape::Access]| {
+            self.entries.iter().position(|entry| {
+                entry.types == key
+                    && entry.access == modes
+                    && match (&entry.helper, helper) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                        _ => false,
+                    }
+            })
+        };
+        let mut cached = find(access);
+        if cached.is_none() && self.entries.len() == CAPACITY && !access.is_empty() {
+            // Shared loads are optional. Under cache pressure prefer a
+            // general kernel that accepts both shared and distinct inputs.
+            for i in 0..access.len() {
+                if let shape::Access::Shared(owner) = access[i] {
+                    access[i] = access[usize::from(owner)];
                 }
-        }) {
+            }
+            cached = find(access);
+            if cached.is_none()
+                && let Some(i) = self.entries.iter().position(|entry| {
+                    entry
+                        .access
+                        .iter()
+                        .any(|mode| matches!(mode, shape::Access::Shared(_)))
+                })
+            {
+                self.entries.swap_remove(i);
+            }
+        }
+        let index = match cached {
             Some(i) => i,
             None => {
-                if self.entries.len() == 8 {
+                if self.entries.len() == CAPACITY {
                     return Ok(false);
                 }
                 let start = Instant::now();
@@ -253,9 +278,19 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
 // Rewriting the operands of a base primitive is safe only while a
 // user-defined function cannot capture them or change their evaluation order.
 #[extendr]
-fn base_visible(names: Vec<String>, frame: Environment) -> bool {
+fn base_visible(
+    names: Vec<String>,
+    frame: Environment,
+    #[extendr(default = "NULL")] leading: Nullable<List>,
+) -> bool {
     let ops: Vec<_> = names.into_iter().map(Symbol::from_string).collect();
     runtime::unmasked(&ops, &frame)
+        && leading.into_option().is_none_or(|args| {
+            args.values().all(|arg| {
+                arg.as_symbol()
+                    .is_some_and(|name| runtime::simple_read(&name, &frame))
+            })
+        })
 }
 
 #[extendr]
@@ -286,6 +321,9 @@ fn scalar_result(
     };
     match execute(plan, &mut call) {
         Ok(true) => {
+            if !scalar.definitions.is_empty() || !inputs.is_empty() {
+                call.commit_inputs(program, &frame);
+            }
             if !scalar.definitions.is_empty() {
                 call.retain_locals(program, scalar, &frame);
             }

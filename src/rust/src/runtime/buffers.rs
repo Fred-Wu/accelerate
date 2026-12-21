@@ -59,10 +59,21 @@ impl Invocation {
         let layout = if shapes.iter().all(|&s| s == Shape::Scalar) {
             None
         } else {
-            let layout = Layout::infer(program, &shapes)?;
-            for ((slot, x), access) in slots.iter_mut().zip(&roots).zip(&layout.inputs) {
-                if matches!(access, Access::Linear | Access::Recycle) {
-                    slot.data = unsafe { ffi::DATAPTR_RO(x.get()).cast_mut() };
+            let mut layout = Layout::infer(program, &shapes)?;
+            for (i, x) in roots.iter().enumerate() {
+                let access = layout.inputs[i];
+                if !matches!(access, Access::Linear | Access::Recycle) {
+                    continue;
+                }
+                // Compare R object identities before requesting data. The cache
+                // key records slot relationships, never addresses or contents.
+                let owner = (0..i)
+                    .find(|&j| layout.inputs[j] == access && unsafe { roots[j].get() == x.get() });
+                if let Some(j) = owner {
+                    layout.inputs[i] = Access::Shared(j.try_into().ok()?);
+                    slots[i].data = slots[j].data;
+                } else {
+                    slots[i].data = unsafe { ffi::DATAPTR_RO(x.get()).cast_mut() };
                 }
             }
             Some(layout)
@@ -73,6 +84,16 @@ impl Invocation {
             layout,
             inlined: None,
         })
+    }
+
+    // A successful straight-line region has read every argument. Preserve
+    // those reads before subsequent R statements can rebind their sources.
+    pub fn commit_inputs(&self, program: &Program, frame: &Environment) {
+        for (name, slot) in program.vars.iter().zip(&self.slots) {
+            if slot.delayed {
+                value(name, frame);
+            }
+        }
     }
 
     // A preceding R call may have saved parent.frame(). Give observers
@@ -88,16 +109,8 @@ impl Invocation {
                 .unwrap()
         };
         let snapshot = Environment::new_with_capacity(parent, program.vars.len());
-        for (i, name) in program.vars[..scalar.arity].iter().enumerate() {
-            // A successful straight-line block read each input. Force only
-            // promises accepted by peek(), before subsequent R statements
-            // can change the bindings those promises reference.
-            let input = if self.slots[i].delayed {
-                value(name, frame)
-            } else {
-                self.roots[i].clone()
-            };
-            snapshot.set_local(name.clone(), input);
+        for (name, input) in program.vars[..scalar.arity].iter().zip(&self.roots) {
+            snapshot.set_local(name.clone(), input.clone());
         }
         for (name, expr) in program.vars[scalar.arity..].iter().zip(&scalar.definitions) {
             // Definitions can refer to earlier temporaries. Resolve those

@@ -347,3 +347,86 @@ local({
     stopifnot(identical(g(source_value), list((1:3 + 1)^2, 1:3)),
               identical(runs(g), 1), identical(source_value, 99))
 })
+
+# R supplies the fitted values. Further input reads and arithmetic consume
+# that buffer directly, including operands on either side of the product.
+local({
+    fit <- list(fitted.values = x %*% (1 / seq_len(ncol(x))))
+    weight <- seq(0.5, 1.5, length.out = nrow(x))
+    check(function(fit, y, weight) {
+        ((y - fit$fitted.values) * weight + y) / weight
+    }, fit, y, weight, expected = 1)
+    check(function(x, y, beta, weight) {
+        weighted <- (y - x %*% beta) * weight
+        weighted * weighted
+    }, x, y, 1 / seq_len(ncol(x)), weight, expected = 1)
+    check(function(x, y, beta, weight) {
+        weight * (y - x %*% beta)
+    }, x, y, 1 / seq_len(ncol(x)), weight, expected = 1)
+    check(function(y, w) (y - mean(y)) * (y + w), y, weight, expected = 1)
+    check(function(y, w) rev(y) + (y * w), weight, weight, expected = 1)
+    check(function(.operand, .operand.1, .operand.2) {
+        .operand * (.operand.1 - rev(.operand.2)) + .operand.2
+    }, weight, weight, weight, expected = 1)
+})
+
+# A leading argument keeps its original value. A later read of the same
+# name must see any change made by the call that supplied an operand.
+local({
+    calls <- 0L
+    change <- function() {
+        calls <<- calls + 1L
+        assign("w", 10, envir = parent.frame())
+        1
+    }
+    f <- function(x, w) w * (x - change()) + w
+    g <- accelerate(f)
+    stopifnot(identical(g(1:5, 2), 2 * (1:5 - 1) + 10),
+              identical(runs(g), 1), calls == 1L)
+    # An effectful first promise can change the next operator lookup.
+    scope <- environment()
+    input <- function() {
+        assign("-", function(x, y) 4, envir = scope)
+        2
+    }
+    stopifnot(identical(g(1:5, input()), 10), calls == 1L)
+})
+
+# Only primitives already resolved before take() are fixed on fallback.
+# The later '+' in the right operand sees the replacement.
+local({
+    take <- function(x) {
+        assign("+", function(x, y) 3, envir = parent.frame())
+        x
+    }
+    f <- function(x, w) (take(x) + 1) * (w + 1)
+    check(f, as.double(1:4), 9, expected = 0)
+})
+
+# Shape and arithmetic retries must respect lazy reads and evaluate each
+# external operand just once, even in a longer chain.
+local({
+    events <- character()
+    take <- function(x) {
+        events <<- c(events, "take")
+        x
+    }
+    weight <- function() {
+        events <<- c(events, "weight")
+        2
+    }
+    f <- function(x, y, w) ((x - take(y)) * w + x) / w
+    g <- accelerate(f)
+    x <- matrix(1:6, 2, 3)
+    y <- matrix(1:6, 3, 2)
+    stopifnot(inherits(try(g(x, y, weight()), silent = TRUE), "try-error"),
+              identical(events, "take"))
+    events <- character()
+    y <- x + 1
+    y[3] <- NA_real_
+    answer <- g(x, y, weight())
+    stopifnot(identical(events, c("take", "weight")),
+              identical(answer, ((x - y) * 2 + x) / 2))
+    events <- character()
+    stopifnot(identical(g(c(a = 2), 3, 2), c(a = 0)), identical(events, "take"))
+})

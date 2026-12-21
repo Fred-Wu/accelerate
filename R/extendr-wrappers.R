@@ -23,7 +23,7 @@ callback_plan <- function(expr, registry, direct) .Call(wrap__callback_plan, exp
 
 scalar_plan <- function(expr, params, registry, dispatch, fused = FALSE) .Call(wrap__scalar_plan, expr, params, registry, dispatch, fused)
 
-base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
+base_visible <- function(names, frame, leading = NULL) .Call(wrap__base_visible, names, frame, leading)
 
 scalar_result <- function(ptr, frame, operands = NULL) .Call(wrap__scalar_result, ptr, frame, operands)
 

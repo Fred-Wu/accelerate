@@ -61,7 +61,8 @@ impl Emitter<'_, '_> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
             || !access.contains(&Access::Linear)
             || access.iter().zip(&self.locals).any(|(mode, local)| {
-                local.kind != DOUBLE || !matches!(mode, Access::Linear | Access::Scalar)
+                local.kind != DOUBLE
+                    || !matches!(mode, Access::Linear | Access::Scalar | Access::Shared(_))
             })
             || !straight_line(body)
         {
@@ -88,12 +89,16 @@ impl Emitter<'_, '_> {
         let mut packed = Vec::with_capacity(self.locals.len());
         for id in 0..self.locals.len() {
             let source = self.locals[id];
-            let value = if access.get(id) == Some(&Access::Linear) {
-                let addr = self.b.ins().iadd(source.buffer?.0, offset);
-                self.b.ins().load(F64X2, MEM, addr, 0)
-            } else {
-                let scalar = self.scalar_value(source);
-                self.broadcast(scalar)
+            let value = match access.get(id) {
+                Some(Access::Linear) => {
+                    let addr = self.b.ins().iadd(source.buffer?.0, offset);
+                    self.b.ins().load(F64X2, MEM, addr, 0)
+                }
+                Some(Access::Shared(owner)) => self.scalar_value(packed[usize::from(*owner)]),
+                _ => {
+                    let scalar = self.scalar_value(source);
+                    self.broadcast(scalar)
+                }
             };
             packed.push(Local::new(
                 self.b,
