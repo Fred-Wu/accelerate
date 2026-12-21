@@ -1,23 +1,26 @@
 # accelerate
 
 **accelerate** brings the performance benefits of native compilation to
-numerical computing in [R] while preserving standard R syntax and
-programming patterns.
+numerical computing in [R](https://www.r-project.org/) while preserving
+standard R syntax and programming patterns.
 
 Arithmetic, loops and element-wise operations can be slow when R processes
-one value at a time. To speed them up, the package's [Rust] compiler uses
-[Cranelift] to turn supported R code into machine code at runtime.
+one value at a time. To speed them up, the package's
+[Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/)
+to turn supported R code into machine code at runtime.
 
 The compiler supports `for`, `while` and `repeat` loops and scalar R
 functions. Later calls can reuse the compiled code. Compiled loops
-automatically delegate common math and statistics calls to [Rcpp].
-R handles unsupported operations.
+automatically delegate common math and statistics calls to
+[Rcpp](https://www.rcpp.org/). R handles unsupported operations.
 
 ## Installation
 
-Installing from GitHub with [devtools] requires 64-bit R 4.6.0 or later,
-[Cargo] and [rustc] 1.97 or later, and R build tools with a C++17 compiler.
-The package includes the [Rust] dependencies.
+Installing from GitHub with [devtools](https://devtools.r-lib.org/)
+requires 64-bit R 4.6.0 or later, [Cargo](https://doc.rust-lang.org/cargo/)
+and [rustc](https://doc.rust-lang.org/rustc/) 1.97 or later,
+and R build tools with a C++17 compiler.
+The package includes the [Rust](https://rust-lang.org/) dependencies.
 
 ```r
 # install.packages("devtools")  # Run once if needed
@@ -37,21 +40,22 @@ has 1,000,000 rows and 50 columns, including the intercept.
 
 In this run, `accelerate()` made the same loops **59.3× faster** and
 returned identical coefficients. The last three rows show timings for
-standard R and [Matrix] routines on the same data.
+standard R and [Matrix](https://cran.r-project.org/package=Matrix)
+routines on the same data.
 
 | Method | Elapsed time |
 | ------ | -----------: |
 | Plain R loops | 77.740 s |
 | `accelerate(ols)` and first call | 1.310 s |
 | Base R `crossprod()` and `solve()` | 0.089 s |
-| [Matrix] `crossprod()` and `solve()` | 0.082 s |
-| [`stats::lm.fit()`][lm.fit] using QR | 1.022 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()` | 0.082 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR | 1.022 s |
 
 Each method ran once without warm-up on an Apple M1 Max with macOS,
 R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes
 compilation. Timings exclude data generation and conversion to dense
-[Matrix] objects. The largest absolute difference from the `lm.fit()`
-coefficients was less than `2e-14`.
+[Matrix](https://cran.r-project.org/package=Matrix) objects. The largest
+absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
 The example assumes a well-conditioned, full-rank design because it solves
 the normal equations without pivoting.
@@ -157,10 +161,14 @@ and matrices, and select one in-bounds element at a time.
 
 The compiler recognizes `length()`, `nrow()` and `ncol()` for dimensions.
 
-Write calls such as `sqrt(x[i])` and [`stats::pnorm(x[i])`][pnorm] as usual.
-For `sqrt()` and `exp()`, the compiled loop calls the scalar routines
-behind [Rcpp Sugar]. For `dnorm()` and `pnorm()`, it calls [Rcpp]'s interfaces
-to R's math library ([Rmath]). These functions require no registration.
+Write calls such as `sqrt(x[i])` and
+[`stats::pnorm(x[i])`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/Normal.html)
+as usual. For `sqrt()` and `exp()`, the compiled loop calls the scalar routines
+behind [Rcpp Sugar](https://cran.r-project.org/web/packages/Rcpp/vignettes/Rcpp-sugar.pdf).
+For `dnorm()` and `pnorm()`, it calls [Rcpp](https://www.rcpp.org/)'s
+interfaces to R's math library
+([Rmath](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines)).
+These functions require no registration.
 See `?accelerate` for the full list of supported calls.
 
 The original loop can run in R when inputs have classes or names, values
@@ -168,7 +176,7 @@ are missing, assignments change storage type, or a sequence requires
 R's rounding rules. R also handles direct iteration over a vector that
 the loop modifies.
 
-### Use an [Rcpp] function in a loop
+### Use an [Rcpp](https://www.rcpp.org/) function in a loop
 
 On each iteration, `cpp_step()` takes two `double` values and returns one
 `double`. It adds positive values to the running total and resets the
@@ -177,7 +185,7 @@ total to zero otherwise.
 The C++ helper `accelerate::scalar(&cpp_step)` supplies the function
 address and argument count so the compiled loop can call `cpp_step()`
 directly. `Rcpp::depends(accelerate)` makes the package's `accelerate.h`
-header available to [Rcpp].
+header available to [Rcpp](https://www.rcpp.org/).
 
 ```r
 Rcpp::sourceCpp(code = '
@@ -222,23 +230,10 @@ fast_total(c(2, 3, -1, 4, 5))
 Use `accelerate::scalar()` for deterministic functions that take one or
 more `double` arguments and return a single `double`. These functions must
 have no side effects, call no R APIs and never throw exceptions.
-See `?native_register` for details and the [Rust] equivalent.
+See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
 See [release notes](NEWS.md) for the version history and
 [implementation details](IMPLEMENTATION.md) for the compiler design.
-
-[R]: https://www.r-project.org/
-[Rust]: https://rust-lang.org/
-[Cranelift]: https://cranelift.dev/
-[Rcpp]: https://www.rcpp.org/
-[Matrix]: https://cran.r-project.org/package=Matrix
-[lm.fit]: https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html
-[devtools]: https://devtools.r-lib.org/
-[Cargo]: https://doc.rust-lang.org/cargo/
-[rustc]: https://doc.rust-lang.org/rustc/
-[pnorm]: https://stat.ethz.ch/R-manual/R-devel/library/stats/html/Normal.html
-[Rcpp Sugar]: https://cran.r-project.org/web/packages/Rcpp/vignettes/Rcpp-sugar.pdf
-[Rmath]: https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines
 
 ## Development Note
 
