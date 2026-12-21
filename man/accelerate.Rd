@@ -157,9 +157,9 @@ The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
-This is an experimental compiler. Compilation and input checks can outweigh
-the benefit for short loops. Compare results and timings on representative
-inputs before relying on acceleration.
+Compilation and input checks can outweigh the benefit for short loops.
+Compare results and timings on representative inputs before relying on
+acceleration.
 }
 \examples{
 transform_values <- accelerate(function(x, a) sqrt(x * x + a))

@@ -23,6 +23,3 @@ cranelift-module = "0.138.2"
 
 [build-dependencies]
 cc = "1"
-
-[profile.release]
-strip = "debuginfo"

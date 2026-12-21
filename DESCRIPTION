@@ -7,29 +7,24 @@ Authors@R: c(
            email = "jianyun.fred.wu@hotmail.com"),
     person("The Cranelift Project Developers", role = "ctb"),
     person("The Wasmtime Project Developers", role = "ctb"),
-    person("The Extendr contributors", role = "ctb"),
-    person("The Rust Project Developers", role = "ctb"),
+    person("The Extendr contributors", role = c("ctb", "cph")),
+    person("The Rust Project Developers", role = c("ctb", "cph")),
     person("Microsoft Corporation", role = c("ctb", "cph"),
            comment = "Rust for Windows"),
-    person("Other authors of bundled Rust crates", role = "ctb",
-           comment = "Individual credits in inst/COPYRIGHTS")
+    person("Authors of the other bundled Rust crates", role = "ctb",
+           comment = "See inst/COPYRIGHTS for individual credits")
     )
-Description: Brings the performance benefits of native compilation to
-    numerical computing in R while preserving standard R syntax and
-    programming patterns. Compiles supported scalar, vector and matrix
-    expressions, loops inside R functions and standalone 'for' loops
-    to machine code.
-    The 'extendr' interface <https://extendr.rs/> connects R to a Rust
-    compiler that uses 'Cranelift' <https://cranelift.dev/> to generate
-    and cache native code for each supported combination of argument
-    types and access patterns. Unsupported operations continue
-    to execute in R. Scalar calls can use 'Rcpp' <https://www.rcpp.org/>,
-    R's math library and registered functions written in C++ or Rust.
+Description: Provides a just-in-time compiler to speed up element-wise
+    calculations and numerical loops in R. The compiler supports
+    element-wise multiplication of vectors and matrices (x * y).
+    R handles matrix multiplication (x %*% y) and other unsupported
+    operations. Written in 'Rust', the compiler uses 'Cranelift'
+    <https://cranelift.dev/> to generate machine code at runtime.
+    Later calls can reuse the compiled code.
 License: MIT + file LICENSE
-Copyright: 2026 Jianyun Wu. Bundled Rust code by the Cranelift and
-    Wasmtime project developers, the Extendr contributors, the Rust
-    Project Developers, Microsoft Corporation and other upstream authors.
-    See inst/COPYRIGHTS for crate authors, copyright notices and licenses.
+Copyright: 2026 Jianyun Wu. The bundled Rust crates retain their respective
+    copyrights. See inst/COPYRIGHTS for the authors, copyright notices
+    and licenses of all bundled crates.
 Encoding: UTF-8
 Depends: R (>= 4.6.0)
 Imports: compiler
