@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "accelerate"
+version = "0.0.1"
+dependencies = [
+ "cc",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "extendr-api",
+ "extendr-ffi",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -251,19 +264,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "accelerate"
-version = "0.0.1"
-dependencies = [
- "cc",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "extendr-api",
- "extendr-ffi",
 ]
 
 [[package]]
