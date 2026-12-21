@@ -1,12 +1,14 @@
 # accelerate
 
-**accelerate** can speed up element-wise calculations and numerical loops in [R](https://www.r-project.org/). You can use ordinary R syntax to work with whole vectors and matrices or process one element at a time as you would in C++ or [Rust](https://rust-lang.org/).
+**accelerate** is an experimental [R](https://www.r-project.org/) package. It tests whether today's AI coding tools can help us build a just-in-time compiler to speed up element-wise calculations and numerical loops in R.
 
 In R, calling a function separately for each element is often slower than making one vectorised call for the whole vector. Some calculations are hard to vectorise, especially when each step depends on the previous result.
 
-The package's [Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/) to turn supported R code into machine code at runtime.
+**accelerate** can speed up custom calculations on individual elements of vectors and matrices. You can write them as vectorised R expressions or as explicit loops like those you might write in C++ or [Rust](https://rust-lang.org/). The compiler supports element-wise multiplication (`x * y`).
 
-The compiler supports `for`, `while` and `repeat` loops and scalar R functions. Later calls can reuse the compiled code. Compiled loops automatically delegate common math and statistics calls to [Rcpp](https://www.rcpp.org/). R handles unsupported operations.
+The package's [Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/) to turn supported R code into machine code at runtime. The compiler supports `for`, `while` and `repeat` loops and scalar R functions. Later calls can reuse the compiled code. Compiled loops automatically delegate common math and statistics calls to [Rcpp](https://www.rcpp.org/).
+
+R handles operations that **accelerate** does not compile, such as matrix multiplication (`x %*% y`). If a function spends most of its time on these operations, `accelerate()` may provide little or no speedup. Therefore, for standard statistical computing on vectors and matrices, R users are still expected to use R's built-in functions and highly optimised CRAN packages such as [matrixStats](https://cran.r-project.org/package=matrixStats) for row and column summaries and [Matrix](https://cran.r-project.org/package=Matrix) for sparse matrix operations.
 
 ## Installation
 
@@ -26,13 +28,13 @@ This ordinary least squares (OLS) example uses nested R loops and individual mat
 
 In this run, `accelerate()` made the same loops **59.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
 
-| Method | Elapsed time |
-| ------ | -----------: |
-| Plain R loops | 77.740 s |
-| `accelerate(ols)` and first call | 1.310 s |
-| Base R `crossprod()` and `solve()` | 0.089 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()` | 0.082 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR | 1.022 s |
+| Method                                                                                             | Elapsed time |
+| -------------------------------------------------------------------------------------------------- | -----------: |
+| Plain R loops                                                                                      |     77.740 s |
+| `accelerate(ols)` and first call                                                                 |      1.310 s |
+| Base R `crossprod()` and `solve()`                                                             |      0.089 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                 |      0.082 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR |      1.022 s |
 
 Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
