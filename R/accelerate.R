@@ -182,14 +182,14 @@ loop_stats <- function(f) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {
                 results <- lapply(as.list(ptr$plans), stats)
-                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(4L))
+                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(5L))
             } else {
                 result <- stats(ptr)
             }
             if (is.null(result)) return(NULL)
             # A mapped argument or guarded loop can select a nested plan.
             if (result[2L] == 0 && identical(x[[1L]], dispatch_loop) &&
-                (is.environment(ptr) || length(result) > 4L)) {
+                (is.environment(ptr) || length(result) == 7L)) {
                 other <- visit(x[[3L]])
                 if (length(other)) return(other)
             }

@@ -1,15 +1,51 @@
 //! Emit one column-major pass over the result. Every iteration evaluates
 //! the original scalar program with fresh parameters and local variables.
-use super::{Access, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable};
+use super::simd::{Input, Output, Plan};
+use super::{
+    Access, DOUBLE, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable,
+};
 
 impl Emitter<'_, '_> {
-    pub(super) fn map(&mut self, body: &Stmt, access: &[Access], run: Value) -> Option<i32> {
+    fn map_plan<'a>(&self, body: &'a Stmt, access: &[Access]) -> Option<Plan<'a>> {
+        if !access.contains(&Access::Linear) {
+            return None;
+        }
+        let output = self.locals.len() - 1;
+        let mut plan = Plan::analyze(
+            self.locals.len(),
+            std::slice::from_ref(body),
+            Some(output),
+            |_, at, _| at.is_empty(),
+        )?;
+        for (id, mode) in access.iter().enumerate() {
+            let local = self.locals[id];
+            if local.kind != DOUBLE {
+                return None;
+            }
+            plan.inputs[id] = match mode {
+                Access::Linear => Input::Buffer(local.buffer?.0),
+                Access::Scalar => Input::Scalar,
+                Access::Shared(owner) => Input::Shared(usize::from(*owner)),
+                _ => return None,
+            };
+        }
+        plan.outputs
+            .push((output, Output::Buffer(self.locals[output].buffer?.0)));
+        Some(plan)
+    }
+
+    pub(super) fn map(&mut self, body: &Stmt, access: &[Access]) -> Option<i32> {
         let output = self.locals.len() - 1;
         let (_, len) = self.locals[output].buffer?;
         let zero = self.b.ins().iconst(I64, 0);
-        let position = self.counter(zero);
-        // Resume at the first unprocessed element, including an odd tail.
-        self.simd_prefix(body, access, position, len, run)?;
+        // Every linear input has the output length.
+        let start = if let Some(plan) = self.map_plan(body, access) {
+            let one = self.b.ins().iconst(I64, 1);
+            self.simd_prefix(plan, len, one)?
+        } else {
+            zero
+        };
+        let position = self.counter(start);
         let recycled: Vec<_> = access
             .iter()
             .map(|mode| (*mode == Access::Recycle).then(|| self.counter(zero)))

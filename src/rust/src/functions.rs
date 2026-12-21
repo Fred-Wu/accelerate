@@ -39,6 +39,7 @@ pub struct Target {
     pub rounding: Option<NearZero>,
     pub preserve_integer: bool,
     pub arithmetic: bool,
+    pub power: bool,
     pub callable: Option<usize>,
 }
 
@@ -360,6 +361,7 @@ pub fn resolve(record: Record) -> Option<Function> {
             adjustment: None,
             callable: None,
             rounding,
+            power: matches!(binding, Binding::Base) && name.as_str() == "^",
             arithmetic: matches!(binding, Binding::Base)
                 && matches!(name.as_str(), "^" | "%%" | "%/%"),
             preserve_integer: matches!(binding, Binding::Base)

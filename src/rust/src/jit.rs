@@ -1,6 +1,7 @@
 mod bounds;
 mod call;
 mod counted;
+mod dependence;
 mod emit_stats;
 mod helper;
 mod integer;
@@ -121,7 +122,7 @@ pub fn compile(
         emitter.statement(&program.body, None)?;
         None
     } else {
-        Some(emitter.map(&program.body, access, run)?)
+        Some(emitter.map(&program.body, access)?)
     };
     emitter.finish(run);
     b.seal_all_blocks();
@@ -206,6 +207,7 @@ struct Emitter<'a, 'b> {
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
     lane_mask: Option<Variable>,
+    simd_elements: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -240,6 +242,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let zero = b.ins().iconst(I32, 0);
         let drawing = b.declare_var(I32);
         b.def_var(drawing, zero);
+        let simd_elements = b.declare_var(I64);
+        let initial = b.ins().iconst(I64, 0);
+        b.def_var(simd_elements, initial);
         let mut locals = Vec::new();
         for (i, (&role, &kind)) in roles.iter().zip(kinds).enumerate() {
             let initial = b
@@ -271,6 +276,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             uses_rng: false,
             counts: None,
             lane_mask: None,
+            simd_elements,
             nested: false,
             inlined: None,
         }
@@ -285,6 +291,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn finish(mut self, run: Value) {
+        let packed = self.b.use_var(self.simd_elements);
+        self.b.ins().store(
+            MEM,
+            packed,
+            run,
+            offset_of!(Run, counts.simd_elements) as i32,
+        );
         if let Some(counts) = self.counts {
             let offsets = [
                 offset_of!(Run, counts.iterations),
@@ -579,6 +592,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
             }
+            // The SIMD plan has already loaded each validated pair.
+            Expr::Element(id, _) if self.lane_mask.is_some() => {
+                Number(self.scalar_value(self.locals[*id]), DOUBLE)
+            }
             Expr::Element(id, indices) => {
                 let addr = self.address(*id, indices)?;
                 let number = self.load_element(*id, addr);
@@ -586,6 +603,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     self.require_value(number);
                 }
                 number
+            }
+            Expr::Call(target, args) if self.lane_mask.is_some() => {
+                // Base R_pow(x, 2) multiplies the base by itself.
+                let base = self.expr(simd::square(target, args)?)?;
+                self.binary("*", base, base)?
             }
             Expr::Call(target, args) => self.call(target, args)?,
             Expr::Stat(call) => self.stat(call)?,

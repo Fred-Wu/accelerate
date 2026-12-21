@@ -228,6 +228,25 @@ impl Emitter<'_, '_> {
             Limits::Range(first, last)
         };
         self.bounded_loop(id, plan.payload, None, limits, |this| {
+            if step.abs() == 1
+                && let Some(pairs) = this.independent(id, plan.payload)
+            {
+                let distance = this.b.ins().isub(last, first);
+                let distance = this.b.ins().iabs(distance);
+                let count = this.b.ins().iadd_imm_s(distance, 1);
+                let stride = this.b.ins().iconst(super::I64, step);
+                let initial = if plan.leading {
+                    this.b.ins().iadd_imm_s(first, step)
+                } else {
+                    first
+                };
+                let processed = this.indexed_prefix(pairs, initial, stride, count)?;
+                let delta = this.b.ins().imul(processed, stride);
+                let tail = this.b.ins().iadd(first, delta);
+                this.advance_counter(id, tail)?;
+                let more = this.b.ins().icmp(I::UnsignedLessThan, processed, count);
+                this.loop_test(more, end);
+            }
             this.emit_counted(&plan, last)
         })?;
         self.b.ins().jump(end, &[]);

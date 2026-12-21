@@ -1,32 +1,95 @@
-//! Process adjacent pairs of doubles in a shape-checked map. Cranelift
-//! selects the host instructions. The scalar emitter owns the arithmetic
-//! for both the packed prefix and the final unpaired element.
-use super::{
-    Access, DOUBLE, Emitter, Expr, F, I, I32, I64, InstBuilder, Local, MEM, Number, Run, Stmt,
-    Value, Variable,
-};
+//! One packed loop for shape-checked maps and independent indexed loops.
+//! The callers supply the addresses and prove both lanes are in bounds.
+use super::{DOUBLE, Emitter, Expr, F, I, I32, I64, InstBuilder, Local, MEM, Number, Stmt, Value};
+use crate::{INTEGER, functions::Target};
 use cranelift_codegen::ir::types::{F64X2, I64X2};
-use std::mem::offset_of;
 
-// Only these operators propagate a missing double through every enclosing
-// expression. Branches, type conversions and function calls stay scalar.
-fn arithmetic(expr: &Expr) -> bool {
+#[derive(Clone, Copy)]
+pub(super) enum Input {
+    Fresh,
+    Scalar,
+    Buffer(Value),
+    Shared(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Output {
+    Buffer(Value),
+    Last,
+}
+
+pub(super) struct Plan<'a> {
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<(usize, Output)>,
+    statements: Vec<(usize, &'a Expr)>,
+}
+
+pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> {
+    match args {
+        [base, Expr::Literal(2., DOUBLE | INTEGER)] if target.power => Some(base),
+        _ => None,
+    }
+}
+
+// Only operations that propagate a missing double through every enclosing
+// expression can defer the validity check to the next assignment.
+fn arithmetic(expr: &Expr, access: &mut impl FnMut(usize, &[Expr], bool) -> bool) -> bool {
     match expr {
-        Expr::Literal(_, DOUBLE) | Expr::Scalar(_) => true,
-        Expr::Unary(op, x) => matches!(op.as_str(), "+" | "-") && arithmetic(x),
+        Expr::Literal(_, DOUBLE) => true,
+        Expr::Scalar(id) => access(*id, &[], false),
+        Expr::Element(id, at) => access(*id, at, false),
+        Expr::Call(target, args) => square(target, args).is_some_and(|x| arithmetic(x, access)),
+        Expr::Unary(op, x) => matches!(op.as_str(), "+" | "-") && arithmetic(x, access),
         Expr::Binary(op, x, y) => {
-            matches!(op.as_str(), "+" | "-" | "*" | "/") && arithmetic(x) && arithmetic(y)
+            matches!(op.as_str(), "+" | "-" | "*" | "/")
+                && arithmetic(x, access)
+                && arithmetic(y, access)
         }
         _ => false,
     }
 }
 
-fn straight_line(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Output(expr) => arithmetic(expr),
-        Stmt::Set(_, indices, expr) => indices.is_empty() && arithmetic(expr),
-        Stmt::Block(stmts) => stmts.iter().all(straight_line),
-        _ => false,
+impl<'a> Plan<'a> {
+    pub(super) fn analyze(
+        slots: usize,
+        body: &'a [Stmt],
+        output: Option<usize>,
+        mut access: impl FnMut(usize, &[Expr], bool) -> bool,
+    ) -> Option<Self> {
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return None;
+        }
+        let mut plan = Self {
+            inputs: vec![Input::Fresh; slots],
+            outputs: Vec::new(),
+            statements: Vec::new(),
+        };
+        plan.scan(body, output, &mut access)?;
+        Some(plan)
+    }
+
+    fn scan(
+        &mut self,
+        body: &'a [Stmt],
+        output: Option<usize>,
+        access: &mut impl FnMut(usize, &[Expr], bool) -> bool,
+    ) -> Option<()> {
+        for stmt in body {
+            let (id, indices, rhs) = match stmt {
+                Stmt::Block(stmts) => {
+                    self.scan(stmts, output, access)?;
+                    continue;
+                }
+                Stmt::Set(id, at, rhs) => (*id, at.as_slice(), rhs),
+                Stmt::Output(rhs) => (output?, &[][..], rhs),
+                _ => return None,
+            };
+            if !arithmetic(rhs, access) || !access(id, indices, true) {
+                return None;
+            }
+            self.statements.push((id, rhs));
+        }
+        Some(())
     }
 }
 
@@ -50,86 +113,86 @@ impl Emitter<'_, '_> {
         }
     }
 
-    pub(super) fn simd_prefix(
-        &mut self,
-        body: &Stmt,
-        access: &[Access],
-        position: Variable,
-        len: Value,
-        run: Value,
-    ) -> Option<()> {
-        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
-            || !access.contains(&Access::Linear)
-            || access.iter().zip(&self.locals).any(|(mode, local)| {
-                local.kind != DOUBLE
-                    || !matches!(mode, Access::Linear | Access::Scalar | Access::Shared(_))
-            })
-            || !straight_line(body)
-        {
-            return Some(());
-        }
-
+    // Return the number of logical iterations completed. The original
+    // emitter handles the tail and every non-contiguous traversal.
+    pub(super) fn simd_prefix(&mut self, plan: Plan, count: Value, stride: Value) -> Option<Value> {
         let mask = self.b.declare_var(I64X2);
         let ones = self.b.ins().iconst(I64, -1);
         let initial = self.b.ins().splat(I64X2, ones);
         self.b.def_var(mask, initial);
         self.lane_mask = Some(mask);
-        let limit = self.b.ins().band_imm_s(len, -2);
-        let output = self.locals.len() - 1;
-        let (dest, _) = self.locals[output].buffer?;
-        let clean = self.b.ins().iconst(I32, 0);
+
+        let zero = self.b.ins().iconst(I64, 0);
+        let magnitude = self.b.ins().iabs(stride);
+        let unit = self.b.ins().icmp_imm_s(I::Equal, magnitude, 1);
+        let even = self.b.ins().band_imm_s(count, -2);
+        let limit = self.b.ins().select(unit, even, zero);
+        let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0);
+        let position = self.b.declare_var(I64);
+        self.b.def_var(position, zero);
         let (top, end) = self.start_loop();
-        let i = self.b.use_var(position);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, i, limit);
+        let k = self.b.use_var(position);
+        let more = self.b.ins().icmp(I::UnsignedLessThan, k, limit);
         self.loop_test(more, end);
 
-        // Every linear input has the output length. The even limit keeps
-        // both lanes in bounds. R need only provide double alignment.
-        let offset = self.b.ins().imul_imm_s(i, 8);
+        let delta = self.b.ins().imul(k, stride);
+        let bytes = self.b.ins().imul_imm_s(delta, 8);
+        let clean = self.b.ins().iconst(I32, 0);
+        let empty = self.b.ins().f64const(0.);
         let mut packed = Vec::with_capacity(self.locals.len());
-        for id in 0..self.locals.len() {
-            let source = self.locals[id];
-            let value = match access.get(id) {
-                Some(Access::Linear) => {
-                    let addr = self.b.ins().iadd(source.buffer?.0, offset);
-                    self.b.ins().load(F64X2, MEM, addr, 0)
-                }
-                Some(Access::Shared(owner)) => self.scalar_value(packed[usize::from(*owner)]),
-                _ => {
-                    let scalar = self.scalar_value(source);
+        for (id, input) in plan.inputs.into_iter().enumerate() {
+            let value = match input {
+                // A complete fill may have uninitialised output storage.
+                Input::Fresh => self.broadcast(empty),
+                Input::Scalar => {
+                    let scalar = self.scalar_value(self.locals[id]);
                     self.broadcast(scalar)
                 }
+                Input::Shared(owner) => self.scalar_value(packed[owner]),
+                Input::Buffer(base) => {
+                    let addr = self.b.ins().iadd(base, bytes);
+                    self.b.ins().load(F64X2, MEM, addr, 0)
+                }
             };
-            packed.push(Local::new(
-                self.b,
-                source.role,
-                Number(value, source.kind),
-                clean,
-            ));
+            packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
         }
         let original = std::mem::replace(&mut self.locals, packed);
-        self.statement(body, None)?;
-        let result = self.scalar_value(self.locals[output]);
-        let address = self.b.ins().iadd(dest, offset);
-        self.b.ins().store(MEM, result, address, 0);
-        let next = self.b.ins().iadd_imm_s(i, 2);
+        for (id, rhs) in plan.statements {
+            let result = self.expr(rhs)?;
+            self.assign(id, &[], result)?;
+        }
+        let packed = std::mem::replace(&mut self.locals, original);
+        for (id, output) in plan.outputs {
+            let value = self.scalar_value(packed[id]);
+            match output {
+                Output::Buffer(base) => {
+                    let addr = self.b.ins().iadd(base, bytes);
+                    self.b.ins().store(MEM, value, addr, 0);
+                }
+                Output::Last => {
+                    // R retains the last logical iteration's local variables.
+                    let lo = self.b.ins().extractlane(value, 0);
+                    let hi = self.b.ins().extractlane(value, 1);
+                    let last = self.b.ins().select(descending, lo, hi);
+                    self.locals[id].kind = DOUBLE;
+                    self.b.def_var(self.locals[id].scalar, last);
+                }
+            }
+            self.write(id);
+        }
+        let next = self.b.ins().iadd_imm_s(k, 2);
         self.b.def_var(position, next);
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(end);
-        self.locals = original;
         self.lane_mask = None;
 
         // Output storage is private until all packed and scalar checks pass.
         let valid = self.b.use_var(mask);
         let ok = self.b.ins().vall_true(valid);
         self.guard(ok);
-        let processed = self.b.use_var(position);
-        self.b.ins().store(
-            MEM,
-            processed,
-            run,
-            offset_of!(Run, counts.simd_elements) as i32,
-        );
-        Some(())
+        let previous = self.b.use_var(self.simd_elements);
+        let total = self.b.ins().iadd(previous, limit);
+        self.b.def_var(self.simd_elements, total);
+        Some(limit)
     }
 }

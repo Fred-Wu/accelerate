@@ -349,24 +349,38 @@ partial recycling, incompatible dimensions, names and class dispatch.
 
 ### SIMD vectorisation
 
-On x86-64 and ARM64, `jit/simd.rs` checks the input types, access modes
-and scalar program before generating code. A straight-line expression with
-plain doubles can use unary signs, addition, subtraction, multiplication,
-division and local assignments. Each array input must have the output
-length. Cranelift broadcasts scalar arguments and constants to both lanes
-of an `f64x2` value. The same arithmetic emitter handles single expressions
-and fused statements in R's original order.
+On x86-64 and ARM64, `jit/simd.rs` generates one packed loop for
+element-wise expressions and independent iterations of explicit loops.
+Both use the same scalar arithmetic emitter with Cranelift `f64x2` values.
+Eligible expressions use doubles, unary signs, addition, subtraction,
+multiplication, division and local assignments. A base R power with a
+literal exponent of two multiplies the evaluated base by itself.
 
-The loop processes adjacent pairs in column-major order up to the largest
-even length. An odd final element runs through the scalar loop. Each
-assignment contributes to a two-lane validity mask. A missing or NaN
-result in either lane causes the runtime to discard the private output
-and retry in R. The internal `simd_elements` counter records elements
-processed in pairs on successful calls.
+The compiler checks how each input and output is accessed before it
+generates the packed loop.
 
-Integer and logical inputs, recycled vectors, conditionals, function calls
-and other operations retain their existing scalar traversal. Explicit R
-loops have a separate emitter.
+- For vector and matrix expressions, `jit/map.rs` uses the shape plan.
+  Linear inputs have the output length. Repeated arguments can share a
+  load, and scalar arguments and constants broadcast to both lanes.
+- For indexed `for` loops and counted `while` and `repeat` loops,
+  `jit/dependence.rs` checks that iterations are independent. Each array
+  uses one fixed offset from the counter, optionally within a column
+  selected by an enclosing loop. The bounds proof covers the whole range.
+  A scalar must be invariant or assigned before its first use in each
+  iteration. A same-index update such as `y[i] <- y[i] + x[i]` can use
+  pairs. A recurrence such as `y[i] <- y[i - 1L] + x[i]` stays sequential.
+
+The shared loop processes adjacent pairs in either direction. Each pair
+loads its inputs, evaluates assignments in source order and writes each
+output once. The last logical iteration supplies the final local variables.
+An odd final element runs through the original scalar loop. Integer and
+logical inputs, non-unit strides, recycling, branches and general function
+calls keep their scalar traversal.
+
+Each assignment contributes to a two-lane validity mask. A missing or NaN
+result in either lane causes the runtime to discard or restore all outputs
+and retry in R. The internal `simd_elements` counter accumulates iterations
+processed in pairs across successful calls, including nested loops.
 
 ### Partial compilation
 
@@ -552,6 +566,8 @@ and mixed R functions.
 `tests/indices.R` compares stepped and shifted subscripts, matrix dimensions,
 counted loops, changing limits and indirect index updates against R. It
 checks native completion, cache reuse and retries on invalid positions.
+`tests/loop-simd.R` checks paired execution, final indices and locals,
+nested matrix columns, dependencies, aliased inputs and failed guards.
 `tests/standalone.R` checks direct execution, caller assignments, return
 visibility, control flow, fallback and callback errors.
 `tests/math-stats.R` compares each scalar provider with R, checks the

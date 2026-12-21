@@ -61,7 +61,21 @@ impl Emitter<'_, '_> {
     ) -> Option<()> {
         let counter = self.b.declare_var(I64);
         self.b.def_var(counter, start);
-        let (top, end) = self.start_loop();
+        let end = self.b.create_block();
+        if let Items::Indices { first, stride, .. } = items
+            && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
+        {
+            let initial = self.index_at(first, stride, start);
+            let count = self.b.ins().isub(len, start);
+            let processed = self.indexed_prefix(pairs, initial, stride, count)?;
+            let tail = self.b.ins().iadd(start, processed);
+            self.b.def_var(counter, tail);
+            let more = self.b.ins().icmp(I::UnsignedLessThan, tail, len);
+            self.loop_test(more, end);
+        }
+        let top = self.b.create_block();
+        self.b.ins().jump(top, &[]);
+        self.b.switch_to_block(top);
         let advance = self.b.create_block();
         let k = self.b.use_var(counter);
         let next = self.b.ins().iadd_imm_s(k, 1);

@@ -407,14 +407,14 @@ fn stats(ptr: Robj) -> Robj {
         cache.retries as f64,
         cache.compile_seconds,
     ];
-    if plan.program.scalar.is_some() {
-        counts.push(cache.simd_elements as f64);
-    } else if plan.program.helper.is_some() {
+    if plan.program.helper.is_some() {
         counts.extend([
             cache.iterations as f64,
             cache.calls as f64,
             cache.inlined as f64,
         ]);
+    } else {
+        counts.push(cache.simd_elements as f64);
     }
     counts.into()
 }
