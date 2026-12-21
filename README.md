@@ -83,28 +83,9 @@ p <- 50L
 x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
 y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
-system.time(original <- ols(x, y))
-system.time({
-    ols_fast <- accelerate(ols)
-    accelerated <- ols_fast(x, y)
-})
+ols_fast <- accelerate(ols)
+ols_fast(x, y)
 ```
-
-<details>
-<summary>Reproduce the reference timings</summary>
-
-```r
-mx <- Matrix::Matrix(x, sparse = FALSE)
-my <- Matrix::Matrix(matrix(y, n, 1L), sparse = FALSE)
-
-system.time(base_fit <- solve(crossprod(x), crossprod(x, y)))
-system.time(matrix_fit <- Matrix::solve(
-    Matrix::crossprod(mx), Matrix::crossprod(mx, my)
-))
-system.time(qr_fit <- stats::lm.fit(x, y)$coefficients)
-```
-
-</details>
 
 For additional loop benchmarks, run `Rscript --vanilla tools/benchmark-sequential.R` from the project directory.
 
@@ -170,6 +151,10 @@ f <- function(x) {
 
 via_export <- accelerate(f)
 via_scalar <- accelerate(f, native = list(step_cpp = step_provider))
+
+x <- c(1, 3, 7)
+via_export(x)  # 3
+via_scalar(x)  # 3
 ```
 
 The `native` mapping applies only to `via_scalar()`. To reuse the scalar function in subsequent calls to `accelerate()` in the same R session, call `native_register(step_provider)`.
@@ -187,26 +172,6 @@ All three versions returned the same result for 100,000 values. With the ordinar
 | `via_scalar(x)` — `accelerate()` with the registered scalar | 0.552 ms |
 
 Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
-
-```r
-set.seed(293)
-x <- runif(100000)
-
-median_ms <- function(f, x) {
-    f(x)  # Warm up before timing.
-    median(replicate(15, {
-        start <- Sys.time()
-        f(x)
-        1000 * as.numeric(Sys.time() - start, units = "secs")
-    }))
-}
-
-c(
-    original = median_ms(f, x),
-    export = median_ms(via_export, x),
-    scalar = median_ms(via_scalar, x)
-)
-```
 
 See [release notes](NEWS.md) for the version history and [implementation details](IMPLEMENTATION.md) for the compiler design.
 
