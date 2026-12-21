@@ -1,13 +1,14 @@
 # accelerate
 
-**accelerate** can speed up [R](https://www.r-project.org/) loops that
-perform numerical calculations one value at a time. This is especially
-useful when each step depends on the previous result, as it does when
-you update an account balance after each transaction.
+**accelerate** can speed up element-wise calculations and numerical loops
+in [R](https://www.r-project.org/). You can use ordinary R syntax to work
+with whole vectors and matrices or process one element at a time as you
+would in C++ or [Rust](https://rust-lang.org/).
 
-For vectors and matrices, **accelerate** can combine several element-wise
-operations into one pass. For example, it can compute `(x - y)^2` without
-allocating a separate vector or matrix for `x - y`.
+For example, **accelerate** can compute `(x - y)^2` in one pass without
+allocating a separate vector or matrix for `x - y`. It can also compile
+loops where each step depends on the previous result, such as a loop
+that updates an account balance after each transaction.
 
 The package's [Rust](https://rust-lang.org/) compiler uses
 [Cranelift](https://cranelift.dev/) to turn supported R code into machine
