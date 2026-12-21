@@ -12,7 +12,7 @@ The generated entry point installs extendr's panic hook. The registration bridge
 
 On macOS the Rcpp bridge uses Rust's deployment target and links the wrapper generator with the C++ runtime selected by the compiler. Windows builds use Rtools and the `x86_64-pc-windows-gnu` Rust toolchain. `src/Makevars.ucrt` includes the generated Windows rules and adds the system libraries and Rust flags needed for source-only Windows imports.
 
-After changing dependencies, refresh `Cargo.lock` and run `python3 tools/vendor-rust.py` with Python 3.11 or later. This maintainer step uses `cargo vendor --locked`, updates `inst/COPYRIGHTS` and creates the compressed source archive. The archive excludes precompiled Windows libraries. Rust generates Windows imports from the API declarations. The bundled extendr-ffi build script links to the installing R's shared library when present. On Unix with static R, the host resolves R symbols.
+After changing dependencies, refresh `Cargo.lock` and run `Rscript tools/vendor-rust.R` from the repository root. This maintainer script uses `cargo vendor --locked` to collect sources and `jsonlite` to read Cargo's metadata and checksums. It updates `inst/COPYRIGHTS` and `src/rust/vendor.tar.xz`. The archive excludes precompiled Windows libraries and binary test fixtures. Rust generates Windows imports from the API declarations. The bundled extendr-ffi build script links to the installing R's shared library when present. On Unix with static R, the host resolves R symbols.
 
 Run these commands from the package root.
 
