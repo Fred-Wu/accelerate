@@ -343,17 +343,43 @@ partial recycling, incompatible dimensions, names and class dispatch.
 When a function needs R for part of its body, `R/partial.R` looks for
 numerical expressions in local assignments, conditions, branches, returns
 and result expressions. The existing loop visitor owns loop bodies.
-Each eligible expression uses the scalar parser, shape inference and JIT
+Each compiled region uses the scalar parser, shape inference and JIT
 with its own inputs and cache. R evaluates the surrounding statements in
-the original frame. A later expression can use native code after an
-earlier expression ran in R.
+the original frame.
 
-R handles matrix algebra, summaries and package method dispatch. For
-`(y - x %*% beta)^2`, R evaluates `y` and `x %*% beta` in order. The
-compiler receives those results and emits a single element-wise pass for
-subtraction and squaring. The operands are promises in a private dispatch
-frame. A numerical retry uses their saved values and the primitives
-resolved before argument evaluation. External calls run once.
+`R/fusion.R` walks a block backwards from its result or a named assignment.
+It joins consecutive, dependent numerical statements into one scalar
+program. Each intermediate has one definition. A later use outside the
+region keeps the value in R. Branches, loops and intervening R calls
+separate regions. Functions that explicitly capture their frame or use
+`on.exit()` retain separate assignments.
+
+For example, in the following block R evaluates the matrix product once.
+The compiled loop subtracts and squares at each position, allocating one
+result with the inferred dimensions.
+
+```r
+residual <- y - x %*% beta
+squared <- residual * residual
+sum(squared)
+```
+
+The named result becomes available to `sum()` in the caller. The same
+traversal applies when the last expression returns the square directly or
+the matrix product was assigned earlier. A leading eager primitive can
+accept operands computed by R. Its saved values occupy the first parameter
+slots. Other inputs and operator bindings come from the original frame.
+If a shape or numerical guard fails, R evaluates the first operation on
+the saved values with the originally resolved primitives. It then resumes
+the remaining statements in the caller.
+
+`runtime/buffers.rs` checks that private locals are unbound. On success
+it records reads of direct argument promises and keeps references to the
+inputs in a private environment. If an earlier R call retained the caller's
+frame, delayed bindings can reconstruct intermediate values on demand
+from these inputs and the pure expressions in `syntax/scalar.rs`.
+This preserves access to locals without allocating an array per statement
+or repeating calls that produced the operands.
 
 The visitor can enter arguments of eager base primitives such as `sum`.
 `base_visible()` checks bindings before any argument evaluation so a mask
@@ -496,8 +522,9 @@ between calls, lazy evaluation, replacement and library unloading.
 forms, cache selection, lexical scope and fallback.
 `tests/shapes.R` compares scalar, vector and matrix results with R and
 checks native execution, cache reuse, recycling, lazy inputs and conditions.
-`tests/partial.R` checks mixed R and native execution, nested expressions,
-order of evaluation, masked calls and retries after observable operations.
+`tests/partial.R` checks mixed R and native execution, fused traversal counts,
+intermediate bindings, nested expressions, order of evaluation, masked calls
+and retries after observable operations.
 `tests/callbacks.R` checks argument evaluation, call order, changes to
 bindings, recursion and resumption after a numerical guard fails.
 `tests/fallback.R` checks values, warnings, errors, side effects and

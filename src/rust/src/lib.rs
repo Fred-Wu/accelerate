@@ -187,8 +187,16 @@ fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
 }
 
 #[extendr]
-fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
-    make_plan(syntax::parse_scalar(&expr, &params, &registry, dispatch))
+fn scalar_plan(
+    expr: Robj,
+    params: List,
+    registry: Environment,
+    dispatch: Robj,
+    #[extendr(default = "FALSE")] fused: bool,
+) -> Robj {
+    make_plan(syntax::parse_scalar(
+        &expr, &params, &registry, dispatch, fused,
+    ))
 }
 
 fn make_plan(parsed: Option<syntax::Program>) -> Robj {
@@ -249,19 +257,38 @@ fn base_visible(names: Vec<String>, frame: Environment) -> bool {
 }
 
 #[extendr]
-fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
+fn scalar_result(
+    ptr: Robj,
+    frame: Environment,
+    #[extendr(default = "NULL")] operands: Nullable<List>,
+) -> Robj {
     let Some(plan) = get_plan(&ptr) else {
         return ().into();
     };
     let program = &plan.program;
-    if program.scalar.is_none() || !runtime::eligible(program, &frame) {
+    let Some(scalar) = &program.scalar else {
+        return ().into();
+    };
+    if !runtime::eligible(program, &frame) {
         return ().into();
     }
-    let Some(mut call) = runtime::Invocation::prepare_function(program, &frame) else {
+    let saved = operands.into_option();
+    let inputs = saved.as_ref().map_or(&[][..], List::as_slice);
+    let Some(mut call) = runtime::Invocation::prepare_function(program, &frame, inputs) else {
+        // The first operation of a mixed block already has its operands.
+        // Later promises must stay in their original evaluation order.
+        if !inputs.is_empty() {
+            return ().into();
+        }
         return runtime::function_promise(program, &frame).map_or_else(|| ().into(), Into::into);
     };
     match execute(plan, &mut call) {
-        Ok(true) => call.result(),
+        Ok(true) => {
+            if !scalar.definitions.is_empty() {
+                call.retain_locals(program, scalar, &frame);
+            }
+            call.result()
+        }
         Ok(false) => ().into(),
         Err(condition) => condition,
     }

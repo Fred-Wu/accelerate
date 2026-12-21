@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn MAYBE_SHARED(x: SEXP) -> i32;
     fn R_GetBindingType(sym: SEXP, env: SEXP) -> i32;
     fn R_DelayedBindingExpression(sym: SEXP, env: SEXP) -> SEXP;
+    fn R_MakeDelayedBinding(sym: SEXP, expr: SEXP, eval_env: SEXP, env: SEXP);
     fn R_DelayedBindingEnvironment(sym: SEXP, env: SEXP) -> SEXP;
     fn R_EnvironmentIsLocked(env: SEXP) -> Rboolean;
     fn R_BindingIsLocked(sym: SEXP, env: SEXP) -> Rboolean;

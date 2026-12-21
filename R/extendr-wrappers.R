@@ -21,11 +21,11 @@ seek <- function(ptr, frame, start, end) .Call(wrap__seek, ptr, frame, start, en
 
 callback_plan <- function(expr, registry, direct) .Call(wrap__callback_plan, expr, registry, direct)
 
-scalar_plan <- function(expr, params, registry, dispatch) .Call(wrap__scalar_plan, expr, params, registry, dispatch)
+scalar_plan <- function(expr, params, registry, dispatch, fused = FALSE) .Call(wrap__scalar_plan, expr, params, registry, dispatch, fused)
 
 base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
 
-scalar_result <- function(ptr, frame) .Call(wrap__scalar_result, ptr, frame)
+scalar_result <- function(ptr, frame, operands = NULL) .Call(wrap__scalar_result, ptr, frame, operands)
 
 stats <- function(ptr) .Call(wrap__stats, ptr)
 

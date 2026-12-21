@@ -2,27 +2,50 @@
 //! Input shapes are validated before the cache is consulted. No cached
 //! object retains an R data pointer or a particular matrix extent.
 use super::{
-    DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, VALUE, binding, ffi, literal, peek,
-    value,
+    DELAYED, FORCED, Invocation, Layout, Program, R_MakeDelayedBinding, R_getRegisteredNamespace,
+    Shape, Slot, UNBOUND, VALUE, binding, ffi, literal, peek, value,
 };
 use crate::shape::Access;
+use crate::syntax::Scalar;
 use crate::{DOUBLE, INTEGER, LOGICAL};
 use extendr_api::prelude::*;
 use extendr_ffi::SEXPTYPE;
 
 impl Invocation {
-    pub fn prepare_function(program: &Program, frame: &Environment) -> Option<Self> {
+    pub fn prepare_function(
+        program: &Program,
+        frame: &Environment,
+        operands: &[Robj],
+    ) -> Option<Self> {
         let arity = program.scalar.as_ref()?.arity;
+        // A partial block runs in an existing frame. A private local must
+        // never replace an existing binding, including an active setter.
+        if operands.len() > arity
+            || program.vars[arity..]
+                .iter()
+                .any(|name| binding(name, frame) != UNBOUND)
+        {
+            return None;
+        }
         let mut slots = Vec::with_capacity(program.roles.len());
         let mut roots = Vec::with_capacity(arity + 1);
         let mut shapes = Vec::with_capacity(arity);
-        for name in &program.vars[..arity] {
-            let x = match binding(name, frame) {
-                DELAYED => peek(name, frame)?,
-                VALUE | FORCED => value(name, frame),
-                _ => return None,
-            };
+        // Saved eager operands occupy the leading parameter slots. All
+        // other inputs and operator bindings belong to the original frame.
+        for (i, name) in program.vars[..arity].iter().enumerate() {
             let mut slot = Slot::default();
+            let x = if let Some(saved) = operands.get(i) {
+                saved.clone()
+            } else {
+                match binding(name, frame) {
+                    DELAYED => {
+                        slot.delayed = true;
+                        peek(name, frame)?
+                    }
+                    VALUE | FORCED => value(name, frame),
+                    _ => return None,
+                }
+            };
             let shape = slot.describe(&x)?;
             if shape == Shape::Scalar {
                 slot.scalar = literal(&x)?.0;
@@ -50,6 +73,40 @@ impl Invocation {
             layout,
             inlined: None,
         })
+    }
+
+    // A preceding R call may have saved parent.frame(). Give observers
+    // access to the original values without allocating intermediate vectors
+    // on the normal path. Each promise shares the same input snapshot.
+    pub fn retain_locals(&self, program: &Program, scalar: &Scalar, frame: &Environment) {
+        let parent = if program.stats.is_empty() {
+            base_env()
+        } else {
+            // eligible() checked this namespace and its exports before entry.
+            unsafe { Robj::from_sexp(R_getRegisteredNamespace(c"stats".as_ptr())) }
+                .as_environment()
+                .unwrap()
+        };
+        let snapshot = Environment::new_with_capacity(parent, program.vars.len());
+        for (i, name) in program.vars[..scalar.arity].iter().enumerate() {
+            // A successful straight-line block read each input. Force only
+            // promises accepted by peek(), before subsequent R statements
+            // can change the bindings those promises reference.
+            let input = if self.slots[i].delayed {
+                value(name, frame)
+            } else {
+                self.roots[i].clone()
+            };
+            snapshot.set_local(name.clone(), input);
+        }
+        for (name, expr) in program.vars[scalar.arity..].iter().zip(&scalar.definitions) {
+            // Definitions can refer to earlier temporaries. Resolve those
+            // against the snapshot even if an observer rebinds a variable.
+            unsafe {
+                R_MakeDelayedBinding(name.get(), expr.get(), snapshot.get(), snapshot.get());
+                R_MakeDelayedBinding(name.get(), name.get(), snapshot.get(), frame.get());
+            }
+        }
     }
 
     // The scalar emitter determines the storage type, including promotions.

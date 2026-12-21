@@ -1,27 +1,28 @@
-# Keep statements, assignments and control flow in the original function.
-# Each numerical expression gets its own plan with only the inputs it reads.
-partial_body <- function(expr, registry) {
+# In a result block we can see all later uses of each local variable.
+partial_body <- function(expr, registry, terminal = fusion_allowed(expr)) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     if (!is.symbol(head)) return(partial_expression(expr, registry))
     name <- as.character(head)
     if (name == "{") {
+        if (terminal) expr <- fuse_block(expr, registry)
         for (i in seq_along(expr)[-1L]) {
-            if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
+            if (is.call(expr[[i]]))
+                expr[[i]] <- partial_body(expr[[i]], registry, terminal && i == length(expr))
         }
     } else if (name == "if") {
         if (length(expr) >= 3L) {
             if (is.call(expr[[2L]])) expr[[2L]] <- partial_expression(expr[[2L]], registry)
             for (i in 3L:length(expr)) {
-                if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
+                if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry, terminal)
             }
         }
     } else if (name %in% c("<-", "=")) {
         if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]]))
-            expr[[3L]] <- partial_body(expr[[3L]], registry)
+            expr[[3L]] <- partial_body(expr[[3L]], registry, FALSE)
     } else if (name == "return") {
         if (length(expr) == 2L && is.call(expr[[2L]]))
-            expr[[2L]] <- partial_body(expr[[2L]], registry)
+            expr[[2L]] <- partial_body(expr[[2L]], registry, terminal)
     } else if (!name %in% c("for", "while", "repeat", "<<-")) {
         return(partial_expression(expr, registry))
     }
@@ -90,7 +91,7 @@ eager_operator <- function(expr) {
 # Fuse outer operations with literal arguments into the same traversal.
 # For example sqrt((f(x) - y)^2 + 1) uses f(x) and y as the two inputs.
 # A second expression with effects stays in its original position.
-operand_plan <- function(expr, operators, registry) {
+operand_plan <- function(expr, operators, registry, params = list(quote(lhs), quote(rhs))) {
     if (length(expr) > 3L || !is.null(names(expr))) return(NULL)
     args <- as.list(expr)[-1L]
     if (!any(vapply(args, is.call, logical(1)))) return(NULL)
@@ -99,19 +100,19 @@ operand_plan <- function(expr, operators, registry) {
     child <- NULL
     if (length(positions) == 1L) {
         op <- eager_operator(args[[positions]])
-        if (!is.null(op)) child <- operand_plan(args[[positions]], op, registry)
+        if (!is.null(op)) child <- operand_plan(args[[positions]], op, registry, params)
     }
     template <- expr
     if (is.null(child)) {
         if (operators == "(") return(NULL)
         inputs <- args[positions]
-        template[positions + 1L] <- list(quote(lhs), quote(rhs))[seq_along(inputs)]
+        template[positions + 1L] <- params[seq_along(inputs)]
     } else {
         inputs <- child$inputs
         template[[positions + 1L]] <- child$template
         operators <- unique(c(operators, child$operators))
     }
-    params <- list(quote(lhs), quote(rhs))[seq_along(inputs)]
+    params <- params[seq_along(inputs)]
     ptr <- scalar_plan(template, params, registry, dispatch_scalar)
     if (is.null(ptr)) return(NULL)
     list(ptr = ptr, template = template, inputs = inputs, operators = operators)
@@ -122,14 +123,29 @@ visible_primitives <- function(operators) base_visible(operators, parent.frame()
 # Each promise evaluates in the caller exactly once, in the primitive's
 # argument order. A failed numerical guard retries only the calculation
 # on these saved values, even if an input came from a call with effects.
-dispatch_operands <- function(ptr, fallback, lhs, rhs) {
+dispatch_operands <- function(ptr, fallback, lhs, rhs, rest) {
     force(lhs)
     if (!missing(rhs)) force(rhs)
-    result <- scalar_result(ptr, environment())
+    if (missing(rest)) {
+        result <- scalar_result(ptr, environment())
+    } else {
+        values <- if (missing(rhs)) list(lhs) else list(lhs, rhs)
+        names(values) <- fallback$params
+        result <- scalar_result(ptr, parent.frame(), values)
+    }
     if (is.null(result)) {
-        values <- if (missing(rhs)) list(lhs = lhs) else list(lhs = lhs, rhs = rhs)
-        return(eval(fallback$expr, envir = c(values, fallback$ops), enclos = parent.frame()))
+        if (missing(rest))
+            values <- if (missing(rhs)) list(lhs = lhs) else list(lhs = lhs, rhs = rhs)
+        first <- eval(fallback$expr, envir = c(values, fallback$ops), enclos = parent.frame())
+        if (missing(rest)) return(first)
+        # Recreate the first binding before resuming the original statements
+        # in their own frame. Never evaluate the saved operands again.
+        assign(fallback$target, first, envir = parent.frame())
+        if (!is.null(fallback$output)) return(invisible(rest))
+        return(rest)
     }
     if (inherits(result, "condition")) stop(result)
+    if (!is.null(fallback$output))
+        return(invisible(assign(fallback$output, result, envir = parent.frame())))
     result
 }
