@@ -5,10 +5,10 @@ in [R](https://www.r-project.org/). You can use ordinary R syntax to work
 with whole vectors and matrices or process one element at a time as you
 would in C++ or [Rust](https://rust-lang.org/).
 
-For example, **accelerate** can compute `(x - y)^2` in one pass without
-allocating a separate vector or matrix for `x - y`. It can also compile
-loops where each step depends on the previous result, such as a loop
-that updates an account balance after each transaction.
+Processing one element at a time is often slow in R because the overhead
+of each loop iteration adds up. Chaining element-wise operations on large
+vectors or matrices can also be slow when R allocates temporary arrays
+and makes multiple passes over the data.
 
 The package's [Rust](https://rust-lang.org/) compiler uses
 [Cranelift](https://cranelift.dev/) to turn supported R code into machine
