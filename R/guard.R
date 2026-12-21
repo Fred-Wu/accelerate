@@ -11,11 +11,11 @@ guarded_loop <- function(expr, state) {
     if (!is.call(branch) || length(branch) != 3L ||
         !identical(branch[[1L]], quote(`if`))) return(expr)
     if (block && length(body) > 2L) {
-        if (!identical(branch[[3L]], quote(next))) return(expr)
+        if (!identical(branch[[3L]], call("next"))) return(expr)
         branch[[2L]] <- call("!", branch[[2L]])
     }
     probe <- expr
-    branch[[3L]] <- quote(break)
+    branch[[3L]] <- call("break")
     probe[[4L]] <- branch
     ptr <- plan(probe, state$registry)
     if (is.null(ptr)) return(expr)
@@ -47,13 +47,14 @@ guarded_loop <- function(expr, state) {
                 BODY
             }
             CLEANUP(KEY)
-        } else ORIGINAL,
+        },
         list(INIT = begin_scan, KEY = key, SEQ = seq, ADVANCE = advance_scan,
              PLAN = ptr, CURSOR = cursor, INDEX = as.character(expr[[2L]]),
-             TAIL = tail, BODY = expr[[4L]], CLEANUP = end_scan, ORIGINAL = expr))
-    # This guard must be able to select the original loop even if the
-    # user's environment defines its own control operators.
+             TAIL = tail, BODY = expr[[4L]], CLEANUP = end_scan))
+    # Use base if and attach the original loop directly. The caller may
+    # have masked either `if` or `{`.
     out[[1L]] <- base::`if`
+    out[[4L]] <- expr
     out
 }
 

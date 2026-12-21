@@ -46,7 +46,9 @@ local({
         if (use) {
             x = x + 1
             return(x * y)
-        } else y
+        } else {
+            y
+        }
     }
     g <- accelerate(f)
     short <- c(1, 2)

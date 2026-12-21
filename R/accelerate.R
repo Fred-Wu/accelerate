@@ -49,7 +49,9 @@ standalone_for <- function(expr) {
         parts <- as.list(expr)[-1L]
     } else if (identical(expr[[1L]], quote(`if`))) {
         parts <- as.list(expr)[-c(1L, 2L)]
-    } else return(FALSE)
+    } else {
+        return(FALSE)
+    }
     any(vapply(parts, standalone_for, logical(1)))
 }
 
@@ -83,7 +85,9 @@ map_calls <- function(expr, resolve) {
     } else if (is.call(head) && identical(head[[1L]], quote(`::`)) && length(head) == 3L) {
         if (identical(head[[2L]], quote(base)) && as.character(head[[3L]]) %in% captures)
             return(expr)
-    } else return(expr)
+    } else {
+        return(expr)
+    }
     for (i in seq_along(expr)[-1L]) {
         if (is.call(expr[[i]])) expr[[i]] <- map_calls(expr[[i]], resolve)
     }

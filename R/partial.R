@@ -75,7 +75,7 @@ partial_expression <- function(expr, registry) {
 # Return the binding that controls lookup. An explicit base:: call
 # depends only on the namespace operator, even if the function is masked.
 eager_operator <- function(expr) {
-    if (!is.call(expr) || length(expr) < 2L) return(NULL)
+    if (length(expr) < 2L) return(NULL)
     head <- expr[[1L]]
     if (is.symbol(head)) {
         binding <- name <- as.character(head)
@@ -84,7 +84,9 @@ eager_operator <- function(expr) {
                is.symbol(head[[3L]])) {
         binding <- "::"
         name <- as.character(head[[3L]])
-    } else return(NULL)
+    } else {
+        return(NULL)
+    }
     op <- get0(name, envir = baseenv(), inherits = FALSE)
     if (typeof(op) == "builtin") binding else NULL
 }
@@ -113,10 +115,10 @@ operand_plan <- function(expr, operators, registry, used = all.names(expr)) {
     calls <- which(vapply(args, is.call, logical(1)))
     if (!length(calls)) return(NULL)
     literal <- vapply(args, function(x) is.atomic(x) && length(x) == 1L, logical(1))
-    positions <- which(!literal)
     pos <- calls[[1L]]
+    plain_right <- length(calls) == 2L && plain_operand(args[[2L]])
     child <- NULL
-    if (length(calls) == 1L || plain_operand(args[[2L]])) {
+    if (length(calls) == 1L || plain_right) {
         op <- eager_operator(args[[pos]])
         if (!is.null(op)) child <- operand_plan(args[[pos]], op, registry, used)
     }
@@ -147,7 +149,7 @@ operand_plan <- function(expr, operators, registry, used = all.names(expr)) {
         if (operators == "(") return(NULL)
         # A pure right subtree can stay in the kernel after an R call on
         # the left, avoiding a separate vector result for that subtree.
-        if (length(calls) == 2L && plain_operand(args[[2L]])) positions <- 1L
+        positions <- if (plain_right) 1L else which(!literal)
         inputs <- args[positions]
         keys <- operand_names(used, length(inputs))
         names(inputs) <- keys

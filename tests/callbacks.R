@@ -277,6 +277,13 @@ shadow <- selected
 environment(shadow) <- list2env(list(`repeat` = function(...) stop("masked repeat")),
                                parent = environment(selected))
 stopifnot(identical(accelerate(shadow)(x, identity), selected(x, identity)))
+local({
+    # Falling back to an unbraced loop must not introduce a call to `{`.
+    `{` <- function(...) stop("masked brace")
+    first <- function(x) for (i in seq_along(x)) if (x[i] > 0) return(i)
+    fast <- accelerate(first)
+    stopifnot(identical(fast(c(-1, 2)), 2L))
+})
 cutoff <- accelerate(function(x, threshold, fun) {
     for (i in seq_along(x)) if (x[i] > threshold) return(fun(i))
     NULL
