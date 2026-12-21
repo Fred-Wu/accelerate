@@ -12,8 +12,11 @@ fn main() {
         .args([
             "--vanilla",
             "-e",
-            "cat(R.home('include'), system.file('include', package='Rcpp', mustWork=TRUE),
-                 'binom.kind' %in% names(formals(base::RNGkind)), sep='\\n')",
+            // Windows Rscript needs the entire -e expression on one line.
+            concat!(
+                "cat(R.home('include'), system.file('include', package='Rcpp', mustWork=TRUE), ",
+                "'binom.kind' %in% names(formals(base::RNGkind)), sep='\\n')",
+            ),
         ])
         .output()
         .expect("Rscript is required to locate the R and Rcpp headers");
