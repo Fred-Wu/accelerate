@@ -58,6 +58,7 @@ struct Cache {
     runs: u64,
     retries: u64,
     iterations: u64,
+    simd_elements: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -117,17 +118,18 @@ impl Cache {
             return Ok(false);
         }
         let helper = &call.inlined;
-        if let Some([iterations, calls]) = kernel.run(
+        if let Some(counts) = kernel.run(
             &mut call.slots,
             program.rmath.as_ref(),
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;
-            self.iterations += iterations;
+            self.iterations += counts.iterations;
+            self.simd_elements += counts.simd_elements;
             if helper.is_some() {
-                self.inlined += calls;
+                self.inlined += counts.calls;
             } else {
-                self.calls += calls;
+                self.calls += counts.calls;
             }
             Ok(true)
         } else {
@@ -367,7 +369,9 @@ fn stats(ptr: Robj) -> Robj {
         cache.retries as f64,
         cache.compile_seconds,
     ];
-    if plan.program.helper.is_some() {
+    if plan.program.scalar.is_some() {
+        counts.push(cache.simd_elements as f64);
+    } else if plan.program.helper.is_some() {
         counts.extend([
             cache.iterations as f64,
             cache.calls as f64,

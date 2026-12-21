@@ -7,6 +7,7 @@ mod integer;
 mod map;
 mod offsets;
 mod sequence;
+mod simd;
 
 use super::runtime::{Entry, Rmath};
 use super::shape::Access;
@@ -27,7 +28,15 @@ use std::rc::Rc;
 struct Run {
     slots: *mut Slot,
     completed: i32,
-    counts: [u64; 2],
+    counts: Counts,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Counts {
+    pub iterations: u64,
+    pub calls: u64,
+    pub simd_elements: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -43,11 +52,11 @@ impl Kernel {
         slots: &mut [Slot],
         math: Option<&Rmath>,
         helper: Option<&Rmath>,
-    ) -> Result<Option<[u64; 2]>, extendr_api::Robj> {
+    ) -> Result<Option<Counts>, extendr_api::Robj> {
         let mut run = Run {
             slots: slots.as_mut_ptr(),
             completed: 0,
-            counts: [0; 2],
+            counts: Counts::default(),
         };
         let data = std::ptr::from_mut(&mut run).cast();
         unsafe {
@@ -112,7 +121,7 @@ pub fn compile(
         emitter.statement(&program.body, None)?;
         None
     } else {
-        Some(emitter.map(&program.body, access)?)
+        Some(emitter.map(&program.body, access, run)?)
     };
     emitter.finish(run);
     b.seal_all_blocks();
@@ -160,7 +169,7 @@ impl Local {
         let (scalar, value) = if initial.1 == INTEGER {
             (b.declare_var(I64), b.ins().fcvt_to_sint_sat(I64, initial.0))
         } else {
-            (b.declare_var(F64), initial.0)
+            (b.declare_var(b.func.dfg.value_type(initial.0)), initial.0)
         };
         let read = b.declare_var(I32);
         let dirty = b.declare_var(I32);
@@ -196,6 +205,7 @@ struct Emitter<'a, 'b> {
     drawing: Variable,
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
+    lane_mask: Option<Variable>,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -260,6 +270,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             drawing,
             uses_rng: false,
             counts: None,
+            lane_mask: None,
             nested: false,
             inlined: None,
         }
@@ -275,9 +286,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn finish(mut self, run: Value) {
         if let Some(counts) = self.counts {
-            for (i, count) in counts.iter().enumerate() {
-                let value = self.b.use_var(*count);
-                let offset = offset_of!(Run, counts) + i * size_of::<u64>();
+            let offsets = [
+                offset_of!(Run, counts.iterations),
+                offset_of!(Run, counts.calls),
+            ];
+            for (count, offset) in counts.into_iter().zip(offsets) {
+                let value = self.b.use_var(count);
                 self.b.ins().store(MEM, value, run, offset as i32);
             }
         }
@@ -378,8 +392,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let zero = self.b.ins().f64const(0.0);
             return Number(self.b.ins().fadd(x, zero), kind);
         }
-        let ordered = self.b.ins().fcmp(F::Ordered, x, x);
-        self.guard(ordered);
+        // Packed arithmetic propagates NaN to the next assignment, where
+        // both lanes are checked together before the result is published.
+        if self.lane_mask.is_none() {
+            let ordered = self.b.ins().fcmp(F::Ordered, x, x);
+            self.guard(ordered);
+        }
         Number(x, kind)
     }
 
@@ -526,7 +544,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn expr_value(&mut self, expr: &Expr, allow_missing: bool) -> Option<Number> {
         Some(match expr {
-            Expr::Literal(x, kind) => Number(self.b.ins().f64const(*x), *kind),
+            Expr::Literal(x, kind) => {
+                let value = self.b.ins().f64const(*x);
+                Number(self.broadcast(value), *kind)
+            }
             Expr::Scalar(id) => {
                 let local = self.locals[*id];
                 if let Some(index) = local.index {
@@ -698,6 +719,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let v = self.b.ins().fcvt_to_sint_sat(I64, rhs.0);
                 return self.assign_integer(id, v);
             }
+            self.check_lanes(rhs.0);
             self.locals[id].kind = rhs.1;
             self.b.def_var(self.locals[id].scalar, rhs.0);
         } else {

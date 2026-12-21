@@ -14,7 +14,8 @@ Source installation requires 64-bit R 4.6 or later, the Rcpp headers,
 make, a C++17 compiler, a system linker, and Cargo and rustc 1.97 or later.
 Cranelift 0.138.2 sets the minimum Rust version. The configuration scripts
 check the tool versions on the system path and in the user's Cargo bin
-directory. Windows builds use the GNU Rust toolchain with Rtools.
+directory. Windows builds use Rtools and the `x86_64-pc-windows-gnu` Rust
+toolchain.
 
 `tools/build-rust.R` extracts `src/rust/vendor.tar.xz` in a temporary
 directory. Cargo builds from these sources with the lockfile frozen,
@@ -338,6 +339,27 @@ special shape rules in `shape/infer.rs`. New traversal modes belong in
 `shape.rs` and `jit/map.rs`. R evaluates reductions, matrix products,
 partial recycling, incompatible dimensions, names and class dispatch.
 
+### SIMD vectorisation
+
+On x86-64 and ARM64, `jit/simd.rs` checks the input types, access modes
+and scalar program before generating code. A straight-line expression with
+plain doubles can use unary signs, addition, subtraction, multiplication,
+division and local assignments. Each array input must have the output
+length. Cranelift broadcasts scalar arguments and constants to both lanes
+of an `f64x2` value. The same arithmetic emitter handles single expressions
+and fused statements in R's original order.
+
+The loop processes adjacent pairs in column-major order up to the largest
+even length. An odd final element runs through the scalar loop. Each
+assignment contributes to a two-lane validity mask. A missing or NaN
+result in either lane causes the runtime to discard the private output
+and retry in R. The internal `simd_elements` counter records elements
+processed in pairs on successful calls.
+
+Integer and logical inputs, recycled vectors, conditionals, function calls
+and other operations retain their existing scalar traversal. Explicit R
+loops have a separate emitter.
+
 ### Partial compilation
 
 When a function needs R for part of its body, `R/partial.R` looks for
@@ -521,7 +543,8 @@ between calls, lazy evaluation, replacement and library unloading.
 `tests/scalars.R` checks standalone scalar results, inlining across loop
 forms, cache selection, lexical scope and fallback.
 `tests/shapes.R` compares scalar, vector and matrix results with R and
-checks native execution, cache reuse, recycling, lazy inputs and conditions.
+checks SIMD counts, odd lengths, cache reuse, recycling, lazy inputs and
+conditions.
 `tests/partial.R` checks mixed R and native execution, fused traversal counts,
 intermediate bindings, nested expressions, order of evaluation, masked calls
 and retries after observable operations.

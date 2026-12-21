@@ -3,11 +3,13 @@
 use super::{Access, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable};
 
 impl Emitter<'_, '_> {
-    pub(super) fn map(&mut self, body: &Stmt, access: &[Access]) -> Option<i32> {
+    pub(super) fn map(&mut self, body: &Stmt, access: &[Access], run: Value) -> Option<i32> {
         let output = self.locals.len() - 1;
         let (_, len) = self.locals[output].buffer?;
         let zero = self.b.ins().iconst(I64, 0);
         let position = self.counter(zero);
+        // Resume at the first unprocessed element, including an odd tail.
+        self.simd_prefix(body, access, position, len, run)?;
         let recycled: Vec<_> = access
             .iter()
             .map(|mode| (*mode == Access::Recycle).then(|| self.counter(zero)))

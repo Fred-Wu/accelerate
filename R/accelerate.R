@@ -193,7 +193,10 @@ loop_stats <- function(f) {
                 other <- visit(x[[3L]])
                 if (length(other)) return(other)
             }
-            names(result) <- c("kernels", "runs", "retries", "compile_seconds", "iterations", "direct", "inlined")[seq_along(result)]
+            labels <- c("kernels", "runs", "retries", "compile_seconds")
+            if (length(result) == 5L) labels <- c(labels, "simd_elements")
+            if (length(result) == 7L) labels <- c(labels, "iterations", "direct", "inlined")
+            names(result) <- labels
             if (operands) {
                 children <- unlist(lapply(as.list(x)[-(1:3)], visit), recursive = FALSE)
                 return(c(children, list(result)))

@@ -161,3 +161,84 @@ local({
         })
     stopifnot(inherits(result, "try-error"), !warned)
 })
+
+# A single cached kernel handles an empty matrix, individual elements,
+# pairs, odd tails and changing extents. Only successful SIMD lanes count.
+local({
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    f <- function(x, y, scale) {
+        delta <- y - x
+        shifted <- -(delta * delta) / scale
+        shifted + 0.125
+    }
+    g <- accelerate(f)
+    elements <- 0
+    inputs <- list(numeric(), matrix(numeric(), 0L, 4L), matrix(2, 1L, 1L),
+                   c(1, 2), c(1, 2, 3), matrix(seq(0, 1, length.out = 15L), 3L),
+                   matrix(as.double(1:20), 5L), as.double(1:1025))
+    for (input in inputs) {
+        y <- input + 0.75
+        before <- serialize(input, NULL)
+        stopifnot(identical(g(input, y, 3), f(input, y, 3), num.eq = FALSE),
+                  identical(serialize(input, NULL), before))
+        if (packed) elements <- elements + length(input) - length(input) %% 2
+        stopifnot(counts(g)["simd_elements"] == elements)
+    }
+    stopifnot(counts(g)["runs"] == length(inputs), counts(g)["kernels"] == 1)
+
+    # Keep signs of zeros, infinities, tiny values and rounding at each
+    # arithmetic operation, including a scalar on the left of a vector.
+    h <- function(x, a) (a - x) / (-x)
+    fast <- accelerate(h)
+    values <- c(0, -0, .Machine$double.xmin, -.Machine$double.xmin, 0.5)
+    stopifnot(identical(fast(values, 2), h(values, 2), num.eq = FALSE),
+              counts(fast)["simd_elements"] == if (packed) 4 else 0)
+    h <- function(x, a) x * a - 1
+    fast <- accelerate(h)
+    values <- c(1 + 2^-27, 1 - 2^-27, 1 + 2^-27)
+    scale <- 1 - 2^-27
+    stopifnot(identical(fast(values, scale), h(values, scale), num.eq = FALSE))
+
+    # A missing value in either lane, in an earlier pair or in the scalar
+    # tail invalidates the complete private result. A valid retry reuses code.
+    ratio <- function(x, y) x / y
+    fast <- accelerate(ratio)
+    for (i in seq_len(7L)) {
+        x <- y <- rep(1, 7L)
+        if (i == 1L) x[i] <- NA_real_
+        else if (i == 2L) x[i] <- NaN
+        else x[i] <- y[i] <- 0
+        stopifnot(identical(fast(x, y), ratio(x, y), num.eq = FALSE),
+                  counts(fast)["simd_elements"] == 0, counts(fast)["retries"] == i)
+    }
+    x <- c(Inf, -Inf, 0, -0, 4, 1, 3)
+    y <- rep(1, 7L)
+    stopifnot(identical(fast(x, y), ratio(x, y), num.eq = FALSE),
+              counts(fast)["kernels"] == 1, counts(fast)["runs"] == 1,
+              counts(fast)["simd_elements"] == if (packed) 6 else 0)
+
+    # A later valid assignment cannot hide a failed intermediate check.
+    overwritten <- function(x) {
+        a <- x / x
+        a <- x + 1
+        a * a
+    }
+    fast <- accelerate(overwritten)
+    input <- c(3, 0, 4, 5)
+    stopifnot(identical(fast(input), overwritten(input)),
+              counts(fast)["retries"] == 1, counts(fast)["simd_elements"] == 0)
+
+    # Expressions whose semantics require a different traversal continue
+    # through the ordinary scalar emitter.
+    x <- as.double(1:8)
+    for (fn in list(function(x) sqrt(x + 1), function(x) x > 2,
+                    function(x) if (length(x) > 3L) x + 1 else x - 1)) {
+        fast <- accelerate(fn)
+        stopifnot(identical(fast(x), fn(x)), counts(fast)["runs"] == 1,
+                  counts(fast)["simd_elements"] == 0)
+    }
+    fast <- accelerate(function(x, y) x + y)
+    y <- c(1, 2)
+    stopifnot(identical(fast(x, y), x + y), identical(fast(1:8, 2L), 1:8 + 2L),
+              counts(fast)["runs"] == 2, counts(fast)["simd_elements"] == 0)
+})

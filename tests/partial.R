@@ -42,6 +42,8 @@ residuals_sq <- function(x, y) {
 g <- check(residuals_sq, x, y, expected = 1)
 stopifnot(identical(g(x, y), residuals_sq(x, y)), identical(runs(g), 2),
           all(vapply(plans(g), `[[`, numeric(1), "kernels") == 1))
+if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+    stopifnot(plans(g)[[1L]]["simd_elements"] == 2 * length(y))
 check(function(x, y) sum((y - x %*% solve(crossprod(x), crossprod(x, y)))^2),
       x, y, expected = 1)
 check(function(x) crossprod(x + 1, x * 2), x, expected = c(1, 1))
