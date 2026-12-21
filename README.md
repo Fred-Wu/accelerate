@@ -89,7 +89,7 @@ ols_fast <- accelerate(ols)
 ols_fast(x, y)
 ```
 
-For additional loop benchmarks, run `Rscript --vanilla tools/benchmark-sequential.R` from the project directory.
+From the project directory, run `Rscript --vanilla tools/benchmark-least-squares.R 1000000 50` to repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) at the dimensions shown above.
 
 ## Supported loops and operations
 
