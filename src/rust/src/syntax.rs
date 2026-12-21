@@ -29,6 +29,7 @@ pub enum Sequence {
         to: Expr,
         by: Option<Expr>,
         seq_int: bool,
+        order: [usize; 3],
     },
 }
 
@@ -131,34 +132,13 @@ impl<'a> Parser<'a> {
         let op = call.next()?.1.as_symbol()?;
         let name = op.as_str().to_owned();
         self.operator(op);
-        let sequence = matches!(name.as_str(), "seq" | "seq.int");
-        let mut named = [None, None, None];
         let mut args = Vec::new();
         for (tag, arg) in call {
             self.nodes += 1;
-            if self.nodes > 512 {
+            if self.nodes > 512 || !tag.is_empty() {
                 return None;
             }
-            if tag.is_empty() {
-                args.push(arg);
-            } else if sequence {
-                let i = ["from", "to", "by"].iter().position(|&s| s == tag)?;
-                if named[i].replace(arg).is_some() {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-        if sequence {
-            // R matches named arguments before filling positional slots.
-            let mut positional = args.into_iter();
-            let [from, to, by] = named.map(|arg| arg.or_else(|| positional.next()));
-            if positional.next().is_some() {
-                return None;
-            }
-            args = vec![from?, to?];
-            args.extend(by);
+            args.push(arg);
         }
         Some((name, args))
     }
@@ -167,30 +147,43 @@ impl<'a> Parser<'a> {
         if x.is_symbol() {
             return Some(Sequence::Elements(self.var(x, VECTOR | READ_ELEMENTS)?));
         }
+        let head = x.as_language()?.iter().next()?.1.as_symbol()?;
+        if matches!(head.as_str(), "seq" | "seq.int") {
+            let seq_int = head.as_str() == "seq.int";
+            self.operator(head);
+            let args = functions::match_arguments(x, &["from", "to", "by"], false)?;
+            self.nodes += args.iter().flatten().count();
+            if depth > 64 || self.nodes > 512 {
+                return None;
+            }
+            let mut order: [usize; 3] = functions::source_order(&args).try_into().ok()?;
+            if !seq_int {
+                // seq dispatch forces the first supplied argument. seq.default
+                // then reads the remaining arguments in formal order.
+                order[1..].sort_unstable();
+                for name in ["seq.default", "seq.numeric", "seq.integer"] {
+                    self.operator(Symbol::from_string(name));
+                }
+            }
+            return Some(Sequence::Seq {
+                from: self.expr(&args[0].as_ref()?.1, depth + 1)?,
+                to: self.expr(&args[1].as_ref()?.1, depth + 1)?,
+                by: match &args[2] {
+                    Some((_, by)) => Some(self.expr(by, depth + 1)?),
+                    None => None,
+                },
+                seq_int,
+                order,
+            });
+        }
         let (op, args) = self.call(x, depth)?;
         let depth = depth + 1;
-        if op == "seq" {
-            // seq dispatches even on unclassed scalar arguments.
-            for name in ["seq.default", "seq.numeric", "seq.integer"] {
-                self.operator(Symbol::from_string(name));
-            }
-        }
         Some(match (op.as_str(), args.as_slice()) {
             ("seq_along", [arg]) => {
                 Sequence::Count(Expr::Size("length".into(), self.var(arg, VECTOR)?))
             }
             ("seq_len", [n]) => Sequence::Count(self.expr(n, depth)?),
             (":", [from, to]) => Sequence::Range(self.expr(from, depth)?, self.expr(to, depth)?),
-            ("seq" | "seq.int", [from, to] | [from, to, _]) => Sequence::Seq {
-                from: self.expr(from, depth)?,
-                to: self.expr(to, depth)?,
-                by: if let Some(by) = args.get(2) {
-                    Some(self.expr(by, depth)?)
-                } else {
-                    None
-                },
-                seq_int: op == "seq.int",
-            },
             _ => return None,
         })
     }

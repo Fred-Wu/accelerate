@@ -75,8 +75,9 @@ The package ships private extendr wrappers generated from
 
 1. `R/accelerate.R` captures the argument with `substitute()` before
    forcing it. For a standalone loop or block it prepares a fresh plan
-   and evaluates the rewritten code in `parent.frame()`. Assignments and
-   the loop index remain there. A bare loop returns invisible `NULL`.
+   and invokes the base block primitive with `do.call()` in `parent.frame()`.
+   Assignments and the loop index remain there, and `return()` targets the
+   enclosing function. A bare loop returns invisible `NULL`.
    A block preserves the value and visibility of its last expression.
    A function keeps its plans across calls. Both paths visit statements
    in braces and conditional branches.
@@ -94,7 +95,9 @@ The package ships private extendr wrappers generated from
    bindings and objects are usable. Literals and direct references to
    ordinary values can run in one call to the extendr wrapper. If the outer
    sequence needs an expression evaluated, R evaluates it at loop entry
-   and Rust checks the bindings again. Each invocation records which
+   and Rust checks the bindings again. On fallback, `resolved_prefix()`
+   retains the operators already resolved before the input was read.
+   Later operands and the loop body use current bindings. Each invocation records which
    delayed arguments were read, so skipped branches can leave arguments
    lazy. Rust calls R 4.6's experimental binding API
    directly for operations that extendr does not expose.
@@ -109,7 +112,11 @@ The package ships private extendr wrappers generated from
    frees the code. A serialized function can run its original R loops after
    loading. Call `accelerate()` on the original function to build a fresh cache.
 5. `jit/sequence.rs` evaluates the sequence bounds once each time a loop
-   starts. A zero-based counter tracks the position. The loop variable
+   starts. `seq.int` evaluates arguments in source order. For `seq`, dispatch
+   forces the first supplied argument and the default method reads the
+   remaining arguments in formal order. With two zero endpoints, the
+   default method returns the endpoint without forcing a pending step.
+   A zero-based counter tracks the position. The loop variable
    receives a one-based index, a vector element, or a value computed from
    the starting point and stride. Ranges run without allocating an index
    vector. The final binding retains the last value visited, including on
@@ -189,7 +196,9 @@ Rcpp's distribution functions call the Rmath library supplied by R.
 | Standard C++ math library | `log2`, `log` and `logb` with a base, `atan2`, `asinh`, `acosh`, `atanh` |
 
 The registry takes argument names and defaults from R. During planning
-`functions.rs` matches exact names before positional arguments.
+`functions.rs` matches exact names before positional arguments. It keeps
+the source order for eager primitive calls so nested random draws occur
+in that order before the results enter their native parameter slots.
 `jit/call.rs` uses the registered signature and host calling convention
 to emit a direct call through the address. Numeric inputs use doubles
 and distribution flags use C integers. For example, `pnorm(x[i])`
@@ -257,14 +266,18 @@ one or more double arguments and a double result. See
 `?accelerate::native_register` for runnable Rcpp and extendr examples.
 
 Use `native_register(provider, envir = env)` to register all the typed
-addresses in a library. The default environment is the caller.
+addresses in a library. An explicit environment supplies all exports.
+Without one, each export is resolved first in the caller and then in
+the provider's defining environment. Local providers follow the same rule.
 Registration validates the full list and associates each address with
 its corresponding R export, argument names and defaults. Ordinary Rcpp
 and extendr exports also work through their generated R interfaces when
 the library supplies no scalar address.
 
 `native_register(test_fun = cpp_fun)` makes the name `test_fun` available to
-subsequent calls to `accelerate()`. The equivalent local mapping is
+subsequent calls to `accelerate()`. Session aliases apply to unqualified
+call sites in the body and formal defaults. Quoted code, nested function
+definitions and ordinary data references retain their bindings. The equivalent local mapping is
 `accelerate(f, native = list(test_fun = cpp_fun))`. A local mapping takes
 precedence over the session mapping. A single-function provider can also
 be the value of a mapping. With a multi-function provider the mapping
@@ -326,7 +339,8 @@ only the affected expression.
    A length-one vector is a scalar. A matrix retains both dimensions even
    at size 1 by 1. Direct values can be inspected without forcing promises.
    `runtime/arguments.rs` identifies plain input constructors needed before
-   the first operation. R evaluates them in order and the dispatcher rechecks
+   the first operation. R forces earlier operands before running a constructor
+   that could signal a warning. After each read the dispatcher rechecks
    bindings. Arbitrary argument expressions keep their original evaluation
    context.
 2. `shape.rs` defines scalar, vector and matrix shapes. `shape/infer.rs`
@@ -556,13 +570,17 @@ logs. The workflow has read-only repository access.
 | Group | Platforms | Toolchains |
 | --- | --- | --- |
 | Release and development | Ubuntu, Windows, macOS 15 and 26 on Intel and Apple Silicon | R release and R-devel with stable Rust |
-| Minimum dependencies | Ubuntu 22.04 and 24.04, Windows, macOS 15 on Intel and Apple Silicon | R 4.6.0 with Rust and Cargo 1.97.0 |
+| Minimum dependencies | Ubuntu 22.04 and 24.04, Windows, macOS 15 on Intel and Apple Silicon | R 4.6.0 with Rcpp 1.1.1-1.1 and Rust and Cargo 1.97.0 |
 | Linux compilers | Debian and Fedora R-hub containers | R-devel with both GCC and Clang, plus stable Rust |
 
 `tools/ci/prepare-build.R` checks toolchain versions against `DESCRIPTION`
 and `Cargo.toml`. It checks for the bundled sources and keeps Cargo
 output outside the check artifacts. The Ubuntu release job also runs
 Rust formatting, Clippy and Cargo tests with the bundled sources.
+`Rscript tools/build-rust.R --test-provider` builds an independent extendr
+library against the installed macro and checks registration, native calls,
+fallback and library unloading. Linux compiler jobs select matching C and
+C++ drivers for R, the Rcpp bridge and Cargo's linker.
 
 `tests/loops.R` checks native runs, type-specialized cache reuse, a cached
 100-million-iteration loop, nested loops, output reuse, shared bindings

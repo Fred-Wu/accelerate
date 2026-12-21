@@ -38,6 +38,26 @@ accelerate({
 })
 stopifnot(identical(y, x))
 
+# A standalone block shares the calling function's return target.
+early <- function(hide) {
+    accelerate(for (i in 1:3) {
+        if (i == 2L) {
+            if (hide) return(invisible(i))
+            return(i)
+        }
+    })
+    99L
+}
+guarded <- function(x) {
+    accelerate({
+        for (i in seq_along(x)) if (x[i] > 0) return(i)
+    })
+    99L
+}
+stopifnot(identical(withVisible(early(FALSE)), withVisible(2L)),
+          identical(withVisible(early(TRUE)), withVisible(invisible(2L))),
+          identical(guarded(c(0, 0, 1)), 3L), identical(guarded(c(0, 0)), 99L))
+
 local({
     counts <- 0:4
     p <- numeric(length(counts))

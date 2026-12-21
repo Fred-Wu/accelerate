@@ -67,8 +67,18 @@ impl Emitter<'_, '_> {
         }
         let mut signature = Signature::new(self.b.func.signature.call_conv);
         let mut params = Vec::with_capacity(args.len());
+        let mut evaluated = Vec::new();
+        if !target.source_order.is_empty() {
+            evaluated.resize(args.len(), None);
+            for &i in &target.source_order {
+                evaluated[i] = Some(self.expr(args.get(i)?)?);
+            }
+        }
         for (i, (kind, arg)) in native.args.iter().zip(args).enumerate() {
-            let Number(value, arg_kind) = self.expr(arg)?;
+            let Number(value, arg_kind) = match evaluated.get(i) {
+                Some(value) => (*value)?,
+                None => self.expr(arg)?,
+            };
             let value = match target.adjustment {
                 Some(Adjustment::ScaleFromRate(index)) if i + offset == index => {
                     let one = self.b.ins().f64const(1.);

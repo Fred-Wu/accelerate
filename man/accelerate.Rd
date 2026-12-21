@@ -9,12 +9,15 @@ accelerate(f, native = NULL)
   containing a \code{for} loop.}
   \item{native}{An optional named list of Rcpp or extendr exports or
   scalar providers. For example, \code{list(test_fun = cpp_fun)} binds
-  \code{test_fun} to \code{cpp_fun} for this loop or returned function.}
+  \code{test_fun} to \code{cpp_fun} for this loop or returned function.
+  A provider's exports can reside in the calling environment or the
+  provider's defining environment.}
 }
 \value{
 A standalone \code{for} loop runs immediately and returns invisible
 \code{NULL}. A block returns the value and visibility of its last expression.
 Assignments and the loop index remain in the calling environment.
+A \code{return()} inside a standalone loop exits the enclosing function.
 
 For a function input, the result is a function with the same argument
 names. Mapped function arguments get

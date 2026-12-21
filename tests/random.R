@@ -46,6 +46,35 @@ check(quote(rbeta(1, 2, x[i] + runif(1), ncp = 1)), c(1, NA_real_), retry = TRUE
 check(quote(rpois(1, x[i])), c(2, 3, -1, 2), retry = TRUE)
 check(quote(runif(1) + dpois(x[i], 2)), c(1, 0.5, 3), retry = TRUE)
 
+# Primitives evaluate expressions in source order, even when exact names
+# move the values to other slots. Closures force their own arguments.
+for (expr in alist(round(digits = runif(1) * 3, x = runif(1)),
+                   base::signif(digits = 1 + runif(1) * 3, runif(1)),
+                   log(base = 2 + runif(1), x = runif(1)),
+                   logb(base = 2 + runif(1), x = runif(1)),
+                   pnorm(mean = runif(1), q = runif(1)))) {
+    check(expr)
+}
+
+# seq dispatches on the first argument. Only seq.default can leave 'by'
+# unevaluated when both endpoints are zero. Check the next draw as well.
+for (expr in alist(seq(x, 0, by = runif(1)),
+                   seq(by = runif(1), to = x, from = 0),
+                   seq(to = runif(1) + 1, by = runif(1) + 2, from = runif(1)),
+                   seq.int(0, 0, by = runif(1)),
+                   seq.int(to = runif(1) + 1, by = runif(1) + 2, from = runif(1)),
+                   seq.int(to = floor(runif(1) * 5), from = floor(runif(1) * 5)))) {
+    f <- function(x) {
+        total <- 0
+        for (i in SEQUENCE) total <- total + i
+        list(i, total)
+    }
+    body(f) <- do.call(substitute, list(body(f), list(SEQUENCE = expr)))
+    g <- accelerate(f)
+    stopifnot(identical(run(f, 0), run(g, 0)),
+              accelerate:::loop_stats(g)[[1L]]["runs"] == 1)
+}
+
 branch <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) {

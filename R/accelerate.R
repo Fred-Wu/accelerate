@@ -4,7 +4,8 @@ accelerate <- function(f, native = NULL) {
     caller <- parent.frame()
     if (standalone_for(expr)) {
         code <- prepare_loop(expr, native, caller)
-        return(eval(code, envir = caller))
+        # Run the block in the caller's return context, including R fallback.
+        return(do.call(base::`{`, list(code), envir = caller))
     }
     if (!is.function(f)) stop("Expected a function or a for loop", call. = FALSE)
     if (is.primitive(f)) return(f)
@@ -59,27 +60,32 @@ prepare_loop <- function(expr, native, caller) {
         # sites so neither native execution nor R fallback needs temporary
         # bindings in the user's workspace.
         attr(bindings$registry, "aliases") <- bindings$functions
-        expr <- bind_loop_calls(expr, bindings$functions)
+        expr <- map_calls(expr, function(head) {
+            f <- bindings$functions[[as.character(head)]]
+            if (is.null(f)) head else f
+        })
     }
     state <- rewrite_state(expr, bindings$registry, NULL)
     state$standalone <- TRUE
     rewrite_statement(expr, state)
 }
 
-bind_loop_calls <- function(expr, functions) {
+# Inspect and bind the same unqualified call sites. Captured syntax and
+# nested function definitions have their own rules for name resolution.
+map_calls <- function(expr, resolve) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     captures <- c("function", "quote", "substitute", "expression", "alist", "bquote", "~")
     if (is.symbol(head)) {
         name <- as.character(head)
         if (name %in% captures) return(expr)
-        if (name %in% names(functions)) expr[[1L]] <- functions[[name]]
+        expr[[1L]] <- resolve(head)
     } else if (is.call(head) && identical(head[[1L]], quote(`::`)) && length(head) == 3L) {
         if (identical(head[[2L]], quote(base)) && as.character(head[[3L]]) %in% captures)
             return(expr)
     } else return(expr)
     for (i in seq_along(expr)[-1L]) {
-        if (is.call(expr[[i]])) expr[[i]] <- bind_loop_calls(expr[[i]], functions)
+        if (is.call(expr[[i]])) expr[[i]] <- map_calls(expr[[i]], resolve)
     }
     expr
 }
@@ -106,14 +112,14 @@ rewrite_statement <- function(expr, state) {
             # Unsupported or unmatched function arguments retain the usual
             # compiled callback and nested-loop paths.
             fallback <- rewrite_r_loop(expr, op, state)
-            return(as.call(list(dispatch_loop, cache, fallback)))
+            return(loop_call(cache, expr, fallback))
         }
         ptr <- plan(expr, state$registry)
         if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
 
         # Leave the original loop as a promise in the caller. R can then
         # byte-compile the fallback along with the surrounding function.
-        return(as.call(list(dispatch_loop, ptr, expr)))
+        return(loop_call(ptr, expr))
     }
     if (op %in% c("{", "if")) {
         start <- if (op == "{") 2L else 3L
@@ -150,6 +156,31 @@ signal_failure <- function(condition) {
     invokeRestart("abort")
 }
 
+# A promise can install a new binding for an operator that R has already
+# resolved. Retain just the calls leading to that read. Later operands and
+# loop bodies still look up their functions in the original environment.
+resolved_prefix <- function(expr, input) {
+    if (!is.call(expr)) return(expr)
+    head <- expr[[1L]]
+    if (is.call(head)) {
+        expr[[1L]] <- getExportedValue(as.character(head[[2L]]), as.character(head[[3L]]))
+    } else {
+        name <- as.character(head)
+        op <- get0(name, baseenv(), inherits = FALSE)
+        if (is.null(op)) op <- getExportedValue("stats", name)
+        expr[[1L]] <- op
+    }
+    positions <- if (is.symbol(head) && as.character(head) %in% c("for", "<-", "="))
+        3L else seq_along(expr)[-1L]
+    for (i in positions) {
+        if (as.character(input) %in% all.vars(expr[[i]])) {
+            expr[[i]] <- resolved_prefix(expr[[i]], input)
+            break
+        }
+    }
+    expr
+}
+
 # The original expression remains a promise in the function's own frame.
 # NULL keeps the original R fallback. Returning the plan requests its
 # statement-level alternative in the same frame as the original body.
@@ -159,8 +190,13 @@ dispatch_scalar <- function(ptr, original, statements) {
     # A symbol requests the next argument that R must evaluate before the
     # first operation. Recheck bindings and shapes after each such read.
     while (is.symbol(value)) {
-        eval(value, envir = frame)
+        input <- value
+        eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
+        if (is.null(value)) {
+            retry <- resolved_prefix(substitute(original), input)
+            return(do.call(base::`{`, list(retry), envir = frame))
+        }
     }
     if (is.null(value)) return(original)
     if (!missing(statements) && identical(value, ptr)) return(statements)
@@ -168,8 +204,16 @@ dispatch_scalar <- function(ptr, original, statements) {
     value
 }
 
+# A guarded or nested fallback has its own dispatcher. Keep the plain loop
+# available if forcing the sequence input changes an operator binding.
+loop_call <- function(ptr, expr, fallback = expr) {
+    args <- list(dispatch_loop, ptr, fallback)
+    if (!identical(expr, fallback)) args[[4L]] <- expr
+    as.call(args)
+}
+
 # Embedding this closure keeps dispatch independent of names in the caller.
-dispatch_loop <- function(ptr, original) {
+dispatch_loop <- function(ptr, original, plain) {
     frame <- parent.frame()
     if (is.environment(ptr)) {
         ptr <- argument_plan(ptr, frame)
@@ -177,8 +221,17 @@ dispatch_loop <- function(ptr, original) {
     }
     result <- needs_r(ptr, frame, TRUE)
     if (is.symbol(result)) {
-        eval(result, envir = frame)
+        input <- result
+        eval(input, envir = frame)
         result <- needs_r(ptr, frame, FALSE)
+        if (isTRUE(result)) {
+            loop <- if (missing(plain)) substitute(original) else substitute(plain)
+            sequence <- loop[[3L]]
+            ops <- setdiff(all.names(sequence), all.vars(sequence))
+            if (base_visible(c("for", ops), frame)) return(original)
+            retry <- resolved_prefix(loop, input)
+            return(do.call(base::`{`, list(retry), envir = frame))
+        }
     }
     if (!is.logical(result)) signal_failure(result)
     if (result) original

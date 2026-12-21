@@ -2,7 +2,8 @@
 set -euo pipefail
 
 case "$CI_COMPILER" in
-  gcc|clang) ;;
+  gcc) cxx=g++ ;;
+  clang) cxx=clang++ ;;
   *) echo "Unsupported compiler $CI_COMPILER" >&2; exit 1 ;;
 esac
 
@@ -25,14 +26,22 @@ fi
 cc=$CI_COMPILER
 if [[ $cc == clang ]] && command -v clang-23 >/dev/null; then
   cc=clang-23
+  cxx=clang++-23
 fi
 "$cc" --version
+"$cxx" --version
 mkdir -p "$R_LIBS_USER"
-printf 'CC = %s\nCFLAGS = -O3 -Wall -pedantic\n' "$cc" > "$R_MAKEVARS_USER"
-configured_cc=$(R CMD config CC)
-echo "R compiler $configured_cc"
-[[ $configured_cc == "$cc" ]]
-# Use the selected compiler driver when Cargo links the package library.
+cat > "$R_MAKEVARS_USER" <<EOF
+CC = $cc
+CXX = $cxx
+CXX17 = $cxx
+CFLAGS = -O3 -Wall -pedantic
+EOF
+[[ $(R CMD config CC) == "$cc" ]]
+[[ $(R CMD config CXX) == "$cxx" ]]
+[[ $(R CMD config CXX17) == "$cxx" ]]
+# Cargo's cc crate builds the Rcpp bridge independently of R's Makevars.
 if [[ -n ${GITHUB_ENV:-} ]]; then
+  printf 'CC=%s\nCXX=%s\n' "$cc" "$cxx" >> "$GITHUB_ENV"
   printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=%s\n' "$cc" >> "$GITHUB_ENV"
 fi

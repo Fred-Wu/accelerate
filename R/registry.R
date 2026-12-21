@@ -30,7 +30,7 @@
         params <- formals(args(f))
         if ("..." %in% names(params)) params[["..."]] <- NULL
         record <- list(target = item$target, params = params, package = package,
-                       alternative = item$alternative)
+                       alternative = item$alternative, primitive = is.primitive(f))
         .registry[[name]] <- record
         .registry[[paste0(package, "::", name)]] <- record
     }
@@ -73,7 +73,7 @@ provider_symbol <- function(f) {
 }
 
 # One library can publish several typed scalar entry points.
-provider_records <- function(provider, envir) {
+provider_records <- function(provider, envir, use_provider = TRUE) {
     if (!is.function(provider) || is.primitive(provider) || length(formals(provider)))
         stop("Expected a registration function with no arguments", call. = FALSE)
     owner <- provider_symbol(provider)
@@ -86,7 +86,11 @@ provider_records <- function(provider, envir) {
     records <- lapply(keys, function(name) {
         if (grepl("::", name, fixed = TRUE))
             stop("Use the unqualified export name for ", name, call. = FALSE)
-        f <- get(name, envir, inherits = FALSE)
+        # A factory may receive the provider without importing its exports.
+        # An explicit registration environment remains authoritative.
+        scope <- if (use_provider && !exists(name, envir, inherits = FALSE))
+            environment(provider) else envir
+        f <- get(name, scope, inherits = FALSE)
         if (!is.function(f) || is.primitive(f) || "..." %in% names(formals(f)))
             stop("Expected a fixed-arity function for ", name, call. = FALSE)
         target <- user_target(entries[[name]], length(formals(f)))
@@ -101,7 +105,7 @@ provider_records <- function(provider, envir) {
 
 # A mapping can refer to an existing export or supply a registration
 # function locally. Only typed scalar addresses are eligible for the JIT.
-native_records <- function(native, envir) {
+native_records <- function(native, envir, use_provider = TRUE) {
     if (is.null(native) || (is.list(native) && !length(native))) return(list())
     keys <- names(native)
     if (!is.list(native) || is.null(keys) || anyNA(keys) || any(!nzchar(keys)) ||
@@ -114,7 +118,7 @@ native_records <- function(native, envir) {
         if (!is.function(f) || is.primitive(f))
             stop("Expected a native function for ", key, call. = FALSE)
         if (!length(formals(f))) {
-            entries <- provider_records(f, envir)
+            entries <- provider_records(f, envir, use_provider)
             if (length(entries) == 1L) return(entries[[1L]])
             if (!is.null(entries[[key]])) return(entries[[key]])
             stop("Use an exported function name to select a provider entry for ", key,
@@ -162,7 +166,8 @@ native_register <- function(..., envir = parent.frame()) {
             names(supplied) <- as.character(name)
         }
     }
-    records <- if (provider) provider_records(item, envir) else native_records(supplied, envir)
+    records <- if (provider) provider_records(item, envir, missing(envir)) else
+        native_records(supplied, envir, missing(envir))
     keys <- names(records)
     entries <- .session$entries
     entries[keys] <- records
@@ -196,7 +201,16 @@ native_unregister <- function(...) {
 native_bindings <- function(expr, native, envir, params = NULL) {
     records <- list()
     if (length(.session$aliases)) {
-        used <- c(all.names(expr), all.names(params))
+        used <- character()
+        collect <- function(head) {
+            name <- as.character(head)
+            if (name %in% .session$aliases) used <<- c(used, name)
+            head
+        }
+        map_calls(expr, collect)
+        for (i in seq_along(params)) {
+            if (is.call(params[[i]])) map_calls(params[[i]], collect)
+        }
         keys <- intersect(.session$aliases, used)
         if (length(keys)) records <- mget(keys, .session$registry, inherits = FALSE)
     }

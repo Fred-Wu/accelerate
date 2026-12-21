@@ -160,4 +160,9 @@ local({
     })
     stopifnot(identical(positive(c(2, -3, 4)), 6), counts(positive)["inlined"] == 2,
               counts(positive)["iterations"] == 3)
+    # The nested scan fallback must retain the original sequence operator.
+    stopifnot(identical(positive({
+        seq_along <- function(x) 1L
+        c(2, -3, 4)
+    }), 6))
 })

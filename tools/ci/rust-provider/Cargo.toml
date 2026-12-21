@@ -1,0 +1,13 @@
+[package]
+name = "accelerate_provider"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+extendr-api = "0.9.0"
+extendr-ffi = "0.9.0"

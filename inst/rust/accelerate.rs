@@ -4,6 +4,7 @@ macro_rules! accelerate_scalar {
     ($func:path, $($arg:ty),+ $(,)?) => {{
         use extendr_api::prelude::*;
         unsafe extern "C" {
+            #[allow(improper_ctypes, reason = "SEXP is an opaque pointer")]
             fn R_MakeExternalPtrFn(
                 ptr: unsafe extern "C" fn() -> *mut std::ffi::c_void,
                 tag: extendr_api::SEXP,

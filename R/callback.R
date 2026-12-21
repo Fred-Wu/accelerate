@@ -8,5 +8,5 @@ callback_loop <- function(expr, fallback, registry) {
         !any(all.names(expr[[4L]]) %in% c("break", "next", "return", "for", "while", "repeat"))
     ptr <- callback_plan(expr, registry, direct)
     if (is.null(ptr)) return(fallback)
-    as.call(list(dispatch_loop, ptr, fallback))
+    loop_call(ptr, expr, fallback)
 }

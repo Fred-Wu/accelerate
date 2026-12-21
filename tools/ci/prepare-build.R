@@ -3,6 +3,7 @@
 minimum <- "--minimum" %in% commandArgs(trailingOnly = TRUE)
 description <- read.dcf("DESCRIPTION")
 r_min <- sub("^R \\(>= ([0-9.]+)\\)$", "\\1", description[1, "Depends"])
+rcpp_min <- sub("^Rcpp \\(>= ([0-9.-]+)\\)$", "\\1", description[1, "LinkingTo"])
 rust_min <- sub('^rust-version = "([0-9.]+)"$', "\\1",
                 grep("^rust-version =", readLines("src/rust/Cargo.toml"), value = TRUE))
 stopifnot(length(rust_min) == 1L,
@@ -28,6 +29,7 @@ if (.Platform$OS.type == "windows" && host != "x86_64-pc-windows-gnu") {
     stop("Rtools requires the x86_64-pc-windows-gnu Rust toolchain")
 }
 verify("R", getRversion(), r_min)
+verify("Rcpp", packageVersion("Rcpp"), rcpp_min)
 verify("rustc", strsplit(rust[1], " ")[[1]][2], rust_min)
 verify("cargo", strsplit(cargo[1], " ")[[1]][2], rust_min)
 

@@ -65,6 +65,34 @@ apply_fun <- function(x, fun) {
 }
 stats_of <- function(g) accelerate:::loop_stats(g)[[1L]]
 
+# A factory can use a provider defined with its exports in another frame.
+factory <- function(provider) accelerate(mapped, native = list(test_fun = provider))
+created <- factory(step_provider)
+stopifnot(identical(created(x), x * 2), stats_of(created)["runs"] == 1,
+          fails(native_register(step_provider, envir = new.env())),
+          fails(native_register(test_fun = step_provider, envir = new.env())))
+local({
+    native_register(step_provider)
+    stopifnot(!is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))))
+    native_unregister("cpp_step")
+})
+
+# A session alias applies to calls, including in formal defaults. An
+# ordinary variable or a captured expression must retain its value.
+local({
+    native_register(scale = cpp_step)
+    on.exit(native_unregister("scale"))
+    scale <- 5
+    default <- function(x, scale = 2) x * scale
+    data <- function(x) list(x * scale, quote(scale(3)), base::quote(scale(4)))
+    nested <- function(x) { inner <- function() scale(x); x * scale }
+    stopifnot(identical(accelerate(default)(3), default(3)),
+              identical(accelerate(data)(3), data(3)),
+              identical(accelerate(nested)(3), nested(3)),
+              identical(accelerate(function(x = scale(3)) x)(), 6),
+              identical(accelerate(function(x, scale) scale(x))(3), 6))
+})
+
 # A tiny final input must not restart a vector expression in R. Check the
 # delegated result directly, since rounding can disappear in the final sum.
 local({
@@ -117,6 +145,12 @@ accelerate({
 stopifnot(identical(out, abs(values * 2)), identical(test_fun, "preserved"),
           identical(quoted, quote(test_fun(values[i]))))
 rm(test_fun)
+mapped_return <- function(x) {
+    accelerate(for (i in seq_along(x)) return(test_fun(x[i])),
+               native = list(test_fun = step_provider))
+    99
+}
+stopifnot(identical(mapped_return(x), x[1L] * 2))
 
 # An inline scalar provider gives the alias a direct machine-code target.
 typed <- accelerate(mapped, native = list(test_fun = step_provider))

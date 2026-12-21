@@ -8,6 +8,7 @@ use super::{
 use extendr_api::prelude::*;
 
 pub fn function_promise(program: &Program, frame: &Environment) -> Option<Symbol> {
+    let mut first = None;
     for &id in &program.scalar.as_ref()?.initial_inputs {
         let name = &program.vars[id];
         match binding(name, frame) {
@@ -18,9 +19,14 @@ pub fn function_promise(program: &Program, frame: &Environment) -> Option<Symbol
                     Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), frame.get()))
                 }
                 .as_environment()?;
-                return constructor(&expr, &env, frame, 0).then(|| name.clone());
+                // A constructor can warn. Commit earlier reads before a
+                // calling handler can change the bindings they refer to.
+                return constructor(&expr, &env, frame, 0).then(|| first.unwrap_or(name).clone());
             }
-            DELAYED | VALUE | FORCED => (),
+            DELAYED => {
+                first.get_or_insert(name);
+            }
+            VALUE | FORCED => (),
             _ => return None,
         }
     }

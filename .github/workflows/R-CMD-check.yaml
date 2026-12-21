@@ -41,6 +41,11 @@ jobs:
       - name: Check Rust formatting, lints and tests
         if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
         run: Rscript tools/build-rust.R --test
+      - name: Exercise the installed Rust provider interface
+        if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
+        run: |
+          R CMD INSTALL .
+          Rscript tools/build-rust.R --test-provider
 
   minimum-dependencies:
     name: ${{ matrix.os }} / R ${{ matrix.r }} / minimum dependencies
@@ -59,7 +64,9 @@ jobs:
           use-public-rspm: ${{ runner.os == 'Linux' }}
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          extra-packages: any::rcmdcheck
+          extra-packages: |
+            any::rcmdcheck
+            Rcpp=url::https://cran.r-project.org/src/contrib/Archive/Rcpp/Rcpp_1.1.1-1.1.tar.gz
           dependencies: '"hard"'
           install-pandoc: false
           install-quarto: false

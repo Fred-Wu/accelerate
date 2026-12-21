@@ -321,6 +321,31 @@ stopifnot(identical(sum_loop({ hits <<- hits + 1L; c(1, 2, NA) }), NA_real_),
 failure <- tryCatch(sum_loop(stop("sequence failed")), error = conditionMessage)
 stopifnot(identical(failure, "sequence failed"),
           identical(sum_loop(1:10), 55), counters(sum_loop)["runs"] == 2)
+
+# Lookup precedes argument evaluation. Only the outer calls on the path
+# to x have been resolved when its promise changes the enclosing bindings.
+lookup <- function(sequence, value, fast) {
+    f <- function(x) {
+        s <- 0
+        for (i in SEQUENCE) s <- s + i
+        s
+    }
+    body(f) <- do.call(substitute, list(body(f), list(SEQUENCE = sequence)))
+    if (fast) f <- accelerate(f)
+    f({
+        seq_len <- seq_along <- length <- nrow <- function(x) 42L
+        `:` <- function(x, y) 42L
+        value
+    })
+}
+for (sequence in alist(seq_along(x), seq_len(length(x)), seq_len(nrow(x)))) {
+    value <- matrix(1:4, 2)
+    stopifnot(identical(lookup(sequence, value, TRUE), lookup(sequence, value, FALSE)))
+}
+for (sequence in alist(seq_len(x), 1:x, x:1, x:length(x))) {
+    stopifnot(identical(lookup(sequence, 3L, TRUE), lookup(sequence, 3L, FALSE)))
+}
+
 nested <- accelerate(function(x, y) {
     s <- 0
     for (i in seq_along(x)) {

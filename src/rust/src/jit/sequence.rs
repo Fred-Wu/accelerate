@@ -174,10 +174,7 @@ impl Emitter<'_, '_> {
                     Items::Elements(*source),
                 )
             }
-            Sequence::Range(from, to)
-            | Sequence::Seq {
-                from, to, by: None, ..
-            } => {
+            Sequence::Range(from, to) => {
                 let from = self.expr(from)?;
                 let to = self.expr(to)?;
                 self.range(from, to)?
@@ -185,26 +182,41 @@ impl Emitter<'_, '_> {
             Sequence::Seq {
                 from,
                 to,
-                by: Some(by),
+                by,
                 seq_int,
+                order,
             } => {
-                let from = self.expr(from)?;
-                let to = self.expr(to)?;
+                let mut values = [None; 3];
+                for &i in order {
+                    values[i] = match i {
+                        0 => Some(self.expr(from)?),
+                        1 => Some(self.expr(to)?),
+                        _ => match by {
+                            None => None,
+                            Some(arg) if !*seq_int && order[0] != 2 => {
+                                Some(self.lazy_step(values[0]?, values[1]?, arg)?)
+                            }
+                            Some(arg) => Some(self.expr(arg)?),
+                        },
+                    };
+                }
+                let (from, to) = (values[0]?, values[1]?);
                 // seq.int with a literal unit step and distinct, integral
                 // endpoints returns integers even for double arguments.
-                let step = self.expr(by)?;
                 let unit = match by {
-                    Expr::Literal(1.0, INTEGER | DOUBLE) => Some(I::SignedLessThan),
-                    Expr::Unary(op, n)
+                    Some(Expr::Literal(1.0, INTEGER | DOUBLE)) => Some(I::SignedLessThan),
+                    Some(Expr::Unary(op, n))
                         if op == "-" && matches!(**n, Expr::Literal(1.0, INTEGER | DOUBLE)) =>
                     {
                         Some(I::SignedGreaterThan)
                     }
                     _ => None,
                 };
-                if *seq_int
+                if by.is_none() {
+                    self.range(from, to)?
+                } else if *seq_int
                     && let Some(cc) = unit
-                    && (from.1 == DOUBLE || to.1 == DOUBLE || step.1 == DOUBLE)
+                    && (from.1 == DOUBLE || to.1 == DOUBLE || values[2]?.1 == DOUBLE)
                 {
                     let a = self.endpoint(from)?;
                     let b = self.endpoint(to)?;
@@ -212,7 +224,7 @@ impl Emitter<'_, '_> {
                     self.guard(valid);
                     self.integer_range(a, b)
                 } else {
-                    self.stepped(from, to, step, *seq_int)?
+                    self.stepped(from, to, values[2]?, *seq_int)?
                 }
             }
         };
@@ -225,6 +237,30 @@ impl Emitter<'_, '_> {
             .icmp_imm_s(I::UnsignedLessThanOrEqual, n, i32::MAX as i64);
         self.guard(fits);
         Some((n, items))
+    }
+
+    // seq.default returns 'to' when both endpoints are zero, without
+    // forcing 'by'. A unit stride gives the same singleton on that path.
+    fn lazy_step(&mut self, from: Number, to: Number, by: &Expr) -> Option<Number> {
+        if matches!(by, Expr::Literal(..)) {
+            return self.expr(by);
+        }
+        let zero = self.b.ins().f64const(0.);
+        let a = self.b.ins().fcmp(F::Equal, from.0, zero);
+        let b = self.b.ins().fcmp(F::Equal, to.0, zero);
+        let skip = self.b.ins().band(a, b);
+        let evaluate = self.b.create_block();
+        let done = self.b.create_block();
+        let step = self.b.declare_var(F64);
+        let one = self.b.ins().f64const(1.);
+        self.b.def_var(step, one);
+        self.b.ins().brif(skip, done, &[], evaluate, &[]);
+        self.b.switch_to_block(evaluate);
+        let Number(value, kind) = self.expr(by)?;
+        self.b.def_var(step, value);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Some(Number(self.b.use_var(step), kind))
     }
 
     fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {

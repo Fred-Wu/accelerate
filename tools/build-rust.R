@@ -2,7 +2,7 @@
 # of the source tree and the user's home directory during installation.
 options(warn = 2)
 mode <- match.arg(commandArgs(trailingOnly = TRUE),
-                  c("--check", "--build", "--test", "--document"))
+                  c("--check", "--build", "--test", "--test-provider", "--document"))
 windows <- .Platform$OS.type == "windows"
 if (.Machine$sizeof.pointer != 8L)
     stop("accelerate requires a 64-bit R installation", call. = FALSE)
@@ -79,6 +79,8 @@ if (mode == "--test") {
     run("fmt", "--manifest-path", "rust/Cargo.toml", "--check")
     run("clippy", flags, "--all-targets", "--", "-D", "warnings")
     run("test", flags)
+} else if (mode == "--test-provider") {
+    source("../tools/ci/test-rust-provider.R")
 } else if (mode == "--document") {
     run("run", "--bin", "document", flags)
 } else {

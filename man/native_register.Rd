@@ -8,8 +8,9 @@ native_register(..., envir = parent.frame())
   \item{...}{A native export, named mappings such as
   \code{test_fun = cpp_fun}, a named list of mappings, or a zero-argument
   provider that returns a named list of typed scalar addresses.}
-  \item{envir}{Environment containing the R exports. Defaults to the
-  environment calling \code{native_register}.}
+  \item{envir}{Environment containing the R exports. When omitted, each
+  export is looked up in the calling environment and then in the
+  provider's defining environment. An explicit environment is used alone.}
 }
 \description{
 Register functions for subsequent calls to \code{\link{accelerate}} in this

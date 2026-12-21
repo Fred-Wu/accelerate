@@ -11,6 +11,7 @@ pub enum Adjustment {
 
 pub struct Target {
     pub native: Native,
+    pub source_order: Vec<usize>,
     pub draw_kind: Option<i32>,
     pub adjustment: Option<Adjustment>,
     pub preserve_integer: bool,
@@ -39,6 +40,7 @@ pub struct Function {
     pub name: Symbol,
     pub qualified: bool,
     pub binding: Binding,
+    primitive: bool,
     params: Vec<(String, Option<f64>)>,
     alternative: Option<Native>,
 }
@@ -46,6 +48,43 @@ pub struct Function {
 pub enum Argument {
     Supplied(Robj),
     Default(f64),
+}
+
+// Keep each expression's source position when matching exact names before
+// positional arguments. The native signature determines where its value goes.
+pub fn match_arguments(
+    call: &Robj,
+    params: &[&str],
+    ignore_names: bool,
+) -> Option<Vec<Option<(usize, Robj)>>> {
+    let mut values = vec![None; params.len()];
+    let mut positional = Vec::new();
+    for (i, (tag, arg)) in call.as_language()?.iter().skip(1).enumerate() {
+        if i >= values.len() {
+            return None;
+        }
+        if tag.is_empty() || ignore_names {
+            positional.push((i, arg));
+        } else {
+            let j = params.iter().position(|&name| name == tag)?;
+            if values[j].replace((i, arg)).is_some() {
+                return None;
+            }
+        }
+    }
+    let mut positional = positional.into_iter();
+    for arg in &mut values {
+        if arg.is_none() {
+            *arg = positional.next();
+        }
+    }
+    Some(values)
+}
+
+pub fn source_order(values: &[Option<(usize, Robj)>]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..values.len()).collect();
+    order.sort_unstable_by_key(|&i| values[i].as_ref().map_or(usize::MAX, |v| v.0));
+    order
 }
 
 // These base functions need R's logical and integer types, or access to
@@ -130,36 +169,20 @@ impl Function {
     // Match exact names first, then positional arguments. Partial or
     // duplicate names, missing required arguments and dots stay with R.
     pub fn arguments(&mut self, call: &Robj) -> Option<Vec<Argument>> {
-        let mut values = vec![None; self.params.len()];
-        let mut positional = Vec::new();
-        for (i, (tag, arg)) in call.as_language()?.iter().skip(1).enumerate() {
-            if i >= values.len() {
-                return None;
-            }
-            if tag.is_empty()
-                || (matches!(self.binding, Binding::Base)
-                    && matches!(self.name.as_str(), "^" | "%%" | "%/%"))
-            {
-                positional.push(arg);
-            } else {
-                let j = self.params.iter().position(|(name, _)| *name == tag)?;
-                if values[j].replace(arg).is_some() {
-                    return None;
-                }
-            }
-        }
-        let mut positional = positional.into_iter();
-        for arg in &mut values {
-            *arg = arg
-                .take()
-                .or_else(|| positional.next())
-                .filter(|x| !x.is_missing_arg());
+        let params: Vec<_> = self.params.iter().map(|(name, _)| name.as_str()).collect();
+        let values = match_arguments(call, &params, self.target.arithmetic)?;
+        // Eager primitives evaluate supplied expressions in source order.
+        // Closures (including stats wrappers) force promises in their bodies.
+        if self.primitive && !values.iter().flatten().map(|v| v.0).is_sorted() {
+            self.target.source_order = source_order(&values);
         }
         let mut args: Vec<_> = values
             .into_iter()
             .zip(&self.params)
             .map(|(arg, (_, default))| {
-                arg.map(Argument::Supplied)
+                arg.map(|(_, x)| x)
+                    .filter(|x| !x.is_missing_arg())
+                    .map(Argument::Supplied)
                     .or_else(|| default.map(Argument::Default))
             })
             .collect();
@@ -304,7 +327,9 @@ pub fn resolve(record: Record) -> Option<Function> {
         .collect();
     let package = record.elt(2).ok()?;
     let mut alternative = None;
+    let mut primitive = false;
     let binding = if let Some(pkg) = package.as_str() {
+        primitive = record.elt(4).ok()?.as_bool()?;
         alternative = native_target(&record.elt(3).ok()?);
         if namespace.is_some_and(|p| p.as_str() != pkg) {
             return None;
@@ -335,8 +360,10 @@ pub fn resolve(record: Record) -> Option<Function> {
         None
     };
     Some(Function {
+        primitive,
         target: Target {
             native,
+            source_order: Vec::new(),
             draw_kind,
             adjustment: None,
             callable: None,

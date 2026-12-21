@@ -25,6 +25,21 @@ for (input in list(2, x, m, matrix(x, 3, 2), matrix(1, 1, 1), numeric(),
 }
 stopifnot(identical(before, serialize(m, NULL)))
 
+# R has read the first operand and resolved the outer operator when the
+# second argument signals. A handler may change both bindings.
+warning_case <- function(fast, mask) {
+    add <- function(a, b) a + b
+    if (fast) add <- accelerate(add)
+    x <- 10
+    withCallingHandlers(add(x, matrix(1:3, 2, 2)), warning = function(w) {
+        x <<- 100
+        if (mask) assign("+", function(a, b) 42, envir = environment(add))
+        invokeRestart("muffleWarning")
+    })
+}
+for (mask in c(FALSE, TRUE))
+    stopifnot(identical(warning_case(FALSE, mask), warning_case(TRUE, mask)))
+
 # Vector recycling and lazy argument evaluation in a conditional return.
 local({
     f <- function(x, y, use) {
