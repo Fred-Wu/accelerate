@@ -10,6 +10,8 @@ mod map;
 mod offsets;
 mod sequence;
 mod simd;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod unwind;
 
 use super::runtime::{Entry, Rmath};
 use super::shape::Access;
@@ -45,6 +47,8 @@ pub struct Counts {
 // The pointer never leaves its owning plan.
 pub struct Kernel {
     module: Option<JITModule>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    unwind: unwind::Table,
     entry: Entry,
     pub output_kind: Option<i32>,
 }
@@ -79,6 +83,8 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.unwind.unregister();
         if let Some(module) = self.module.take() {
             unsafe { module.free_memory() }
         }
@@ -131,17 +137,34 @@ pub fn compile(
     emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
-    if module.define_function(id, &mut ctx).is_err()
-        || (has_loops && interrupt::define(&mut module, poll).is_none())
-        || module.finalize_definitions().is_err()
-    {
+    let mut finalize = || {
+        module.define_function(id, &mut ctx).ok()?;
+        let poll_ctx = if has_loops {
+            Some(interrupt::define(&mut module, poll)?)
+        } else {
+            None
+        };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let functions = std::iter::once((id, &ctx)).chain(poll_ctx.as_ref().map(|c| (poll, c)));
+            unwind::finalize(&mut module, functions)
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            drop(poll_ctx);
+            module.finalize_definitions().ok()
+        }
+    };
+    let Some(_unwind) = finalize() else {
         unsafe { module.free_memory() }
         return None;
-    }
+    };
     let code = module.get_finalized_function(id);
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     Some(Kernel {
         module: Some(module),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        unwind: _unwind,
         output_kind,
         entry,
     })

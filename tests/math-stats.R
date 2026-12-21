@@ -230,6 +230,19 @@ stopifnot(length(expected[[2L]]) == 1L, identical(observe(g, values), expected),
           accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
 stopifnot(identical(g(0:3), f(0:3)), accelerate:::loop_stats(g)[[1L]]["runs"] == 1)
 
+# A warning must unwind through the generated frame even when R promotes
+# it to an error. The same kernel must still work on the following call.
+local({
+    old <- options(warn = 2)
+    on.exit(options(old))
+    message_for <- function(fun) tryCatch(fun(c(1, 0.5)), error = conditionMessage)
+    expected <- message_for(f)
+    stopifnot(is.character(expected), identical(message_for(g), expected),
+              identical(g(0:3), f(0:3)))
+    counts <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(counts["retries"] == 2, counts["runs"] == 2)
+})
+
 # R owns the diagnostics when callers supply mutually exclusive parameters.
 f <- mapped(quote(pgamma(x[i], 2, rate = 2, scale = 0.5)))
 stopifnot(identical(observe(accelerate(f), x), observe(f, x)))

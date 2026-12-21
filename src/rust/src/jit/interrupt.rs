@@ -18,7 +18,7 @@ pub(super) fn declare(module: &mut JITModule) -> Option<FuncId> {
 
 // Save live registers only on a poll. A normal C call inside the loop
 // can force the accumulator onto the stack on every iteration.
-pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<()> {
+pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<cranelift_codegen::Context> {
     let mut ctx = module.make_context();
     let native = ctx.func.signature.call_conv;
     ctx.func.signature = module
@@ -45,7 +45,8 @@ pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<()> {
     b.ins().return_(&[]);
     b.seal_all_blocks();
     b.finalize(module.target_config());
-    module.define_function(id, &mut ctx).ok()
+    module.define_function(id, &mut ctx).ok()?;
+    Some(ctx)
 }
 
 impl Emitter<'_, '_> {

@@ -120,6 +120,16 @@ fn rollback_safe_seed() -> bool {
     let Some(&code) = seed.as_integer_slice().and_then(|s| s.first()) else {
         return false;
     };
+    rollback_safe_kind(code, seed.len(), cfg!(r_binom_kind))
+}
+
+fn rollback_safe_kind(code: i32, len: usize, has_binom_kind: bool) -> bool {
+    // R versions with RNGkind(binom.kind=) store the binomial algorithm
+    // above the single decimal digit for sample.kind. Both BTPE variants
+    // use the generator state saved in .Random.seed.
+    if code < 0 || code / 100_000 > i32::from(has_binom_kind) {
+        return false;
+    }
     let size = match code % 100 {
         0 => 4,
         1 | 2 => 3,
@@ -128,9 +138,9 @@ fn rollback_safe_seed() -> bool {
         7 => 7,
         _ => return false,
     };
-    seed.len() == size
+    len == size
         && matches!((code / 100) % 100, 0 | 1 | 4 | 5)
-        && matches!(code / 10000, 0 | 1)
+        && matches!((code / 10_000) % 10, 0 | 1)
 }
 
 const UNBOUND: i32 = 0;
@@ -670,4 +680,23 @@ pub fn callback_function(sym: &Symbol, frame: &Environment) -> Option<Function> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rollback_safe_kind;
+
+    #[test]
+    fn seed_fields_follow_the_host_rng_format() {
+        assert!(rollback_safe_kind(10_403, 626, false));
+        assert!(!rollback_safe_kind(110_403, 626, false));
+        for code in [403, 10_403, 100_403, 110_403] {
+            assert!(rollback_safe_kind(code, 626, true));
+            assert!(!rollback_safe_kind(code, 625, true));
+        }
+        // Unknown binomial and sample kinds, Box-Muller and user generators.
+        for code in [210_403, 120_403, 110_203, 110_303, 110_405, i32::MIN] {
+            assert!(!rollback_safe_kind(code, 626, true));
+        }
+    }
 }

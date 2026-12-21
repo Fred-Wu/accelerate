@@ -46,6 +46,20 @@ check(quote(rbeta(1, 2, x[i] + runif(1), ncp = 1)), c(1, NA_real_), retry = TRUE
 check(quote(rpois(1, x[i])), c(2, 3, -1, 2), retry = TRUE)
 check(quote(runif(1) + dpois(x[i], 2)), c(1, 0.5, 3), retry = TRUE)
 
+# The binomial algorithm and the sampling algorithm occupy different
+# digits of the seed. Both binomial algorithms support native retries.
+if ("binom.kind" %in% names(formals(RNGkind))) {
+    local({
+        previous <- RNGkind()
+        on.exit(do.call(RNGkind, as.list(previous)))
+        for (kind in c("BTPE", "Buggy BTPE")) {
+            suppressWarnings(RNGkind(binom.kind = kind))
+            check(quote(rbinom(1, 120, 0.4)))
+            check(quote(rbinom(1, 120, 0.4) + x[i]), c(1, NA_real_), retry = TRUE)
+        }
+    })
+}
+
 # Primitives evaluate expressions in source order, even when exact names
 # move the values to other slots. Closures force their own arguments.
 for (expr in alist(round(digits = runif(1) * 3, x = runif(1)),

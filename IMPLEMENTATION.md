@@ -12,7 +12,7 @@ The generated entry point installs extendr's panic hook. The registration bridge
 
 On macOS the Rcpp bridge uses Rust's deployment target and links the wrapper generator with the C++ runtime selected by the compiler. Windows builds use Rtools and the `x86_64-pc-windows-gnu` Rust toolchain. `src/Makevars.ucrt` includes the generated Windows rules and adds the system libraries and Rust flags needed for source-only Windows imports.
 
-After changing dependencies, refresh `Cargo.lock` and run `python3 tools/vendor-rust.py` with Python 3.11 or later. This maintainer step uses `cargo vendor --locked`, updates `inst/COPYRIGHTS` and creates the compressed source archive. The archive excludes precompiled Windows libraries. Rust generates Windows imports from the API declarations. The bundled extendr-ffi build script links to the installing R's shared library when present. On Unix with static R, the host resolves R symbols.
+After changing dependencies, refresh `Cargo.lock` and run `Rscript tools/vendor-rust.R` from the repository root. This maintainer script uses `cargo vendor --locked` to collect sources and `jsonlite` to read Cargo's metadata and checksums. It updates `inst/COPYRIGHTS` and `src/rust/vendor.tar.xz`. The archive excludes precompiled Windows libraries and binary test fixtures. Rust generates Windows imports from the API declarations. The bundled extendr-ffi build script links to the installing R's shared library when present. On Unix with static R, the host resolves R symbols.
 
 Run these commands from the package root.
 
@@ -79,13 +79,13 @@ The registry takes argument names and defaults from R. During planning `function
 
 The compiler preserves the integer result type of `abs` on integer and logical inputs. Compiled calls use the scalar routine's rounding and sign of zero. For example, `exp(-x)` can differ from R's vector approximation `1 - x` for very small `x`. The compiled calculation continues with the scalar result.
 
-Each invocation checks the current bindings, including unqualified names from `stats`. Qualified calls use the specified namespace. A NaN result returns control to R for the original calculation and its warnings. Some Rmath routines can signal a warning and return a finite value. For these routines, a condition handler surrounds the whole kernel. A warning or error discards the private output so the original R code can signal it once at the correct iteration. Kernels using Wilcoxon or signed-rank functions release Rmath's scratch storage after execution.
+Each invocation checks the current bindings, including unqualified names from `stats`. Qualified calls use the specified namespace. A NaN result returns control to R for the original calculation and its warnings. Some Rmath routines can signal a warning and return a finite value. For these routines, a condition handler surrounds the whole kernel. On Windows x64, each kernel registers Cranelift's unwind information for its entry point and interrupt helper so Windows can traverse generated frames to reach R's handler. The kernel unregisters the function table before releasing its code. A warning or error discards the private output so the original R code can signal it once at the correct iteration. Kernels using Wilcoxon or signed-rank functions release Rmath's scratch storage after execution.
 
 Predicates can examine a missing element before the ordinary arithmetic checks run. Integer and logical elements use R's missing integer sentinel. For doubles, `is.na` recognizes all NaNs and `is.nan` uses `R_IsNaN` to distinguish ordinary NaNs from R's missing-value representation. Scalar minimum and maximum retain the first value on ties, including signed zeros.
 
 ### Single random draws
 
-The count argument must equal one. The generated loop calls `GetRNGstate` on the first executed draw and `PutRNGstate` after the final successful guard. Skipped calls leave the seed untouched. A failed numerical guard discards private output and leaves the original seed for R to reload. The compiler preserves discrete result types. For noncentral beta, F and Student's t, it evaluates `shape2`, `df2` or `df` between the two draws, including any random calls in that argument. Box-Muller and user generators can keep state outside `.Random.seed` and use R execution. The conditional search optimization excludes random draws.
+The count argument must equal one. The generated loop calls `GetRNGstate` on the first executed draw and `PutRNGstate` after the final successful guard. Skipped calls leave the seed untouched. A failed numerical guard discards private output and leaves the original seed for R to reload. The compiler preserves discrete result types. For noncentral beta, F and Student's t, it evaluates `shape2`, `df2` or `df` between the two draws, including any random calls in that argument. The build detects whether R supports `RNGkind(binom.kind = ...)`. On those versions, the seed check validates the sampling and binomial fields separately and accepts both BTPE variants. Box-Muller and user generators can keep state outside `.Random.seed` and use R execution. The conditional search optimization excludes random draws.
 
 ### Scalar inputs to R stats exports
 
@@ -196,7 +196,7 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 ## Validation
 
-`.github/workflows/R-CMD-check.yaml` runs on pushes, pull requests and manual dispatches. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs. The workflow has read-only repository access.
+`.github/workflows/R-CMD-check.yaml` runs only on pull requests. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs. The workflow has read-only repository access.
 
 | Group | Platforms | Toolchains |
 | --- | --- | --- |

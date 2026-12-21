@@ -12,7 +12,11 @@ fn main() {
         .args([
             "--vanilla",
             "-e",
-            "cat(R.home('include'), system.file('include', package='Rcpp', mustWork=TRUE), sep='\\n')",
+            // Windows Rscript needs the entire -e expression on one line.
+            concat!(
+                "cat(R.home('include'), system.file('include', package='Rcpp', mustWork=TRUE), ",
+                "'binom.kind' %in% names(formals(base::RNGkind)), sep='\\n')",
+            ),
         ])
         .output()
         .expect("Rscript is required to locate the R and Rcpp headers");
@@ -25,6 +29,11 @@ fn main() {
     let mut paths = paths.lines();
     let r = paths.next().expect("R include directory");
     let rcpp = paths.next().expect("Rcpp include directory");
+    println!("cargo:rustc-check-cfg=cfg(r_binom_kind)");
+    if paths.next() == Some("TRUE") {
+        println!("cargo:rustc-cfg=r_binom_kind");
+    }
+    println!("cargo:rerun-if-changed={r}/Rversion.h");
     println!("cargo:rerun-if-changed={r}/Rmath.h");
     println!("cargo:rerun-if-changed={rcpp}/Rcpp/Rmath.h");
     println!("cargo:rerun-if-changed={rcpp}/Rcpp/sugar/functions/math.h");
