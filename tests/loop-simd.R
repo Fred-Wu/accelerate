@@ -70,6 +70,120 @@ local({
     stopifnot(equal(g(x), columns(x)), counts(g)["runs"] == 1,
               counts(g)["simd_elements"] == 3 * paired(5))
 
+    # Row inputs are shared by adjacent columns. Reuse the kernel across
+    # partial blocks, a single odd row and every possible column remainder.
+    update <- function(a, x, y, n, p) {
+        for (j in seq_len(p))
+            for (i in seq_len(n))
+                a[i, j] <- a[i, j] - x[i] * y[j]
+        list(a, i, j)
+    }
+    g <- accelerate(update)
+    total <- 0
+    for (dims in list(c(1L, 4L), c(2L, 3L), c(5L, 6L), c(32769L, 9L))) {
+        n <- dims[1L]
+        p <- dims[2L]
+        x <- rep(c(-0, 1.25, 0, -2.5), length.out = n)
+        y <- seq_len(p) / 3
+        a <- matrix(rep(c(0, -0, -1), length.out = (n + 1L) * (p + 1L)), n + 1L)
+        stopifnot(equal(g(a, x, y, n, p), update(a, x, y, n, p)))
+        total <- total + p * paired(n)
+        stopifnot(counts(g)["simd_elements"] == total)
+    }
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 4)
+
+    # A late failure must discard earlier stores and preserve the caller.
+    a <- matrix(1, 9L, 7L)
+    x <- as.double(1:9)
+    for (y in list(c(1:6, NA_real_), c(1:3, NaN, 5:7), rep(1, 6))) {
+        stopifnot(equal(g(a, x, y, 9L, 7L), update(a, x, y, 9L, 7L)), all(a == 1))
+    }
+    stopifnot(counts(g)["retries"] == 3, counts(g)["simd_elements"] == total)
+
+    # The last column's scalar and the input matrix survive an aliased call.
+    affine <- function(a, b, x, y) {
+        for (j in seq_along(y)) {
+            u <- y[j] / 2
+            for (i in seq_along(x)) a[i, j] <- b[i, j] * x[i] + u
+        }
+        list(a, b, i, j, u)
+    }
+    g <- accelerate(affine)
+    y <- as.double(1:7)
+    stopifnot(equal(g(a, a, x, y), affine(a, a, x, y)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == 7 * paired(9))
+
+    # A column read before a write keeps its original value even when the
+    # selected row is also part of the packed update or the scalar remainder.
+    saved <- function(a, x, k) {
+        for (j in seq_len(ncol(a))) {
+            u <- a[k, j]
+            a[k, j] <- u / 3
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i] * u
+        }
+        list(a, i, j, u)
+    }
+    g <- accelerate(saved)
+    for (k in c(1L, 9L)) stopifnot(equal(g(a, x, k), saved(a, x, k)))
+    stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
+
+    # A repeated update preserves the order of each cell's contributions.
+    # The final two terms expose reassociation and an incorrect resume value.
+    accumulate <- function(a, x, y) {
+        for (k in seq_len(ncol(x))) {
+            for (j in seq_len(ncol(a))) {
+                for (i in seq_len(nrow(a))) {
+                    a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+                }
+            }
+        }
+        list(a, i, j, k)
+    }
+    g <- accelerate(accumulate)
+    total <- 0
+    for (n in c(511L, 512L, 513L, 1025L)) {
+        a <- matrix(1, n, 7L)
+        x <- matrix(rep(c(1e16, -1e16, 1), each = n + 1L), n + 1L)
+        y <- matrix(rep(as.double(1:7), each = 4L), 4L)
+        stopifnot(equal(g(a, x, y), accumulate(a, x, y)))
+        total <- total + paired(n) * 7 * 3
+        stopifnot(counts(g)["simd_elements"] == total)
+    }
+    y[3, 7] <- NaN
+    stopifnot(equal(g(a, x, y), accumulate(a, x, y)), counts(g)["retries"] == 1,
+              counts(g)["simd_elements"] == total, all(a == 1))
+
+    # A second input can also supply a column for each pass.
+    scale_add <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] * x[i, k] + y[j, k]
+        list(a, i, j, k)
+    }
+    g <- accelerate(scale_add)
+    a <- matrix(seq_len(63L) / 5, 9L)
+    x <- matrix(seq_len(18L) / 3, 9L)
+    y <- matrix(seq_len(14L) / 7, 7L)
+    stopifnot(equal(g(a, x, y), scale_add(a, x, y)), counts(g)["runs"] == 1,
+              counts(g)["simd_elements"] == 14 * paired(9))
+
+    # Cross-column dependences and changing row limits keep source order.
+    x <- as.double(1:9)
+    dependent <- function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, 1L] + x[i]
+        a
+    }
+    triangle <- function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(j)) a[i, j] <- a[i, j] + x[i]
+        list(a, i, j)
+    }
+    for (f in list(dependent, triangle)) {
+        g <- accelerate(f)
+        stopifnot(equal(g(a, x), f(a, x)), counts(g)["runs"] == 1)
+    }
+
     # The leading and trailing update forms have different exit counters.
     descending <- function(x) {
         y <- numeric(length(x))

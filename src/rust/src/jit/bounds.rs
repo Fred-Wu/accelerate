@@ -66,6 +66,18 @@ pub(super) fn shifted(expr: &Expr) -> Option<(usize, i64)> {
 }
 
 impl Emitter<'_, '_> {
+    pub(super) fn matrix_span(&mut self, id: usize, rows: Value, cols: Value) {
+        self.read(id);
+        for (count, dim) in [
+            (rows, offset_of!(Slot, rows)),
+            (cols, offset_of!(Slot, cols)),
+        ] {
+            let size = self.dim(id, dim);
+            let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, count, size);
+            self.guard(fits);
+        }
+    }
+
     pub(super) fn proven_offset(
         &mut self,
         expr: &Expr,

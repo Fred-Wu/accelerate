@@ -69,9 +69,12 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
+        let counted = matches!(items, Items::Indices { last: None, .. });
+        if counted && let Some(plan) = self.update_plan(id, body) {
+            return self.emit_updates(plan, start, len);
+        }
         let counter = self.counter(start);
         let end = self.b.create_block();
-        let counted = matches!(items, Items::Indices { last: None, .. });
         let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {
             Some(self.emit_tiles(plan, start, len)?)
         } else {
