@@ -28,9 +28,19 @@ enum Items {
 
 impl Emitter<'_, '_> {
     pub(super) fn for_loop(&mut self, id: usize, sequence: &Sequence, body: &Stmt) -> Option<()> {
-        let (len, items) = self.sequence(sequence)?;
         // A guard search can resume partway through a sequence.
         let start = self.dim(id, offset_of!(Slot, start));
+        self.for_from(id, sequence, body, start)
+    }
+
+    pub(super) fn for_from(
+        &mut self,
+        id: usize,
+        sequence: &Sequence,
+        body: &Stmt,
+        start: Value,
+    ) -> Option<()> {
+        let (len, items) = self.sequence(sequence)?;
         // Empty sequences already use R. Checking the initial position
         // once lets the body dominate normal exits, including its writes.
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
@@ -61,9 +71,13 @@ impl Emitter<'_, '_> {
     ) -> Option<()> {
         let counter = self.counter(start);
         let end = self.b.create_block();
-        let prefix = if let Items::Indices { last: None, .. } = items
-            && let Some(plan) = self.reduction(id, body)
-        {
+        let counted = matches!(items, Items::Indices { last: None, .. });
+        let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {
+            Some(self.emit_tiles(plan, start, len)?)
+        } else {
+            None
+        };
+        let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
         } else if let Items::Indices { first, stride, .. } = items
             && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
@@ -127,7 +141,12 @@ impl Emitter<'_, '_> {
         }
         // Both fallthrough and next test the advanced counter. Break
         // goes straight to the end with the current one-based index.
-        self.loop_body(body, advance, end)?;
+        if let Some(tiles) = tiles {
+            self.finish_column(tiles, k, next)?;
+            self.b.ins().jump(advance, &[]);
+        } else {
+            self.loop_body(body, advance, end)?;
+        }
         self.b.switch_to_block(advance);
         let more = self.b.ins().icmp(I::UnsignedLessThan, next, len);
         self.b.ins().brif(more, top, &[], end, &[]);
