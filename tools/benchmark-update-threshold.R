@@ -71,7 +71,7 @@ compare <- function(rows, columns, passes, trials = 8L) {
                round(apply(times, 2:3, median), 3), row.names = NULL)
 }
 
-# Sample both architectures' boundaries on both runners for direct comparison.
+# Sample both architectures' boundaries on every runner for direct comparison.
 cases <- rbind(
     cbind(256L, 512L, c(8L, 13:16, 23:25, 32L, 40L)),
     cbind(32L, 1024L, c(32L, 55:57, 64L, 95:97, 128L, 160L)),
@@ -86,5 +86,7 @@ cases <- rbind(
 )
 invisible(compare(128L, 64L, 2L, trials = 2L))
 results <- lapply(seq_len(nrow(cases)), function(i) compare(cases[i, 1L], cases[i, 2L], cases[i, 3L]))
-cat(R.version.string, R.version$platform, "\nMedian milliseconds\n")
+cat(R.version.string, R.version$platform, "\n")
+if (.Platform$OS.type == "windows") cat(Sys.getenv("PROCESSOR_IDENTIFIER"), "\n")
+cat("Median milliseconds\n")
 print(do.call(rbind, results), row.names = FALSE)
