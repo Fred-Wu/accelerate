@@ -1,6 +1,8 @@
 //! Ordered reductions over contiguous double inputs. Two adjacent rows can
 //! share loads and products, but their contributions must enter the running
 //! total in order. With independent columns each lane owns a whole result.
+mod tiles;
+
 use super::{
     DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, MEM, Number, Slot, Stmt, UNBOUND, Value,
     simd,
@@ -40,6 +42,7 @@ impl Emitter<'_, '_> {
         at: &[Expr],
         row: usize,
         group: Option<usize>,
+        outer: Option<usize>,
     ) -> Option<Input> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
@@ -47,7 +50,7 @@ impl Emitter<'_, '_> {
         let column = match at {
             [Expr::Scalar(i)] if *i == row => None,
             [Expr::Scalar(i), Expr::Scalar(j)] if *i == row => {
-                if Some(*j) != group && self.locals[*j].index.is_none() {
+                if Some(*j) != group && Some(*j) != outer && self.locals[*j].index.is_none() {
                     return None;
                 }
                 Some(*j)
@@ -57,7 +60,14 @@ impl Emitter<'_, '_> {
         Some(Input { id, column })
     }
 
-    pub(super) fn reduction<'a>(&self, id: usize, body: &'a Stmt) -> Option<Reduction<'a>> {
+    // The tile planner can inspect a nested reduction before emitting its
+    // enclosing loop. In that case the outer index has no live value yet.
+    pub(super) fn reduction<'a>(
+        &self,
+        id: usize,
+        body: &'a Stmt,
+        outer: Option<usize>,
+    ) -> Option<Reduction<'a>> {
         if self.counts.is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
@@ -80,7 +90,7 @@ impl Emitter<'_, '_> {
                 if !at.is_empty() || s != result || !fixed {
                     return None;
                 }
-                let output = self.reduction_input(*dst, indices, id, None)?;
+                let output = self.reduction_input(*dst, indices, id, None, outer)?;
                 let group = Group {
                     column: id,
                     row: *i,
@@ -107,7 +117,11 @@ impl Emitter<'_, '_> {
         }
         let group = match group {
             Some((s, g)) if s == *acc && matches!(self.locals[s].kind, DOUBLE | UNBOUND) => Some(g),
-            None if self.locals[*acc].kind == DOUBLE => None,
+            None if self.locals[*acc].kind == DOUBLE
+                || (outer.is_some() && self.locals[*acc].kind == UNBOUND) =>
+            {
+                None
+            }
             _ => return None,
         };
         let column = group.as_ref().map(|g| g.column);
@@ -118,7 +132,7 @@ impl Emitter<'_, '_> {
             if group.as_ref().is_some_and(|g| g.output.id == *src) {
                 return None;
             }
-            self.reduction_input(*src, at, row, column)
+            self.reduction_input(*src, at, row, column, outer)
         };
         let (x, y) = match term.as_ref() {
             Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),

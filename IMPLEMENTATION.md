@@ -1,4 +1,4 @@
-# accelerate 0.0.1
+# accelerate 0.0.2
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.1.tar.gz
+R CMD check accelerate_0.0.2.tar.gz
 ```
 
 ```r
@@ -137,9 +137,19 @@ Each assignment contributes to a two-lane validity mask. A missing or NaN result
 
 On x86-64 and ARM64, `jit/reduction.rs` recognises a single double accumulator updated with `+` or `*` over `seq_len()` or `seq_along()`. The term can be an element, a product of two elements or the square of an element. Each input must advance by one row per iteration. For a single dot product such as `s <- s + x[i] * y[i]`, the compiler multiplies adjacent pairs in SIMD and adds each product to `s` in row order. The last odd row uses the scalar loop.
 
-The compiler can also group four independent results when the enclosing loop initialises the accumulator with a double literal, runs the reduction with a fixed row count and stores the result in `out[k]` or `out[k, j]`. For example, the OLS loop uses `x[i, k] * x[i, j]`. Two SIMD registers hold four separate sums for consecutive values of `k` and share the value of `x[i, j]`. Each sum retains the original arithmetic order. Remaining columns use the single-result path. A changing row count or a read from the destination prevents grouping.
+The compiler can group four independent results when the enclosing loop initialises the accumulator with a double literal, runs the reduction with a fixed row count and stores the result in `out[k]` or `out[k, j]`. Two SIMD registers hold four separate results for consecutive values of `k`. Remaining columns use the single-result path. A changing row count or a read from the destination prevents grouping.
 
 The generated code validates the input and output spans on each invocation and polls for interrupts inside the row loop. Addition and multiplication propagate NaNs, so the compiler checks each final accumulator before publishing the results. Failed checks use the existing R retry path. The last completed iteration supplies the accumulator and both loop variables. The `simd_elements` counter counts each row processed in a packed result once.
+
+### Cache blocking and SIMD tiles
+
+`jit/reduction/tiles.rs` recognises an outer loop over `j` containing independent column dot products of the form `s <- s + x[i, k] * y[i, j]` with a store to `out[k, j]`. The inputs can be the same matrix. The row count must be invariant across both column loops. A fixed count for `k` gives a rectangle. The upper triangle uses `k in seq_len(j)`.
+
+The compiler traverses up to 1,024 input rows at a time across all complete 4 × 4 output tiles. Each row supplies four values from each input. Eight two-lane accumulators hold the 16 dot products. Each lane performs a separate multiplication and addition in increasing row order. The first block starts from the R initialiser. Each subsequent block resumes from the exact running values in the private output buffer. The compiler checks both lanes before storing each pair.
+
+In an upper triangle, columns 4 through 7 share output rows 1 through 4, columns 8 through 11 share rows 1 through 8, and so on. The column loop resumes at the first uncovered result using the four-result and single-result paths. A fully covered column supplies the final accumulator from its last output cell and retains the final loop indices. Cells outside the requested region keep their original values.
+
+The outer loop may also compute an independent reduction for each `j`, such as the last column of the OLS example. The compiler checks the input and output bindings and the loop bounds before reordering work. When both reductions write to the same matrix, a runtime check requires the additional column to lie beyond the tiled loop's entire output range. Overlap keeps the original column order.
 
 ### Partial compilation
 
