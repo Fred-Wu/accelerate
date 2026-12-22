@@ -10,6 +10,7 @@ pub(super) enum Input {
     Scalar,
     Buffer(Value),
     Shared(usize),
+    Packed(Value),
 }
 
 #[derive(Clone, Copy)]
@@ -33,11 +34,11 @@ pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> 
 
 // Only operations that propagate a missing double through every enclosing
 // expression can defer the validity check to the next assignment.
-fn arithmetic(expr: &Expr, access: &mut impl FnMut(usize, &[Expr], bool) -> bool) -> bool {
+pub(super) fn arithmetic(expr: &Expr, access: &mut impl FnMut(usize, &[Expr]) -> bool) -> bool {
     match expr {
         Expr::Literal(_, DOUBLE) => true,
-        Expr::Scalar(id) => access(*id, &[], false),
-        Expr::Element(id, at) => access(*id, at, false),
+        Expr::Scalar(id) => access(*id, &[]),
+        Expr::Element(id, at) => access(*id, at),
         Expr::Call(target, args) => square(target, args).is_some_and(|x| arithmetic(x, access)),
         Expr::Unary(op, x) => matches!(op.as_str(), "+" | "-") && arithmetic(x, access),
         Expr::Binary(op, x, y) => {
@@ -84,7 +85,7 @@ impl<'a> Plan<'a> {
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            if !arithmetic(rhs, access) || !access(id, indices, true) {
+            if !arithmetic(rhs, &mut |id, at| access(id, at, false)) || !access(id, indices, true) {
                 return None;
             }
             self.statements.push((id, rhs));
@@ -113,15 +114,58 @@ impl Emitter<'_, '_> {
         }
     }
 
-    // Return the number of logical iterations completed. The original
-    // emitter handles the tail and every non-contiguous traversal.
-    pub(super) fn simd_prefix(&mut self, plan: Plan, count: Value, stride: Value) -> Option<Value> {
+    pub(super) fn begin_pairs(&mut self) {
         let mask = self.b.declare_var(I64X2);
         let ones = self.b.ins().iconst(I64, -1);
         let initial = self.b.ins().splat(I64X2, ones);
         self.b.def_var(mask, initial);
         self.lane_mask = Some(mask);
+    }
 
+    pub(super) fn finish_pairs(&mut self) -> Option<()> {
+        let mask = self.lane_mask.take()?;
+
+        // Output storage is private until all packed and scalar checks pass.
+        let valid = self.b.use_var(mask);
+        let ok = self.b.ins().vall_true(valid);
+        self.guard(ok);
+        Some(())
+    }
+
+    pub(super) fn packed_values(&mut self, plan: &Plan, bytes: Value) -> Option<Vec<Local>> {
+        let clean = self.b.ins().iconst(I32, 0);
+        let empty = self.b.ins().f64const(0.);
+        let mut packed = Vec::with_capacity(self.locals.len());
+        for (id, input) in plan.inputs.iter().copied().enumerate() {
+            let value = match input {
+                // A complete fill may have uninitialised output storage.
+                Input::Fresh => self.broadcast(empty),
+                Input::Scalar => {
+                    let scalar = self.scalar_value(self.locals[id]);
+                    self.broadcast(scalar)
+                }
+                Input::Packed(value) => value,
+                Input::Shared(owner) => self.scalar_value(packed[owner]),
+                Input::Buffer(base) => {
+                    let addr = self.b.ins().iadd(base, bytes);
+                    self.b.ins().load(F64X2, MEM, addr, 0)
+                }
+            };
+            packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
+        }
+        let original = std::mem::replace(&mut self.locals, packed);
+        for &(id, rhs) in &plan.statements {
+            let result = self.expr(rhs)?;
+            self.assign(id, &[], result)?;
+        }
+        let packed = std::mem::replace(&mut self.locals, original);
+        Some(packed)
+    }
+
+    // Return the number of logical iterations completed. The original
+    // emitter handles the tail and every non-contiguous traversal.
+    pub(super) fn simd_prefix(&mut self, plan: Plan, count: Value, stride: Value) -> Option<Value> {
+        self.begin_pairs();
         let zero = self.b.ins().iconst(I64, 0);
         let magnitude = self.b.ins().iabs(stride);
         let unit = self.b.ins().icmp_imm_s(I::Equal, magnitude, 1);
@@ -137,31 +181,7 @@ impl Emitter<'_, '_> {
 
         let delta = self.b.ins().imul(k, stride);
         let bytes = self.b.ins().imul_imm_s(delta, 8);
-        let clean = self.b.ins().iconst(I32, 0);
-        let empty = self.b.ins().f64const(0.);
-        let mut packed = Vec::with_capacity(self.locals.len());
-        for (id, input) in plan.inputs.into_iter().enumerate() {
-            let value = match input {
-                // A complete fill may have uninitialised output storage.
-                Input::Fresh => self.broadcast(empty),
-                Input::Scalar => {
-                    let scalar = self.scalar_value(self.locals[id]);
-                    self.broadcast(scalar)
-                }
-                Input::Shared(owner) => self.scalar_value(packed[owner]),
-                Input::Buffer(base) => {
-                    let addr = self.b.ins().iadd(base, bytes);
-                    self.b.ins().load(F64X2, MEM, addr, 0)
-                }
-            };
-            packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
-        }
-        let original = std::mem::replace(&mut self.locals, packed);
-        for (id, rhs) in plan.statements {
-            let result = self.expr(rhs)?;
-            self.assign(id, &[], result)?;
-        }
-        let packed = std::mem::replace(&mut self.locals, original);
+        let packed = self.packed_values(&plan, bytes)?;
         for (id, output) in plan.outputs {
             let value = self.scalar_value(packed[id]);
             match output {
@@ -184,12 +204,7 @@ impl Emitter<'_, '_> {
         self.b.def_var(position, next);
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(end);
-        self.lane_mask = None;
-
-        // Output storage is private until all packed and scalar checks pass.
-        let valid = self.b.use_var(mask);
-        let ok = self.b.ins().vall_true(valid);
-        self.guard(ok);
+        self.finish_pairs()?;
         self.count_simd(limit);
         Some(limit)
     }

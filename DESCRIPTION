@@ -1,7 +1,7 @@
 Package: accelerate
 Type: Package
 Title: Just-in-Time Compilation of Numerical R Functions and Loops
-Version: 0.0.2
+Version: 0.0.3
 Authors@R: c(
     person("Jianyun", "Wu", role = c("aut", "cre", "cph"),
            email = "jianyun.fred.wu@hotmail.com"),

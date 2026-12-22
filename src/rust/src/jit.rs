@@ -13,6 +13,7 @@ mod sequence;
 mod simd;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod unwind;
+mod updates;
 
 use super::runtime::{Entry, Rmath};
 use super::shape::Access;
