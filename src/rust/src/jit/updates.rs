@@ -13,6 +13,10 @@ use std::mem::offset_of;
 const PANEL_ROWS: i64 = 512;
 const BLOCK_ROWS: i64 = 32_768;
 const COLUMNS: i64 = 4;
+// A short panel covers at most 4 KiB of output. Limit the number of
+// simultaneous input columns when successive passes read y[j, k].
+const SHORT_ROWS: i64 = 128;
+const PASS_BATCH: i64 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
@@ -29,7 +33,7 @@ enum Source {
 struct Passes {
     id: usize,
     start: Value,
-    len: Value,
+    end: Value,
 }
 
 pub(super) struct Update<'a> {
@@ -210,7 +214,11 @@ impl Emitter<'_, '_> {
             (
                 zero,
                 self.sequence_len(columns)?,
-                Some(Passes { id: k, start, len }),
+                Some(Passes {
+                    id: k,
+                    start,
+                    end: len,
+                }),
             )
         } else {
             (start, len, None)
@@ -220,9 +228,9 @@ impl Emitter<'_, '_> {
         for (id, source) in plan.sources.iter().enumerate() {
             match source {
                 Some(Source::Cell) if id != plan.dst => self.matrix_span(id, rows, len),
-                Some(Source::RowByPass) => self.matrix_span(id, rows, pass?.len),
-                Some(Source::ColumnByPass) => self.matrix_span(id, len, pass?.len),
-                Some(Source::PassByColumn) => self.matrix_span(id, pass?.len, len),
+                Some(Source::RowByPass) => self.matrix_span(id, rows, pass?.end),
+                Some(Source::ColumnByPass) => self.matrix_span(id, len, pass?.end),
+                Some(Source::PassByColumn) => self.matrix_span(id, pass?.end, len),
                 Some(Source::Row | Source::Column) => {
                     self.read(id);
                     let n = if *source == Some(Source::Row) {
@@ -241,31 +249,27 @@ impl Emitter<'_, '_> {
         let count = self.b.ins().isub(len, start);
         let full = self.b.ins().band_imm_s(count, -COLUMNS);
         let split = self.b.ins().iadd(start, full);
-        let position = self.counter(zero);
-        let top = self.loop_header();
-        let first = self.b.use_var(position);
-        let end = if plan.block_rows {
-            let height = if pass.is_some() {
-                PANEL_ROWS
-            } else {
-                BLOCK_ROWS
-            };
-            let next = self.b.ins().iadd_imm_s(first, height);
-            self.b.ins().umin(next, rows)
+        let columns = (start, split, len);
+        if let Some(pass) = pass {
+            let (height, step) = self.panel_shape(&plan, rows, full, pass.end);
+            self.block_range(pass.start, pass.end, step, |this, (start, end)| {
+                let batch = Passes { start, end, ..pass };
+                this.update_blocks(&mut plan, rows, columns, height, Some(batch))
+            })?;
         } else {
-            rows
-        };
-        self.update_columns(&mut plan, (first, end), start, split, COLUMNS, pass)?;
-        self.update_columns(&mut plan, (first, end), split, len, 1, pass)?;
-        self.b.def_var(position, end);
-        let done = self.b.ins().icmp(I::Equal, end, rows);
-        self.loop_test(done, top);
+            let height = if plan.block_rows {
+                self.b.ins().iconst(I64, BLOCK_ROWS)
+            } else {
+                rows
+            };
+            self.update_blocks(&mut plan, rows, columns, height, None)?;
+        }
 
         let even = self.b.ins().band_imm_s(rows, -2);
         let elements = self.b.ins().imul(even, count);
         let elements = if let Some(pass) = pass {
-            self.assign_integer(pass.id, pass.len)?;
-            let passes = self.b.ins().isub(pass.len, pass.start);
+            self.assign_integer(pass.id, pass.end)?;
+            let passes = self.b.ins().isub(pass.end, pass.start);
             self.b.ins().imul(elements, passes)
         } else {
             elements
@@ -274,6 +278,76 @@ impl Emitter<'_, '_> {
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
         self.assign_integer(plan.j, len)
+    }
+
+    // The access patterns belong to the kernel. The extents can change on
+    // every call, so choose the panel height and pass count in generated code.
+    fn panel_shape(
+        &mut self,
+        plan: &Update,
+        rows: Value,
+        full: Value,
+        passes: Value,
+    ) -> (Value, Value) {
+        let mut height = self.b.ins().iconst(I64, PANEL_ROWS);
+        let mut step = passes;
+        if plan.sources.contains(&Some(Source::ColumnByPass)) {
+            // Revisit adjacent j values before striding through too many
+            // columns of y. The transposed y[k, j] is contiguous in k.
+            let short = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThanOrEqual, rows, SHORT_ROWS);
+            let batch = self.b.ins().iconst(I64, PASS_BATCH);
+            step = self.b.ins().select(short, batch, step);
+        }
+        if plan.sources.contains(&Some(Source::RowByPass)) {
+            // Without a full group of output columns, read each tall x[, k]
+            // contiguously and reuse it across the remaining columns.
+            let narrow = self.b.ins().icmp_imm_s(I::Equal, full, 0);
+            let tall = self.b.ins().icmp(I::UnsignedGreaterThan, rows, height);
+            let stream = self.b.ins().band(narrow, tall);
+            let one = self.b.ins().iconst(I64, 1);
+            height = self.b.ins().select(stream, rows, height);
+            step = self.b.ins().select(stream, one, step);
+        }
+        (height, step)
+    }
+
+    // Both spans are nonempty after the sequence guards. Advance to the
+    // exclusive end of each block, including a partial final block.
+    fn block_range(
+        &mut self,
+        start: Value,
+        stop: Value,
+        step: Value,
+        emit: impl FnOnce(&mut Self, (Value, Value)) -> Option<()>,
+    ) -> Option<()> {
+        let position = self.counter(start);
+        let top = self.loop_header();
+        let first = self.b.use_var(position);
+        let next = self.b.ins().iadd(first, step);
+        let end = self.b.ins().umin(next, stop);
+        emit(self, (first, end))?;
+        self.b.def_var(position, end);
+        let done = self.b.ins().icmp(I::Equal, end, stop);
+        self.loop_test(done, top);
+        Some(())
+    }
+
+    fn update_blocks(
+        &mut self,
+        plan: &mut Update,
+        rows: Value,
+        (start, split, len): (Value, Value, Value),
+        height: Value,
+        pass: Option<Passes>,
+    ) -> Option<()> {
+        let zero = self.b.ins().iconst(I64, 0);
+        self.block_range(zero, rows, height, |this, block| {
+            this.update_columns(plan, block, start, split, COLUMNS, pass)?;
+            this.update_columns(plan, block, split, len, 1, pass)
+        })
     }
 
     fn update_columns(
@@ -303,7 +377,7 @@ impl Emitter<'_, '_> {
             self.update_panel(plan, first, end, column, width, Some(k))?;
             self.locals[pass.id].index = None;
             self.b.def_var(counter, next);
-            let finished = self.b.ins().icmp(I::Equal, next, pass.len);
+            let finished = self.b.ins().icmp(I::Equal, next, pass.end);
             self.loop_test(finished, header);
         } else {
             self.update_panel(plan, first, end, column, width, None)?;

@@ -159,7 +159,9 @@ The compiler validates the input and output spans for each invocation. Within a 
 
 A single pass uses blocks of up to 32,768 rows to reuse the row inputs across column groups. A column can first save a scalar and update a fixed row. When this setup reads or writes the destination, the group runs over the full column height so that setup executes exactly once per column.
 
-For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. The compiler applies all passes to a panel of up to 512 rows and four columns before advancing. Each cell receives its updates in increasing `k` order, with separate multiplication and addition. Only a nest without intervening statements and with invariant inner counts can use this traversal.
+For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. Only a nest without intervening statements and with invariant inner counts can use this traversal. Each cell receives its updates in increasing `k` order, with separate multiplication and addition.
+
+The cached kernel chooses the traversal on each call. By default it applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
 
 ### Partial compilation
 

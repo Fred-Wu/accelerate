@@ -43,6 +43,38 @@ check(function(n) {
     s
 }, 1000000000L)
 
+# Interrupt a repeated update with a partial panel and a column remainder.
+# The caller keeps the original matrix and the next call reuses the kernel.
+local({
+    update <- function(a, x, y, n) {
+        for (k in seq_len(n))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i] * y[j]
+        a
+    }
+    a <- matrix(1, 1025L, 7L)
+    x <- seq_len(nrow(a)) / 7
+    y <- seq_len(ncol(a)) / 3
+    g <- accelerate(update)
+    run <- function(n) {
+        force(n)
+        g(a, x, y, n)
+    }
+    expected <- update(a, x, y, 2L)
+    stopifnot(identical(run(2L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["simd_elements"] == 1024 * 7 * 2)
+    result <- limited(run, 200000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(a == 1), before["runs"] == 1,
+              identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(2L), expected))
+    after <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(after["runs"] == 2, after["kernels"] == 1, after["retries"] == 0)
+})
+
 # The outer Rmath handler must propagate the timeout without retrying in R.
 check(function(n) {
     s <- 0

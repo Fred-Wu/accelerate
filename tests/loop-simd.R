@@ -127,6 +127,23 @@ local({
     for (k in c(1L, 9L)) stopifnot(equal(g(a, x, k), saved(a, x, k)))
     stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
 
+    # A second block must keep the pivot captured before the first row
+    # changed. Cover both a read alone and a read followed by a pivot store.
+    capture <- function(a, x, k) {
+        for (j in seq_len(ncol(a))) {
+            u <- a[k, j]
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i] * u
+        }
+        list(a, i, j, u)
+    }
+    a <- matrix(rep(as.double(1:5), each = 32769L), 32769L)
+    x <- rep(2, nrow(a))
+    for (f in list(saved, capture)) {
+        g <- accelerate(f)
+        stopifnot(equal(g(a, x, 1L), f(a, x, 1L)), counts(g)["runs"] == 1,
+                  counts(g)["simd_elements"] == 5 * paired(nrow(a)))
+    }
+
     # A repeated update preserves the order of each cell's contributions.
     # The final two terms expose reassociation and an incorrect resume value.
     accumulate <- function(a, x, y) {
@@ -153,7 +170,8 @@ local({
     stopifnot(equal(g(a, x, y), accumulate(a, x, y)), counts(g)["retries"] == 1,
               counts(g)["simd_elements"] == total, all(a == 1))
 
-    # A second input can also supply a column for each pass.
+    # Reuse one kernel across short pass batches, full panels and tall
+    # inputs with too few columns for a group. Include partial final batches.
     scale_add <- function(a, x, y) {
         for (k in seq_len(ncol(x)))
             for (j in seq_len(ncol(a)))
@@ -161,13 +179,53 @@ local({
         list(a, i, j, k)
     }
     g <- accelerate(scale_add)
-    a <- matrix(seq_len(63L) / 5, 9L)
-    x <- matrix(seq_len(18L) / 3, 9L)
-    y <- matrix(seq_len(14L) / 7, 7L)
-    stopifnot(equal(g(a, x, y), scale_add(a, x, y)), counts(g)["runs"] == 1,
-              counts(g)["simd_elements"] == 14 * paired(9))
+    total <- 0
+    sizes <- list(c(1L, 8L, 17L), c(3L, 7L, 9L), c(128L, 5L, 16L),
+                  c(129L, 5L, 17L), c(513L, 1L, 3L), c(513L, 3L, 9L),
+                  c(513L, 4L, 9L), c(9L, 7L, 2L))
+    for (dims in sizes) {
+        n <- dims[1L]
+        p <- dims[2L]
+        r <- dims[3L]
+        a <- matrix(seq_len(n * p) / 5, n)
+        x <- matrix(seq_len(n * r) / (n * r), n)
+        y <- matrix(seq_len(p * r) / 7, p)
+        total <- total + paired(n) * p * r
+        stopifnot(equal(g(a, x, y), scale_add(a, x, y)),
+                  counts(g)["simd_elements"] == total)
+    }
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == length(sizes))
+
+    # A cached kernel must recheck each matrix dimension independently.
+    # Transposing any operand preserves its storage type and length.
+    spans <- function(a, x, y, z) {
+        for (k in seq_len(9L))
+            for (j in seq_len(5L))
+                for (i in seq_len(3L))
+                    a[i, j] <- a[i, j] + x[i, k] * y[k, j] - z[j, k]
+        a
+    }
+    inputs <- list(matrix(1, 3L, 5L), matrix(2, 3L, 9L),
+                   matrix(3, 9L, 5L), matrix(4, 5L, 9L))
+    g <- accelerate(spans)
+    expected <- do.call(spans, inputs)
+    stopifnot(equal(do.call(g, inputs), expected))
+    lanes <- paired(3) * 5 * 9
+    stopifnot(counts(g)["simd_elements"] == lanes)
+    failure <- function(f, args) tryCatch(do.call(f, args), error = conditionMessage)
+    for (v in seq_along(inputs)) {
+        bad <- inputs
+        bad[[v]] <- t(bad[[v]])
+        error <- failure(spans, bad)
+        stopifnot(is.character(error), identical(failure(g, bad), error),
+                  counts(g)["retries"] == v, counts(g)["simd_elements"] == lanes,
+                  all(bad[[1L]] == 1))
+    }
+    stopifnot(equal(do.call(g, inputs), expected), counts(g)["kernels"] == 1,
+              counts(g)["runs"] == 2)
 
     # Cross-column dependences and changing row limits keep source order.
+    a <- matrix(seq_len(63L) / 5, 9L)
     x <- as.double(1:9)
     dependent <- function(a, x) {
         for (j in seq_len(ncol(a)))
