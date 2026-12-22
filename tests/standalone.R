@@ -40,7 +40,36 @@ local({
         stats <- run(update)
         stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(512L, 256L, passes)),
                   stats["runs"] == 1, stats["retries"] == 0,
+                  stats["compact_kernels"] == as.integer(packed && passes == 8L),
                   stats["update_panels"] == if (packed && passes == 9L) 64 else 0)
+    }
+
+    # Both bounds yield five passes. Only the literal can be estimated
+    # without evaluating the addition before the loop starts.
+    passes <- 4L
+    for (limit in list(5L, quote(passes + 1L))) {
+        a <- matrix(0, 2L, 3L)
+        expr <- substitute(for (k in seq_len(LIMIT))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j],
+            list(LIMIT = limit))
+        stats <- run(expr)
+        stopifnot(all(a == 30), k == 5L, stats["runs"] == 1, stats["retries"] == 0,
+                  stats["compact_kernels"] == as.integer(packed && is.integer(limit)),
+                  stats["register_columns"] == if (packed && is.call(limit)) 3 else 0)
+    }
+
+    # A two-loop sweep counts the outer columns once. The extra row
+    # crosses both the compilation cutoff and the row-block boundary.
+    for (n in c(32768L, 32769L)) {
+        a <- matrix(0, n, 32L)
+        u <- rep(2, n)
+        v <- rep(3, 32L)
+        stats <- run(quote(for (j in seq_along(v))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + u[i] * v[j]))
+        stopifnot(all(a == 6), i == n, j == 32L, stats["runs"] == 1, stats["retries"] == 0,
+                  stats["compact_kernels"] == as.integer(packed && n == 32768L),
+                  stats["update_panels"] == if (packed && n == 32769L) 16 else 0)
     }
 
     a <- matrix(0, 2L, 3L)
@@ -51,12 +80,15 @@ local({
     }, list(UPDATE = update))
     stats <- run(nested)
     stopifnot(all(a == 60), stats["runs"] == 2, stats["kernels"] == 1,
+              stats["compact_kernels"] == 0,
+              stats["register_columns"] == if (packed) 6 else 0,
               stats["update_panels"] == if (packed) 6 else 0)
 
     a <- matrix(0, 2L, 3L)
     y[5L, 3L] <- NA_real_
     stats <- run(update)
     stopifnot(stats["retries"] == 1, stats["runs"] == 0,
+              stats["compact_kernels"] == as.integer(packed), stats["register_columns"] == 0,
               all(a[, 1:2] == 30), all(is.na(a[, 3L])))
 })
 

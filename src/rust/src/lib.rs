@@ -61,6 +61,7 @@ struct Cache {
     iterations: u64,
     simd_elements: u64,
     update_panels: u64,
+    register_columns: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -154,7 +155,8 @@ impl Cache {
             self.runs += 1;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
-            self.update_panels += counts.update_panels;
+            self.update_panels += counts.blocked_panels + counts.register_columns;
+            self.register_columns += counts.register_columns;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -411,12 +413,12 @@ fn stats(ptr: Robj) -> Robj {
         return ().into();
     };
     let cache = plan.cache.borrow();
+    let kernels = cache
+        .entries
+        .iter()
+        .filter_map(|entry| entry.kernel.as_ref());
     let mut counts = vec![
-        cache
-            .entries
-            .iter()
-            .filter(|entry| entry.kernel.is_some())
-            .count() as f64,
+        kernels.clone().count() as f64,
         cache.runs as f64,
         cache.retries as f64,
         cache.compile_seconds,
@@ -428,7 +430,12 @@ fn stats(ptr: Robj) -> Robj {
             cache.inlined as f64,
         ]);
     } else {
-        counts.extend([cache.simd_elements as f64, cache.update_panels as f64]);
+        counts.extend([
+            cache.simd_elements as f64,
+            cache.update_panels as f64,
+            cache.register_columns as f64,
+            kernels.filter(|kernel| kernel.compact_updates).count() as f64,
+        ]);
     }
     counts.into()
 }

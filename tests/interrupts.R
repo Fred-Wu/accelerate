@@ -84,6 +84,10 @@ local({
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], after),
               identical(run(3L), update(a, x, y, 3L)))
+    # The successful retry uses the register path with pass-invariant inputs.
+    recovered <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(after["register_columns"] == 0, recovered["register_columns"] == 3)
 })
 
 # The outer Rmath handler must propagate the timeout without retrying in R.

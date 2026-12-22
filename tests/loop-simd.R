@@ -189,7 +189,20 @@ local({
     y <- matrix(seq_len(85L) / 11, 17L)
     before <- counts(g)["update_panels"]
     stopifnot(equal(g(a, x, y), accumulate(a, x, y)),
+              counts(g)["register_columns"] == 0,
               counts(g)["update_panels"] - before == if (packed) 2 else 0)
+
+    # With y[k,j] both traversals use three panels. Check the register
+    # path directly, including its boundary at a third row.
+    for (n in 1:3) {
+        a <- matrix(0, n, 3L)
+        x <- matrix(seq_len(n * 17L) / 7, n)
+        before <- counts(g)
+        stopifnot(equal(g(a, x, y), accumulate(a, x, y)))
+        delta <- counts(g) - before
+        stopifnot(delta["update_panels"] == if (packed) 3 else 0,
+                  delta["register_columns"] == if (packed && n <= 2L) 3 else 0)
+    }
 
     # A panel is one column group (or one remaining column) for a row
     # block and a batch of passes. Reuse one kernel across all traversals.
@@ -215,10 +228,11 @@ local({
         x <- matrix(seq_len(n * r) / (n * r), n)
         y <- matrix(seq_len(p * r) / 7, p)
         total <- total + paired(n) * p * r
-        before <- counts(g)["update_panels"]
-        stopifnot(equal(g(a, x, y), scale_add(a, x, y)),
-                  counts(g)["update_panels"] - before == if (packed) dims[4L] else 0,
-                  counts(g)["simd_elements"] == total)
+        before <- counts(g)
+        stopifnot(equal(g(a, x, y), scale_add(a, x, y)), counts(g)["simd_elements"] == total)
+        delta <- counts(g) - before
+        stopifnot(delta["update_panels"] == if (packed) dims[4L] else 0,
+                  delta["register_columns"] == if (packed && n <= 2L && p < 4L) p else 0)
     }
     stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == length(sizes))
 
@@ -249,12 +263,14 @@ local({
     u <- c(-0, 2)
     v <- c(1, -1, 0)
     for (n in 1:2)
-        stopifnot(equal(g(a, a, x, y, u, v, n, 2), narrow(a, a, x, y, u, v, n, 2)))
+        stopifnot(equal(g(a, a, x, y, u, v, n, 2), narrow(a, a, x, y, u, v, n, 2)),
+                  counts(g)["register_columns"] == if (packed) 3 * n else 0)
     before <- counts(g)
     y[9L, 3L] <- NA_real_
     stopifnot(equal(g(a, a, x, y, u, v, 2L, 2), narrow(a, a, x, y, u, v, 2L, 2)),
               equal(a, matrix(seq_len(12L) / 3, 3L)), before["runs"] == 2,
-              counts(g)["retries"] == 1, counts(g)["update_panels"] == before["update_panels"])
+              counts(g)["retries"] == 1, counts(g)["update_panels"] == before["update_panels"],
+              counts(g)["register_columns"] == before["register_columns"])
 
     # A cached kernel must recheck each matrix dimension independently.
     # Transposing any operand preserves its storage type and length.

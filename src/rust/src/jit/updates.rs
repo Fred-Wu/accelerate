@@ -63,6 +63,33 @@ fn cell(at: &[Expr], i: usize, j: usize) -> bool {
     matches!(at, [Expr::Scalar(r), Expr::Scalar(c)] if *r == i && *c == j)
 }
 
+// Estimate from prepared values only. Evaluating a computed bound here
+// would duplicate work and could change R's evaluation order.
+fn assignment_count(
+    outer: &Sequence,
+    columns: Option<&Sequence>,
+    rows: &Sequence,
+    slots: &[Slot],
+) -> Option<u64> {
+    let count = |seq: &Sequence| match seq {
+        Sequence::Count(Expr::Literal(n, _)) => Some(*n as u64),
+        Sequence::Count(Expr::Scalar(id)) => Some(slots[*id].scalar as u64),
+        Sequence::Count(Expr::Size(op, id)) => match op.as_str() {
+            "length" => Some(slots[*id].len as u64),
+            "nrow" => Some(slots[*id].rows as u64),
+            "ncol" => Some(slots[*id].cols as u64),
+            _ => None,
+        },
+        _ => None,
+    };
+    let width = columns.map_or(Some(1), count)?;
+    Some(
+        count(outer)?
+            .saturating_mul(width)
+            .saturating_mul(count(rows)?),
+    )
+}
+
 impl Emitter<'_, '_> {
     // Only estimate a complete top-level update. Nested updates may run
     // many times. The ordinary sequence and subscript checks still apply.
@@ -73,22 +100,8 @@ impl Emitter<'_, '_> {
         let Some(plan) = self.update_plan(*id, body) else {
             return false;
         };
-        let count = |seq: &Sequence| match seq {
-            Sequence::Count(Expr::Literal(n, _)) => *n as u64,
-            Sequence::Count(Expr::Scalar(id)) => slots[*id].scalar as u64,
-            Sequence::Count(Expr::Size(op, id)) => match op.as_str() {
-                "length" => slots[*id].len as u64,
-                "nrow" => slots[*id].rows as u64,
-                "ncol" => slots[*id].cols as u64,
-                _ => u64::MAX,
-            },
-            _ => u64::MAX,
-        };
-        let columns = plan.repeat.map_or(1, |(_, seq)| count(seq));
-        count(outer)
-            .saturating_mul(columns)
-            .saturating_mul(count(plan.rows))
-            <= COMPACT_LIMIT
+        let columns = plan.repeat.map(|(_, seq)| seq);
+        assignment_count(outer, columns, plan.rows, slots).is_some_and(|n| n <= COMPACT_LIMIT)
     }
 
     // A column-local binding may capture a value before an in-place
@@ -405,7 +418,9 @@ impl Emitter<'_, '_> {
         let column = self.b.use_var(pos);
         let more = self.b.ins().icmp(I::UnsignedLessThan, column, stop);
         self.loop_test(more, done);
-        self.count_panel();
+        let panels = self.b.use_var(self.blocked_panels);
+        let next = self.b.ins().iadd_imm_s(panels, 1);
+        self.b.def_var(self.blocked_panels, next);
 
         if let Some(pass) = pass {
             self.each_pass(pass, |this, k| {
@@ -442,12 +457,6 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    fn count_panel(&mut self) {
-        let panels = self.b.use_var(self.update_panels);
-        let next = self.b.ins().iadd_imm_s(panels, 1);
-        self.b.def_var(self.update_panels, next);
-    }
-
     // One or two rows fit in a register. For a single row both lanes
     // read the same valid element, including at the end of a buffer.
     fn load_pair(&mut self, base: Value, last: Value) -> Value {
@@ -467,13 +476,15 @@ impl Emitter<'_, '_> {
         len: Value,
         pass: Passes,
     ) -> Option<()> {
+        let previous = self.b.use_var(self.register_columns);
+        let total = self.b.ins().iadd(previous, len);
+        self.b.def_var(self.register_columns, total);
         let zero = self.b.ins().iconst(I64, 0);
         let last = self.b.ins().iadd_imm_s(rows, -1);
         let bytes = self.b.ins().imul_imm_s(last, 8);
         let pos = self.counter(zero);
         let top = self.loop_header();
         let j = self.b.use_var(pos);
-        self.count_panel();
         let dst = self.column_base(plan.dst, j);
         let initial = self.load_pair(dst, bytes);
         let value = self.b.declare_var(F64X2);
@@ -644,5 +655,21 @@ impl Emitter<'_, '_> {
         let rows = self.dim(id, offset_of!(Slot, rows));
         let index = self.b.ins().imul(rows, col);
         self.element_address(id, index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_update_cannot_wrap_into_the_compact_range() {
+        // Each bound fits an R integer. Their product is exactly 2^64.
+        let large = Sequence::Count(Expr::Literal((1_u32 << 30) as f64, crate::INTEGER));
+        let rows = Sequence::Count(Expr::Literal(16.0, crate::INTEGER));
+        assert_eq!(
+            assignment_count(&large, Some(&large), &rows, &[]),
+            Some(u64::MAX)
+        );
     }
 }

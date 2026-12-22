@@ -243,6 +243,9 @@ dispatch_loop <- function(ptr, original, plain) {
 
 # Internal counters distinguish native execution from a correct R fallback.
 loop_stats <- function(f) {
+    counters <- c("kernels", "runs", "retries", "compile_seconds")
+    native <- c(counters, "simd_elements", "update_panels", "register_columns", "compact_kernels")
+    helper <- c(counters, "iterations", "direct", "inlined")
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
         operands <- identical(x[[1L]], dispatch_operands)
@@ -251,21 +254,18 @@ loop_stats <- function(f) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {
                 results <- lapply(as.list(ptr$plans), stats)
-                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(6L))
+                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(length(native)))
             } else {
                 result <- stats(ptr)
             }
             if (is.null(result)) return(NULL)
             # A mapped argument or guarded loop can select a nested plan.
             if (result[2L] == 0 && identical(x[[1L]], dispatch_loop) &&
-                (is.environment(ptr) || length(result) == 7L)) {
+                (is.environment(ptr) || length(result) == length(helper))) {
                 other <- visit(x[[3L]])
                 if (length(other)) return(other)
             }
-            labels <- c("kernels", "runs", "retries", "compile_seconds")
-            if (length(result) == 6L) labels <- c(labels, "simd_elements", "update_panels")
-            if (length(result) == 7L) labels <- c(labels, "iterations", "direct", "inlined")
-            names(result) <- labels
+            names(result) <- if (length(result) == length(helper)) helper else native
             if (identical(x[[1L]], dispatch_scalar) && length(x) == 4L) {
                 children <- visit(x[[4L]])
                 if (any(vapply(children, `[[`, numeric(1L), "kernels") > 0)) {
