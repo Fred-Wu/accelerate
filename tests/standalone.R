@@ -33,19 +33,20 @@ local({
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j])
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
-    # Rows, columns, last compact pass count, panels one pass later.
-    # Cover register widths, short rows, narrow panels and full groups.
-    cases <- list(c(1L, 1L, 786432L, 1L), c(2L, 1L, 524288L, 1L),
-                  c(1L, 2L, 655360L, 2L), c(2L, 2L, 327680L, 2L),
-                  c(1L, 3L, 611669L, 3L), c(2L, 3L, 305834L, 3L),
-                  c(2L, 4L, 262144L, 1L), c(3L, 2L, 349525L, 2L),
-                  c(4L, 128L, 4096L, 32L), c(8L, 2L, 262144L, 2L),
-                  c(32768L, 2L, 64L, 130L), c(32L, 1024L, 96L, 256L),
-                  c(512L, 256L, 24L, 64L))
+    # Rows, columns, last compact pass count on ARM64 and x86-64, then
+    # panels one pass later. The tall case streams two columns per pass.
+    x86 <- R.version$arch == "x86_64"
+    cases <- list(c(1L, 1L, 786432L, 786432L, 1L), c(2L, 1L, 524288L, 524288L, 1L),
+                  c(1L, 2L, 655360L, 589824L, 2L), c(2L, 2L, 327680L, 294912L, 2L),
+                  c(1L, 3L, 611669L, 393216L, 3L), c(2L, 3L, 305834L, 196608L, 3L),
+                  c(2L, 4L, 262144L, 196608L, 1L), c(3L, 2L, 349525L, 262144L, 2L),
+                  c(4L, 128L, 4096L, 3072L, 32L), c(8L, 2L, 262144L, 163840L, 2L),
+                  c(32768L, 2L, 64L, 40L, if (x86) 82L else 130L),
+                  c(32L, 1024L, 96L, 56L, 256L), c(512L, 256L, 24L, 14L, 64L))
     for (dims in cases) {
         n <- dims[1L]
         p <- dims[2L]
-        limit <- dims[3L]
+        limit <- if (x86) dims[4L] else dims[3L]
         x <- matrix(2, n, limit + 1L)
         y <- matrix(3, limit + 1L, p)
         for (passes in c(limit, limit + 1L)) {
@@ -54,7 +55,7 @@ local({
             stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(n, p, passes)),
                       stats["runs"] == 1, stats["retries"] == 0,
                       stats["compact_kernels"] == as.integer(packed && passes == limit),
-                      stats["update_panels"] == if (packed && passes > limit) dims[4L] else 0)
+                      stats["update_panels"] == if (packed && passes > limit) dims[5L] else 0)
         }
     }
 

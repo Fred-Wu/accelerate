@@ -80,24 +80,29 @@ impl UpdateShape {
     // Taller panels without a full column group take longer to break even.
     fn compact_limit(&self) -> u64 {
         const UNIT: u64 = 1 << 20;
+        // The x86-64 benchmark recovers the cost of compilation earlier.
+        let by_arch = |arm64, x86_64| {
+            if cfg!(target_arch = "x86_64") {
+                x86_64
+            } else {
+                arm64
+            }
+        };
         let narrow = self.columns < COLUMNS as u64;
         if self.passes.is_none() {
             UNIT
         } else if self.rows <= REGISTER_ROWS as u64 && narrow {
-            // For one column the indexed loop pays its per-pass overhead
-            // for each row pair or lone row. More columns share that cost.
-            let quarters = if self.columns == 1 {
-                2 + self.rows
-            } else {
-                1 + 2 * self.columns
-            };
-            quarters * (UNIT / 4)
+            match self.columns {
+                1 => (2 + self.rows) * (UNIT / 4),
+                2 => by_arch(5 * UNIT / 4, 9 * UNIT / 8),
+                _ => by_arch(7 * UNIT / 4, 9 * UNIT / 8),
+            }
         } else if self.rows <= 2 * REGISTER_ROWS as u64 {
-            2 * UNIT
+            by_arch(2 * UNIT, 3 * UNIT / 2)
         } else if narrow {
-            4 * UNIT
+            by_arch(4 * UNIT, 5 * UNIT / 2)
         } else {
-            3 * UNIT
+            by_arch(3 * UNIT, 7 * UNIT / 4)
         }
     }
 }

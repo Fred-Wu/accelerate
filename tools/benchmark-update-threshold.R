@@ -59,16 +59,16 @@ compare <- function(rows, columns, passes, trials = 8L) {
                t(round(apply(times, 2L, median), 3)))
 }
 
-# Sample across each crossover and one pass either side of the policy boundary.
+# Sample both architectures' boundaries on both runners for direct comparison.
 cases <- rbind(
-    cbind(256L, 512L, c(8L, 16L, 23:25, 32L, 40L)),
-    cbind(32L, 1024L, c(32L, 64L, 95:97, 128L, 160L)),
-    cbind(32768L, 2L, c(16L, 32L, 48L, 63:65, 80L, 96L)),
-    cbind(4L, 128L, c(2048L, 4095:4097, 5120L, 6144L)),
+    cbind(256L, 512L, c(8L, 13:16, 23:25, 32L, 40L)),
+    cbind(32L, 1024L, c(32L, 55:57, 64L, 95:97, 128L, 160L)),
+    cbind(32768L, 2L, c(16L, 32L, 39:41, 48L, 63:65, 80L, 96L)),
+    cbind(4L, 128L, c(2048L, 3071:3073, 4095:4097, 5120L, 6144L)),
     cbind(1L, 1L, c(524288L, 786431:786433, 1048576L, 1310720L)),
     cbind(2L, 1L, c(393216L, 524287:524289, 655360L)),
-    cbind(2L, 2L, c(196608L, 262144L, 327679:327681, 393216L, 524288L)),
-    cbind(2L, 3L, c(174762L, 218453L, 262144L, 305833:305835, 349525L, 393216L))
+    cbind(2L, 2L, c(196608L, 262144L, 294911:294913, 327679:327681, 393216L, 524288L)),
+    cbind(2L, 3L, c(174762L, 196607:196609, 218453L, 262144L, 305833:305835, 349525L, 393216L))
 )
 invisible(compare(128L, 64L, 2L, trials = 2L))
 results <- lapply(seq_len(nrow(cases)), function(i) compare(cases[i, 1L], cases[i, 2L], cases[i, 3L]))

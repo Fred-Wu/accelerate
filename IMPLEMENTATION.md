@@ -167,18 +167,18 @@ For larger rectangles the kernel applies all passes to a panel of up to 512 rows
 
 For a standalone update that runs once, the compiler multiplies the logical row and column counts by the number of passes, using one pass for a two-loop sweep. It reads literals, scalars and dimensions already available at loop entry. Computed bounds leave the estimate unknown. The product saturates at the largest unsigned 64-bit value.
 
-The compiler uses ordinary indexed loops up to the first matching limit below. These estimates balance compilation time against the work saved per pass. Register reuse pays off at smaller sizes, while a tall update with fewer than four columns gets less benefit from sharing inputs across columns.
+The compiler uses ordinary indexed loops up to the first matching assignment limit below. These estimates balance compilation time against the work saved per pass. Register reuse pays off at smaller sizes, while a tall update with fewer than four columns gets less benefit from sharing inputs across columns. The limits reflect the first-call timings measured by `tools/benchmark-update-threshold.R` on Apple Silicon and Intel.
 
-| Standalone update | Maximum assignments for indexed loops |
-| --- | ---: |
-| Two-loop sweep | 1,048,576 |
-| Repeated, one row and one column | 786,432 |
-| Repeated, two rows and one column | 1,048,576 |
-| Repeated, one or two rows and two columns | 1,310,720 |
-| Repeated, one or two rows and three columns | 1,835,008 |
-| Other repeated updates with up to four rows | 2,097,152 |
-| Repeated, more than four rows and fewer than four columns | 4,194,304 |
-| Remaining repeated updates | 3,145,728 |
+| Standalone update | ARM64 | x86-64 |
+| --- | ---: | ---: |
+| Two-loop sweep | 1,048,576 | 1,048,576 |
+| Repeated, one row and one column | 786,432 | 786,432 |
+| Repeated, two rows and one column | 1,048,576 | 1,048,576 |
+| Repeated, one or two rows and two columns | 1,310,720 | 1,179,648 |
+| Repeated, one or two rows and three columns | 1,835,008 | 1,179,648 |
+| Other repeated updates with up to four rows | 2,097,152 | 1,572,864 |
+| Repeated, more than four rows and fewer than four columns | 4,194,304 | 2,621,440 |
+| Remaining repeated updates | 3,145,728 | 1,835,008 |
 
 Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
 
