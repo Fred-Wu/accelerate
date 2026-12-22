@@ -123,6 +123,34 @@ local({
     stopifnot(stats["retries"] == 1, stats["runs"] == 0,
               stats["compact_kernels"] == as.integer(packed), stats["register_columns"] == 0,
               all(a[, 1:2] == 30), all(is.na(a[, 3L])))
+
+    # Capture the pivot before overwriting it. The inner loop must use
+    # the saved value even when the pivot is also the final row.
+    saved <- quote(for (j in seq_len(ncol(a))) {
+        pivot <- a[k, j]
+        a[k, j] <- pivot / 3
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i] * pivot
+    })
+    for (n in c(1L, 2L, 32769L)) {
+        original <- matrix(seq_len(n * 5L) / 7, n)
+        for (last in c(FALSE, TRUE)) {
+            k <- if (last) n else 1L
+            x <- if (last) seq_len(n) / 11 else -seq_len(n) / 13
+            a <- original
+            eval(saved)
+            expected <- a
+
+            a <- original
+            i <- j <- 0L
+            pivot <- 0
+            stats <- run(saved)
+            stopifnot(identical(a, expected, num.eq = FALSE),
+                      identical(pivot, original[k, 5L]), identical(c(i, j), c(n, 5L)),
+                      stats["runs"] == 1, stats["retries"] == 0,
+                      stats["compact_kernels"] == as.integer(packed),
+                      stats["update_panels"] == 0)
+        }
+    }
 })
 
 # Setup, multiple loops, control transfers and the block value follow R rules.
