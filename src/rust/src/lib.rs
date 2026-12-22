@@ -55,10 +55,12 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: Vec<Entry>,
+    single_use: bool,
     runs: u64,
     retries: u64,
     iterations: u64,
     simd_elements: u64,
+    update_panels: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -123,7 +125,8 @@ impl Cache {
                     return Ok(false);
                 }
                 let start = Instant::now();
-                let kernel = jit::compile(program, &key, helper.clone(), access);
+                let one_shot = self.single_use.then_some(slots.as_slice());
+                let kernel = jit::compile(program, &key, helper.clone(), access, one_shot);
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
                     types: key,
@@ -151,6 +154,7 @@ impl Cache {
             self.runs += 1;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
+            self.update_panels += counts.update_panels;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -200,8 +204,12 @@ fn native_matches(frame: Environment, parameters: List, functions: List) -> Robj
 }
 
 #[extendr]
-fn plan(expr: Robj, #[extendr(default = ".session$registry")] registry: Environment) -> Robj {
-    make_plan(syntax::parse(&expr, &registry, false))
+fn plan(
+    expr: Robj,
+    #[extendr(default = ".session$registry")] registry: Environment,
+    #[extendr(default = "FALSE")] single_use: bool,
+) -> Robj {
+    make_plan(syntax::parse(&expr, &registry, false), single_use)
 }
 
 #[extendr]
@@ -210,7 +218,7 @@ fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
     if let Some(site) = parsed.as_mut().and_then(|p| p.helper.as_mut()) {
         site.allow_r = direct;
     }
-    make_plan(parsed)
+    make_plan(parsed, false)
 }
 
 #[extendr]
@@ -220,18 +228,21 @@ fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) 
         .as_ref()
         .and_then(|p| p.scalar.as_ref())
         .is_some_and(|s| s.has_assignments);
-    let mut ptr = make_plan(parsed);
+    let mut ptr = make_plan(parsed, false);
     if assignments && ptr.set_attrib("has_assignments", true).is_err() {
         return ().into();
     }
     ptr
 }
 
-fn make_plan(parsed: Option<syntax::Program>) -> Robj {
+fn make_plan(parsed: Option<syntax::Program>, single_use: bool) -> Robj {
     match parsed {
         Some(program) => ExternalPtr::new(Plan {
             program: Rc::new(program),
-            cache: RefCell::default(),
+            cache: RefCell::new(Cache {
+                single_use,
+                ..Cache::default()
+            }),
         })
         .into(),
         None => ().into(),
@@ -417,7 +428,7 @@ fn stats(ptr: Robj) -> Robj {
             cache.inlined as f64,
         ]);
     } else {
-        counts.push(cache.simd_elements as f64);
+        counts.extend([cache.simd_elements as f64, cache.update_panels as f64]);
     }
     counts.into()
 }

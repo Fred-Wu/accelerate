@@ -69,7 +69,7 @@ prepare_loop <- function(expr, native, caller) {
     }
     state <- rewrite_state(expr, bindings$registry, NULL)
     state$standalone <- TRUE
-    rewrite_statement(expr, state)
+    rewrite_statement(expr, state, once = TRUE)
 }
 
 # Inspect and bind the same unqualified call sites. Captured syntax and
@@ -107,7 +107,7 @@ rewrite_state <- function(original, registry, params) {
 
 # Only visit statement positions. Calls such as quote(), substitute() and
 # arbitrary functions may capture their arguments as unevaluated syntax.
-rewrite_statement <- function(expr, state) {
+rewrite_statement <- function(expr, state, once = FALSE) {
     if (!is.call(expr) || !is.symbol(expr[[1L]])) return(expr)
     op <- as.character(expr[[1L]])
     if (op %in% c("for", "while", "repeat")) {
@@ -118,7 +118,7 @@ rewrite_statement <- function(expr, state) {
             fallback <- rewrite_r_loop(expr, op, state)
             return(loop_call(cache, expr, fallback))
         }
-        ptr <- plan(expr, state$registry)
+        ptr <- plan(expr, state$registry, once)
         if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
 
         # Leave the original loop as a promise in the caller. R can then
@@ -129,7 +129,7 @@ rewrite_statement <- function(expr, state) {
         start <- if (op == "{") 2L else 3L
         if (length(expr) >= start) {
             for (i in start:length(expr)) {
-                if (is.call(expr[[i]])) expr[[i]] <- rewrite_statement(expr[[i]], state)
+                if (is.call(expr[[i]])) expr[[i]] <- rewrite_statement(expr[[i]], state, once)
             }
         }
     }
@@ -138,8 +138,8 @@ rewrite_statement <- function(expr, state) {
 
 rewrite_r_loop <- function(expr, op, state) {
     state$r_loop <- TRUE
-    # Compile eligible inner loops even when the enclosing loop
-    # needs to evaluate arbitrary calls and branches in R.
+    # An enclosing R loop can execute an inner plan repeatedly, even in
+    # a standalone block. Give those plans the same policy as functions.
     body_pos <- switch(op, "for" = 4L, "while" = 3L, "repeat" = 2L)
     if (length(expr) == body_pos && is.call(expr[[body_pos]])) {
         child <- rewrite_statement(expr[[body_pos]], state)
@@ -251,7 +251,7 @@ loop_stats <- function(f) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {
                 results <- lapply(as.list(ptr$plans), stats)
-                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(5L))
+                result <- Reduce(`+`, Filter(Negate(is.null), results), init = numeric(6L))
             } else {
                 result <- stats(ptr)
             }
@@ -263,7 +263,7 @@ loop_stats <- function(f) {
                 if (length(other)) return(other)
             }
             labels <- c("kernels", "runs", "retries", "compile_seconds")
-            if (length(result) == 5L) labels <- c(labels, "simd_elements")
+            if (length(result) == 6L) labels <- c(labels, "simd_elements", "update_panels")
             if (length(result) == 7L) labels <- c(labels, "iterations", "direct", "inlined")
             names(result) <- labels
             if (identical(x[[1L]], dispatch_scalar) && length(x) == 4L) {

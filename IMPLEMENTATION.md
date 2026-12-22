@@ -161,7 +161,13 @@ A single pass uses blocks of up to 32,768 rows to reuse the row inputs across co
 
 For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. Only a nest without intervening statements and with invariant inner counts can use this traversal. Each cell receives its updates in increasing `k` order, with separate multiplication and addition.
 
-The cached kernel chooses the traversal on each call. By default it applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
+The cached kernel chooses the traversal on each call. With one or two rows and fewer than four columns, each output column fits in one SIMD register. The kernel loads the column once, applies all passes in order and stores the result after checking both lanes. For a single row both lanes address the same element. The pass loop polls for interrupts even when the entire calculation fits in one column.
+
+For larger rectangles the kernel applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
+
+For a standalone update that runs once, the compiler estimates the number of cell assignments from literal counts, scalar inputs and dimensions already available at loop entry. At up to 1,048,576 assignments it uses the ordinary indexed loop emitter to keep compilation time low. Larger updates and those with unknown counts use the tiled emitter. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
+
+The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. A column held in a register across all passes counts once. Only successful native calls contribute to the total. Tests check changes in this counter as dimensions and input layouts vary.
 
 ### Partial compilation
 

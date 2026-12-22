@@ -20,6 +20,46 @@ eval(code, envir = environment())
 stopifnot(identical(s, sum(x)), identical(v, 6),
           identical(accelerate:::stats(code[[2L]])[1:3], c(1, 1, 0)))
 
+# Inspect the code that runs in the caller, including a plan inside an
+# enclosing R loop. Each standalone expression gets its own fresh plan.
+local({
+    run <- function(expr) {
+        probe <- function() NULL
+        body(probe) <- accelerate:::prepare_loop(expr, NULL, parent.frame())
+        eval(body(probe), envir = parent.frame())
+        accelerate:::loop_stats(probe)[[1L]]
+    }
+    update <- quote(for (k in seq_len(passes))
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j])
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    x <- matrix(2, 512L, 9L)
+    y <- matrix(3, 9L, 256L)
+    for (passes in 8:9) {
+        a <- matrix(0, 512L, 256L)
+        stats <- run(update)
+        stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(512L, 256L, passes)),
+                  stats["runs"] == 1, stats["retries"] == 0,
+                  stats["update_panels"] == if (packed && passes == 9L) 64 else 0)
+    }
+
+    a <- matrix(0, 2L, 3L)
+    passes <- 5L
+    nested <- substitute(for (z in 1:2) {
+        invisible(z)
+        UPDATE
+    }, list(UPDATE = update))
+    stats <- run(nested)
+    stopifnot(all(a == 60), stats["runs"] == 2, stats["kernels"] == 1,
+              stats["update_panels"] == if (packed) 6 else 0)
+
+    a <- matrix(0, 2L, 3L)
+    y[5L, 3L] <- NA_real_
+    stats <- run(update)
+    stopifnot(stats["retries"] == 1, stats["runs"] == 0,
+              all(a[, 1:2] == 30), all(is.na(a[, 3L])))
+})
+
 # Setup, multiple loops, control transfers and the block value follow R rules.
 block <- withVisible(accelerate({
     total <- 0
