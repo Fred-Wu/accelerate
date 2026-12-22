@@ -1,38 +1,76 @@
 # Rscript --vanilla tools/benchmark-update-threshold.R after installing accelerate.
-# Each timing includes preparation, compilation and one standalone execution.
 library(accelerate)
 
-measure <- function(rows, columns, passes) {
+expr <- quote(for (k in seq_len(ncol(x)))
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a)))
+            a[i, j] <- a[i, j] + x[i, k] * y[k, j])
+
+# For the paired estimates, compile the same expression on a small input.
+# A single-use plan picks indexed code and a reusable plan picks adaptive
+# code. Both kernels accept new dimensions. Check reuse before adding the
+# recorded compile time to execution on the target inputs.
+measure <- function(rows, columns, left, right, mode) {
+    automatic <- mode == "auto"
+    if (!automatic) {
+        ptr <- accelerate:::plan(expr, single_use = mode == "indexed")
+        code <- accelerate:::loop_call(ptr, expr)
+        a <- matrix(0, 2L, 3L)
+        x <- matrix(1, 2L, 2L)
+        y <- matrix(2, 2L, 3L)
+        eval(code)
+    }
     a <- matrix(0, rows, columns)
-    x <- matrix(1, rows, passes)
-    y <- matrix(2, passes, columns)
+    x <- left
+    y <- right
     start <- Sys.time()
-    accelerate(for (k in seq_len(ncol(x)))
-        for (j in seq_len(ncol(a)))
-            for (i in seq_len(nrow(a)))
-                a[i, j] <- a[i, j] + x[i, k] * y[k, j])
-    elapsed <- as.numeric(difftime(Sys.time(), start, units = "secs")) * 1000
-    stopifnot(all(a == 2 * passes))
-    elapsed
+    if (automatic) code <- accelerate:::prepare_loop(expr, NULL, environment())
+    eval(code)
+    ms <- as.numeric(difftime(Sys.time(), start, units = "secs")) * 1000
+
+    probe <- function() NULL
+    body(probe) <- code
+    counts <- accelerate:::loop_stats(probe)[[1L]]
+    stopifnot(all(a == 2 * ncol(x)), counts["kernels"] == 1, counts["retries"] == 0,
+              counts["runs"] == if (automatic) 1 else 2)
+    compact <- counts["compact_kernels"] == 1
+    if (!automatic) {
+        stopifnot(compact == (mode == "indexed"))
+        ms <- ms + counts[["compile_seconds"]] * 1000
+    }
+    list(ms = ms, policy = if (compact) "indexed" else "adaptive")
 }
 
-# Vary one dimension on either side of 2^20 assignments. Preserve row
-# parity and column grouping so a scalar tail cannot explain the difference.
-offset <- -1:1
-cases <- rbind(
-    cbind(rows = 256L, columns = 512L + 4L * offset, passes = 8L),
-    cbind(32L, 1024L + 4L * offset, 32L),
-    cbind(32768L + 2L * offset, 2L, 16L),
-    cbind(2L, 2L, 262144L + offset)
-)
-run <- function(i) measure(cases[i, 1L], cases[i, 2L], cases[i, 3L])
-indices <- seq_len(nrow(cases))
-invisible(vapply(indices, run, numeric(1L)))
-timings <- matrix(NA_real_, nrow(cases), 10L)
-for (trial in seq_len(ncol(timings))) {
-    ids <- if (trial %% 2L) indices else rev(indices)
-    timings[ids, trial] <- vapply(ids, run, numeric(1L))
+# The auto column times a fresh standalone plan on the real input, including
+# preparation and compilation. Reverse the measurement order on each trial.
+compare <- function(rows, columns, passes, trials = 8L) {
+    x <- matrix(1, rows, passes)
+    y <- matrix(2, passes, columns)
+    methods <- c("indexed", "adaptive", "auto")
+    times <- matrix(NA_real_, trials, length(methods), dimnames = list(NULL, methods))
+    for (trial in seq_len(trials)) {
+        for (mode in if (trial %% 2L) methods else rev(methods)) {
+            result <- measure(rows, columns, x, y, mode)
+            times[trial, mode] <- result$ms
+            if (mode == "auto") policy <- result$policy
+        }
+    }
+    data.frame(rows, columns, passes, assignments = as.double(rows) * columns * passes, policy,
+               t(round(apply(times, 2L, median), 3)))
 }
-cat(R.version.string, R.version$platform, "\n")
-print(data.frame(cases, assignments = apply(cases, 1L, prod),
-                 median_ms = round(apply(timings, 1L, median), 3)), row.names = FALSE)
+
+# Sample across each crossover and one pass either side of the policy boundary.
+cases <- rbind(
+    cbind(256L, 512L, c(8L, 16L, 23:25, 32L, 40L)),
+    cbind(32L, 1024L, c(32L, 64L, 95:97, 128L, 160L)),
+    cbind(32768L, 2L, c(16L, 32L, 48L, 63:65, 80L, 96L)),
+    cbind(4L, 128L, c(2048L, 4095:4097, 5120L, 6144L)),
+    cbind(1L, 1L, c(524288L, 786431:786433, 1048576L, 1310720L)),
+    cbind(2L, 1L, c(393216L, 524287:524289, 655360L)),
+    cbind(2L, 2L, c(196608L, 262144L, 327679:327681, 393216L, 524288L)),
+    cbind(2L, 3L, c(174762L, 218453L, 262144L, 305833:305835, 349525L, 393216L))
+)
+invisible(compare(128L, 64L, 2L, trials = 2L))
+results <- lapply(seq_len(nrow(cases)), function(i) compare(cases[i, 1L], cases[i, 2L], cases[i, 3L]))
+cat(R.version.string, R.version$platform, "\nMedian milliseconds\n")
+print(do.call(rbind, results), row.names = FALSE)

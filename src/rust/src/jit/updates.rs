@@ -13,13 +13,11 @@ use std::mem::offset_of;
 const PANEL_ROWS: i64 = 512;
 const BLOCK_ROWS: i64 = 32_768;
 const COLUMNS: i64 = 4;
+const REGISTER_ROWS: i64 = 2;
 // A short panel covers at most 4 KiB of output. Limit the number of
 // simultaneous input columns when successive passes read y[j, k].
 const SHORT_ROWS: i64 = 128;
 const PASS_BATCH: i64 = 8;
-// For a single invocation the cost of compiling both column widths and
-// their scalar tails dominates a small rectangular sweep.
-const COMPACT_LIMIT: u64 = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
@@ -63,14 +61,55 @@ fn cell(at: &[Expr], i: usize, j: usize) -> bool {
     matches!(at, [Expr::Scalar(r), Expr::Scalar(c)] if *r == i && *c == j)
 }
 
+struct UpdateShape {
+    rows: u64,
+    columns: u64,
+    passes: Option<u64>,
+}
+
+impl UpdateShape {
+    fn assignments(&self) -> u64 {
+        self.rows
+            .saturating_mul(self.columns)
+            .saturating_mul(self.passes.unwrap_or(1))
+    }
+
+    // First-call crossover estimates from tools/benchmark-update-threshold.R.
+    // A two-loop sweep has less code to compile. For repeated updates,
+    // register reuse pays off early, especially with few cells per pass.
+    // Taller panels without a full column group take longer to break even.
+    fn compact_limit(&self) -> u64 {
+        const UNIT: u64 = 1 << 20;
+        let narrow = self.columns < COLUMNS as u64;
+        if self.passes.is_none() {
+            UNIT
+        } else if self.rows <= REGISTER_ROWS as u64 && narrow {
+            // For one column the indexed loop pays its per-pass overhead
+            // for each row pair or lone row. More columns share that cost.
+            let quarters = if self.columns == 1 {
+                2 + self.rows
+            } else {
+                1 + 2 * self.columns
+            };
+            quarters * (UNIT / 4)
+        } else if self.rows <= 2 * REGISTER_ROWS as u64 {
+            2 * UNIT
+        } else if narrow {
+            4 * UNIT
+        } else {
+            3 * UNIT
+        }
+    }
+}
+
 // Estimate from prepared values only. Evaluating a computed bound here
 // would duplicate work and could change R's evaluation order.
-fn assignment_count(
+fn update_shape(
     outer: &Sequence,
     columns: Option<&Sequence>,
     rows: &Sequence,
     slots: &[Slot],
-) -> Option<u64> {
+) -> Option<UpdateShape> {
     let count = |seq: &Sequence| match seq {
         Sequence::Count(Expr::Literal(n, _)) => Some(*n as u64),
         Sequence::Count(Expr::Scalar(id)) => Some(slots[*id].scalar as u64),
@@ -82,12 +121,16 @@ fn assignment_count(
         },
         _ => None,
     };
-    let width = columns.map_or(Some(1), count)?;
-    Some(
-        count(outer)?
-            .saturating_mul(width)
-            .saturating_mul(count(rows)?),
-    )
+    let outer = count(outer)?;
+    let (columns, passes) = match columns {
+        Some(width) => (count(width)?, Some(outer)),
+        None => (outer, None),
+    };
+    Some(UpdateShape {
+        rows: count(rows)?,
+        columns,
+        passes,
+    })
 }
 
 impl Emitter<'_, '_> {
@@ -101,7 +144,8 @@ impl Emitter<'_, '_> {
             return false;
         };
         let columns = plan.repeat.map(|(_, seq)| seq);
-        assignment_count(outer, columns, plan.rows, slots).is_some_and(|n| n <= COMPACT_LIMIT)
+        update_shape(outer, columns, plan.rows, slots)
+            .is_some_and(|shape| shape.assignments() <= shape.compact_limit())
     }
 
     // A column-local binding may capture a value before an in-place
@@ -294,7 +338,10 @@ impl Emitter<'_, '_> {
         let split = self.b.ins().iadd(start, full);
         let columns = (start, split, len);
         if let Some(pass) = pass {
-            let short = self.b.ins().icmp_imm_s(I::UnsignedLessThanOrEqual, rows, 2);
+            let short = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThanOrEqual, rows, REGISTER_ROWS);
             let narrow = self.b.ins().icmp_imm_s(I::Equal, full, 0);
             let fits = self.b.ins().band(short, narrow);
             let blocked = self.b.create_block();
@@ -663,13 +710,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_outer_bound_is_columns_for_a_sweep_and_passes_for_a_repeat() {
+        let literal = |n| Sequence::Count(Expr::Literal(n, crate::INTEGER));
+        let outer = literal(16.0);
+        let rows = literal(256.0);
+        let sweep = update_shape(&outer, None, &rows, &[]).unwrap();
+        assert_eq!((sweep.columns, sweep.passes), (16, None));
+        assert_eq!(sweep.assignments(), 4096);
+
+        let repeat = update_shape(&outer, Some(&literal(2.0)), &rows, &[]).unwrap();
+        assert_eq!((repeat.columns, repeat.passes), (2, Some(16)));
+        assert_eq!(repeat.assignments(), 8192);
+        assert!(repeat.compact_limit() > sweep.compact_limit());
+    }
+
+    #[test]
     fn oversized_update_cannot_wrap_into_the_compact_range() {
         // Each bound fits an R integer. Their product is exactly 2^64.
         let large = Sequence::Count(Expr::Literal((1_u32 << 30) as f64, crate::INTEGER));
         let rows = Sequence::Count(Expr::Literal(16.0, crate::INTEGER));
-        assert_eq!(
-            assignment_count(&large, Some(&large), &rows, &[]),
-            Some(u64::MAX)
-        );
+        let shape = update_shape(&large, Some(&large), &rows, &[]).unwrap();
+        assert_eq!(shape.assignments(), u64::MAX);
+        assert!(shape.assignments() > shape.compact_limit());
     }
 }

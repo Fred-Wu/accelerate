@@ -165,7 +165,22 @@ The cached kernel chooses the traversal on each call. With one or two rows and f
 
 For larger rectangles the kernel applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
 
-For a standalone update that runs once, the compiler multiplies the row and column counts by the number of passes, using one pass for a two-loop sweep. It reads literals, scalars and dimensions already available at loop entry. Computed bounds leave the estimate unknown. The product saturates at the largest unsigned 64-bit value. At up to 1,048,576 assignments the compiler uses the ordinary indexed loop emitter to keep compilation time low. Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
+For a standalone update that runs once, the compiler multiplies the logical row and column counts by the number of passes, using one pass for a two-loop sweep. It reads literals, scalars and dimensions already available at loop entry. Computed bounds leave the estimate unknown. The product saturates at the largest unsigned 64-bit value.
+
+The compiler uses ordinary indexed loops up to the first matching limit below. These estimates balance compilation time against the work saved per pass. Register reuse pays off at smaller sizes, while a tall update with fewer than four columns gets less benefit from sharing inputs across columns.
+
+| Standalone update | Maximum assignments for indexed loops |
+| --- | ---: |
+| Two-loop sweep | 1,048,576 |
+| Repeated, one row and one column | 786,432 |
+| Repeated, two rows and one column | 1,048,576 |
+| Repeated, one or two rows and two columns | 1,310,720 |
+| Repeated, one or two rows and three columns | 1,835,008 |
+| Other repeated updates with up to four rows | 2,097,152 |
+| Repeated, more than four rows and fewer than four columns | 4,194,304 |
+| Remaining repeated updates | 3,145,728 |
+
+Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
 
 The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
 

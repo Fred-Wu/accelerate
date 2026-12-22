@@ -33,19 +33,51 @@ local({
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j])
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
-    x <- matrix(2, 512L, 9L)
-    y <- matrix(3, 9L, 256L)
-    for (passes in 8:9) {
-        a <- matrix(0, 512L, 256L)
-        stats <- run(update)
-        stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(512L, 256L, passes)),
-                  stats["runs"] == 1, stats["retries"] == 0,
-                  stats["compact_kernels"] == as.integer(packed && passes == 8L),
-                  stats["update_panels"] == if (packed && passes == 9L) 64 else 0)
+    # Rows, columns, last compact pass count, panels one pass later.
+    # Cover register widths, short rows, narrow panels and full groups.
+    cases <- list(c(1L, 1L, 786432L, 1L), c(2L, 1L, 524288L, 1L),
+                  c(1L, 2L, 655360L, 2L), c(2L, 2L, 327680L, 2L),
+                  c(1L, 3L, 611669L, 3L), c(2L, 3L, 305834L, 3L),
+                  c(2L, 4L, 262144L, 1L), c(3L, 2L, 349525L, 2L),
+                  c(4L, 128L, 4096L, 32L), c(8L, 2L, 262144L, 2L),
+                  c(32768L, 2L, 64L, 130L), c(32L, 1024L, 96L, 256L),
+                  c(512L, 256L, 24L, 64L))
+    for (dims in cases) {
+        n <- dims[1L]
+        p <- dims[2L]
+        limit <- dims[3L]
+        x <- matrix(2, n, limit + 1L)
+        y <- matrix(3, limit + 1L, p)
+        for (passes in c(limit, limit + 1L)) {
+            a <- matrix(0, n, p)
+            stats <- run(update)
+            stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(n, p, passes)),
+                      stats["runs"] == 1, stats["retries"] == 0,
+                      stats["compact_kernels"] == as.integer(packed && passes == limit),
+                      stats["update_panels"] == if (packed && passes > limit) dims[4L] else 0)
+        }
+    }
+
+    # Equal work can select different kernels. Use logical extents from
+    # scalar inputs even when the backing matrix has more rows and columns.
+    for (n in c(2L, 8L)) {
+        a <- matrix(0, 9L, 4L)
+        passes <- 1048576L %/% n
+        x <- matrix(2, n, passes)
+        y <- matrix(3, passes, 2L)
+        stats <- run(quote(for (k in seq_len(passes))
+            for (j in seq_len(2L))
+                for (i in seq_len(n)) a[i, j] <- a[i, j] + x[i, k] * y[k, j]))
+        stopifnot(all(a[seq_len(n), 1:2] == 6 * passes), all(a[-seq_len(n), ] == 0),
+                  all(a[, 3:4] == 0), stats["runs"] == 1, stats["retries"] == 0,
+                  stats["compact_kernels"] == as.integer(packed && n == 8L),
+                  stats["register_columns"] == if (packed && n == 2L) 2 else 0)
     }
 
     # Both bounds yield five passes. Only the literal can be estimated
     # without evaluating the addition before the loop starts.
+    x <- matrix(2, 2L, 5L)
+    y <- matrix(3, 5L, 3L)
     passes <- 4L
     for (limit in list(5L, quote(passes + 1L))) {
         a <- matrix(0, 2L, 3L)
