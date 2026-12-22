@@ -80,13 +80,17 @@ local({
     }
     g <- accelerate(update)
     total <- 0
-    for (dims in list(c(1L, 4L), c(2L, 3L), c(5L, 6L), c(32769L, 9L))) {
+    # Rows, columns, expected panels. Without a pivot the last case uses
+    # three panels in each of two row blocks.
+    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, 6L))) {
         n <- dims[1L]
         p <- dims[2L]
         x <- rep(c(-0, 1.25, 0, -2.5), length.out = n)
         y <- seq_len(p) / 3
         a <- matrix(rep(c(0, -0, -1), length.out = (n + 1L) * (p + 1L)), n + 1L)
-        stopifnot(equal(g(a, x, y, n, p), update(a, x, y, n, p)))
+        before <- counts(g)["update_panels"]
+        stopifnot(equal(g(a, x, y, n, p), update(a, x, y, n, p)),
+                  counts(g)["update_panels"] - before == if (packed) dims[3L] else 0)
         total <- total + p * paired(n)
         stopifnot(counts(g)["simd_elements"] == total)
     }
@@ -124,11 +128,15 @@ local({
         list(a, i, j, u)
     }
     g <- accelerate(saved)
-    for (k in c(1L, 9L)) stopifnot(equal(g(a, x, k), saved(a, x, k)))
+    for (k in c(1L, 9L)) {
+        before <- counts(g)["update_panels"]
+        stopifnot(equal(g(a, x, k), saved(a, x, k)),
+                  counts(g)["update_panels"] - before == if (packed) 4 else 0)
+    }
     stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
 
-    # A second block must keep the pivot captured before the first row
-    # changed. Cover both a read alone and a read followed by a pivot store.
+    # Reading the pivot, with or without a subsequent store, requires one
+    # full-height row block. Five columns use one group and one remainder.
     capture <- function(a, x, k) {
         for (j in seq_len(ncol(a))) {
             u <- a[k, j]
@@ -138,10 +146,15 @@ local({
     }
     a <- matrix(rep(as.double(1:5), each = 32769L), 32769L)
     x <- rep(2, nrow(a))
-    for (f in list(saved, capture)) {
+    for (f in list(capture, saved)) {
         g <- accelerate(f)
-        stopifnot(equal(g(a, x, 1L), f(a, x, 1L)), counts(g)["runs"] == 1,
-                  counts(g)["simd_elements"] == 5 * paired(nrow(a)))
+        # A read of the final row can give the right result even if repeated.
+        for (k in c(nrow(a), 1L)) {
+            before <- counts(g)["update_panels"]
+            stopifnot(equal(g(a, x, k), f(a, x, k)),
+                      counts(g)["update_panels"] - before == if (packed) 2 else 0)
+        }
+        stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 10 * paired(nrow(a)))
     }
 
     # A repeated update preserves the order of each cell's contributions.
