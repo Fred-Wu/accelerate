@@ -8,6 +8,7 @@ mod integer;
 mod interrupt;
 mod map;
 mod offsets;
+mod reduction;
 mod sequence;
 mod simd;
 #[cfg(all(windows, target_arch = "x86_64"))]

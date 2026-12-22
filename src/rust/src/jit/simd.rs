@@ -190,9 +190,13 @@ impl Emitter<'_, '_> {
         let valid = self.b.use_var(mask);
         let ok = self.b.ins().vall_true(valid);
         self.guard(ok);
-        let previous = self.b.use_var(self.simd_elements);
-        let total = self.b.ins().iadd(previous, limit);
-        self.b.def_var(self.simd_elements, total);
+        self.count_simd(limit);
         Some(limit)
+    }
+
+    pub(super) fn count_simd(&mut self, elements: Value) {
+        let previous = self.b.use_var(self.simd_elements);
+        let total = self.b.ins().iadd(previous, elements);
+        self.b.def_var(self.simd_elements, total);
     }
 }
