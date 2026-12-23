@@ -142,6 +142,40 @@ local({
     })
     triangle(40L, a[, 1:8])
 
+    # A fixed row count permits panels. If the first column updates the
+    # count, subsequent columns must read it again before their row loops.
+    panels <- verify(function(a, x, limit) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(limit[1L] - 1L)) a[i, j] <- a[i, j] + x[i]
+        list(a, i, j)
+    })
+    s <- panels(72L, a, a[, 1L], 10L)
+    stopifnot(s["update_panels"] == if (packed) 3L else 0L)
+    changing_rows <- verify(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(a[1L, 1L])) a[i, j] <- a[i, j] + x[i]
+        list(a, i, j)
+    })
+    s <- changing_rows(8L, matrix(2, 4L, 4L), rep(1, 4L))
+    stopifnot(s["update_panels"] == 0)
+
+    # Vary both tile bounds on one kernel. The fifth dot product in
+    # each column of the second call leaves one scalar row.
+    dots <- verify(function(a, limit) {
+        out <- matrix(0, ncol(a), ncol(a))
+        for (j in seq_len(ncol(a))) {
+            for (k in seq_len(limit[2L] - 1L)) {
+                s <- 0
+                for (i in seq_len(limit[1L])) s <- s + a[i, k] * a[i, j]
+                out[k, j] <- s
+            }
+        }
+        list(out, s, i, j, k)
+    })
+    dots(9L * 8L * 9L, a, c(9L, 9L))
+    s <- dots(9L * (4L * 7L + 6L), a, c(7L, 6L))
+    stopifnot(s["kernels"] == 1)
+
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
         for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2
