@@ -19,6 +19,11 @@ pub(super) enum Input {
         ticks: bool,
     },
     Buffer(Stream),
+    Elements {
+        base: Value,
+        source: usize,
+        used: bool,
+    },
     Shared(usize),
     Packed(Value),
 }
@@ -154,9 +159,9 @@ impl<'a> Operand<'a> {
                 *cost += 1;
                 let (arg, kind) = Self::bind(x, cost, indexed, access)?;
                 if op == "+" {
-                    return Some((arg, kind));
+                    return Some((arg, kind.max(INTEGER)));
                 }
-                (Self::Negate(Box::new(arg)), kind)
+                (Self::Negate(Box::new(arg)), kind.max(INTEGER))
             }
             Expr::Binary(op, x, y) if matches!(op.as_str(), "min" | "max") && fixed() => {
                 let left = Self::bind(x, cost, indexed, access)?.1;
@@ -168,7 +173,11 @@ impl<'a> Operand<'a> {
                 *cost += if op == "/" { 4 } else { 1 };
                 let (a, left) = Self::bind(x, cost, indexed, access)?;
                 let (b, right) = Self::bind(y, cost, indexed, access)?;
-                let kind = if op == "/" { DOUBLE } else { left.max(right) };
+                let kind = if op == "/" {
+                    DOUBLE
+                } else {
+                    left.max(right).max(INTEGER)
+                };
                 (Self::Binary(op, Box::new(a), Box::new(b)), kind)
             }
             _ => return None,
@@ -316,7 +325,7 @@ impl<'a> Plan<'a> {
                 .inputs
                 .iter()
                 .map(|i| match i {
-                    Input::Buffer(Stream { pitch: Some(_), .. }) => 2,
+                    Input::Buffer(Stream { pitch: Some(_), .. }) | Input::Elements { .. } => 2,
                     Input::Buffer(_) => 1,
                     _ => 0,
                 })
@@ -390,6 +399,21 @@ impl Emitter<'_, '_> {
                         let initial = self.b.ins().icmp_imm_s(I::Equal, delta, 0);
                         a = self.b.ins().select(initial, value, a);
                     }
+                    self.pair(a, b)
+                }
+                Input::Elements { base, source, used } => {
+                    // Integer and logical elements occupy four bytes. Check
+                    // their missing sentinel before promotion to doubles.
+                    let bytes = self.b.ins().imul_imm_s(delta, 4);
+                    let lo = self.b.ins().iadd(base, bytes);
+                    let hi = self.b.ins().iadd_imm_s(lo, 4);
+                    let [a, b] = [lo, hi].map(|addr| {
+                        let value = self.load_element(source, addr);
+                        if used {
+                            self.require_value(value);
+                        }
+                        value.0
+                    });
                     self.pair(a, b)
                 }
                 Input::Packed(value) => value,

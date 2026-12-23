@@ -11,8 +11,9 @@ use super::{
     Block, DOUBLE, Emitter, Expr, F64, I, I64, INTEGER, InstBuilder, Number, Slot, Stmt, UNBOUND,
     Value, variable,
 };
+use crate::LOGICAL;
 use affine::{Location, Span, Terms};
-pub(super) use effects::{Effects, Selectors};
+pub(super) use effects::{Effects, Region, Selectors};
 use fixed::Fixed;
 
 #[derive(Default)]
@@ -43,6 +44,25 @@ struct Access {
     usage: Usage,
 }
 
+// A direct element is arbitrary data. Its position is affine, but its
+// value cannot participate in an affine subscript proof.
+#[derive(Clone, Copy)]
+pub(super) enum Induction {
+    Integer,
+    Double,
+    Elements(usize),
+}
+
+impl Induction {
+    pub(super) fn numeric(kind: i32) -> Self {
+        if kind == DOUBLE {
+            Self::Double
+        } else {
+            Self::Integer
+        }
+    }
+}
+
 pub(super) struct Loop<'a> {
     plan: Plan<'a>,
     addresses: Vec<Access>,
@@ -54,7 +74,7 @@ impl Emitter<'_, '_> {
     pub(super) fn independent<'a>(
         &self,
         counter: usize,
-        counter_kind: i32,
+        induction: Induction,
         body: &'a [Stmt],
     ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
@@ -68,10 +88,14 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|l| if l.index.is_some() { INTEGER } else { l.kind })
             .collect();
-        kinds[counter] = counter_kind;
+        kinds[counter] = match induction {
+            Induction::Integer => INTEGER,
+            Induction::Double => DOUBLE,
+            Induction::Elements(src) => self.locals[src].kind,
+        };
         let fixed = Fixed::new(body, effects.with_counter(counter), slots);
         let expressions = fixed.expressions();
-        let mut terms = Terms::new(counter, effects, slots, fixed, counter_kind == DOUBLE);
+        let mut terms = Terms::new(counter, effects, slots, fixed, induction);
         let mut addresses = Vec::<Access>::new();
         let mut pos = 0;
         let mut plan = Plan::build(
@@ -102,7 +126,10 @@ impl Emitter<'_, '_> {
                         terms.define(self, id, rhs);
                         kinds[id] = kind;
                     }
-                    return matches!(kinds[id], DOUBLE | INTEGER).then_some((id, kinds[id]));
+                    let numeric = matches!(kinds[id], DOUBLE | INTEGER);
+                    let logical =
+                        kinds[id] == LOGICAL && (id == counter || usage.first_write.is_some());
+                    return (numeric || logical).then_some((id, kinds[id]));
                 }
                 let location = terms.location(self, at)?;
                 if local.buffer.is_none()
@@ -126,7 +153,9 @@ impl Emitter<'_, '_> {
                 Some((slots + register, local.kind))
             },
         )?;
-        if !addresses.iter().any(|a| a.usage.first_write.is_some()) {
+        if !addresses.iter().any(|a| a.usage.first_write.is_some())
+            && !scalars.iter().any(|s| s.first_write.is_some())
+        {
             return None;
         }
         plan.inputs.resize(slots + addresses.len(), Input::Fresh);
@@ -420,7 +449,20 @@ impl Emitter<'_, '_> {
         self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower);
         self.loop_test(safe, tail);
-        if matches!(plan.inputs[counter], Input::Scalar) {
+        if let Induction::Elements(source) = terms.induction {
+            let kind = self.locals[source].kind;
+            let base = self.element_address(source, first);
+            plan.inputs[counter] = if kind == DOUBLE {
+                Input::Buffer(Stream { base, pitch: None })
+            } else {
+                Input::Elements {
+                    base,
+                    source,
+                    used: matches!(plan.inputs[counter], Input::Scalar),
+                }
+            };
+            plan.outputs.push((counter, counter, Output::Last(kind)));
+        } else if matches!(plan.inputs[counter], Input::Scalar) {
             let step = self.b.ins().imul(stride, direction);
             let adjustment = self.b.ins().imul(step, lower);
             let first = self.b.ins().iadd(first, adjustment);
@@ -428,7 +470,7 @@ impl Emitter<'_, '_> {
                 first,
                 step,
                 origin,
-                ticks: terms.double_counter,
+                ticks: matches!(terms.induction, Induction::Double),
             };
         }
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {

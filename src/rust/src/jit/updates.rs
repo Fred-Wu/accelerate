@@ -6,7 +6,7 @@ mod registers;
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
 use crate::jit::{
-    dependence::{Effects, Selectors},
+    dependence::{Effects, Region, Selectors},
     lanes::Cells,
 };
 use crate::syntax::Sequence;
@@ -251,8 +251,6 @@ impl Emitter<'_, '_> {
         let mut selectors = Selectors::default();
         if !selectors.collect(effects, limit)
             || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
-            // An extra prefix store is outside the rectangular write set.
-            || (!selectors.0.is_empty() && prefix.len() > 1)
         {
             return None;
         }
@@ -349,7 +347,20 @@ impl Emitter<'_, '_> {
             (start, len, None)
         };
         let rows = self.sequence_len(plan.rows)?;
-        let join = if let Some(clear) = plan.selectors.outside(self, rows, start, len)? {
+        let prefix = if !plan.selectors.0.is_empty()
+            && let [_, Stmt::Set(_, at, _)] = plan.prefix
+        {
+            Some(self.subscript(&at[0], plan.dst, offset_of!(Slot, rows))?)
+        } else {
+            None
+        };
+        let region = Region::Columns {
+            rows,
+            start,
+            end: len,
+            prefix,
+        };
+        let join = if let Some(clear) = plan.selectors.outside(self, &[(plan.dst, region)])? {
             let fast = self.b.create_block();
             let join = self.b.create_block();
             let overlap = self.b.create_block();

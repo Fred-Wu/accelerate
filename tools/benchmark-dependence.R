@@ -10,6 +10,22 @@ cases <- list(
             for (i in seq_len(n)) y[i] <- x[i] * 0.5 + y[i]
         list(y, k, i)
     },
+    direct_elements = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (v in x) {
+                y[1L] <- v * 2
+                y[2L] <- y[1L] + v
+            }
+        list(y, k, v)
+    },
+    scalar_overwrite = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                v <- x[i] * 2
+                s <- v + 1
+            }
+        list(s, k, i, v)
+    },
     neighbours = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in 2L:(n + 1L)) y[i] <- y[i] + (x[i + 1L] - x[i - 1L]) * 0.5
@@ -71,6 +87,14 @@ cases <- list(
         for (k in seq_len(passes))
             for (i in seq.int(2L, 2L * n, by = 2L)) {
                 j <- i %/% 2L
+                y[j] <- x[i] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
+    remainder = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                j <- (i - 1L) %% n + 1L
                 y[j] <- x[i] + y[j] * 0.5
             }
         list(y, k, i, j)
@@ -144,6 +168,27 @@ cases <- list(
                 }
         list(y, p, k, i, j, s)
     },
+    triangular_limit = function(x, y, n, passes) {
+        for (p in seq_len(passes))
+            for (j in seq_len(ncol(x)))
+                for (k in seq_len(j)) {
+                    s <- 0
+                    for (i in seq_len(y[8L, 1L])) s <- s + x[i, k] * x[i, j]
+                    y[k, j] <- s
+                }
+        list(y, p, i, j, k, s)
+    },
+    setup_row = function(x, y, n, passes) {
+        for (p in seq_len(passes)) {
+            for (j in seq_len(8L)) {
+                t <- y[n, j]
+                y[n, j] <- t + 1
+                for (i in seq_len(y[1L, 9L])) y[i, j] <- y[i, j] + x[i] + t
+            }
+            last <- j
+        }
+        list(y, p, i, j, t, last)
+    },
     columns = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in seq_len(n)) y[i, 2L] <- y[i, 1L] * 0.5 + x[i, 2L]
@@ -202,6 +247,20 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
     passes <- as.integer(2^20 / n)
     x <- seq_len(2L * n) / 11
     y <- seq_len(2L * n) / 7
+    if (name == "direct_elements") {
+        x <- x[seq_len(n)]
+        y <- numeric(2)
+    }
+    if (name == "triangular_limit") {
+        rows <- n %/% 32L
+        x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
+        y <- matrix(as.double(rows), 8L, 8L)
+    }
+    if (name == "setup_row") {
+        rows <- n %/% 8L
+        y <- matrix(as.double(rows), rows + 1L, 9L)
+        x <- x[seq_len(rows)]
+    }
     if (name %in% c("columns", "rows")) {
         rows <- if (name == "columns") n else 2L
         dim(x) <- dim(y) <- c(rows, length(x) %/% rows)
@@ -217,7 +276,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
         y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
     }
-    parameter <- if (name == "dynamic_step") 2L else n
+    parameter <- switch(name, dynamic_step = 2L, setup_row = nrow(y), n)
     f <- cases[[name]]
     expected <- f(x, y, parameter, passes)
     start <- Sys.time()

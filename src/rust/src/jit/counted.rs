@@ -1,6 +1,6 @@
 //! Recognise an exact induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
-use super::dependence::{Effects, Selectors};
+use super::dependence::{Effects, Induction, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
@@ -147,13 +147,15 @@ impl Emitter<'_, '_> {
         let guarded = if plan.selectors.0.is_empty() {
             None
         } else {
-            let Some(pairs) = self.independent(id, self.locals[id].kind, plan.payload) else {
+            let Some(pairs) =
+                self.independent(id, Induction::numeric(self.locals[id].kind), plan.payload)
+            else {
                 return Some(false);
             };
             Some(pairs)
         };
         let paired = if self.locals[id].kind == DOUBLE {
-            self.independent(id, DOUBLE, plan.payload)
+            self.independent(id, Induction::Double, plan.payload)
         } else {
             None
         };
@@ -269,7 +271,9 @@ impl Emitter<'_, '_> {
         } else {
             let limits = Limits::Range(initial, terminal);
             self.bounded_loop(id, plan.payload, None, limits, |this| {
-                if let Some(pairs) = this.independent(id, this.locals[id].kind, plan.payload) {
+                if let Some(pairs) =
+                    this.independent(id, Induction::numeric(this.locals[id].kind), plan.payload)
+                {
                     let processed =
                         this.indexed_prefix(pairs, initial, stride, count, unit, None)?;
                     let scalar = this.b.create_block();

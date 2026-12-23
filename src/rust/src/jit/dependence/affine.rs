@@ -1,6 +1,7 @@
 //! A subscript is affine when every product has at least one invariant
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
+use super::Induction;
 use super::dyadic::SHIFT;
 use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Slot, Value};
 use crate::{
@@ -39,7 +40,7 @@ enum Axis {
 pub(super) struct Terms<'a> {
     pub(super) fixed: Fixed<'a>,
     counter: usize,
-    pub(super) double_counter: bool,
+    pub(super) induction: Induction,
     scaled: bool,
     effects: Effects,
     definitions: Vec<Option<Term>>,
@@ -54,12 +55,12 @@ impl<'a> Terms<'a> {
         effects: Effects,
         slots: usize,
         fixed: Fixed<'a>,
-        double_counter: bool,
+        induction: Induction,
     ) -> Self {
         Self {
             counter,
-            double_counter,
-            scaled: double_counter,
+            induction,
+            scaled: matches!(induction, Induction::Double),
             fixed,
             effects,
             definitions: vec![None; slots],
@@ -174,7 +175,10 @@ impl<'a> Terms<'a> {
 
     fn parse(&mut self, e: &Emitter, x: &'a Expr) -> Option<Term> {
         let axis = match x {
-            Expr::Scalar(id) if *id == self.counter => Axis::Counter,
+            Expr::Scalar(id) if *id == self.counter => match self.induction {
+                Induction::Elements(_) => return None,
+                _ => Axis::Counter,
+            },
             Expr::Scalar(id) if self.effects.writes(*id) => return self.definitions[*id],
             Expr::Scalar(id) => {
                 let l = e.locals[*id];
@@ -282,7 +286,7 @@ impl<'a> Terms<'a> {
         }
         let axis = self.nodes[term.id].0;
         let span = match axis {
-            Axis::Counter if self.scaled && !self.double_counter => Span {
+            Axis::Counter if self.scaled && matches!(self.induction, Induction::Integer) => Span {
                 first: e.b.ins().ishl_imm_s(index.first, SHIFT),
                 last: e.b.ins().ishl_imm_s(index.last, SHIFT),
                 step: e.b.ins().ishl_imm_s(index.step, SHIFT),
@@ -436,7 +440,6 @@ impl Span {
         }
     }
 
-    // A stride divisible by the divisor gives a constant remainder.
     // Remove a common binary scale so division and its correction are
     // exact with R's arithmetic even for fractional inputs.
     fn floor(
@@ -468,32 +471,47 @@ impl Span {
                 e.loop_test(fits, tail);
             }
         }
-        let residue = e.b.ins().srem(x.step, d);
-        let stable = e.b.ins().icmp_imm_s(I::Equal, residue, 0);
-        e.loop_test(stable, tail);
         // Signed machine division truncates toward zero. R rounds down.
-        let rem = e.b.ins().srem(x.first, d);
-        let nonzero = e.b.ins().icmp_imm_s(I::NotEqual, rem, 0);
-        let signs = e.b.ins().bxor(rem, d);
-        let opposite = e.b.ins().icmp_imm_s(I::SignedLessThan, signs, 0);
-        let adjust = e.b.ins().band(nonzero, opposite);
-        let corrected = e.b.ins().iadd(rem, d);
-        let rem = e.b.ins().select(adjust, corrected, rem);
+        let second = e.b.ins().iadd(x.first, x.step);
+        let [first, second, last] = [x.first, second, x.last].map(|v| {
+            let rem = e.b.ins().srem(v, d);
+            let nonzero = e.b.ins().icmp_imm_s(I::NotEqual, rem, 0);
+            let signs = e.b.ins().bxor(rem, d);
+            let opposite = e.b.ins().icmp_imm_s(I::SignedLessThan, signs, 0);
+            let adjust = e.b.ins().band(nonzero, opposite);
+            let corrected = e.b.ins().iadd(rem, d);
+            e.b.ins().select(adjust, corrected, rem)
+        });
+        // The line through the first two remainders is congruent to x
+        // modulo d at every iteration. If the last remainder lies on it,
+        // every point stays inside the legal interval, so none can wrap.
+        // Both cross products are bounded by 2 * INT_MAX * (INT_MAX - 1).
+        let step = e.b.ins().isub(second, first);
+        let delta = e.b.ins().isub(x.last, x.first);
+        let change = e.b.ins().isub(last, first);
+        let expected = e.b.ins().imul(step, delta);
+        let actual = e.b.ins().imul(change, x.step);
+        let linear = e.b.ins().icmp(I::Equal, actual, expected);
+        e.loop_test(linear, tail);
         if op == Arithmetic::Remainder {
-            let value = match shift {
-                Some(bits) => e.b.ins().ishl(rem, bits),
-                None => rem,
+            let span = Span { first, last, step };
+            return match shift {
+                Some(bits) => Span {
+                    first: e.b.ins().ishl(first, bits),
+                    last: e.b.ins().ishl(last, bits),
+                    step: e.b.ins().ishl(step, bits),
+                },
+                None => span,
             };
-            return Span::constant(e, value);
         }
-        let mut quotient = |v| {
-            let n = e.b.ins().isub(v, rem);
+        let mut quotient = |v, r| {
+            let n = e.b.ins().isub(v, r);
             e.b.ins().sdiv(n, d)
         };
         let span = Span {
-            first: quotient(x.first),
-            last: quotient(x.last),
-            step: e.b.ins().sdiv(x.step, d),
+            first: quotient(x.first, first),
+            last: quotient(x.last, last),
+            step: quotient(x.step, step),
         };
         if scaled {
             let unit = e.b.ins().iconst(I64, 1 << SHIFT);

@@ -1,9 +1,10 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
-    Stmt, Value, offset_of,
+    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, Input, InstBuilder, Selectors, Sequence,
+    Slot, Stmt, Value, offset_of,
 };
+use crate::jit::dependence::Region;
 
 const BLOCK_ROWS: i64 = 1024;
 
@@ -16,7 +17,8 @@ pub(in crate::jit) struct Plan<'a> {
     triangular: bool,
     body: &'a Stmt,
     rest: &'a [Stmt],
-    extra: Option<&'a Expr>,
+    extra: Option<Input<'a>>,
+    reads: Vec<&'a Expr>,
     selectors: Selectors<'a>,
 }
 
@@ -66,6 +68,7 @@ impl Emitter<'_, '_> {
         let effects = body_effects.with_counter(j);
         let mut selectors = Selectors::default();
         let mut extra = None;
+        let mut reads = Vec::new();
         if !rest.is_empty() {
             let [
                 Stmt::Set(v, at, Expr::Literal(_, DOUBLE)),
@@ -79,7 +82,7 @@ impl Emitter<'_, '_> {
                 return None;
             }
             let last = self.reduction(*r, update, Some(j))?;
-            if last.group.is_some() || last.acc != *v || !effects.invariant(n) {
+            if last.group.is_some() || last.acc != *v || !selectors.collect(effects, n) {
                 return None;
             }
             // The next reduction still sees the current outer counter,
@@ -87,8 +90,14 @@ impl Emitter<'_, '_> {
             // Check nested reads in both column selectors against that
             // rectangle, even when the data itself is a separate input.
             for input in [Some(last.x), last.y].into_iter().flatten() {
-                if input.id == dst {
-                    return None;
+                if input.id == dst && input.selector() != Some(j) {
+                    // The current column is complete before the following
+                    // reduction. A fixed column must avoid future stores.
+                    let col = input.column?;
+                    if !effects.invariant(col) {
+                        return None;
+                    }
+                    reads.push(col);
                 }
                 if let Some(col) = input.column
                     && !body_effects.invariant(col)
@@ -98,11 +107,17 @@ impl Emitter<'_, '_> {
                 }
             }
             match indices.as_slice() {
-                [Expr::Scalar(a)] if *a == j && *out != dst => {}
-                [Expr::Scalar(a), col] if *a == j && effects.invariant(col) => {
-                    if *out == dst {
-                        extra = Some(col);
-                    }
+                [Expr::Scalar(a)] if *a == j && *out != dst => {
+                    extra = Some(Input {
+                        id: *out,
+                        column: None,
+                    });
+                }
+                [Expr::Scalar(a), col] if *a == j && selectors.collect(effects, col) => {
+                    extra = Some(Input {
+                        id: *out,
+                        column: Some(col),
+                    });
                 }
                 _ => return None,
             }
@@ -113,8 +128,10 @@ impl Emitter<'_, '_> {
         };
         if !selectors.collect(effects, rows)
             || (!triangular && !selectors.collect(effects, count))
-            || selectors.0.iter().any(|(id, _)| *id != dst)
-            || (extra.is_some() && !selectors.0.is_empty())
+            || selectors
+                .0
+                .iter()
+                .any(|(id, _)| *id != dst && !extra.is_some_and(|a| a.id == *id))
         {
             return None;
         }
@@ -128,6 +145,7 @@ impl Emitter<'_, '_> {
             body: inner,
             rest,
             extra,
+            reads,
             selectors,
         })
     }
@@ -166,13 +184,39 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
-        if let Some(clear) = plan.selectors.outside(self, width, zero, len)? {
+        let mut regions = vec![(
+            out,
+            Region::Tiles {
+                rows: width,
+                columns: len,
+                triangular: plan.triangular,
+            },
+        )];
+        if let Some(extra) = plan.extra
+            && (extra.id == out || plan.selectors.0.iter().any(|(id, _)| *id == extra.id))
+        {
+            let start = if let Some(col) = extra.column {
+                let at = self.subscript(col, extra.id, offset_of!(Slot, cols))?;
+                if extra.id == out {
+                    let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
+                    eligible = self.b.ins().band(eligible, separate);
+                }
+                let pitch = self.dim(extra.id, offset_of!(Slot, rows));
+                self.b.ins().imul(at, pitch)
+            } else {
+                zero
+            };
+            regions.push((extra.id, Region::Linear { start, len }));
+        }
+        if let Some(clear) = plan.selectors.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);
         }
-        if let Some(col) = plan.extra {
+        for &col in &plan.reads {
             let at = self.subscript(col, out, offset_of!(Slot, cols))?;
+            let current = self.b.ins().icmp_imm_s(I::Equal, at, 0);
             let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
-            eligible = self.b.ins().band(eligible, separate);
+            let clear = self.b.ins().bor(current, separate);
+            eligible = self.b.ins().band(eligible, clear);
         }
         let stop = self.b.ins().select(eligible, end, first);
         let tiles = Tiles {

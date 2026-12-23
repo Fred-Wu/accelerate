@@ -8,6 +8,71 @@ use std::mem::offset_of;
 #[derive(Default)]
 pub(in crate::jit) struct Selectors<'a>(pub(in crate::jit) Vec<(usize, &'a [Expr])>);
 
+// Each schedule describes all of its stores, including scalar setup and
+// results written between columns. Positions are zero based.
+pub(in crate::jit) enum Region {
+    Columns {
+        rows: Value,
+        start: Value,
+        end: Value,
+        prefix: Option<Value>,
+    },
+    Tiles {
+        rows: Value,
+        columns: Value,
+        triangular: bool,
+    },
+    Linear {
+        start: Value,
+        len: Value,
+    },
+}
+
+impl Region {
+    fn contains(&self, e: &mut Emitter, id: usize, pos: Value) -> Value {
+        if let Self::Linear { start, len } = *self {
+            let offset = e.b.ins().isub(pos, start);
+            return e.b.ins().icmp(I::UnsignedLessThan, offset, len);
+        }
+        let pitch = e.dim(id, offset_of!(Slot, rows));
+        e.guard(pitch);
+        let row = e.b.ins().urem(pos, pitch);
+        let col = e.b.ins().udiv(pos, pitch);
+        match *self {
+            Self::Columns {
+                rows,
+                start,
+                end,
+                prefix,
+            } => {
+                let mut inside = e.b.ins().icmp(I::UnsignedLessThan, row, rows);
+                if let Some(extra) = prefix {
+                    let same = e.b.ins().icmp(I::Equal, row, extra);
+                    inside = e.b.ins().bor(inside, same);
+                }
+                let left = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, start);
+                let right = e.b.ins().icmp(I::UnsignedLessThan, col, end);
+                let active = e.b.ins().band(left, right);
+                e.b.ins().band(active, inside)
+            }
+            Self::Tiles {
+                rows,
+                columns,
+                triangular,
+            } => {
+                let inside = if triangular {
+                    e.b.ins().icmp(I::UnsignedLessThanOrEqual, row, col)
+                } else {
+                    e.b.ins().icmp(I::UnsignedLessThan, row, rows)
+                };
+                let active = e.b.ins().icmp(I::UnsignedLessThan, col, columns);
+                e.b.ins().band(active, inside)
+            }
+            Self::Linear { .. } => unreachable!(),
+        }
+    }
+}
+
 impl<'a> Selectors<'a> {
     pub(in crate::jit) fn collect(&mut self, effects: Effects, expr: &'a Expr) -> bool {
         match expr {
@@ -28,30 +93,22 @@ impl<'a> Selectors<'a> {
         }
     }
 
-    // Map both linear and matrix selectors into the destination rectangle.
     pub(in crate::jit) fn outside(
         &self,
         e: &mut Emitter,
-        rows: Value,
-        begin: Value,
-        end: Value,
+        regions: &[(usize, Region)],
     ) -> Option<Option<Value>> {
         let mut safe = None;
         for &(id, at) in &self.0 {
             let pos = e.element_index(id, at)?;
-            let pitch = e.dim(id, offset_of!(Slot, rows));
-            e.guard(pitch);
-            let row = e.b.ins().urem(pos, pitch);
-            let col = e.b.ins().udiv(pos, pitch);
-            let below = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, row, rows);
-            let left = e.b.ins().icmp(I::UnsignedLessThan, col, begin);
-            let right = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, end);
-            let sides = e.b.ins().bor(left, right);
-            let clear = e.b.ins().bor(below, sides);
-            safe = Some(match safe {
-                None => clear,
-                Some(prior) => e.b.ins().band(prior, clear),
-            });
+            for (_, region) in regions.iter().filter(|(slot, _)| *slot == id) {
+                let hit = region.contains(e, id, pos);
+                let clear = e.b.ins().icmp_imm_s(I::Equal, hit, 0);
+                safe = Some(match safe {
+                    None => clear,
+                    Some(prior) => e.b.ins().band(prior, clear),
+                });
+            }
         }
         Some(safe)
     }

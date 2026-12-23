@@ -20,6 +20,50 @@ local({
         }
     }
 
+    # A direct loop consumes consecutive elements. Their values can be
+    # data, but cannot serve as a proved progression of addresses.
+    each <- verify(function(x) {
+        y <- numeric(2)
+        for (v in x) {
+            y[1L] <- v * 2
+            y[2L] <- y[1L] + v
+        }
+        list(y, v)
+    })
+    last <- verify(function(x) {
+        for (v in x) {
+            a <- v
+            b <- v + v
+            s <- a * 2 + b
+        }
+        list(v, a, b, s)
+    })
+    for (input in list(seq_len(8L) / 7, 1:8, matrix(1:9, 3L),
+                       c(1, 2, 3, -0), rep(c(TRUE, FALSE), 5L))) {
+        each(length(input), input)
+        last(length(input), input)
+    }
+    scalar <- verify(function(x) {
+        for (i in seq_along(x)) {
+            v <- 2 * x[i]
+            s <- v + 1
+        }
+        list(s, i, v)
+    })
+    scalar(8L, seq_len(8L) / 7)
+    scalar(9L, seq_len(9L) / 7)
+    direct_index <- verify(function(x, idx) {
+        for (v in idx) x[v] <- x[v] + 1
+        list(x, v)
+    })
+    direct_index(0L, numeric(8L), c(1L, 1L, 5L, 6L))
+    direct_sum <- verify(function(x) {
+        s <- 0
+        for (v in x) s <- s + v
+        list(v, s)
+    })
+    direct_sum(0L, seq_len(8L) / 7)
+
     # Reads of two different cells can share one R binding. Stores to the
     # same cell forward their values to later expressions in source order.
     neighbours <- verify(function(x, y) {
@@ -439,6 +483,89 @@ local({
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
     }
 
+    # Only the upper triangle is written. The same location through a
+    # linear index has exactly the same overlap with the triangular set.
+    triangle_limit <- verify(function(x, out, row) {
+        for (j in seq_len(ncol(x)))
+            for (k in seq_len(j)) {
+                s <- 0
+                for (i in seq_len(out[row, 1L])) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+        list(out, i, j, k, s)
+    })
+    triangle_linear <- verify(function(x, out, at) {
+        for (j in seq_len(ncol(x)))
+            for (k in seq_len(j)) {
+                s <- 0
+                for (i in seq_len(out[at])) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+        list(out, i, j, k, s)
+    })
+    for (check in list(triangle_limit, triangle_linear)) {
+        tiles <- 0L
+        for (row in c(9L, 1L, 2L, 10L)) {
+            s <- check(180L, matrix(1, 9L, 9L), matrix(4, 10L, 9L), row)
+            tiles <- tiles + as.integer(row > 1L)
+            stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) tiles else 0L)
+        }
+    }
+
+    # The setup store can touch a row beyond the main update rectangle.
+    setup <- verify(function(x, out, col, row) {
+        for (j in seq_len(4L)) {
+            t <- out[row, j]
+            out[row, j] <- t + 1
+            for (i in seq_len(out[6L, col])) out[i, j] <- out[i, j] + x[i] + t
+        }
+        list(out, t, i, j)
+    })
+    s <- setup(16L, rep(1, 6L), matrix(4, 6L, 6L), 6L, 6L)
+    stopifnot(s["update_panels"] == as.integer(packed))
+    s <- setup(16L, rep(1, 6L), matrix(4, 6L, 6L), 1L, 6L)
+    stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    s <- setup(16L, rep(1, 6L), matrix(4, 6L, 6L), 1L, 5L)
+    stopifnot(s["update_panels"] == 2L * as.integer(packed))
+
+    # A second result column is a separate part of the write set.
+    secondary <- verify(function(x, out, col, extra) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, col])) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            v <- 0
+            for (r in seq_len(4L)) v <- v + x[r, j]
+            out[j, extra] <- v
+        }
+        list(out, v, s, i, j, k, r)
+    })
+    for (col in c(6L, 5L, 1L)) {
+        s <- secondary(80L, matrix(1, 4L, 4L), matrix(4, 4L, 6L), col, 5L)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
+    following <- verify(function(x, out, result, col) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            v <- 0
+            for (r in seq_len(out[1L, col])) v <- v + out[r, col]
+            result[j] <- v
+        }
+        list(out, result, i, j, k, r, s, v)
+    })
+    for (col in c(5L, 4L)) {
+        s <- following(if (col == 5L) 48L else 46L, matrix(1, 2L, 4L),
+                       matrix(4, 4L, 5L), numeric(4L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
     # A following reduction can read a future tile through either
     # column selector. Tiling would otherwise publish its stores too soon.
     after_tiles <- function(x, out, z, result, col) {
@@ -586,7 +713,7 @@ local({
     fractional_term(10L, x, 4)
 
     # A fixed remainder makes both floor division and modulo affine.
-    # With a different divisor this same loop has changing remainders.
+    # A divisor that introduces a wrap must retain scalar evaluation.
     quotient <- verify(function(x, y, d) {
         for (i in seq.int(2L, 20L, by = 2L)) {
             j <- i %/% d + 1L
@@ -627,6 +754,37 @@ local({
     })
     fraction_division(10L, x, 0.5)
     fraction_division(0L, x, 1)
+
+    # On a finite range the remainder can vary linearly. The same
+    # cached kernel must detect a wrap even at the final position.
+    wrapped <- verify(function(x, d) {
+        for (i in seq_along(x)) {
+            q <- (i - 1L) %/% d
+            r <- (i - 1L) %% d
+            x[1L + r] <- 3 * i + q
+        }
+        list(x, i, q, r)
+    })
+    for (d in c(8L, 7L, 4L, 9L)) {
+        s <- wrapped(if (d >= 8L) 8L else 0L, x[1:8], d)
+        stopifnot(s["kernels"] == 1)
+    }
+    remainder <- verify(function(x) {
+        for (i in seq_along(x)) x[1L + (i - 1L) %% length(x)] <- 3 * i
+        x
+    })
+    remainder(8L, x[1:8])
+    slope <- verify(function(x, d) {
+        for (i in 8L:1L) {
+            a <- (d + 1L) * (i - 1L)
+            j <- a %/% d
+            k <- a %% d
+            x[1L + j] <- x[1L + k] * 2
+        }
+        list(x, i, j, k)
+    })
+    slope(8L, x, 8L)
+    slope(0L, x, 7L)
 
     increments <- verify(function(x, by) {
         i <- 1L

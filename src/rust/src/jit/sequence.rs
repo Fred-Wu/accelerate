@@ -1,4 +1,5 @@
 use super::bounds::Limits;
+use super::dependence::Induction;
 use super::{
     Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
     size_offset,
@@ -97,17 +98,15 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
-        } else if !matches!(items, Items::Elements(_))
-            && let Some(pairs) = self.independent(
-                id,
-                if matches!(items, Items::Steps { .. }) {
-                    DOUBLE
-                } else {
-                    INTEGER
-                },
-                std::slice::from_ref(body),
-            )
-        {
+        } else if let Some(pairs) = self.independent(
+            id,
+            match items {
+                Items::Indices { .. } => Induction::Integer,
+                Items::Steps { .. } => Induction::Double,
+                Items::Elements(src) => Induction::Elements(src),
+            },
+            std::slice::from_ref(body),
+        ) {
             let mut checked = None;
             let (first, stride, unit, origin) = match items {
                 Items::Indices {
@@ -142,7 +141,12 @@ impl Emitter<'_, '_> {
                     let origin = self.b.ins().fadd(from, offset);
                     (a, step, false, Some(origin))
                 }
-                Items::Elements(_) => unreachable!(),
+                Items::Elements(_) => (
+                    self.b.ins().iconst(I64, 0),
+                    self.b.ins().iconst(I64, 1),
+                    true,
+                    None,
+                ),
             };
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
