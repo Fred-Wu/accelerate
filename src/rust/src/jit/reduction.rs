@@ -11,20 +11,19 @@ use crate::{
     jit::dependence::{Effects, Selectors, coordinates},
     syntax::Sequence,
 };
+use coordinates::Column;
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
 struct Input<'a> {
     id: usize,
-    column: Option<&'a Expr>,
+    column: Option<Column<'a>>,
+    flat: bool,
 }
 
 impl Input<'_> {
     fn selector(self) -> Option<usize> {
-        match self.column {
-            Some(Expr::Scalar(j)) => Some(*j),
-            _ => None,
-        }
+        self.column.and_then(Column::counter)
     }
 }
 
@@ -53,25 +52,31 @@ impl Emitter<'_, '_> {
         id: usize,
         at: &'a [Expr],
         row: usize,
-        group: Option<usize>,
+        [group, outer]: [Option<usize>; 2],
         effects: Effects,
         selectors: &mut Selectors<'a>,
     ) -> Option<Input<'a>> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
         }
-        let column = match at {
-            [i] if coordinates::axis(i, row) => None,
-            _ if let Some(col) = coordinates::column(id, at, row)
-                && (matches!(col, Expr::Scalar(j) if Some(*j) == group)
-                    || selectors.collect(effects, col)) =>
+        let column = if matches!(at, [i] if coordinates::axis(i, row)) {
+            None
+        } else {
+            let col = coordinates::column(id, at, row, |j| {
+                Some(j) == group || Some(j) == outer || self.locals[j].index.is_some()
+            })?;
+            if !(group.is_some() && col.counter() == group)
+                && !selectors.collect(effects, col.expression())
             {
-                Some(col)
+                return None;
             }
-            [i, col] if coordinates::axis(i, row) && selectors.collect(effects, col) => Some(col),
-            _ => return None,
+            Some(col)
         };
-        Some(Input { id, column })
+        Some(Input {
+            id,
+            column,
+            flat: at.len() == 1,
+        })
     }
 
     // The tile planner can inspect a nested reduction before emitting its
@@ -102,8 +107,14 @@ impl Emitter<'_, '_> {
                 if !at.is_empty() || s != result || !fixed {
                     return None;
                 }
-                let output =
-                    self.reduction_input(*dst, indices, id, None, effects, &mut selectors)?;
+                let output = self.reduction_input(
+                    *dst,
+                    indices,
+                    id,
+                    [None, outer],
+                    effects,
+                    &mut selectors,
+                )?;
                 let group = Group {
                     column: id,
                     row: *i,
@@ -148,7 +159,7 @@ impl Emitter<'_, '_> {
             let Expr::Element(src, at) = expr else {
                 return None;
             };
-            self.reduction_input(*src, at, row, column, effects, selectors)
+            self.reduction_input(*src, at, row, [column, outer], effects, selectors)
         };
         let (x, y) = match term.as_ref() {
             Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),
@@ -182,7 +193,7 @@ impl Emitter<'_, '_> {
         n: Value,
         group: Option<(usize, Value, Value)>,
     ) -> Option<(Value, Option<Value>)> {
-        let Input { id, column } = input;
+        let Input { id, column, flat } = input;
         self.read(id);
         let dim = if column.is_some() {
             offset_of!(Slot, rows)
@@ -190,22 +201,40 @@ impl Emitter<'_, '_> {
             offset_of!(Slot, len)
         };
         let rows = self.dim(id, dim);
-        let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, n, rows);
-        self.guard(fits);
+        if !flat || column.is_none() {
+            let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, n, rows);
+            self.guard(fits);
+        }
         let Some(j) = column else {
             return Some((self.locals[id].buffer?.0, None));
         };
-        let (col, stride) = if let Some((k, first, count)) = group
+        let (start, stride) = if let Some((k, first, count)) = group
             && input.selector() == Some(k)
         {
             let cols = self.dim(id, offset_of!(Slot, cols));
             let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, count, cols);
             self.guard(fits);
-            (first, Some(self.b.ins().imul_imm_s(rows, 8)))
+            (
+                self.b.ins().imul(first, rows),
+                Some(self.b.ins().imul_imm_s(rows, 8)),
+            )
         } else {
-            (self.subscript(j, id, offset_of!(Slot, cols))?, None)
+            (j.start(self, id)?, None)
         };
-        let start = self.b.ins().imul(col, rows);
+        if flat {
+            // A linear slice can extend into the next physical column.
+            // Its true bound is the end of the underlying binding.
+            let base = if let (Some(_), Some((_, _, end))) = (stride, group) {
+                let last = self.b.ins().iadd_imm_s(end, -1);
+                self.b.ins().imul(last, rows)
+            } else {
+                start
+            };
+            let end = self.b.ins().iadd(base, n);
+            let len = self.dim(id, offset_of!(Slot, len));
+            let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, len);
+            self.guard(fits);
+        }
         Some((self.element_address(id, start), stride))
     }
 

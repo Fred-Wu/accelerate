@@ -1,16 +1,16 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, Input, InstBuilder, Selectors, Sequence,
-    Slot, Stmt, Value, offset_of,
+    Cells, Column, DOUBLE, Effects, Emitter, Expr, Group, I, I64, Input, InstBuilder, Selectors,
+    Sequence, Slot, Stmt, Value, offset_of,
 };
-use crate::jit::dependence::Region;
+use crate::jit::dependence::{Region, coordinates};
 
 const BLOCK_ROWS: i64 = 1024;
 
 pub(in crate::jit) struct Plan<'a> {
-    left: usize,
-    right: usize,
+    left: Input<'a>,
+    right: Input<'a>,
     group: Group<'a>,
     acc: usize,
     columns: &'a Sequence,
@@ -18,10 +18,12 @@ pub(in crate::jit) struct Plan<'a> {
     body: &'a Stmt,
     rest: &'a [Stmt],
     extra: Option<Input<'a>>,
-    reads: Vec<&'a Expr>,
-    linear: Option<&'a Sequence>,
+    reads: Vec<Option<Column<'a>>>,
+    current_flat: bool,
+    flat_count: Option<&'a Sequence>,
     following: Selectors<'a>,
     bounds: Selectors<'a>,
+    widths: Selectors<'a>,
     selectors: Selectors<'a>,
 }
 
@@ -54,14 +56,14 @@ impl Emitter<'_, '_> {
         }
         let (x, y) = (dots.x, dots.y?);
         let (left, right) = match (x.selector(), y.selector()) {
-            (Some(a), Some(b)) if a == *k && b == j => (x.id, y.id),
-            (Some(a), Some(b)) if b == *k && a == j => (y.id, x.id),
+            (Some(a), Some(b)) if a == *k && b == j => (x, y),
+            (Some(a), Some(b)) if b == *k && a == j => (y, x),
             _ => return None,
         };
 
         // The tiled output and both input rectangles include the first
         // cell. Shared buffers need the per-group source-order checks.
-        if [left, right].contains(&dst) {
+        if [left.id, right.id].contains(&dst) {
             return None;
         }
 
@@ -72,7 +74,8 @@ impl Emitter<'_, '_> {
         let mut selectors = Selectors::default();
         let mut extra = None;
         let mut reads = Vec::new();
-        let mut linear = None;
+        let mut current_flat = false;
+        let mut flat_count = None;
         let mut following = Selectors::default();
         if !rest.is_empty() {
             let [
@@ -83,7 +86,8 @@ impl Emitter<'_, '_> {
             else {
                 return None;
             };
-            if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
+            if !at.is_empty() || v != result || *v == dots.acc || [left.id, right.id].contains(out)
+            {
                 return None;
             }
             let last = self.reduction(*r, update, Some(j))?;
@@ -95,43 +99,56 @@ impl Emitter<'_, '_> {
             // Check nested reads in both column selectors against that
             // rectangle, even when the data itself is a separate input.
             for input in [Some(last.x), last.y].into_iter().flatten() {
+                if input.id == dst && input.flat {
+                    if !selectors.collect(effects, n) {
+                        return None;
+                    }
+                    flat_count = Some(sequence);
+                    current_flat |= input.selector() == Some(j);
+                }
                 if input.id == dst && input.selector() != Some(j) {
                     // The current column is complete before the following
                     // reduction. A fixed column must avoid future stores.
                     if let Some(col) = input.column {
-                        if !selectors.collect(effects, col) {
+                        if !selectors.collect(effects, col.expression()) {
                             return None;
                         }
-                        reads.push(col);
+                        reads.push(Some(col));
                     } else {
-                        if !selectors.collect(effects, n) {
-                            return None;
-                        }
-                        linear = Some(sequence);
+                        // A linear input without a column starts at zero.
+                        reads.push(None);
                     }
                 }
-                if let Some(col) = input.column
+                if let Some(col) = input.column.map(Column::expression)
                     && !body_effects.invariant(col)
                     && !following.collect(effects, col)
                 {
                     return None;
                 }
             }
-            match indices.as_slice() {
-                // A linear store at j can only touch column j or earlier.
-                [Expr::Scalar(a)] if *a == j => {
-                    extra = Some(Input {
-                        id: *out,
-                        column: None,
-                    });
+            // A linear store at j can only touch column j or earlier.
+            let column = if matches!(indices.as_slice(), [r] if coordinates::axis(r, j)) {
+                None
+            } else {
+                let col =
+                    coordinates::column(*out, indices, j, |col| self.locals[col].index.is_some())?;
+                if !selectors.collect(effects, col.expression()) {
+                    return None;
                 }
-                [Expr::Scalar(a), col] if *a == j && selectors.collect(effects, col) => {
-                    extra = Some(Input {
-                        id: *out,
-                        column: Some(col),
-                    });
-                }
-                _ => return None,
+                Some(col)
+            };
+            extra = Some(Input {
+                id: *out,
+                column,
+                flat: indices.len() == 1,
+            });
+        }
+        // A following lookup can observe current and residual cells, but
+        // the indices locating that lookup must remain stable. Otherwise
+        // a prior result can redirect it into a precomputed future tile.
+        for &(id, at) in &following.0 {
+            if id == dst && !at.iter().all(|expr| selectors.collect(effects, expr)) {
+                return None;
             }
         }
         let triangular = matches!(count, Expr::Scalar(id) if *id == j);
@@ -139,12 +156,14 @@ impl Emitter<'_, '_> {
             return None;
         };
         let mut bounds = Selectors::default();
+        let mut widths = Selectors::default();
         if !bounds.collect(effects, rows)
-            || (!triangular && !bounds.collect(effects, count))
+            || (!triangular && !widths.collect(effects, count))
             || selectors
                 .0
                 .iter()
                 .chain(&bounds.0)
+                .chain(&widths.0)
                 .any(|(id, _)| *id != dst && !extra.is_some_and(|a| a.id == *id))
         {
             return None;
@@ -160,9 +179,11 @@ impl Emitter<'_, '_> {
             rest,
             extra,
             reads,
-            linear,
+            current_flat,
+            flat_count,
             following,
             bounds,
+            widths,
             selectors,
         })
     }
@@ -180,9 +201,9 @@ impl Emitter<'_, '_> {
             self.sequence_len(plan.columns)?
         };
         let out = plan.group.output.id;
-        self.matrix_span(plan.left, rows, width);
-        self.matrix_span(plan.right, rows, len);
-        self.matrix_span(out, width, len);
+        self.matrix_input_span(plan.left.id, rows, width, plan.left.flat);
+        self.matrix_input_span(plan.right.id, rows, len, plan.right.flat);
+        self.matrix_input_span(out, width, len, plan.group.output.flat);
 
         // In an upper triangle, columns 4..7 share rows 1..4, columns
         // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
@@ -201,6 +222,11 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
+        let pitch = self.dim(out, offset_of!(Slot, rows));
+        if plan.group.output.flat {
+            let disjoint = self.b.ins().icmp(I::UnsignedLessThanOrEqual, width, pitch);
+            eligible = self.b.ins().band(eligible, disjoint);
+        }
         // A bound used by the tile kernel must survive through its last use.
         // The following reduction still runs in column order. It can
         // observe only stores moved ahead of it, in full future tiles.
@@ -208,10 +234,42 @@ impl Emitter<'_, '_> {
             .b
             .ins()
             .iconst(I64, if plan.triangular { 3 } else { 1 });
-        let clear_column = |e: &mut Self, at| {
-            let before = e.b.ins().icmp(I::UnsignedLessThan, at, future);
-            let after = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, end);
-            e.b.ins().bor(before, after)
+        let first_moved = self.b.ins().imul(pitch, future);
+        let past_moved = self.b.ins().imul(pitch, end);
+        let moved = Region::Tiles {
+            rows: width,
+            columns: end,
+            triangular: plan.triangular,
+            packed_from: Some(future),
+            final_use: false,
+        };
+        // In each moved column only a prefix of rows has been written.
+        // If a slice starts below that prefix, its first possible conflict
+        // is the top of the next column. Later columns cannot be reached
+        // sooner by a result store advancing by one element per iteration.
+        let clear_slice = |e: &mut Self, base, count, writes| {
+            let stop = e.b.ins().iadd(base, count);
+            let first = e.b.ins().umax(base, first_moved);
+            let column = e.b.ins().udiv(first, pitch);
+            let next = e.b.ins().iadd_imm_s(column, 1);
+            let boundary = e.b.ins().imul(next, pitch);
+            let hit = moved.contains(e, out, first);
+            let pos = e.b.ins().select(hit, first, boundary);
+            let before = e.b.ins().icmp(I::UnsignedLessThanOrEqual, stop, pos);
+            let after =
+                e.b.ins()
+                    .icmp(I::UnsignedGreaterThanOrEqual, pos, past_moved);
+            let clear = e.b.ins().bor(before, after);
+            if writes {
+                let dest = e.b.ins().select(hit, column, next);
+                let iteration = e.b.ins().isub(pos, base);
+                let completed =
+                    e.b.ins()
+                        .icmp(I::UnsignedGreaterThanOrEqual, iteration, dest);
+                e.b.ins().bor(clear, completed)
+            } else {
+                clear
+            }
         };
         let mut regions = vec![(
             out,
@@ -230,16 +288,16 @@ impl Emitter<'_, '_> {
                     .0
                     .iter()
                     .chain(&plan.bounds.0)
+                    .chain(&plan.widths.0)
                     .any(|(id, _)| *id == extra.id))
         {
             let start = if let Some(col) = extra.column {
-                let at = self.subscript(col, extra.id, offset_of!(Slot, cols))?;
+                let base = col.start(self, extra.id)?;
                 if extra.id == out {
-                    let separate = clear_column(self, at);
+                    let separate = clear_slice(self, base, len, true);
                     eligible = self.b.ins().band(eligible, separate);
                 }
-                let pitch = self.dim(extra.id, offset_of!(Slot, rows));
-                self.b.ins().imul(at, pitch)
+                base
             } else {
                 zero
             };
@@ -261,29 +319,39 @@ impl Emitter<'_, '_> {
         if let Some(clear) = plan.bounds.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);
         }
-        let moved = Region::Tiles {
-            rows: width,
-            columns: end,
-            triangular: plan.triangular,
-            packed_from: Some(future),
-            final_use: false,
-        };
-        if let Some(clear) = plan.following.outside(self, &[(out, moved)])? {
-            eligible = self.b.ins().band(eligible, clear);
+        // The number of dots is read once before each column. All
+        // its stores, including the first, follow that last observation.
+        if !plan.widths.0.is_empty() {
+            if let Region::Tiles {
+                columns, final_use, ..
+            } = &mut regions[0].1
+            {
+                *columns = self.b.ins().iadd_imm_s(len, -1);
+                *final_use = false;
+            }
+            if let Some(clear) = plan.widths.outside(self, &regions)? {
+                eligible = self.b.ins().band(eligible, clear);
+            }
         }
-        for &col in &plan.reads {
-            let at = self.subscript(col, out, offset_of!(Slot, cols))?;
-            let clear = clear_column(self, at);
-            eligible = self.b.ins().band(eligible, clear);
-        }
-        if let Some(sequence) = plan.linear {
+        let count = if let Some(sequence) = plan.flat_count {
             let count = self.sequence_len(sequence)?;
-            let pitch = self.dim(out, offset_of!(Slot, rows));
-            let first_moved = self.b.ins().imul(pitch, future);
-            let clear = self
-                .b
-                .ins()
-                .icmp(I::UnsignedLessThanOrEqual, count, first_moved);
+            if plan.current_flat {
+                let inside = self.b.ins().icmp(I::UnsignedLessThanOrEqual, count, pitch);
+                eligible = self.b.ins().band(eligible, inside);
+            }
+            count
+        } else {
+            pitch
+        };
+        for &col in &plan.reads {
+            let base = match col {
+                Some(col) => col.start(self, out)?,
+                None => zero,
+            };
+            let clear = clear_slice(self, base, count, false);
+            eligible = self.b.ins().band(eligible, clear);
+        }
+        if let Some(clear) = plan.following.outside(self, &[(out, moved)])? {
             eligible = self.b.ins().band(eligible, clear);
         }
         let stop = self.b.ins().select(eligible, end, first);
@@ -337,8 +405,8 @@ impl Emitter<'_, '_> {
         end: Value,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
-        let x = self.four_columns(plan.left, k, zero);
-        let y = self.four_columns(plan.right, j, zero);
+        let x = self.four_columns(plan.left.id, k, zero);
+        let y = self.four_columns(plan.right.id, j, zero);
         let out = self.four_columns(plan.group.output.id, j, k);
         let sums: [_; 8] = std::array::from_fn(|idx| {
             self.accumulator(Cells::Pair(out[idx / 2], (idx % 2 * 16) as i32))
@@ -413,7 +481,8 @@ impl Emitter<'_, '_> {
         let done = self.b.create_block();
         let more = self.b.ins().icmp(I::UnsignedLessThan, skip, count);
         self.loop_test(more, full);
-        self.for_from(plan.group.column, plan.columns, plan.body, skip)?;
+        let captured = (!plan.widths.0.is_empty()).then_some((covered, count));
+        self.for_from(plan.group.column, plan.columns, plan.body, skip, captured)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(full);
         let out = plan.group.output.id;

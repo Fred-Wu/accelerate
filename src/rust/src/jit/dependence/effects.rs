@@ -32,7 +32,7 @@ pub(in crate::jit) enum Region {
 }
 
 impl Region {
-    fn contains(&self, e: &mut Emitter, id: usize, pos: Value) -> Value {
+    pub(in crate::jit) fn contains(&self, e: &mut Emitter, id: usize, pos: Value) -> Value {
         if let Self::Linear { start, len } = *self {
             let offset = e.b.ins().isub(pos, start);
             return e.b.ins().icmp(I::UnsignedLessThan, offset, len);

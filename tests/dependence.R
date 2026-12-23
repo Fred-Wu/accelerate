@@ -210,6 +210,22 @@ local({
     last_step(0L, rep(1, 6L), 4L)
     last_step(4L, rep(1, 6L), 5L)
 
+    # A final scalar iteration reads a fresh selector after all pairs.
+    odd_selector <- verify(function(x, n) {
+        for (i in seq_len(n)) x[i + x[4L]] <- x[i + x[4L]] + 1
+        list(x, i)
+    })
+    odd_counted <- verify(function(x, n) {
+        i <- 1
+        while (i <= n) {
+            x[i + x[4L]] <- x[i + x[4L]] + 1
+            i <- i + 1
+        }
+        list(x, i)
+    })
+    for (n in 4L:6L) for (check in list(odd_selector, odd_counted))
+        check(if (n <= 5L) 4L else 0L, numeric(7L), n)
+
     # Multiple writes and possible aliasing after a store. Distances of
     # two iterations are safe because each pair commits before the next.
     stores <- verify(function(x, d) {
@@ -660,6 +676,175 @@ local({
     })
     flat_group(20L, matrix(seq_len(20L) / 7, 5L), numeric(4L))
 
+    distributed_group <- verify(function(a, y) {
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (i in seq_len(nrow(a))) s <- s + a[j * nrow(a) - nrow(a) + i]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    distributed_group(20L, matrix(seq_len(20L) / 7, 5L), numeric(4L))
+
+    # A column-local lookup through a second matrix can still depend on
+    # the destination. A second row block must not repeat that lookup.
+    nested_setup <- verify(function(a, x, b) {
+        for (j in seq_len(4L)) {
+            v <- x[a[1L, 4L], j]
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[i] + v
+        }
+        list(a, v, i, j)
+    })
+    s <- nested_setup(131080L, matrix(1, 32770L, 4L),
+                      matrix(rep(c(1, 2), 4L), 2L), numeric(32770L))
+    stopifnot(s["update_panels"] == as.integer(packed))
+
+    # A column base can be the pitch alone, a multiple of the pitch or
+    # the product of the pitch with a computed zero-based column.
+    fixed_columns <- verify(function(a, y, col) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L))
+                s <- s + a[i, j] * a[i + (col - 1L) * nrow(a)]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    pitch_column <- verify(function(a, y) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, j] * a[i + nrow(a)]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    literal_column <- verify(function(a, y) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, j] * a[(3L - 1L) * nrow(a) + i]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    pitch_column(12L, a, numeric(4L))
+    literal_column(12L, a, numeric(4L))
+    for (col in 1L:4L) fixed_columns(12L, a, numeric(4L), col)
+    literal_setup <- verify(function(x, out) {
+        for (j in seq_len(4L)) {
+            v <- out[6L, j]
+            out[6L, j] <- v + 1
+            for (i in seq_len(out[6L, 6L])) out[i, j] <- out[i, j] + x[i] + v
+        }
+        list(out, v, i, j)
+    })
+    s <- literal_setup(16L, rep(1, 6L), matrix(4, 6L, 6L))
+    stopifnot(s["update_panels"] == as.integer(packed))
+    flat_setup <- verify(function(x, out, row) {
+        for (j in seq_len(4L)) {
+            v <- out[row + (j - 1L) * nrow(out)]
+            out[row + (j - 1L) * nrow(out)] <- v + 1
+            for (i in seq_len(out[6L, 6L])) out[i, j] <- out[i, j] + x[i] + v
+        }
+        list(out, v, i, j)
+    })
+    for (row in c(6L, 7L)) {
+        s <- flat_setup(16L, rep(1, 6L), matrix(4, 6L, 6L), row)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    }
+
+    # A flattened slice may reach beyond the first physical column.
+    flat_slice <- verify(function(a, b, y) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L))
+                s <- s + a[i, j] * b[i + nrow(b)]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    flat_slice(20L, a, matrix(seq_len(12L) / 5, 3L), numeric(4L))
+    # Preserve arithmetic promotion and check the displacement in
+    # elements, including starts in the middle of a physical column.
+    offset <- verify(function(a, factor) {
+        s <- 0
+        for (i in seq_len(4L)) s <- s + a[i + nrow(a) * factor]
+        s
+    })
+    for (factor in c(0.5, 1, 1.5)) offset(4L, matrix(seq_len(16L) / 7, 4L), factor)
+    rounded_offset <- verify(function(x, shift) {
+        s <- 0
+        for (i in seq_len(8L)) s <- s + x[i + shift]
+        s
+    })
+    for (shift in c(1, 1e-20, -1e-20, 1 - 2^-53, 1 + 2^-52, 0)) {
+        s <- rounded_offset(8L, seq_len(16L) / 13, shift)
+        stopifnot(s["kernels"] == 1)
+    }
+    for (check in list(verify(function(a, flag) {
+        s <- 0
+        for (i in seq_len(4L)) s <- s + a[i + nrow(a) * (flag - 1L)]
+        s
+    }), verify(function(a, flag) {
+        s <- 0
+        for (i in seq_len(4L)) s <- s + a[i, flag + 0L]
+        s
+    }))) check(4L, matrix(seq_len(16L) / 7, 4L), TRUE)
+
+    # A linear input can span columns. Overlapping writes must still
+    # run in column order, with independent pairs inside each column.
+    spill_tile <- verify(function(a, out) {
+        for (j in seq_len(4L)) for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(4L))
+                s <- s + a[i + nrow(a) * (j - 1L)] * a[i + nrow(a) * (k - 1L)]
+            out[k, j] <- s
+        }
+        list(out, s, i, j, k)
+    })
+    spill_panel <- verify(function(a, x) {
+        for (j in seq_len(4L)) for (i in seq_len(4L))
+            a[i + nrow(a) * (j - 1L)] <- a[i + nrow(a) * (j - 1L)] + x[i]
+        list(a, i, j)
+    })
+    for (pitch in c(3L, 4L)) {
+        data <- matrix(seq_len(24L) / 8, pitch)
+        s <- spill_tile(64L, data, matrix(0, 4L, 4L))
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == (pitch - 2L) * as.integer(packed))
+        s <- spill_panel(16L, data, c(1, 2, 3, 4))
+        stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed && pitch == 4L))
+    }
+    mutable_setup <- verify(function(out, x, col) {
+        for (j in seq_len(4L)) {
+            v <- out[out[6L, col], j]
+            out[out[6L, col], j] <- v + 1
+            for (i in seq_len(4L)) out[i, j] <- out[i, j] + x[i] + v
+        }
+        list(out, v, i, j)
+    })
+    s <- mutable_setup(16L, matrix(4, 6L, 6L), rep(1, 4L), 6L)
+    stopifnot(s["update_panels"] == as.integer(packed))
+    changing <- matrix(4, 7L, 6L)
+    changing[6L, 1L] <- 6
+    s <- mutable_setup(16L, changing, rep(1, 4L), 1L)
+    stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    flat_result <- verify(function(x, out, col) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + x[r, j]
+            out[j + nrow(out) * (col - 1L)] <- t
+        }
+        list(out, i, j, k, r, s, t)
+    })
+    for (col in c(5L, 4L)) {
+        s <- flat_result(40L, matrix(2, 2L, 4L), matrix(1, 4L, 5L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
     # Only the upper triangle is written. The same location through a
     # linear index has exactly the same overlap with the triangular set.
     triangle_limit <- verify(function(x, out, row) {
@@ -816,6 +1001,100 @@ local({
     for (n in c(4L, 5L)) {
         s <- linear_read(48L, matrix(1, 2L, 4L), matrix(1, 4L, 4L), n)
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
+    # The number of dots is read once before a column. Its first
+    # store may change that count only in the last column. A residual
+    # row still belongs to the sequence captured at column entry.
+    dot_count <- verify(function(x, out, col) {
+        for (j in seq_len(4L)) for (k in seq_len(out[1L, col])) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + x[i, j] * x[i, k]
+            out[k, j] <- s
+        }
+        list(out, i, j, k, s)
+    })
+    tiles <- 0L
+    for (n in c(4L, 5L)) for (col in c(4L, 2L)) {
+        elements <- if (col == 4L) 48L + 8L * (n - 4L) else 96L + 4L * (n - 4L)
+        s <- dot_count(elements, matrix(2, 3L, 12L), matrix(as.double(n), 12L, 4L), col)
+        tiles <- tiles + as.integer(col == 4L)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) tiles else 0L)
+    }
+
+    # Only the first four rows are written early. An offset can put a
+    # following slice below those rows or across the next column boundary.
+    read_slice <- verify(function(x, y, v, off) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + x[i, j] * x[i, k]
+                y[k, j] <- s
+            }
+            z <- 0
+            for (r in seq_len(2L)) z <- z + y[r + nrow(y) * off]
+            v[j] <- z
+        }
+        list(y, v, i, j, k, r, s, z)
+    })
+    write_slice <- verify(function(x, y, v, off) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + x[i, j] * x[i, k]
+                y[k, j] <- s
+            }
+            z <- 0
+            for (r in seq_len(2L)) z <- z + x[r, j]
+            y[j + nrow(y) * off] <- z
+        }
+        list(y, v, i, j, k, r, s, z)
+    })
+    for (check in list(read_slice, write_slice)) {
+        tiles <- 0L
+        for (off in c(1.5, 1, 1.875, 4, 0.625)) {
+            s <- check(56L, matrix(2, 3L, 4L), matrix(4, 8L, 5L), numeric(4L), off)
+            tiles <- tiles + as.integer(off %in% c(1.5, 4, 0.625))
+            stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) tiles else 0L)
+        }
+    }
+
+    # A write to either result can redirect a later lookup from an
+    # untouched row to a column the tile would publish too early.
+    nested_result <- verify(function(x, out, result, at) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(out[result[at], 4L])) t <- t + x[r, j]
+            result[j] <- t
+        }
+        list(result, out, t, s, i, j, k, r)
+    })
+    nested_output <- verify(function(x, out, result, at) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(out[out[1L, at], 4L])) t <- t + x[r, j]
+            result[j] <- t
+        }
+        list(result, out, t, s, i, j, k, r)
+    })
+    for (check in list(nested_result, nested_output)) {
+        out <- matrix(1, 5L, 5L)
+        out[1L, c(1L, 5L)] <- 5
+        for (at in c(1L, 5L, 1L)) {
+            s <- check(if (at == 1L) 34L else 32L, matrix(1, 2L, 4L),
+                       out, c(5, 0, 0, 0, 5), at)
+            stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed && s["runs"] >= 2))
+        }
     }
 
     # A following reduction can read a future tile through either
@@ -1372,6 +1651,29 @@ local({
     s <- counts(g)
     stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1,
               s["simd_elements"] == 2 * paired(40L))
+
+    # A legal linear position can have i > nrow(b). An intermediate
+    # overflow in that row still produces R's warnings and missing values.
+    spill_overflow <- function(a, b, v) {
+        for (j in seq_len(4L)) for (i in seq_len(4L))
+            a[i, j] <- a[i, j] + v[i] +
+                b[(i - nrow(b) + 2147483647L) - 2147483647L + nrow(b) * j]
+        a
+    }
+    g <- accelerate(spill_overflow)
+    observe_spill <- function(f, pitch) {
+        args <- list(matrix(0, 4L, 4L), matrix(seq_len(24L) / 5, pitch), rep(1, 4L))
+        warnings <- character()
+        value <- withCallingHandlers(do.call(f, args), warning = function(w) {
+            warnings <<- c(warnings, conditionMessage(w))
+            invokeRestart("muffleWarning")
+        })
+        list(value, warnings)
+    }
+    for (pitch in c(4L, 3L, 4L))
+        stopifnot(identical(observe_spill(g, pitch), observe_spill(spill_overflow, pitch)))
+    s <- counts(g)
+    stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1)
 
     # A row copied through a local must fit the current row count, even
     # when the flattened address would fit inside the next column.

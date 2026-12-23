@@ -32,7 +32,7 @@ impl Emitter<'_, '_> {
     pub(super) fn for_loop(&mut self, id: usize, sequence: &Sequence, body: &Stmt) -> Option<()> {
         // A guard search can resume partway through a sequence.
         let start = self.dim(id, offset_of!(Slot, start));
-        self.for_from(id, sequence, body, start)
+        self.for_from(id, sequence, body, start, None)
     }
 
     pub(super) fn for_from(
@@ -41,8 +41,26 @@ impl Emitter<'_, '_> {
         sequence: &Sequence,
         body: &Stmt,
         start: Value,
+        captured: Option<(Value, Value)>,
     ) -> Option<()> {
-        let (len, items) = self.sequence(sequence)?;
+        let (len, items) = if let Some((covered, count)) = captured {
+            // A tile can overwrite the count after the column starts.
+            // Its residual rows use the same sequence as the tiled rows.
+            // Untiled columns still evaluate their own sequence in order.
+            debug_assert!(matches!(sequence, Sequence::Count(_)));
+            let length = super::variable(self.b, count);
+            let evaluate = self.b.create_block();
+            let ready = self.b.create_block();
+            self.b.ins().brif(covered, ready, &[], evaluate, &[]);
+            self.b.switch_to_block(evaluate);
+            let n = self.sequence_len(sequence)?;
+            self.b.def_var(length, n);
+            self.b.ins().jump(ready, &[]);
+            self.b.switch_to_block(ready);
+            (self.b.use_var(length), self.count_items(None))
+        } else {
+            self.sequence(sequence)?
+        };
         // Empty sequences already use R. Checking the initial position
         // once lets the body dominate normal exits, including its writes.
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
@@ -251,6 +269,17 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
+    fn count_items(&mut self, bound: Option<(usize, usize)>) -> Items {
+        let one = self.b.ins().iconst(I64, 1);
+        Items::Indices {
+            first: one,
+            stride: one,
+            unit: true,
+            last: None,
+            bound,
+        }
+    }
+
     fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
         let (n, items) = match sequence {
             Sequence::Count(limit) => {
@@ -262,17 +291,7 @@ impl Emitter<'_, '_> {
                     let count = self.expr(limit)?;
                     (self.exact_integer(count)?, None)
                 };
-                let one = self.b.ins().iconst(I64, 1);
-                (
-                    n,
-                    Items::Indices {
-                        first: one,
-                        stride: one,
-                        unit: true,
-                        last: None,
-                        bound,
-                    },
-                )
+                (n, self.count_items(bound))
             }
             Sequence::Elements(source) => {
                 // R retains the sequence as it was at loop entry.

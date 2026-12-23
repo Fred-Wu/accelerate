@@ -278,9 +278,9 @@ impl<'a> Operand<'a> {
     }
 }
 
-pub(super) fn arithmetic_cost(
-    expr: &Expr,
-    access: &mut impl FnMut(usize, &[Expr]) -> bool,
+pub(super) fn arithmetic_cost<'a>(
+    expr: &'a Expr,
+    access: &mut impl FnMut(usize, &'a [Expr]) -> bool,
 ) -> Option<usize> {
     let mut cost = 0;
     Operand::bind(expr, &mut cost, None, &mut |id, at| {

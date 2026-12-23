@@ -121,6 +121,7 @@ impl Emitter<'_, '_> {
                 id,
                 source: src,
                 reg,
+                ..
             } in &plan.sources
             {
                 let value = match src {
@@ -150,6 +151,7 @@ impl Emitter<'_, '_> {
                 id,
                 source: src,
                 reg,
+                ..
             } in &plan.sources
             {
                 if src == Source::RowByPass {
@@ -166,6 +168,7 @@ impl Emitter<'_, '_> {
                     id,
                     source: src,
                     reg,
+                    ..
                 } in &plan.sources
                 {
                     let value = match src {

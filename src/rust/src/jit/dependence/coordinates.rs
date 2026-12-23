@@ -1,7 +1,8 @@
 //! Identify equivalent subscripts of a rectangular traversal. The pitch
 //! is the row count of this binding, never that of another argument.
-use super::Expr;
+use super::{Emitter, Expr, I, InstBuilder, Slot, Value};
 use crate::jit::bounds::literal;
+use std::mem::offset_of;
 
 // Coefficients of 1, row, column, pitch and column * pitch.
 type Form = [i64; 5];
@@ -10,13 +11,15 @@ const COL: Form = [0, 0, 1, 0, 0];
 const CELL: Form = [0, 1, 0, -1, 1];
 
 // row - 1, pitch - row, column - 1 and (pitch - 1)*(column - 1)
-// are nonnegative and sum to pitch*column - 1. Bounding a linear form
-// at the five vertices therefore checks every legal matrix coordinate.
+// are nonnegative and sum to pitch*column - 1 for matrix coordinates.
+// A linear index may have row > pitch. In that case use pitch - 1
+// and row - pitch for the first two terms. The sum is then the linear
+// position minus one. The extra vertex with slope r covers this case.
 fn bounded([a, r, c, p, q]: Form) -> bool {
     let base = i128::from(a) + i128::from(r) + i128::from(c) + i128::from(p) + i128::from(q);
     let limit = i128::from(i32::MAX);
     let [r, c, p, q] = [r, c, p, q].map(i128::from);
-    [0, r + p + q, p + q, c + q, q]
+    [0, r + p + q, p + q, c + q, q, r]
         .iter()
         .all(|slope| (base + slope * (limit - 1)).abs() <= limit)
 }
@@ -86,11 +89,102 @@ fn other(x: &Expr, row: usize) -> Option<&Expr> {
     }
 }
 
-// Grouped and tiled reductions use the same column identity as updates.
-pub(in crate::jit) fn column(id: usize, at: &[Expr], row: usize) -> Option<&Expr> {
-    let arg = other(at.last()?, row)?;
-    let Expr::Scalar(col) = arg else { return None };
-    cell(id, at, row, *col).then_some(arg)
+// A contiguous slice can spell the row on either side of an addition.
+fn parts(at: &[Expr]) -> Option<[(&Expr, &Expr); 2]> {
+    let [Expr::Binary(op, a, b)] = at else {
+        return None;
+    };
+    (op == "+").then_some([(a, b), (b, a)])
+}
+
+pub(in crate::jit) fn panel_row(id: usize, at: &[Expr], column: usize) -> Option<&Expr> {
+    if let [row, col] = at
+        && axis(col, column)
+    {
+        return Some(row);
+    }
+    parts(at)?.into_iter().find_map(|(row, base)| {
+        let offset = form(base, usize::MAX, Some((id, column)))?;
+        (offset == [0, 0, 0, -1, 1]).then_some(row)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::jit) enum Column<'a> {
+    Index(&'a Expr),
+    // Keep the actual R displacement. A fractional multiplier of the
+    // pitch can still give an integral position within a column.
+    Offset(&'a Expr),
+}
+
+impl<'a> Column<'a> {
+    pub(in crate::jit) fn expression(self) -> &'a Expr {
+        match self {
+            Self::Index(x) | Self::Offset(x) => x,
+        }
+    }
+
+    pub(in crate::jit) fn counter(self) -> Option<usize> {
+        match self {
+            Self::Offset(_) => None,
+            Self::Index(x) => {
+                let Expr::Scalar(id) = other(x, usize::MAX)? else {
+                    return None;
+                };
+                axis(x, *id).then_some(*id)
+            }
+        }
+    }
+
+    pub(in crate::jit) fn start(self, e: &mut Emitter, id: usize) -> Option<Value> {
+        match self {
+            Self::Index(expr) => {
+                let pitch = e.dim(id, offset_of!(Slot, rows));
+                e.guard(pitch);
+                let col = e.subscript(expr, id, offset_of!(Slot, cols))?;
+                Some(e.b.ins().imul(col, pitch))
+            }
+            Self::Offset(expr) => {
+                let x = e.expr(expr)?;
+                // Test the actual first subscript. A small displacement
+                // can round away in R's addition. At later positive
+                // integer positions the spacing only increases, and
+                // every R integer is even at the last binary64 bit.
+                let one = e.b.ins().f64const(1.0);
+                let first = e.b.ins().fadd(x.0, one);
+                let (n, exact) = e.whole_number(first);
+                e.guard(exact);
+                let valid = e.b.ins().icmp_imm_s(I::SignedGreaterThan, n, 0);
+                e.guard(valid);
+                Some(e.b.ins().iadd_imm_s(n, -1))
+            }
+        }
+    }
+}
+
+pub(in crate::jit) fn column(
+    id: usize,
+    at: &[Expr],
+    row: usize,
+    counter: impl Fn(usize) -> bool,
+) -> Option<Column<'_>> {
+    if let [r, col] = at
+        && axis(r, row)
+    {
+        return Some(Column::Index(col));
+    }
+    // Only an actual integral loop index can replace the full
+    // coordinate. Evaluate other offsets with their original R types.
+    if let [x] = at
+        && let Some(col @ Expr::Scalar(j)) = other(x, row)
+        && counter(*j)
+        && cell(id, at, row, *j)
+    {
+        return Some(Column::Index(col));
+    }
+    parts(at)?
+        .into_iter()
+        .find_map(|(r, base)| axis(r, row).then_some(Column::Offset(base)))
 }
 
 #[cfg(test)]
@@ -103,6 +197,7 @@ mod tests {
         assert!(bounded([0, 0, 0, 0, 1]));
         assert!(!bounded([0, 1, 0, 0, 1]));
         assert!(!bounded([1, 1, 0, 0, 0]));
+        assert!(!bounded([i64::from(i32::MAX), 1, 0, -1, 0]));
         assert!(product(ROW, ROW).is_none());
     }
 }

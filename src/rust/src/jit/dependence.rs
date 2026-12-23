@@ -385,6 +385,9 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+        // The odd tail evaluates its own subscripts, with all prefix
+        // writes visible. Only moved evaluations require this proof.
+        let count = self.b.ins().band_imm_s(count, -2);
         let k = self.b.ins().iadd_imm_s(count, -1);
         let delta = self.b.ins().imul(k, stride);
         let last = self.b.ins().iadd(first, delta);

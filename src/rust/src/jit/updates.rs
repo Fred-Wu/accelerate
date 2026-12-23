@@ -8,7 +8,7 @@ use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, U
 use crate::jit::{
     dependence::{
         Effects, Region, Selectors,
-        coordinates::{axis, cell},
+        coordinates::{axis, cell, panel_row},
     },
     lanes::Cells,
 };
@@ -45,6 +45,7 @@ struct Access {
     id: usize,
     source: Source,
     reg: usize,
+    flat: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +64,7 @@ pub(super) struct Update<'a> {
     pass_selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
+    linear_rows: Vec<&'a Expr>,
     store: &'a Stmt,
     sources: Vec<Access>,
     pairs: simd::Plan<'a>,
@@ -175,12 +177,14 @@ impl Emitter<'_, '_> {
     // A column-local binding may capture a value before an in-place
     // store to a fixed row. In that case keep the whole column group
     // together so a later row block cannot reread a modified value.
-    fn column_setup(
+    fn column_setup<'a>(
         &self,
-        prefix: &[Stmt],
-        i: usize,
+        prefix: &'a [Stmt],
+        effects: Effects,
         j: usize,
         dst: usize,
+        linear_rows: &mut Vec<&'a Expr>,
+        selectors: &mut Selectors<'a>,
     ) -> Option<(Option<usize>, bool)> {
         if prefix.is_empty() {
             return Some((None, true));
@@ -191,15 +195,26 @@ impl Emitter<'_, '_> {
         if !at.is_empty() || !matches!(self.locals[*t].kind, UNBOUND | DOUBLE) {
             return None;
         }
-        let fixed = |k: usize| k != i && k != j && k != *t;
-        let input = |id: usize, at: &[Expr]| {
-            self.locals[id].kind == DOUBLE
-                && match at {
-                    [] => fixed(id),
-                    [Expr::Scalar(c)] => *c == j && id != dst,
-                    [Expr::Scalar(k), Expr::Scalar(c)] => *c == j && fixed(*k),
-                    _ => false,
+        let mut input = |id: usize, at: &'a [Expr]| {
+            if self.locals[id].kind != DOUBLE {
+                return false;
+            }
+            match at {
+                [] => !effects.writes(id),
+                [c] if id != dst && axis(c, j) => true,
+                _ => {
+                    let Some(row) = panel_row(id, at, j) else {
+                        return false;
+                    };
+                    if !selectors.collect(effects, row) {
+                        return false;
+                    }
+                    if id == dst && at.len() == 1 {
+                        linear_rows.push(row);
+                    }
+                    true
                 }
+            }
         };
         let mut block_rows = true;
         simd::arithmetic_cost(rhs, &mut |id, at| {
@@ -210,13 +225,16 @@ impl Emitter<'_, '_> {
             let [Stmt::Set(out, at, value)] = rest else {
                 return None;
             };
-            if *out != dst || at.len() != 2 || !input(*out, at) {
+            if *out != dst || at.is_empty() || !input(*out, at) {
                 return None;
             }
             simd::arithmetic_cost(value, &mut |id, at| id == *t || input(id, at))?;
             block_rows = false;
         }
-        Some((Some(*t), block_rows))
+        // A selector nested in a read of a separate input can also
+        // observe the destination. Splitting would repeat that lookup
+        // after the last column has already changed its selected cell.
+        Some((Some(*t), block_rows && selectors.0.is_empty()))
     }
 
     pub(super) fn update_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Update<'a>> {
@@ -246,9 +264,11 @@ impl Emitter<'_, '_> {
             return None;
         }
 
-        let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
-        let pass = repeat.map(|(k, _)| k);
+        let mut linear_rows = Vec::new();
         let mut selectors = Selectors::default();
+        let (temp, block_rows) =
+            self.column_setup(prefix, effects, j, dst, &mut linear_rows, &mut selectors)?;
+        let pass = repeat.map(|(k, _)| k);
         let mut pass_selectors = Selectors::default();
         if !selectors.collect(effects, limit)
             || matches!(repeat, Some((_, Sequence::Count(p))) if !pass_selectors.collect(effects, p))
@@ -286,7 +306,11 @@ impl Emitter<'_, '_> {
                 };
                 // The same input may supply rows, columns and cells.
                 // Only repeated uses of the same layout share a load.
-                if let Some(old) = sources.iter().find(|a| a.id == id && a.source == source) {
+                if let Some(old) = sources
+                    .iter_mut()
+                    .find(|a| a.id == id && a.source == source)
+                {
+                    old.flat &= at.len() == 1;
                     return Some(old.reg);
                 }
                 let reg = if id == dst {
@@ -294,7 +318,12 @@ impl Emitter<'_, '_> {
                 } else {
                     self.locals.len() + sources.len()
                 };
-                sources.push(Access { id, source, reg });
+                sources.push(Access {
+                    id,
+                    source,
+                    reg,
+                    flat: at.len() == 1,
+                });
                 Some(reg)
             },
         )?;
@@ -320,6 +349,7 @@ impl Emitter<'_, '_> {
             pass_selectors,
             repeat,
             prefix,
+            linear_rows,
             store: stmt,
             sources,
             pairs,
@@ -352,7 +382,15 @@ impl Emitter<'_, '_> {
         let prefix = if !plan.selectors.0.is_empty()
             && let [_, Stmt::Set(_, at, _)] = plan.prefix
         {
-            Some(self.subscript(&at[0], plan.dst, offset_of!(Slot, rows))?)
+            let row = panel_row(plan.dst, at, plan.j)?;
+            if at.len() == 1 {
+                // The linear row is checked with a native fallback below.
+                let value = self.expr(row)?;
+                let (n, _) = self.whole_number(value.0);
+                Some(self.b.ins().iadd_imm_s(n, -1))
+            } else {
+                Some(self.subscript(row, plan.dst, offset_of!(Slot, rows))?)
+            }
         } else {
             None
         };
@@ -381,6 +419,29 @@ impl Emitter<'_, '_> {
                 None => pass_safe,
             });
         }
+        // A valid linear address can cross a column boundary. Prove
+        // that each setup read or write stays in its own column.
+        for &row in &plan.linear_rows {
+            let value = self.expr(row)?;
+            let (n, exact) = self.whole_number(value.0);
+            let index = self.b.ins().iadd_imm_s(n, -1);
+            let pitch = self.dim(plan.dst, offset_of!(Slot, rows));
+            let fits = self.b.ins().icmp(I::UnsignedLessThan, index, pitch);
+            let clear = self.b.ins().band(exact, fits);
+            safe = Some(match safe {
+                Some(prior) => self.b.ins().band(prior, clear),
+                None => clear,
+            });
+        }
+        // Overlapping output columns must retain the original order.
+        if matches!(plan.store, Stmt::Set(_, at, _) if at.len() == 1) {
+            let pitch = self.dim(plan.dst, offset_of!(Slot, rows));
+            let separate = self.b.ins().icmp(I::UnsignedLessThanOrEqual, rows, pitch);
+            safe = Some(match safe {
+                Some(prior) => self.b.ins().band(prior, separate),
+                None => separate,
+            });
+        }
         let join = if let Some(clear) = safe {
             let fast = self.b.create_block();
             let join = self.b.create_block();
@@ -395,12 +456,15 @@ impl Emitter<'_, '_> {
             None
         };
         self.matrix_span(plan.dst, rows, len);
-        for &Access { id, source, .. } in &plan.sources {
+        for &Access {
+            id, source, flat, ..
+        } in &plan.sources
+        {
             match source {
-                Source::Cell if id != plan.dst => self.matrix_span(id, rows, len),
-                Source::RowByPass => self.matrix_span(id, rows, pass?.end),
-                Source::ColumnByPass => self.matrix_span(id, len, pass?.end),
-                Source::PassByColumn => self.matrix_span(id, pass?.end, len),
+                Source::Cell if id != plan.dst => self.matrix_input_span(id, rows, len, flat),
+                Source::RowByPass => self.matrix_input_span(id, rows, pass?.end, flat),
+                Source::ColumnByPass => self.matrix_input_span(id, len, pass?.end, flat),
+                Source::PassByColumn => self.matrix_input_span(id, pass?.end, len, flat),
                 Source::Row | Source::Column => {
                     self.read(id);
                     let n = if source == Source::Row { rows } else { len };
@@ -607,7 +671,10 @@ impl Emitter<'_, '_> {
             });
             self.block(plan.prefix, None)?;
             let mut inputs = Vec::new();
-            for &Access { id, source, reg } in &plan.sources {
+            for &Access {
+                id, source, reg, ..
+            } in &plan.sources
+            {
                 let input = match source {
                     Source::Cell => Input::Buffer(simd::Stream {
                         base: self.column_base(id, j),
@@ -637,7 +704,10 @@ impl Emitter<'_, '_> {
 
         self.pair_range(first, even, 1, |this, i| {
             let bytes = this.b.ins().imul_imm_s(i, 8);
-            for &Access { id, source, reg } in &plan.sources {
+            for &Access {
+                id, source, reg, ..
+            } in &plan.sources
+            {
                 if matches!(source, Source::Row | Source::RowByPass) {
                     let addr = if source == Source::Row {
                         this.element_address(id, i)

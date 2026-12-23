@@ -163,6 +163,15 @@ cases <- list(
         }
         list(y, k, i, j, last)
     },
+    fixed_column = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (i in seq_len(nrow(x) - 1L)) s <- s + x[i, j] * x[i + nrow(x)]
+                y[j] <- s
+            }
+        list(y, k, i, j, s)
+    },
     groups = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (j in seq_len(ncol(x))) {
@@ -223,6 +232,17 @@ cases <- list(
             last <- j
         }
         list(y, p, i, j, last)
+    },
+    linear_setup = function(x, y, n, passes) {
+        for (p in seq_len(passes)) {
+            for (j in seq_len(8L)) {
+                t <- y[n + (j - 1L) * nrow(y)]
+                y[n + (j - 1L) * nrow(y)] <- t + 1
+                for (i in seq_len(y[1L, 9L])) y[i, j] <- y[i, j] + x[i] + t
+            }
+            last <- j
+        }
+        list(y, p, i, j, t, last)
     },
     setup_row = function(x, y, n, passes) {
         for (p in seq_len(passes)) {
@@ -307,7 +327,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         x <- matrix(seq_len(rows * 5L) / 11, rows, 5L)
         y <- matrix(1, 5L, 6L)
     }
-    if (name == "setup_row") {
+    if (name %in% c("setup_row", "linear_setup")) {
         rows <- n %/% 8L
         y <- matrix(as.double(rows), rows + 1L, 9L)
         x <- x[seq_len(rows)]
@@ -321,13 +341,13 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         y <- matrix(y[seq_len(n)], n %/% 8L, 8L)
         x <- x[seq_len(nrow(y) + 1L)]
     }
-    if (name %in% c("groups", "tiles")) {
+    if (name %in% c("groups", "fixed_column", "tiles")) {
         # An odd group height distinguishes complete groups from paired rows.
-        rows <- if (name == "groups") n %/% 8L else n %/% 64L + 1L
+        rows <- if (name == "tiles") n %/% 64L + 1L else n %/% 8L
         x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
         y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
     }
-    parameter <- switch(name, dynamic_step = 2L, setup_row = nrow(y), logical_offset = TRUE, n)
+    parameter <- switch(name, dynamic_step = 2L, setup_row = , linear_setup = nrow(y), logical_offset = TRUE, n)
     f <- cases[[name]]
     expected <- f(x, y, parameter, passes)
     start <- Sys.time()

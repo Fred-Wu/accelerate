@@ -66,6 +66,23 @@ pub(super) fn shifted(expr: &Expr) -> Option<(usize, i64)> {
 }
 
 impl Emitter<'_, '_> {
+    // A read-only linear slice can extend beyond the physical pitch.
+    // A matrix subscript still needs an independent check on each axis.
+    pub(super) fn matrix_input_span(&mut self, id: usize, rows: Value, cols: Value, flat: bool) {
+        if !flat {
+            return self.matrix_span(id, rows, cols);
+        }
+        self.read(id);
+        let pitch = self.dim(id, offset_of!(Slot, rows));
+        self.guard(pitch);
+        let last = self.b.ins().iadd_imm_s(cols, -1);
+        let offset = self.b.ins().imul(last, pitch);
+        let end = self.b.ins().iadd(offset, rows);
+        let len = self.dim(id, offset_of!(Slot, len));
+        let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, len);
+        self.guard(fits);
+    }
+
     pub(super) fn matrix_span(&mut self, id: usize, rows: Value, cols: Value) {
         self.read(id);
         for (count, dim) in [
