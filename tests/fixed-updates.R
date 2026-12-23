@@ -53,6 +53,20 @@ local({
                       stats(g)["retries"] == 0)
         }
 
+        # Both complete pass groups and every remainder share one kernel.
+        # A cancellation across group boundaries exposes any regrouping.
+        g <- accelerate(f)
+        a <- matrix(c(-1, -0), 1L)
+        for (passes in 1:12) {
+            x <- matrix(rep(c(1e16, 1, -1e16, 1), length.out = passes), 1L)
+            y <- matrix(rep(c(1, -1), passes), 2L)
+            if (layout == 2L) y <- t(y)
+            stopifnot(equal(g(a, x, y, 1L, 2L), f(a, x, y, 1L, 2L)))
+        }
+        stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 12,
+                  stats(g)["fixed_updates"] == if (packed) 12 else 0,
+                  stats(g)["simd_elements"] == if (packed) 2 * sum(1:12) else 0)
+
         # A three-row update pairs the third row across columns and spans
         # several tiles. A late NaN must discard the earlier stores. The
         # stride of y[k,j] may exceed the pass count even on the fast path.

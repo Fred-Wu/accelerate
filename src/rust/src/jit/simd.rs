@@ -1,7 +1,7 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! The callers supply the addresses and prove both lanes are in bounds.
 use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
-use crate::jit::lanes::Cells;
+use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
 #[derive(Clone, Copy)]
@@ -23,6 +23,7 @@ pub(super) struct Plan<'a> {
     pub inputs: Vec<Input>,
     pub outputs: Vec<(usize, Output)>,
     statements: Vec<(usize, &'a Expr)>,
+    operations: usize,
 }
 
 pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> {
@@ -34,19 +35,25 @@ pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> 
 
 // Only operations that propagate a missing double through every enclosing
 // expression can defer the validity check to the next assignment.
-pub(super) fn arithmetic(expr: &Expr, access: &mut impl FnMut(usize, &[Expr]) -> bool) -> bool {
+// Count the numeric operations while proving that every access is safe.
+pub(super) fn arithmetic_cost(
+    expr: &Expr,
+    access: &mut impl FnMut(usize, &[Expr]) -> bool,
+) -> Option<usize> {
     match expr {
-        Expr::Literal(_, DOUBLE) => true,
-        Expr::Scalar(id) => access(*id, &[]),
-        Expr::Element(id, at) => access(*id, at),
-        Expr::Call(target, args) => square(target, args).is_some_and(|x| arithmetic(x, access)),
-        Expr::Unary(op, x) => matches!(op.as_str(), "+" | "-") && arithmetic(x, access),
-        Expr::Binary(op, x, y) => {
-            matches!(op.as_str(), "+" | "-" | "*" | "/")
-                && arithmetic(x, access)
-                && arithmetic(y, access)
+        Expr::Literal(_, DOUBLE) => Some(0),
+        Expr::Scalar(id) => access(*id, &[]).then_some(0),
+        Expr::Element(id, at) => access(*id, at).then_some(0),
+        Expr::Call(target, args) => Some(1 + arithmetic_cost(square(target, args)?, access)?),
+        Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
+            Some(1 + arithmetic_cost(x, access)?)
         }
-        _ => false,
+        Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+            // Allow less duplication for a high-latency packed divide.
+            let cost = if op == "/" { 4 } else { 1 };
+            Some(cost + arithmetic_cost(x, access)? + arithmetic_cost(y, access)?)
+        }
+        _ => None,
     }
 }
 
@@ -64,9 +71,28 @@ impl<'a> Plan<'a> {
             inputs: vec![Input::Fresh; slots],
             outputs: Vec::new(),
             statements: Vec::new(),
+            operations: 0,
         };
         plan.scan(body, output, &mut access)?;
         Some(plan)
+    }
+
+    fn cost(&self) -> LoopCost {
+        // Each assignment compares both lanes and combines the validity
+        // bits with a shared mask. Scalar broadcasts live across copies.
+        LoopCost {
+            operations: self.operations + self.outputs.len() + 2 * self.statements.len(),
+            loads: self
+                .inputs
+                .iter()
+                .filter(|i| matches!(i, Input::Buffer(_)))
+                .count(),
+            live: 1 + self
+                .inputs
+                .iter()
+                .filter(|i| matches!(i, Input::Scalar))
+                .count(),
+        }
     }
 
     fn scan(
@@ -85,7 +111,8 @@ impl<'a> Plan<'a> {
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            if !arithmetic(rhs, &mut |id, at| access(id, at, false)) || !access(id, indices, true) {
+            self.operations += arithmetic_cost(rhs, &mut |id, at| access(id, at, false))?;
+            if !access(id, indices, true) {
                 return None;
             }
             self.statements.push((id, rhs));
@@ -134,11 +161,11 @@ impl Emitter<'_, '_> {
         let even = self.b.ins().band_imm_s(count, -2);
         let limit = self.b.ins().select(unit, even, zero);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0);
-        self.pair_range(zero, limit, |this, k| {
+        self.pair_range(zero, limit, plan.cost().factor(), |this, k| {
             let delta = this.b.ins().imul(k, stride);
             let bytes = this.b.ins().imul_imm_s(delta, 8);
             let packed = this.packed_values(&plan, bytes)?;
-            for (id, output) in plan.outputs {
+            for &(id, output) in &plan.outputs {
                 let value = this.scalar_value(packed[id]);
                 match output {
                     Output::Buffer(base) => {

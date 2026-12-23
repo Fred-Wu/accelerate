@@ -7,6 +7,7 @@ use super::{
 use crate::jit::{
     Block,
     lanes::{Accumulator, Cells},
+    range::LoopCost,
 };
 use std::mem::offset_of;
 
@@ -107,8 +108,8 @@ impl Emitter<'_, '_> {
         let general = self.b.create_block();
         self.loop_test(fits, general);
 
-        // Keep at most eight live vector sums and generate at most two pass
-        // loops. An even tile width leaves at most one unpaired cell overall.
+        // Keep at most eight live vector sums per tile. An even tile
+        // width leaves at most one unpaired cell overall.
         let tile = match height {
             1 => 16,
             2 => 8,
@@ -204,23 +205,34 @@ impl Emitter<'_, '_> {
         } else {
             bases.push(self.element_address(p.y, first));
         }
-        self.each_pass(pass, |this, k| {
+        let packed = !p.by_column && p.height == 1;
+        // Each sum needs a multiply and an add. Budget one broadcast of
+        // x for packed columns, otherwise one broadcast or insert per y.
+        let inputs = (p.height + 1) / 2 + if packed { (width + 1) / 2 } else { width };
+        let factor = LoopCost {
+            operations: 2 * sums.len() + if packed { 1 } else { width as usize },
+            loads: inputs as usize,
+            live: sums.len(),
+        }
+        .factor();
+        let update = |this: &mut Self, k, offset| {
             let i = this.b.ins().imul_imm_s(k, p.height);
             let left = this.element_address(p.x, i);
+            let left = this.b.ins().iadd_imm_s(left, offset * p.height * 8);
             let x = this.tile_inputs(left, p.height, true);
             let step = if p.by_column { 8 } else { 8 * p.width };
             let bytes = this.b.ins().imul_imm_s(k, step);
-            let packed = !p.by_column && p.height == 1;
             let y = if p.by_column {
                 bases
                     .iter()
                     .map(|&base| {
                         let addr = this.b.ins().iadd(base, bytes);
-                        this.load_cells(Cells::Scalar(addr, 0))
+                        this.load_cells(Cells::Scalar(addr, (offset * step) as i32))
                     })
                     .collect()
             } else {
                 let right = this.b.ins().iadd(bases[0], bytes);
+                let right = this.b.ins().iadd_imm_s(right, offset * step);
                 this.tile_inputs(right, width, packed)
             };
             for sum in &sums {
@@ -241,7 +253,12 @@ impl Emitter<'_, '_> {
                 this.add_product(sum.acc, lhs, rhs);
             }
             Some(())
-        })?;
+        };
+        if factor == 1 {
+            self.each_pass(pass, |this, k| update(this, k, 0))?;
+        } else {
+            self.unrolled_range(pass.start, pass.end, 1, factor, update)?;
+        }
 
         // A failed guard discards earlier tiles in the private output too.
         for sum in sums {

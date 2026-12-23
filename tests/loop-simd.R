@@ -25,6 +25,38 @@ local({
     stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 6,
               counts(g)["retries"] == 1)
 
+    # Reuse one kernel across all residues modulo four pairs. Descending
+    # stores must advance in logical order even when no scalar tail runs.
+    backwards <- function(x, y) {
+        for (i in length(x):1L) {
+            z <- x[i] * 0.5
+            y[i] <- y[i] - z
+        }
+        list(y, z, i)
+    }
+    g <- accelerate(backwards)
+    total <- 0
+    for (n in 1:17) {
+        x <- seq_len(n) / 7
+        stopifnot(equal(g(x, x), backwards(x, x)))
+        total <- total + paired(n)
+    }
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 17,
+              counts(g)["simd_elements"] == total)
+
+    # Fail in each copy, in a remaining pair and in the scalar tail. No
+    # stores or successful work counts may escape an unsuccessful group.
+    g <- accelerate(linear)
+    x <- seq_len(15L) / 7
+    stopifnot(equal(g(x, 2), linear(x, 2)))
+    for (j in c(1L, 4L, 5L, 8L, 12L, 15L)) {
+        bad <- x
+        bad[j] <- NA_real_
+        stopifnot(equal(g(bad, 2), linear(bad, 2)))
+    }
+    stopifnot(counts(g)["runs"] == 1, counts(g)["retries"] == 6,
+              counts(g)["simd_elements"] == paired(15))
+
     # Fully paired, odd and reverse traversals retain the last scalar local.
     # An intermediate array read sees the assignment from the same iteration.
     reverse <- function(x, y) {
