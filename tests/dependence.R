@@ -249,6 +249,159 @@ local({
     })
     increasing(12L, x)
 
+    # The last definition before each access determines its address. Check
+    # the type and value of every local after complete pairs and odd tails.
+    temporary <- verify(function(x, scale, start, stop) {
+        for (i in start:stop) {
+            j <- scale * i
+            x[j] <- x[j] * 2
+        }
+        list(x, i, j)
+    })
+    for (scale in list(2L, 2)) {
+        temporary(20L, x, scale, 1L, 20L)
+        temporary(19L, x, scale, 19L, 1L)
+    }
+    reassigned <- verify(function(x, lag) {
+        for (i in 4L:35L) {
+            j <- i
+            source <- j + lag
+            j <- 0L + i
+            x[j] <- x[source] + j
+            x[i] <- x[i] * 2
+            j <- j + 1L
+        }
+        list(x, i, source, j)
+    })
+    for (lag in -2:2) reassigned(if (lag == -1L) 0L else 32L, x, lag)
+    alias <- verify(function(x) {
+        for (i in seq_along(x)) {
+            x[i] <- x[i] + 1
+            x[i + 0L] <- x[i + 0L] * 2
+        }
+        x
+    })
+    alias(40L, x)
+    layout <- verify(function(a, cols) {
+        for (k in seq_along(cols))
+            for (i in nrow(a):1L) {
+                j <- cols[k]
+                row <- nrow(a) + 1L - i
+                at <- (j - 1L) * nrow(a) + row
+                a[row, j] <- a[at] * 2 + k
+            }
+        list(a, k, i, row, j, at)
+    })
+    layout(24L, a, c(3L, 1L, 3L))
+    layout(24L, a, c(7, 4, 1))
+    stepped_local <- verify(function(x, scale) {
+        for (i in seq.int(2L, length(x), by = 2L)) {
+            j <- i * scale
+            x[j] <- x[j] + i
+        }
+        list(x, i, j)
+    })
+    for (scale in c(1, 0.5, 1)) stepped_local(if (scale == 1) 20L else 0L, x, scale)
+    # Redefining a previously affine local with a varying selector must
+    # prevent reuse of the original position.
+    overwritten <- verify(function(x, idx) {
+        for (i in seq_along(idx)) {
+            j <- i
+            x[j] <- x[j] + 1
+            j <- idx[i]
+            x[j] <- x[j] * 2
+        }
+        list(x, j)
+    })
+    overwritten(0L, x, c(2L, 2L, 1L, 3L))
+
+    # Invariant bounds include dimension arithmetic and fixed selectors.
+    # A fractional limit uses the original test on the same cached kernel.
+    computed <- verify(function(x) {
+        i <- 1L
+        while (i <= length(x) - 1L) {
+            x[i] <- x[i] + x[i + 1L]
+            i <- i + 1L
+        }
+        list(x, i)
+    })
+    for (n in c(2L, 12L, 13L)) computed(n - 1L, x[seq_len(n)])
+    bound <- verify(function(a, limit) {
+        i <- 0L
+        while (nrow(a) - limit[1L] > i) {
+            i <- 1L + i
+            j <- 2L * i - 1L
+            a[i, 1L] <- a[j, 2L] + i
+        }
+        list(a, i, j)
+    })
+    for (skip in c(5, 5.5, 4)) {
+        s <- bound(if (skip == 5.5) 0L else 4L, a, c(skip, 1))
+        stopifnot(s["kernels"] == 1)
+    }
+    prior <- verify(function(x) {
+        i <- length(x)
+        repeat {
+            if (i <= length(x) / 2) break
+            j <- i - 1L
+            x[j] <- x[j] + i
+            i <- i - 2L
+        }
+        list(x, i, j)
+    })
+    prior(10L, x)
+    post <- verify(function(x) {
+        i <- 0L
+        repeat {
+            i <- i + 2L
+            j <- i - 1L
+            x[j] <- x[i] * 2
+            if (length(x) - 2L == i) break
+        }
+        list(x, i, j)
+    })
+    post(19L, x)
+    changing_bound <- verify(function(x) {
+        i <- 1L
+        while (i <= x[1L] + 1L) {
+            x[i] <- x[i] + 1
+            i <- i + 1L
+        }
+        list(x, i)
+    })
+    changing_bound(0L, rep(4, 10L))
+    # An equality target between two steps is unreachable. A body exit
+    # still terminates the ordinary native loop.
+    missed <- verify(function(x, n) {
+        i <- 1L
+        while (i != n + 1L) {
+            if (i >= 10L) break
+            x[i] <- x[i] + 1
+            i <- i + 2L
+        }
+        list(x, i)
+    })
+    missed(0L, x, 7L)
+    # The sign of a zero counter is observable when it supplies data.
+    zero <- verify(function(x, from) {
+        for (i in seq(from, -6, by = -2)) {
+            j <- 1 - i
+            x[j] <- i
+        }
+        list(x, j, i)
+    })
+    zero(4L, x, -0)
+    zero(4L, x, 0)
+    down <- verify(function(x, i) {
+        while (i >= 1 - 8) {
+            j <- 1 - i
+            x[j] <- i
+            i <- i - 1
+        }
+        list(x, i, j)
+    })
+    down(8L, x, -0)
+
     # A changing selector, an indirect store and a scalar recurrence need
     # source order. Bounds are recomputed for each iteration of the nest.
     changing <- verify(function(x, k) {
@@ -273,6 +426,51 @@ local({
         x
     })
     running(0L, x)
+
+    # Integer temporaries must detect overflow before a subsequent
+    # subtraction cancels it. Only the failed call should warn and retry.
+    offset <- function(x, by) {
+        for (i in seq_along(x)) {
+            j <- i + by
+            x[i] <- x[i] + (j - by)
+        }
+        list(x, i, j)
+    }
+    observe <- function(f, by) {
+        force(by)
+        warnings <- character()
+        value <- withCallingHandlers(f(x, by), warning = function(w) {
+            warnings <<- c(warnings, conditionMessage(w))
+            invokeRestart("muffleWarning")
+        })
+        list(value, warnings)
+    }
+    g <- accelerate(offset)
+    for (by in c(2L, .Machine$integer.max - 39L, 3L))
+        stopifnot(identical(observe(g, by), observe(offset, by)))
+    s <- counts(g)
+    stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1,
+              s["simd_elements"] == 2 * paired(40L))
+
+    # A row copied through a local must fit the current row count, even
+    # when the flattened address would fit inside the next column.
+    rows <- function(a) {
+        for (i in 1L:8L) {
+            j <- i
+            a[j, 1L] <- i + 1
+        }
+        list(a, i, j)
+    }
+    g <- accelerate(rows)
+    for (n in c(8L, 6L, 12L)) {
+        m <- matrix(seq_len(24L) / 7, n)
+        expected <- tryCatch(rows(m), error = conditionMessage)
+        stopifnot(identical(tryCatch(g(m), error = conditionMessage), expected),
+                  identical(m, matrix(seq_len(24L) / 7, n)))
+    }
+    s <- counts(g)
+    stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1,
+              s["simd_elements"] == 2 * paired(8L))
 
     # A late guard failure must restore both buffers. Confirm the path
     # with a clean run at each distance before introducing a missing value.
@@ -310,4 +508,10 @@ local({
     for (i in 2L:11L) expected[i] <- expected[i + 1L] + expected[i]
     accelerate(for (i in 2L:11L) y[i] <- y[i + 1L] + y[i])
     stopifnot(identical(y, expected), identical(i, 11L))
+    for (i in 1L:6L) expected[2L * i] <- expected[2L * i] + i
+    accelerate(for (i in 1L:6L) {
+        index <- 2L * i
+        y[index] <- y[index] + i
+    })
+    stopifnot(identical(y, expected), identical(i, 6L), identical(index, 12L))
 })

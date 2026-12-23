@@ -43,6 +43,22 @@ cases <- list(
             for (i in seq.int(1L, 2L * n, by = 2L)) y[i] <- x[i] + y[i] * 0.5
         list(y, k, i)
     },
+    integer_index = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                j <- 2L * i
+                y[j] <- x[j] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
+    double_index = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in n:1L) {
+                j <- 2 * i
+                y[j] <- x[j] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
     columns = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in seq_len(n)) y[i, 2L] <- y[i, 1L] * 0.5 + x[i, 2L]
@@ -59,6 +75,27 @@ cases <- list(
             while (i <= n) {
                 y[i] <- x[i - 1L] + x[i + 1L]
                 i <- i + 1L
+            }
+        }
+        list(y, k, i)
+    },
+    computed_bound = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            i <- 2L
+            while (i <= length(x) - n) {
+                y[i] <- x[i - 1L] + x[i + 1L]
+                i <- i + 1L
+            }
+        }
+        list(y, k, i)
+    },
+    computed_repeat = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            i <- 0L
+            repeat {
+                i <- i + 1L
+                y[i] <- x[i] + x[i + 1L]
+                if (i >= length(x) / 2) break
             }
         }
         list(y, k, i)
@@ -101,7 +138,8 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
     s <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(s["kernels"] == 1, s["runs"] == 1 + trials * repeats, s["retries"] == 0)
     data.frame(name, n, passes, paired = s[["simd_elements"]] / s[["runs"]],
-               jit_ms = s[["compile_seconds"]] * 1000, first_ms, cached_ms = median(samples))
+               jit_ms = s[["compile_seconds"]] * 1000, first_ms,
+               cached_ms = median(samples), iqr_ms = IQR(samples))
 }
 
 args <- commandArgs(trailingOnly = TRUE)

@@ -130,14 +130,26 @@ local(for (cols in c(5L, 2L)) {
               identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
 
-# Interrupt an overlapping read and write that is safe in forward order.
-# The original input and the cached kernel must survive the interrupt.
-local({
-    f <- function(x, passes) {
+# Interrupt overlapping reads and writes in both a range and a counted
+# loop with a computed limit. Preserve the input and the cached kernel.
+local(for (f in list(
+    function(x, passes) {
         for (k in seq_len(passes))
             for (i in 1L:(length(x) - 1L)) x[i] <- x[i + 1L] * 0.5 + x[i]
         x
+    },
+    function(x, passes) {
+        for (k in seq_len(passes)) {
+            i <- 1L
+            while (i <= length(x) - 1L) {
+                j <- i + 1L
+                x[i] <- x[j] * 0.5 + x[i]
+                i <- i + 1L
+            }
+        }
+        list(x, i, j)
     }
+)) {
     x <- seq_len(4097L) / 7
     g <- accelerate(f)
     run <- function(n) {

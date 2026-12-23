@@ -2,7 +2,7 @@
 //! loop can change, including nested counters and conditional assignments.
 use super::{Expr, Stmt};
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(in crate::jit) struct Effects {
     written: u64,
     pub(in crate::jit) transfer: bool,

@@ -84,26 +84,37 @@ impl Emitter<'_, '_> {
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
         } else if !matches!(items, Items::Elements(_))
-            && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
+            && let Some(pairs) = self.independent(
+                id,
+                if matches!(items, Items::Steps { .. }) {
+                    DOUBLE
+                } else {
+                    INTEGER
+                },
+                std::slice::from_ref(body),
+            )
         {
-            let (first, stride, unit) = match items {
+            let (first, stride, unit, origin) = match items {
                 Items::Indices {
                     first,
                     stride,
                     unit,
                     ..
-                } => (first, stride, unit),
+                } => (first, stride, unit, None),
                 Items::Steps { from, by, .. } => {
                     // The fast branch of bounded_loop proves integral inputs.
                     let a = self.b.ins().fcvt_to_sint_sat(I64, from);
                     let step = self.b.ins().fcvt_to_sint_sat(I64, by);
-                    (a, step, false)
+                    let position = self.b.ins().fcvt_from_sint(F64, start);
+                    let offset = self.b.ins().fmul(position, by);
+                    let origin = self.b.ins().fadd(from, offset);
+                    (a, step, false, Some((origin, false)))
                 }
                 Items::Elements(_) => unreachable!(),
             };
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
-            let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
+            let processed = self.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
             if matches!(items, Items::Steps { .. }) {
                 // A scalar tail will overwrite this value, including for a
                 // singleton where the sign of zero may be significant.

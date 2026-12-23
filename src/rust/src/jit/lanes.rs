@@ -32,12 +32,17 @@ pub(super) struct Accumulator {
 impl Emitter<'_, '_> {
     // Fold both validity bits across iterations.
     pub(super) fn check_lanes(&mut self, x: Value) {
-        if let Some(mask) = self.lane_mask {
-            let previous = self.b.use_var(mask);
+        if self.lane_mask.is_some() {
             let valid = self.b.ins().fcmp(F::Equal, x, x);
-            let combined = self.b.ins().band(previous, valid);
-            self.b.def_var(mask, combined);
+            self.require_lanes(valid);
         }
+    }
+
+    pub(super) fn require_lanes(&mut self, valid: Value) {
+        let mask = self.lane_mask.unwrap();
+        let previous = self.b.use_var(mask);
+        let combined = self.b.ins().band(previous, valid);
+        self.b.def_var(mask, combined);
     }
 
     // A packed expression checks every assignment, even if a later store

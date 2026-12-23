@@ -150,7 +150,7 @@ impl Emitter<'_, '_> {
         // are no simple shifted accesses to precheck.
         if self.prechecked.len() == mark
             && (!matches!(limits, Limits::Steps { .. })
-                || self.independent(counter, body).is_none())
+                || self.independent(counter, DOUBLE, body).is_none())
         {
             return emit(self);
         }

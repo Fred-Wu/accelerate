@@ -1,7 +1,7 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! A register identifies a value within an iteration. Several distinct
 //! addresses in one R binding can therefore have separate registers.
-use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Stmt, Value};
+use super::{DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, Number, Stmt, Value, size_offset};
 use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
@@ -9,6 +9,11 @@ use crate::{INTEGER, functions::Target};
 pub(super) enum Input {
     Fresh,
     Scalar,
+    Counter {
+        first: Value,
+        step: Value,
+        origin: Option<(Value, bool)>,
+    },
     Buffer(Stream),
     Shared(usize),
     Packed(Value),
@@ -39,7 +44,7 @@ impl Stream {
 #[derive(Clone, Copy)]
 pub(super) enum Output {
     Buffer(Stream),
-    Last,
+    Last(i32),
 }
 
 pub(super) struct Plan<'a> {
@@ -62,6 +67,8 @@ pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> 
 enum Operand<'a> {
     Constant(f64),
     Register(usize),
+    Size(usize, usize),
+    Integer(Box<Self>),
     Negate(Box<Self>),
     Square(Box<Self>),
     Binary(&'a str, Box<Self>, Box<Self>),
@@ -71,35 +78,46 @@ impl<'a> Operand<'a> {
     fn bind(
         expr: &'a Expr,
         cost: &mut usize,
-        access: &mut impl FnMut(usize, &'a [Expr]) -> Option<usize>,
-    ) -> Option<Self> {
-        Some(match expr {
-            Expr::Literal(x, DOUBLE) => Self::Constant(*x),
-            Expr::Scalar(id) => Self::Register(access(*id, &[])?),
-            Expr::Element(id, at) => Self::Register(access(*id, at)?),
+        indexed: bool,
+        access: &mut impl FnMut(usize, &'a [Expr]) -> Option<(usize, i32)>,
+    ) -> Option<(Self, i32)> {
+        let register = |(id, kind)| (Self::Register(id), kind);
+        let (value, kind) = match expr {
+            Expr::Literal(x, DOUBLE) => return Some((Self::Constant(*x), DOUBLE)),
+            Expr::Literal(x, INTEGER) if indexed => return Some((Self::Constant(*x), INTEGER)),
+            Expr::Size(op, id) if indexed => {
+                return Some((Self::Size(*id, size_offset(op)?), INTEGER));
+            }
+            Expr::Scalar(id) => return access(*id, &[]).map(register),
+            Expr::Element(id, at) => return access(*id, at).map(register),
             Expr::Call(target, args) => {
                 *cost += 1;
-                Self::Square(Box::new(Self::bind(square(target, args)?, cost, access)?))
+                let (base, _) = Self::bind(square(target, args)?, cost, indexed, access)?;
+                (Self::Square(Box::new(base)), DOUBLE)
             }
             Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
                 *cost += 1;
-                let arg = Self::bind(x, cost, access)?;
+                let (arg, kind) = Self::bind(x, cost, indexed, access)?;
                 if op == "+" {
-                    arg
-                } else {
-                    Self::Negate(Box::new(arg))
+                    return Some((arg, kind));
                 }
+                (Self::Negate(Box::new(arg)), kind)
             }
             Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
                 *cost += if op == "/" { 4 } else { 1 };
-                Self::Binary(
-                    op,
-                    Box::new(Self::bind(x, cost, access)?),
-                    Box::new(Self::bind(y, cost, access)?),
-                )
+                let (a, left) = Self::bind(x, cost, indexed, access)?;
+                let (b, right) = Self::bind(y, cost, indexed, access)?;
+                let kind = if op == "/" { DOUBLE } else { left.max(right) };
+                (Self::Binary(op, Box::new(a), Box::new(b)), kind)
             }
             _ => return None,
-        })
+        };
+        if kind == INTEGER {
+            *cost += 3;
+            Some((Self::Integer(Box::new(value)), kind))
+        } else {
+            Some((value, kind))
+        }
     }
 
     fn emit(&self, e: &mut Emitter, values: &[Value]) -> Option<Value> {
@@ -109,6 +127,28 @@ impl<'a> Operand<'a> {
                 e.splat_pair(x)
             }
             Self::Register(id) => values[*id],
+            Self::Size(id, dim) => {
+                e.read(*id);
+                let n = e.dim(*id, *dim);
+                if *dim != std::mem::offset_of!(super::Slot, len) {
+                    e.guard(n);
+                }
+                let size = e.b.ins().fcvt_from_sint(F64, n);
+                e.splat_pair(size)
+            }
+            Self::Integer(x) => {
+                // Every in-range integer result is exact in binary64. Check
+                // each operation before promotion, and canonicalise -0.
+                let value = x.emit(e, values)?;
+                let limit = e.b.ins().f64const(i32::MAX as f64);
+                let limit = e.splat_pair(limit);
+                let abs = e.b.ins().fabs(value);
+                let fits = e.b.ins().fcmp(F::LessThanOrEqual, abs, limit);
+                e.require_lanes(fits);
+                let zero = e.b.ins().f64const(0.);
+                let zero = e.splat_pair(zero);
+                e.b.ins().fadd(value, zero)
+            }
             Self::Negate(x) => {
                 let x = x.emit(e, values)?;
                 e.b.ins().fneg(x)
@@ -131,7 +171,9 @@ pub(super) fn arithmetic_cost(
     access: &mut impl FnMut(usize, &[Expr]) -> bool,
 ) -> Option<usize> {
     let mut cost = 0;
-    Operand::bind(expr, &mut cost, &mut |id, at| access(id, at).then_some(id))?;
+    Operand::bind(expr, &mut cost, false, &mut |id, at| {
+        access(id, at).then_some((id, DOUBLE))
+    })?;
     Some(cost)
 }
 
@@ -142,6 +184,18 @@ impl<'a> Plan<'a> {
         output: Option<usize>,
         mut access: impl FnMut(usize, &'a [Expr], bool) -> Option<usize>,
     ) -> Option<Self> {
+        Self::build(slots, body, output, false, |id, at, assignment| {
+            Some((access(id, at, assignment.is_some())?, DOUBLE))
+        })
+    }
+
+    pub(super) fn build(
+        slots: usize,
+        body: &'a [Stmt],
+        output: Option<usize>,
+        indexed: bool,
+        mut access: impl FnMut(usize, &'a [Expr], Option<(&'a Expr, i32)>) -> Option<(usize, i32)>,
+    ) -> Option<Self> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
@@ -151,7 +205,7 @@ impl<'a> Plan<'a> {
             statements: Vec::new(),
             operations: 0,
         };
-        plan.scan(body, output, &mut access)?;
+        plan.scan(body, output, indexed, &mut access)?;
         Some(plan)
     }
 
@@ -179,22 +233,25 @@ impl<'a> Plan<'a> {
         &mut self,
         body: &'a [Stmt],
         output: Option<usize>,
-        access: &mut impl FnMut(usize, &'a [Expr], bool) -> Option<usize>,
+        indexed: bool,
+        access: &mut impl FnMut(usize, &'a [Expr], Option<(&'a Expr, i32)>) -> Option<(usize, i32)>,
     ) -> Option<()> {
         for stmt in body {
             let (id, indices, rhs) = match stmt {
                 Stmt::Block(stmts) => {
-                    self.scan(stmts, output, access)?;
+                    self.scan(stmts, output, indexed, access)?;
                     continue;
                 }
                 Stmt::Set(id, at, rhs) => (*id, at.as_slice(), rhs),
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            let value = Operand::bind(rhs, &mut self.operations, &mut |id, at| {
-                access(id, at, false)
-            })?;
-            self.statements.push((access(id, indices, true)?, value));
+            let (value, kind) =
+                Operand::bind(rhs, &mut self.operations, indexed, &mut |id, at| {
+                    access(id, at, None)
+                })?;
+            let (dest, _) = access(id, indices, Some((rhs, kind)))?;
+            self.statements.push((dest, value));
         }
         Some(())
     }
@@ -211,6 +268,25 @@ impl Emitter<'_, '_> {
                 Input::Scalar => {
                     let scalar = self.scalar_value(self.locals[id]);
                     self.splat_pair(scalar)
+                }
+                Input::Counter {
+                    first,
+                    step,
+                    origin,
+                } => {
+                    let offset = self.b.ins().imul(delta, step);
+                    let lo = self.b.ins().iadd(first, offset);
+                    let hi = self.b.ins().iadd(lo, step);
+                    let mut a = self.b.ins().fcvt_from_sint(F64, lo);
+                    let mut b = self.b.ins().fcvt_from_sint(F64, hi);
+                    // Only the initial double counter can carry -0. A
+                    // descending unit traversal puts it in the high lane.
+                    if let Some((value, high)) = origin {
+                        let initial = self.b.ins().icmp_imm_s(I::Equal, delta, 0);
+                        let lane = if high { &mut b } else { &mut a };
+                        *lane = self.b.ins().select(initial, value, *lane);
+                    }
+                    self.pair(a, b)
                 }
                 Input::Packed(value) => value,
                 Input::Shared(owner) => values[owner],
@@ -250,11 +326,11 @@ impl Emitter<'_, '_> {
                         let cells = stream.cells(this, delta);
                         this.store_cells(cells, value);
                     }
-                    Output::Last => {
+                    Output::Last(kind) => {
                         let [lo, hi] = this.unpack_pair(value);
                         let last = this.b.ins().select(descending, lo, hi);
-                        this.locals[id].kind = DOUBLE;
-                        this.b.def_var(this.locals[id].scalar, last);
+                        this.assign(id, &[], Number(last, kind))?;
+                        continue;
                     }
                 }
                 this.write(id);

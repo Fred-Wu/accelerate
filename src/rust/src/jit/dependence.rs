@@ -6,9 +6,10 @@ mod effects;
 
 use super::simd::{Input, Output, Plan, Stream};
 use super::{
-    Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
+    Block, DOUBLE, Emitter, Expr, F64, I, I64, INTEGER, InstBuilder, Number, Slot, Stmt, UNBOUND,
+    Value, variable,
 };
-use affine::{Location, Span};
+use affine::{Location, Span, Terms};
 pub(super) use effects::Effects;
 
 #[derive(Default)]
@@ -38,40 +39,60 @@ struct Access {
 pub(super) struct Loop<'a> {
     plan: Plan<'a>,
     addresses: Vec<Access>,
+    terms: Terms,
+    counter: usize,
 }
 
 impl Emitter<'_, '_> {
-    pub(super) fn independent<'a>(&self, counter: usize, body: &'a [Stmt]) -> Option<Loop<'a>> {
+    pub(super) fn independent<'a>(
+        &self,
+        counter: usize,
+        counter_kind: i32,
+        body: &'a [Stmt],
+    ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
             return None;
         }
         let effects = Effects::inspect(body);
         let slots = self.locals.len();
         let mut scalars: Vec<_> = (0..slots).map(|_| Usage::default()).collect();
+        let mut kinds: Vec<_> = self
+            .locals
+            .iter()
+            .map(|l| if l.index.is_some() { INTEGER } else { l.kind })
+            .collect();
+        kinds[counter] = counter_kind;
+        let mut terms = Terms::new(counter, effects, slots);
         let mut addresses = Vec::<Access>::new();
         let mut pos = 0;
-        let mut plan = Plan::analyze(slots, body, None, |id, at, write| {
+        let mut plan = Plan::build(slots, body, None, true, |id, at, assignment| {
             pos += 1;
+            let write = assignment.is_some();
             let local = self.locals[id];
-            if id == counter || local.index.is_some() {
-                return None;
-            }
             if at.is_empty() {
                 let usage = &mut scalars[id];
                 usage.record(pos, write);
-                if local.buffer.is_some()
-                    || (usage.input && effects.writes(id))
-                    || !(local.kind == DOUBLE || (local.kind == UNBOUND && !usage.input))
-                {
+                if local.buffer.is_some() || (usage.input && effects.writes(id)) {
                     return None;
                 }
-                return Some(id);
+                if let Some((rhs, kind)) = assignment {
+                    if id == counter
+                        || local.index.is_some()
+                        || (kinds[id] != UNBOUND && kinds[id] != kind)
+                    {
+                        return None;
+                    }
+                    terms.define(self, id, rhs);
+                    kinds[id] = kind;
+                }
+                return matches!(kinds[id], DOUBLE | INTEGER).then_some((id, kinds[id]));
             }
-            if local.kind != DOUBLE || local.buffer.is_none() {
-                return None;
-            }
-            let location = Location::parse(self, &effects, counter, at)?;
-            if write && location.fixed() {
+            let location = terms.location(self, at)?;
+            if local.buffer.is_none()
+                || !(local.kind == DOUBLE
+                    || (local.kind == INTEGER && location.fixed() && !effects.writes(id)))
+                || (write && location.fixed())
+            {
                 return None;
             }
             let register = addresses
@@ -86,7 +107,7 @@ impl Emitter<'_, '_> {
                     addresses.len() - 1
                 });
             addresses[register].usage.record(pos, write);
-            Some(slots + register)
+            Some((slots + register, local.kind))
         })?;
         if !addresses.iter().any(|a| a.usage.first_write.is_some()) {
             return None;
@@ -96,10 +117,15 @@ impl Emitter<'_, '_> {
             if usage.input {
                 plan.inputs[id] = Input::Scalar;
             } else if usage.first_write.is_some() {
-                plan.outputs.push((id, id, Output::Last));
+                plan.outputs.push((id, id, Output::Last(kinds[id])));
             }
         }
-        Some(Loop { plan, addresses })
+        Some(Loop {
+            plan,
+            addresses,
+            terms,
+            counter,
+        })
     }
 
     // Solve a + k * step == 0 for integral 0 <= k < count. A constant
@@ -174,15 +200,27 @@ impl Emitter<'_, '_> {
         Loop {
             mut plan,
             addresses,
+            mut terms,
+            counter,
         }: Loop,
         first: Value,
         stride: Value,
         count: Value,
         unit: bool,
+        origin: Option<(Value, bool)>,
     ) -> Option<Value> {
-        for (id, input) in plan.inputs.iter().enumerate() {
-            if matches!(input, Input::Scalar) {
-                self.read(id);
+        for (id, input) in plan.inputs.iter_mut().enumerate() {
+            if matches!(input, Input::Scalar) && id != counter {
+                if let Some(i) = self.locals[id].index {
+                    let x = self.b.ins().fcvt_from_sint(F64, i.one_based);
+                    *input = Input::Packed(self.splat_pair(x));
+                } else {
+                    self.read(id);
+                    if self.locals[id].may_be_missing() {
+                        let x = self.scalar_value(self.locals[id]);
+                        self.require_value(Number(x, self.locals[id].kind));
+                    }
+                }
             }
         }
         let k = self.b.ins().iadd_imm_s(count, -1);
@@ -202,7 +240,7 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|a| {
                 self.read(a.id);
-                a.location.span(self, index, a.id, tail)
+                terms.span(a.location, self, index, a.id, tail)
             })
             .collect();
         let safe = self.legal_pairs(&addresses, &spans, count);
@@ -215,6 +253,16 @@ impl Emitter<'_, '_> {
             self.b.ins().iconst(I64, 1)
         };
         let lower = self.b.ins().smin(direction, zero);
+        if matches!(plan.inputs[counter], Input::Scalar) {
+            let step = self.b.ins().imul(stride, direction);
+            let adjustment = self.b.ins().imul(step, lower);
+            let first = self.b.ins().iadd(first, adjustment);
+            plan.inputs[counter] = Input::Counter {
+                first,
+                step,
+                origin,
+            };
+        }
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {
             let reg = self.locals.len() + r;
             let id = a.id;
@@ -225,6 +273,9 @@ impl Emitter<'_, '_> {
             {
                 let base = self.element_address(id, span.first);
                 let x = self.load_element(id, base);
+                if x.1 == INTEGER {
+                    self.require_value(x);
+                }
                 plan.inputs[reg] = Input::Packed(self.splat_pair(x.0));
                 continue;
             }
