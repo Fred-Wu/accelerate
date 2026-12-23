@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
-    offset_of,
+    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
+    Stmt, Value, offset_of,
 };
 
 const BLOCK_ROWS: i64 = 1024;
@@ -16,7 +16,8 @@ pub(in crate::jit) struct Plan<'a> {
     triangular: bool,
     body: &'a Stmt,
     rest: &'a [Stmt],
-    extra: Option<&'a Expr>,
+    extra: Option<(usize, Option<&'a Expr>)>,
+    selectors: Selectors<'a>,
 }
 
 pub(in crate::jit) struct Tiles<'a> {
@@ -25,14 +26,6 @@ pub(in crate::jit) struct Tiles<'a> {
     width: Value,
     first: Value,
     stop: Value,
-}
-
-fn invariant(expr: &Expr, written: &[usize]) -> bool {
-    match expr {
-        Expr::Scalar(s) => !written.contains(s),
-        Expr::Literal(..) | Expr::Size(..) => true,
-        _ => false,
-    }
 }
 
 impl Emitter<'_, '_> {
@@ -63,7 +56,7 @@ impl Emitter<'_, '_> {
 
         // A following independent reduction may write a vector or a separate
         // output column. Its bounds and inputs must survive loop interchange.
-        let mut written = vec![j, *k, group.row, dots.acc];
+        let effects = Effects::inspect(stmts).with_counter(j);
         let mut extra = None;
         if !rest.is_empty() {
             let [
@@ -77,31 +70,29 @@ impl Emitter<'_, '_> {
             if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
                 return None;
             }
-            written.extend([*r, *v]);
             let last = self.reduction(*r, update, Some(j))?;
             if last.group.is_some()
                 || last.acc != *v
-                || !invariant(n, &written)
+                || !effects.invariant(n)
                 || last.x.id == dst
                 || last.y.is_some_and(|y| y.id == dst)
             {
                 return None;
             }
-            match indices.as_slice() {
-                [Expr::Scalar(a)] if *a == j && *out != dst => {}
-                [Expr::Scalar(a), col] if *a == j && invariant(col, &written) => {
-                    if *out == dst {
-                        extra = Some(col);
-                    }
-                }
+            let column = match indices.as_slice() {
+                [Expr::Scalar(a)] if *a == j && *out != dst => None,
+                [Expr::Scalar(a), col] if *a == j && effects.invariant(col) => Some(col),
                 _ => return None,
-            }
+            };
+            extra = Some((*out, column));
         }
         let triangular = matches!(count, Expr::Scalar(id) if *id == j);
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        if !invariant(rows, &written) || (!triangular && !invariant(count, &written)) {
+        let mut selectors = Selectors::default();
+        if !selectors.collect(effects, rows) || (!triangular && !selectors.collect(effects, count))
+        {
             return None;
         }
         Some(Plan {
@@ -114,6 +105,7 @@ impl Emitter<'_, '_> {
             body: inner,
             rest,
             extra,
+            selectors,
         })
     }
 
@@ -151,10 +143,36 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
-        if let Some(col) = plan.extra {
-            let at = self.subscript(col, out, offset_of!(Slot, cols))?;
-            let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
-            eligible = self.b.ins().band(eligible, separate);
+        if let Some(clear) = plan.selectors.outside(self, out, width, zero..len, None)? {
+            eligible = self.b.ins().band(eligible, clear);
+        }
+        // A second reduction writes one element per column, starting
+        // at the beginning of its vector or a fixed matrix column.
+        if let Some((id, column)) = plan.extra
+            && (id == out || plan.selectors.0.iter().any(|(slot, _)| *slot == id))
+        {
+            let base = if let Some(col) = column {
+                let at = self.subscript(col, id, offset_of!(Slot, cols))?;
+                if id == out {
+                    let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
+                    eligible = self.b.ins().band(eligible, separate);
+                }
+                let pitch = self.dim(id, offset_of!(Slot, rows));
+                self.b.ins().imul(at, pitch)
+            } else {
+                zero
+            };
+            for &(slot, at) in &plan.selectors.0 {
+                if slot == id {
+                    let pos = self.element_index(id, at)?;
+                    let offset = self.b.ins().isub(pos, base);
+                    let clear = self
+                        .b
+                        .ins()
+                        .icmp(I::UnsignedGreaterThanOrEqual, offset, len);
+                    eligible = self.b.ins().band(eligible, clear);
+                }
+            }
         }
         let stop = self.b.ins().select(eligible, end, first);
         let tiles = Tiles {
@@ -178,6 +196,7 @@ impl Emitter<'_, '_> {
                 };
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
+                    this.count_one(this.reduction_tiles);
                     this.dot_tile(&tiles.plan, j, k, begin, end)
                 })
             })

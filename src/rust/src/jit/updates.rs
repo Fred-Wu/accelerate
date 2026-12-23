@@ -5,7 +5,10 @@ mod registers;
 
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
-use crate::jit::lanes::Cells;
+use crate::jit::{
+    dependence::{Effects, Selectors},
+    lanes::Cells,
+};
 use crate::syntax::Sequence;
 use std::mem::offset_of;
 
@@ -46,6 +49,7 @@ pub(super) struct Update<'a> {
     j: usize,
     dst: usize,
     rows: &'a Sequence,
+    selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
     store: &'a Stmt,
@@ -212,6 +216,7 @@ impl Emitter<'_, '_> {
         if self.compact_updates || self.checked_path || self.counts.is_some() {
             return None;
         }
+        let effects = Effects::inspect(statements(body)).with_counter(j);
         // Interchange a third, outer loop only for a perfect rectangle.
         // Every cell still visits its sequence of updates in source order.
         let (j, body, repeat) = match statements(body) {
@@ -236,12 +241,10 @@ impl Emitter<'_, '_> {
 
         let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
         let pass = repeat.map(|(k, _)| k);
-        let invariant = |limit: &Expr| match limit {
-            Expr::Literal(..) | Expr::Size(..) => true,
-            Expr::Scalar(n) => *n != i && *n != j && Some(*n) != temp && Some(*n) != pass,
-            _ => false,
-        };
-        if !invariant(limit) || matches!(repeat, Some((_, Sequence::Count(p))) if !invariant(p)) {
+        let mut selectors = Selectors::default();
+        if !selectors.collect(effects, limit)
+            || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
+        {
             return None;
         }
         let mut sources = vec![None; self.locals.len()];
@@ -251,14 +254,14 @@ impl Emitter<'_, '_> {
             None,
             |id, at, write| {
                 if write {
-                    return true;
+                    return Some(id);
                 }
                 if id == i
                     || id == j
                     || Some(id) == pass
                     || (Some(id) != temp && self.locals[id].kind != DOUBLE)
                 {
-                    return false;
+                    return None;
                 }
                 let source = match at {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
@@ -269,12 +272,15 @@ impl Emitter<'_, '_> {
                         Some(k) if *r == i && *c == k => Source::RowByPass,
                         Some(k) if *r == j && *c == k => Source::ColumnByPass,
                         Some(k) if *r == k && *c == j => Source::PassByColumn,
-                        _ => return false,
+                        _ => return None,
                     },
-                    _ => return false,
+                    _ => return None,
                 };
-                // Packed expressions have one value per slot.
-                sources[id].replace(source).is_none_or(|old| old == source)
+                // A panel shares one load per input binding.
+                sources[id]
+                    .replace(source)
+                    .is_none_or(|old| old == source)
+                    .then_some(id)
             },
         )?;
         if !sources
@@ -289,6 +295,7 @@ impl Emitter<'_, '_> {
             j,
             dst,
             rows,
+            selectors,
             repeat,
             prefix,
             store: stmt,
@@ -303,6 +310,7 @@ impl Emitter<'_, '_> {
         mut plan: Update,
         start: Value,
         len: Value,
+        fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
         let (start, len, pass) = if let Some((k, columns)) = plan.repeat {
@@ -318,7 +326,33 @@ impl Emitter<'_, '_> {
         } else {
             (start, len, None)
         };
-        let rows = self.sequence_len(plan.rows)?;
+        let (rows, join) = if plan.selectors.0.is_empty() {
+            (self.sequence_len(plan.rows)?, None)
+        } else {
+            let overlap = self.b.create_block();
+            // The prefix can replace an invalid count before R reads it.
+            // Failed speculative reads must resume the original column loop.
+            let bail = std::mem::replace(&mut self.bail, overlap);
+            let extra_row = match plan.prefix {
+                [_, Stmt::Set(_, at, _)] => {
+                    Some(self.subscript(&at[0], plan.dst, offset_of!(Slot, rows))?)
+                }
+                _ => None,
+            };
+            let rows = self.sequence_len(plan.rows)?;
+            let clear = plan
+                .selectors
+                .outside(self, plan.dst, rows, start..len, extra_row)??;
+            self.bail = bail;
+            let fast = self.b.create_block();
+            let join = self.b.create_block();
+            self.b.ins().brif(clear, fast, &[], overlap, &[]);
+            self.b.switch_to_block(overlap);
+            fallback(self)?;
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(fast);
+            (rows, Some(join))
+        };
         self.matrix_span(plan.dst, rows, len);
         for (id, source) in plan.sources.iter().enumerate() {
             match source {
@@ -390,7 +424,12 @@ impl Emitter<'_, '_> {
         self.add_count(self.simd_elements, elements);
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
-        self.assign_integer(plan.j, len)
+        self.assign_integer(plan.j, len)?;
+        if let Some(join) = join {
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(join);
+        }
+        Some(())
     }
 
     // The access patterns belong to the kernel. The extents can change on
@@ -529,7 +568,10 @@ impl Emitter<'_, '_> {
             let mut inputs = Vec::new();
             for (id, source) in plan.sources.iter().enumerate() {
                 let input = match *source {
-                    Some(Source::Cell) => Input::Buffer(self.column_base(id, j)),
+                    Some(Source::Cell) => Input::Buffer(simd::Stream {
+                        base: self.column_base(id, j),
+                        pitch: None,
+                    }),
                     None | Some(Source::Row | Source::RowByPass) => continue,
                     Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
                 };
@@ -568,7 +610,7 @@ impl Emitter<'_, '_> {
                 for &(id, input) in inputs {
                     plan.pairs.inputs[id] = input;
                 }
-                let values = this.packed_values(&plan.pairs, bytes)?;
+                let values = this.packed_values(&plan.pairs, i)?;
                 let result = this.scalar_value(values[plan.dst]);
                 let addr = this.b.ins().iadd(*base, bytes);
                 this.store_cells(Cells::Pair(addr, 0), result);

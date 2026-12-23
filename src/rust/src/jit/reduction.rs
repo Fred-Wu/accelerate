@@ -7,7 +7,10 @@ use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
     simd,
 };
-use crate::syntax::Sequence;
+use crate::{
+    jit::dependence::{Effects, Selectors},
+    syntax::Sequence,
+};
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -22,6 +25,7 @@ struct Group<'a> {
     rows: &'a Sequence,
     seed: f64,
     output: Input,
+    selectors: Selectors<'a>,
 }
 
 pub(super) struct Reduction<'a> {
@@ -81,11 +85,8 @@ impl Emitter<'_, '_> {
                     return None;
                 };
                 // Hoist the row count only if it is unchanged across columns.
-                let fixed = match limit {
-                    Expr::Literal(..) | Expr::Size(..) => true,
-                    Expr::Scalar(n) => n != s && *n != id && n != i,
-                    _ => false,
-                };
+                let mut selectors = Selectors::default();
+                let fixed = selectors.collect(Effects::inspect(stmts).with_counter(id), limit);
                 if !at.is_empty() || s != result || !fixed {
                     return None;
                 }
@@ -96,6 +97,7 @@ impl Emitter<'_, '_> {
                     rows,
                     seed: *seed,
                     output,
+                    selectors,
                 };
                 (*i, inner.as_ref(), Some((*s, group)))
             }
@@ -218,14 +220,29 @@ impl Emitter<'_, '_> {
     ) -> Option<Value> {
         let count = self.b.ins().isub(len, start);
         let width = if plan.group.is_some() { 4 } else { 2 };
-        let (packed, limit) = self.full_groups(start, count, width);
+        let (packed, mut limit) = self.full_groups(start, count, width);
         let elements = if let Some(group) = &plan.group {
             let rows = self.sequence_len(group.rows)?;
             let (out, _) = self.reduction_base(group.output, limit, None)?;
+            // A conflicting count must be re-evaluated by the original
+            // column loop. No group stores have executed at this point.
+            for &(id, at) in &group.selectors.0 {
+                let address = self.address(id, at)?;
+                let bytes = self.b.ins().isub(address, out);
+                let cell = self.b.ins().ushr_imm_s(bytes, 3);
+                let before = self.b.ins().icmp(I::UnsignedLessThan, cell, start);
+                let after = self
+                    .b
+                    .ins()
+                    .icmp(I::UnsignedGreaterThanOrEqual, cell, limit);
+                let clear = self.b.ins().bor(before, after);
+                limit = self.b.ins().select(clear, limit, start);
+            }
             self.for_range(start, limit, 4, |this, k| {
                 this.reduce_group(&plan, group, rows, k, limit, out)
             })?;
-            self.b.ins().imul(rows, packed)
+            let columns = self.b.ins().isub(limit, start);
+            self.b.ins().imul(rows, columns)
         } else {
             self.reduce_pairs(&plan, start, limit)?;
             packed
