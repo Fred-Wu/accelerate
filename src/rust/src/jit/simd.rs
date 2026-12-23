@@ -16,7 +16,7 @@ pub(super) enum Input {
         first: Value,
         step: Value,
         origin: Option<Value>,
-        ticks: bool,
+        scale: Option<Value>,
     },
     Buffer(Stream),
     Elements {
@@ -397,14 +397,14 @@ impl Emitter<'_, '_> {
                     first,
                     step,
                     origin,
-                    ticks,
+                    scale,
                 } => {
                     let offset = self.b.ins().imul(delta, step);
                     let lo = self.b.ins().iadd(first, offset);
                     let hi = self.b.ins().iadd(lo, step);
                     let [mut a, b] = [lo, hi].map(|v| {
-                        if ticks {
-                            self.tick_value(v)
+                        if let Some(scale) = scale {
+                            self.tick_value(v, scale)
                         } else {
                             self.b.ins().fcvt_from_sint(F64, v)
                         }

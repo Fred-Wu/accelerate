@@ -252,7 +252,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn update_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Update<'a>> {
-        if self.compact_updates || self.checked_path || self.counts.is_some() {
+        if self.compact_updates || self.counts.is_some() {
             return None;
         }
         let effects = Effects::inspect(statements(body)).with_counter(j);

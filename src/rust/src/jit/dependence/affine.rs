@@ -3,7 +3,7 @@
 //! overflow or rounding cannot invalidate the linear progression.
 use super::Induction;
 use super::dyadic::SHIFT;
-use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Slot, Value};
+use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Number, Slot, Value};
 use crate::{
     DOUBLE, INTEGER, LOGICAL,
     functions::Arithmetic,
@@ -26,7 +26,7 @@ struct Term {
 enum Axis {
     Counter,
     Element(usize, Location, usize),
-    Constant(i64),
+    Constant(i64, i32),
     Invariant(usize),
     Scalar(usize),
     Size(usize, usize),
@@ -41,7 +41,7 @@ pub(super) struct Terms<'a> {
     pub(super) fixed: Fixed<'a>,
     counter: usize,
     pub(super) induction: Induction,
-    scaled: bool,
+    pub(super) scale: Option<Value>,
     effects: Effects,
     definitions: Vec<Option<(Term, i32)>>,
     prepared: Vec<(&'a Expr, Term)>,
@@ -62,7 +62,7 @@ impl<'a> Terms<'a> {
         Self {
             counter,
             induction,
-            scaled: matches!(induction, Induction::Double),
+            scale: None,
             fixed,
             effects,
             definitions: vec![None; slots],
@@ -79,11 +79,13 @@ impl<'a> Terms<'a> {
         // arithmetic checks on non-literal intermediate terms stay intact.
         let axis = match axis {
             Axis::Add(a, b) | Axis::Sub(a, b)
-                if matches!(self.nodes[b.id].0, Axis::Constant(0)) =>
+                if matches!(self.nodes[b.id].0, Axis::Constant(0, INTEGER)) =>
             {
                 return a;
             }
-            Axis::Add(a, b) if matches!(self.nodes[a.id].0, Axis::Constant(0)) => return b,
+            Axis::Add(a, b) if matches!(self.nodes[a.id].0, Axis::Constant(0, INTEGER)) => {
+                return b;
+            }
             Axis::Add(a, b) if a.id > b.id => Axis::Add(b, a),
             Axis::Mul(a, b) if a.id > b.id => Axis::Mul(b, a),
             _ => axis,
@@ -105,9 +107,9 @@ impl<'a> Terms<'a> {
             | Axis::Div(a, b)
             | Axis::Floor(_, a, b) => {
                 let shift = match (self.nodes[a.id].0, self.nodes[b.id].0, axis) {
-                    (Axis::Counter, Axis::Constant(n), Axis::Add(..))
-                    | (Axis::Constant(n), Axis::Counter, Axis::Add(..)) => Some(n),
-                    (Axis::Counter, Axis::Constant(n), Axis::Sub(..)) => Some(-n),
+                    (Axis::Counter, Axis::Constant(n, _), Axis::Add(..))
+                    | (Axis::Constant(n, _), Axis::Counter, Axis::Add(..)) => Some(n),
+                    (Axis::Counter, Axis::Constant(n, _), Axis::Sub(..)) => Some(-n),
                     _ => None,
                 };
                 let unit = match axis {
@@ -170,13 +172,19 @@ impl<'a> Terms<'a> {
         x: &Expr,
         index: Span,
         tail: Block,
-    ) -> Option<(Span, bool)> {
+    ) -> Option<(Span, Option<Value>)> {
         let term = self
             .prepared
             .iter()
             .find(|(expr, _)| std::ptr::eq(*expr, x))?
             .1;
-        Some((self.evaluate(term, e, index, tail)?, self.scaled))
+        let value = self.evaluate(term, e, index, tail)?;
+        if value.double(e) {
+            let scale = e.b.ins().f64const(1.0 / (1_i64 << SHIFT) as f64);
+            Some((value.ticks(e, tail), Some(scale)))
+        } else {
+            Some((value, None))
+        }
     }
 
     fn parse(&mut self, e: &Emitter, x: &'a Expr) -> Option<Term> {
@@ -215,7 +223,7 @@ impl<'a> Terms<'a> {
             Expr::Size(op, id) if e.locals[*id].buffer.is_some() => {
                 Axis::Size(*id, size_offset(op)?)
             }
-            Expr::Literal(..) if let Some(n) = bounds::literal(x) => Axis::Constant(n),
+            Expr::Literal(_, kind) if let Some(n) = bounds::literal(x) => Axis::Constant(n, *kind),
             // Invariant numeric calls, min/max and other stable
             // subexpressions use the ordinary checked scalar evaluator.
             Expr::Literal(..) | Expr::Unary(..) | Expr::Call(..) | Expr::Binary(..)
@@ -237,7 +245,7 @@ impl<'a> Terms<'a> {
             }
             Expr::Unary(op, x) if op == "+" => return self.parse(e, x),
             Expr::Unary(op, x) if op == "-" => {
-                Axis::Sub(self.intern(Axis::Constant(0)), self.parse(e, x)?)
+                Axis::Sub(self.intern(Axis::Constant(0, INTEGER)), self.parse(e, x)?)
             }
             Expr::Binary(op, x, y) => {
                 let (a, b) = (self.parse(e, x)?, self.parse(e, y)?);
@@ -250,13 +258,6 @@ impl<'a> Terms<'a> {
                 }
             }
             _ => return None,
-        };
-        self.scaled |= match axis {
-            Axis::Div(..) | Axis::Invariant(_) => true,
-            Axis::Scalar(i) | Axis::Element(i, ..) => {
-                e.locals[i].kind == DOUBLE && e.locals[i].index.is_none()
-            }
-            _ => false,
         };
         Some(self.intern(axis))
     }
@@ -289,7 +290,7 @@ impl<'a> Terms<'a> {
         Some(Location { row, column })
     }
 
-    fn numeric(&mut self, axis: Axis, e: &mut Emitter, index: Span, tail: Block) -> Option<Value> {
+    fn numeric(&mut self, axis: Axis, e: &mut Emitter, index: Span, tail: Block) -> Option<Number> {
         match axis {
             Axis::Element(id, location, statement) => {
                 e.read(id);
@@ -303,19 +304,16 @@ impl<'a> Terms<'a> {
                     });
                 }
                 let address = e.element_address(id, offset);
-                Some(e.load_element(id, address).0)
+                Some(e.load_element(id, address))
             }
-            Axis::Invariant(i) => Some(
-                e.prove(tail, |e| self.fixed.evaluate(i, e, &mut self.selectors))?
-                    .0,
-            ),
+            Axis::Invariant(i) => e.prove(tail, |e| self.fixed.evaluate(i, e, &mut self.selectors)),
             Axis::Scalar(id) => {
                 let local = e.locals[id];
                 if let Some(i) = local.index {
-                    Some(e.b.ins().fcvt_from_sint(F64, i.one_based))
+                    Some(Number(e.b.ins().fcvt_from_sint(F64, i.one_based), INTEGER))
                 } else {
                     e.read(id);
-                    Some(e.scalar_value(local))
+                    Some(Number(e.scalar_value(local), local.kind))
                 }
             }
             _ => None,
@@ -330,26 +328,26 @@ impl<'a> Terms<'a> {
         }
         let axis = self.nodes[term.id].0;
         let span = match axis {
-            Axis::Counter if self.scaled && matches!(self.induction, Induction::Integer) => Span {
-                first: e.b.ins().ishl_imm_s(index.first, SHIFT),
-                last: e.b.ins().ishl_imm_s(index.last, SHIFT),
-                step: e.b.ins().ishl_imm_s(index.step, SHIFT),
-            },
+            Axis::Counter if matches!(self.induction, Induction::Double) => {
+                index.doubles(e, self.scale?)
+            }
             Axis::Counter => index,
             Axis::Element(..) | Axis::Invariant(_) | Axis::Scalar(_) => {
-                let x = self.numeric(axis, e, index, tail)?;
-                let (n, valid) = if self.scaled {
-                    e.ticks(x)
+                let Number(x, kind) = self.numeric(axis, e, index, tail)?;
+                if kind == DOUBLE {
+                    Span::fixed_double(e, x)
                 } else {
-                    e.whole_number(x)
-                };
-                e.loop_test(valid, tail);
-                Span::constant(e, n)
+                    let (n, valid) = e.whole_number(x);
+                    e.loop_test(valid, tail);
+                    Span::constant(e, n)
+                }
             }
-            Axis::Constant(n) => {
-                let value =
-                    e.b.ins()
-                        .iconst(I64, if self.scaled { n << SHIFT } else { n });
+            Axis::Constant(n, DOUBLE) => {
+                let x = e.b.ins().f64const(n as f64);
+                Span::fixed_double(e, x)
+            }
+            Axis::Constant(n, _) => {
+                let value = e.b.ins().iconst(I64, n);
                 Span::constant(e, value)
             }
             Axis::Size(id, dim) => {
@@ -358,116 +356,106 @@ impl<'a> Terms<'a> {
                 if dim != offset_of!(Slot, len) {
                     e.loop_test(n, tail);
                 }
-                let n = if self.scaled {
-                    e.b.ins().ishl_imm_s(n, SHIFT)
-                } else {
-                    n
-                };
                 Span::constant(e, n)
             }
-            Axis::Add(a, b)
-            | Axis::Sub(a, b)
-            | Axis::Mul(a, b)
-            | Axis::Div(a, b)
-            | Axis::Floor(_, a, b) => {
-                let x = self.evaluate(a, e, index, tail)?;
-                let y = self.evaluate(b, e, index, tail)?;
-                let result = match axis {
-                    Axis::Add(..) => x.add(e, y),
-                    Axis::Sub(..) => Span {
-                        first: e.b.ins().isub(x.first, y.first),
-                        last: e.b.ins().isub(x.last, y.last),
-                        step: e.b.ins().isub(x.step, y.step),
-                    },
-                    Axis::Floor(op, ..) => x.floor(e, y.first, op, self.scaled, tail),
-                    Axis::Div(..) => x.scaled_by(e, y.first, true, tail)?,
-                    _ => {
-                        let (span, n) = if a.fixed { (y, x.first) } else { (x, y.first) };
-                        if self.scaled {
-                            span.scaled_by(e, n, false, tail)?
-                        } else {
-                            span.scale(e, n)
-                        }
-                    }
-                };
-                if self.scaled {
-                    e.exact_progression(result.first, result.last, result.step, tail);
-                } else {
-                    for v in [result.first, result.last] {
-                        let abs = e.b.ins().iabs(v);
-                        let fits =
-                            e.b.ins()
-                                .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
-                        e.loop_test(fits, tail);
-                    }
-                }
-                result
-            }
+            _ => self.operation(axis, e, index, tail, false)?,
         };
         self.nodes[term.id].1 = Some(span);
         Some(span)
     }
 
-    // For a final sum or difference with a stable double, round the
-    // smallest subscript in R arithmetic. The other exact sums differ by
-    // integral steps. Once the minimum rounds to a positive R integer,
-    // spacing cannot decrease and all ties still round to that integer
-    // plus the step. Intermediate expressions retain their own proofs.
+    // Each operation has its own R promotion point. In particular a
+    // subsequent double operand cannot hide an earlier integer overflow.
+    fn operation(
+        &mut self,
+        axis: Axis,
+        e: &mut Emitter,
+        index: Span,
+        tail: Block,
+        final_sum: bool,
+    ) -> Option<Span> {
+        let (a, b) = match axis {
+            Axis::Add(a, b)
+            | Axis::Sub(a, b)
+            | Axis::Mul(a, b)
+            | Axis::Div(a, b)
+            | Axis::Floor(_, a, b) => (a, b),
+            _ => return None,
+        };
+        let x = self.evaluate(a, e, index, tail)?;
+        let y = self.evaluate(b, e, index, tail)?;
+        if x.double(e) || y.double(e) || matches!(axis, Axis::Div(..)) {
+            let x = x.promote(e);
+            let y = y.promote(e);
+            return match axis {
+                Axis::Add(..) | Axis::Sub(..) => {
+                    let rhs = if matches!(axis, Axis::Sub(..)) {
+                        y.map(|v| e.b.ins().fneg(v))
+                    } else {
+                        y
+                    };
+                    x.sum(e, rhs, (!final_sum).then_some(tail))
+                }
+                Axis::Mul(..) if a.fixed => y.scaled_by(e, x, false, tail),
+                Axis::Mul(..) => x.scaled_by(e, y, false, tail),
+                Axis::Div(..) => x.scaled_by(e, y, true, tail),
+                Axis::Floor(op, ..) => {
+                    let x = x.ticks(e, tail);
+                    let y = y.ticks(e, tail);
+                    let result = x.floor(e, y.first, op, true, tail);
+                    e.exact_progression(result.first, result.last, result.step, tail);
+                    let scale = e.b.ins().f64const(1.0 / (1_i64 << SHIFT) as f64);
+                    Some(result.doubles(e, scale))
+                }
+                _ => None,
+            };
+        }
+        let result = match axis {
+            Axis::Add(..) => x.add(e, y),
+            Axis::Sub(..) => Span {
+                first: e.b.ins().isub(x.first, y.first),
+                last: e.b.ins().isub(x.last, y.last),
+                step: e.b.ins().isub(x.step, y.step),
+            },
+            Axis::Floor(op, ..) => x.floor(e, y.first, op, false, tail),
+            Axis::Mul(..) if a.fixed => y.scale(e, x.first),
+            Axis::Mul(..) => x.scale(e, y.first),
+            _ => return None,
+        };
+        for v in [result.first, result.last] {
+            let abs = e.b.ins().iabs(v);
+            let fits =
+                e.b.ins()
+                    .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
+            e.loop_test(fits, tail);
+        }
+        Some(result)
+    }
+
+    // A final sum with a stable offset may round to an integer.
+    // Every exact sum differs from the smallest by integral steps.
+    // At larger positive positions floating-point spacing cannot
+    // decrease. All intermediate operations still need exact proofs.
     fn positions(&mut self, term: Term, e: &mut Emitter, index: Span, tail: Block) -> Option<Span> {
         if let Some(span) = self.positions[term.id] {
             return Some(span);
         }
-        let span = self.compute_positions(term, e, index, tail)?;
+        let axis = self.nodes[term.id].0;
+        let mut span = match axis {
+            Axis::Add(a, b) | Axis::Sub(a, b) if a.fixed != b.fixed => {
+                self.operation(axis, e, index, tail, true)?
+            }
+            _ => self.evaluate(term, e, index, tail)?,
+        };
+        if span.double(e) {
+            span = span.map(|v| {
+                let (n, whole) = e.whole_number(v);
+                e.loop_test(whole, tail);
+                n
+            });
+        }
         self.positions[term.id] = Some(span);
         Some(span)
-    }
-
-    fn compute_positions(
-        &mut self,
-        term: Term,
-        e: &mut Emitter,
-        index: Span,
-        tail: Block,
-    ) -> Option<Span> {
-        if !self.scaled {
-            return self.evaluate(term, e, index, tail);
-        }
-        let axis = self.nodes[term.id].0;
-        if let Axis::Add(a, b) | Axis::Sub(a, b) = axis
-            && a.fixed != b.fixed
-        {
-            let (fixed, varying) = if a.fixed { (a, b) } else { (b, a) };
-            let source = self.nodes[fixed.id].0;
-            let numeric = match source {
-                Axis::Element(id, ..) | Axis::Scalar(id) => e.locals[id].kind == DOUBLE,
-                Axis::Invariant(_) => true,
-                _ => false,
-            };
-            if numeric {
-                let mut x = self.evaluate(varying, e, index, tail)?;
-                let mut shift = self.numeric(source, e, index, tail)?;
-                if matches!(axis, Axis::Sub(..)) {
-                    if a.fixed {
-                        x.first = e.b.ins().ineg(x.first);
-                        x.last = e.b.ins().ineg(x.last);
-                        x.step = e.b.ins().ineg(x.step);
-                    } else {
-                        shift = e.b.ins().fneg(shift);
-                    }
-                }
-                let low = e.b.ins().smin(x.first, x.last);
-                let value = e.tick_value(low);
-                let rounded = e.b.ins().fadd(value, shift);
-                let (start, whole) = e.whole_number(rounded);
-                e.loop_test(whole, tail);
-                x.first = e.b.ins().isub(x.first, low);
-                x.last = e.b.ins().isub(x.last, low);
-                let offsets = x.positions(e, tail);
-                let base = Span::constant(e, start);
-                return Some(offsets.add(e, base));
-            }
-        }
-        Some(self.evaluate(term, e, index, tail)?.positions(e, tail))
     }
 
     pub(super) fn span(
@@ -535,6 +523,34 @@ pub(super) struct Span {
 }
 
 impl Span {
+    pub(super) fn map(self, mut f: impl FnMut(Value) -> Value) -> Self {
+        Self {
+            first: f(self.first),
+            last: f(self.last),
+            step: f(self.step),
+        }
+    }
+
+    fn double(self, e: &Emitter) -> bool {
+        e.b.func.dfg.value_type(self.first) == F64
+    }
+
+    fn promote(self, e: &mut Emitter) -> Self {
+        if self.double(e) {
+            self
+        } else {
+            self.map(|v| e.b.ins().fcvt_from_sint(F64, v))
+        }
+    }
+
+    fn fixed_double(e: &mut Emitter, value: Value) -> Self {
+        Self {
+            first: value,
+            last: value,
+            step: e.b.ins().f64const(0.),
+        }
+    }
+
     fn constant(e: &mut Emitter, value: Value) -> Self {
         Self {
             first: value,

@@ -224,7 +224,7 @@ impl Emitter<'_, '_> {
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
-        let guarded = if plan.selectors.0.is_empty()
+        let mut guarded = if plan.selectors.0.is_empty()
             && plan.amount.capture.is_none()
             && plan.stop.capture.is_none()
         {
@@ -241,7 +241,7 @@ impl Emitter<'_, '_> {
             Some(pairs)
         };
         let double = self.locals[id].kind == DOUBLE;
-        let paired = if double || plan.interior {
+        let mut paired = if double || plan.interior {
             self.independent(
                 id,
                 Induction::numeric(self.locals[id].kind),
@@ -255,18 +255,19 @@ impl Emitter<'_, '_> {
             return Some(false);
         }
         let scaled = double && paired.is_some();
-        let (first, start_ok) = self.counter_value(&Expr::Scalar(id), None, scaled, None)?;
-        // Effects has proved the complete expression invariant. Let the
-        // scalar emitter evaluate it with R's ordinary type and value checks.
         let general = self.b.create_block();
-        let (limit, stop_ok) = self.prove(general, |e| {
-            e.counter_value(
-                plan.stop.expr,
-                plan.stop.capture.as_mut(),
-                scaled,
-                Some(enter),
-            )
+        let limit = self.prove(general, |e| {
+            e.bound_number(plan.stop.expr, plan.stop.capture.as_mut())
         })?;
+        let first = self.expr(&Expr::Scalar(id))?;
+        let scale = scaled.then(|| self.counter_scale(first.0, limit.0));
+        if let Some(unit) = scale {
+            for pairs in guarded.iter_mut().chain(paired.iter_mut()) {
+                pairs.counter_scale(unit);
+            }
+        }
+        let (first, start_ok) = self.counter_value(first, scale, None);
+        let (limit, stop_ok) = self.counter_value(limit, scale, Some(enter));
         let end = self.b.create_block();
         for valid in [start_ok, stop_ok].into_iter().flatten() {
             self.loop_test(valid, general);
@@ -276,9 +277,10 @@ impl Emitter<'_, '_> {
             let run = self.b.ins().icmp(enter, first, limit);
             self.loop_test(run, end);
         }
-        let (stride, valid) = self.prove(general, |e| {
-            e.counter_value(plan.amount.expr, plan.amount.capture.as_mut(), scaled, None)
+        let amount = self.prove(general, |e| {
+            e.bound_number(plan.amount.expr, plan.amount.capture.as_mut())
         })?;
+        let (stride, valid) = self.counter_value(amount, scale, None);
         if let Some(valid) = valid {
             self.loop_test(valid, general);
         }
@@ -348,8 +350,13 @@ impl Emitter<'_, '_> {
         } else {
             (first, last)
         };
-        if scaled {
+        if let Some(unit) = scale {
             self.exact_progression(first, final_value, stride, general);
+            let last = self.tick_value(final_value, unit);
+            let absolute = self.b.ins().fabs(last);
+            let max = self.b.ins().f64const(f64::MAX);
+            let finite = self.b.ins().fcmp(super::F::LessThanOrEqual, absolute, max);
+            self.loop_test(finite, general);
         }
         if let Some(mut pairs) = guarded {
             for capture in [plan.amount.capture.take(), plan.stop.capture.take()]
@@ -376,8 +383,8 @@ impl Emitter<'_, '_> {
             self.loop_test(processed, general);
             let delta = self.b.ins().imul(processed, stride);
             let tail = self.b.ins().iadd(first, delta);
-            if scaled {
-                let value = self.tick_value(tail);
+            if let Some(unit) = scale {
+                let value = self.tick_value(tail, unit);
                 self.assign(id, &[], super::Number(value, DOUBLE))?;
             } else {
                 self.advance_counter(id, tail)?;
@@ -417,30 +424,32 @@ impl Emitter<'_, '_> {
         Some(true)
     }
 
-    fn counter_value(
+    fn bound_number(
         &mut self,
         expr: &Expr,
         capture: Option<&mut Capture>,
-        scaled: bool,
+    ) -> Option<super::Number> {
+        match capture {
+            Some(capture) => capture.evaluate(self),
+            None => self.expr(expr),
+        }
+    }
+
+    fn counter_value(
+        &mut self,
+        value: super::Number,
+        scale: Option<Value>,
         test: Option<I>,
-    ) -> Option<(Value, Option<Value>)> {
-        if capture.is_none() && !scaled && self.integer_expr(expr) {
-            return Some((self.integer_value(expr)?, None));
-        }
-        let value = match capture {
-            Some(capture) => capture.evaluate(self)?,
-            None => self.expr(expr)?,
-        };
-        if !scaled && value.1 == INTEGER {
-            return Some((self.b.ins().fcvt_to_sint_sat(super::I64, value.0), None));
-        }
-        let (n, valid) = if scaled {
-            self.counter_ticks(value.0, test)
+    ) -> (Value, Option<Value>) {
+        let (n, valid) = if let Some(scale) = scale {
+            self.counter_ticks(value.0, test, scale)
+        } else if value.1 == INTEGER {
+            return (self.b.ins().fcvt_to_sint_sat(super::I64, value.0), None);
         } else {
             let bound = self.round_limit(value.0, test);
             self.whole_number(bound)
         };
-        Some((n, Some(valid)))
+        (n, Some(valid))
     }
 
     // For an integral counter, i < b is equivalent to i < ceiling(b).

@@ -116,7 +116,7 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
-        } else if let Some(pairs) = self.independent(
+        } else if let Some(mut pairs) = self.independent(
             id,
             match items {
                 Items::Indices { .. } => Induction::Integer,
@@ -139,10 +139,12 @@ impl Emitter<'_, '_> {
                     // endpoint that seq may otherwise round or clip.
                     let scalar = self.b.create_block();
                     let zero = self.b.ins().iconst(I64, 0);
-                    checked = Some((scalar, super::variable(self.b, zero)));
-                    let (a, ok) = self.ticks(from);
+                    let scale = self.counter_scale(from, to);
+                    pairs.counter_scale(scale);
+                    checked = Some((scalar, super::variable(self.b, zero), scale));
+                    let (a, ok) = self.counter_ticks(from, None, scale);
                     self.loop_test(ok, scalar);
-                    let (step, ok) = self.ticks(by);
+                    let (step, ok) = self.counter_ticks(by, None, scale);
                     self.loop_test(ok, scalar);
                     self.loop_test(step, scalar);
                     let k = self.b.ins().iadd_imm_s(len, -1);
@@ -152,7 +154,7 @@ impl Emitter<'_, '_> {
                     self.exact_progression(zero, total, step, scalar);
                     let last = self.b.ins().iadd(a, total);
                     self.exact_progression(a, last, step, scalar);
-                    let value = self.tick_value(last);
+                    let value = self.tick_value(last, scale);
                     let unclipped = self.within_endpoint(value, to, step);
                     self.loop_test(unclipped, scalar);
                     let position = self.b.ins().fcvt_from_sint(F64, start);
@@ -170,12 +172,12 @@ impl Emitter<'_, '_> {
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
             let processed = self.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
-            let processed = if let Some((scalar, pos)) = checked {
+            let processed = if let Some((scalar, pos, scale)) = checked {
                 // A scalar tail will overwrite this value, including for a
                 // singleton where the sign of zero may be significant.
                 let k = self.b.ins().iadd_imm_s(len, -1);
                 let last = self.index_at(first, stride, k);
-                let value = self.tick_value(last);
+                let value = self.tick_value(last, scale);
                 self.assign(id, &[], Number(value, DOUBLE))?;
                 self.b.def_var(pos, processed);
                 self.b.ins().jump(scalar, &[]);

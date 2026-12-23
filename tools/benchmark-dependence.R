@@ -265,6 +265,28 @@ cases <- list(
             for (j in seq_len(n)) y[2L, j] <- y[1L, j] * 0.5 + x[2L, j]
         list(y, k, j)
     },
+    translated_index = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(length(x) / 2L)) y[(i + n) - n] <- x[i] + 1
+        list(y, i, k)
+    },
+    wide_counter = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            i <- n + 1
+            while (i <= n + length(x) / 2L) {
+                y[i - n] <- x[i - n] + 1
+                i <- i + 1
+            }
+        }
+        list(y, i, k)
+    },
+    checked_outer = function(x, y, n, passes) {
+        for (k in 0L:(passes - 1L)) {
+            if (k > 0L) y[k] <- 0
+            for (i in seq_len(n)) x[i] <- x[i + 1L] * 0.5
+        }
+        list(x, y, i, k)
+    },
     interior_step = function(x, y, n, passes) {
         for (k in seq_len(passes)) {
             i <- 1L
@@ -341,6 +363,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
     passes <- as.integer(2^20 / n)
     x <- seq_len(2L * n) / 11
     y <- seq_len(2L * n) / 7
+    if (name == "checked_outer") y <- numeric(passes)
     if (name == "direct_elements") {
         x <- x[seq_len(n)]
         y <- numeric(2)
@@ -376,7 +399,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
     }
     parameter <- switch(name, dynamic_step = 2L, setup_row = , linear_setup = nrow(y), logical_offset = TRUE,
-                        runtime_pitch = nrow(x), n)
+                        runtime_pitch = nrow(x), translated_index = , wide_counter = 2^31, n)
     f <- cases[[name]]
     expected <- f(x, y, parameter, passes)
     start <- Sys.time()

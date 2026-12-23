@@ -1,42 +1,115 @@
-//! Exact fixed-point coordinates for binary fractions. Reserve 31 bits
-//! for the fractional part, leaving space for the difference between any
-//! two R integer positions. A failed conversion selects native scalar code.
+//! Binary progressions for double arithmetic, scaled counters and
+//! exact floor and remainder. Only counters and division use fixed
+//! point. An unproved operation selects the checked native loop.
 use super::{Block, Emitter, F64, I, I64, InstBuilder, Span, Value};
-use crate::jit::F;
+use crate::jit::{F, MEM};
 
 pub(super) const SHIFT: i64 = 31;
 const UNIT: i64 = 1 << SHIFT;
 const LIMIT: i64 = (i32::MAX as i64) << SHIFT;
 
-// These helpers run once per affine operation on the progression, before
-// any packed store. The wider intermediate cannot overflow for i64 inputs.
-// i64::MIN lies outside the valid range of both positions and differences.
-extern "C" fn product(a: i64, b: i64) -> i64 {
-    let p = i128::from(a) * i128::from(b);
-    if p & i128::from(UNIT - 1) != 0 {
-        return i64::MIN;
+// The exponent of the lowest set bit of a finite binary64 value.
+// Zero is divisible by every power of two.
+fn quantum(value: f64) -> i32 {
+    let bits = value.abs().to_bits();
+    if bits == 0 {
+        return 2048;
     }
-    i64::try_from(p >> SHIFT).unwrap_or(i64::MIN)
+    let exponent = (bits >> 52) as i32;
+    let mut fraction = bits & ((1_u64 << 52) - 1);
+    if exponent != 0 {
+        fraction |= 1_u64 << 52;
+    }
+    exponent.max(1) - 1075 + fraction.trailing_zeros() as i32
 }
 
-extern "C" fn quotient(a: i64, b: i64) -> i64 {
-    let p = i128::from(a) << SHIFT;
-    let divisor = i128::from(b);
-    if divisor == 0 || p % divisor != 0 {
-        return i64::MIN;
-    }
-    i64::try_from(p / divisor).unwrap_or(i64::MIN)
+fn exact_product(x: f64, y: f64, z: f64) -> bool {
+    // An inexact product must have lost at least its lowest set bit.
+    z.is_finite() && (x == 0. || y == 0. || (z != 0. && quantum(z) == quantum(x) + quantum(y)))
+}
+
+type Proof = extern "C" fn(f64, f64, f64, f64, f64, f64) -> i64;
+
+// The first point and difference generate a binary grid. At its
+// largest magnitude every point must fit in the significand. The
+// first power of two at the next spacing is itself representable.
+fn progression(first: f64, last: f64, step: f64) -> bool {
+    let max = first.abs().max(last.abs());
+    let exponent = (max.to_bits() >> 52) as i32 - 1023;
+    let width = exponent - quantum(first).min(quantum(step));
+    width <= 52 || (width == 53 && exponent == quantum(max))
+}
+
+extern "C" fn sum(x: f64, y: f64, step: f64, a: f64, b: f64, delta: f64) -> i64 {
+    // FastTwoSum recovers the smaller operand exactly when the
+    // leading addition did not round.
+    let exact = |x: f64, y: f64| {
+        let z = x + y;
+        z.is_finite()
+            && if x.abs() >= y.abs() {
+                z - x == y
+            } else {
+                z - y == x
+            }
+    };
+    i64::from(
+        exact(x, a) && exact(y, b) && exact(step, delta) && progression(x + a, y + b, step + delta),
+    )
+}
+
+extern "C" fn product(x: f64, y: f64, step: f64, n: f64, _: f64, _: f64) -> i64 {
+    i64::from(
+        n.is_finite()
+            && [x, y, step].into_iter().all(|v| exact_product(v, n, v * n))
+            && progression(x * n, y * n, step * n),
+    )
+}
+
+extern "C" fn quotient(x: f64, y: f64, step: f64, n: f64, _: f64, _: f64) -> i64 {
+    i64::from(
+        n.is_finite()
+            && n != 0.
+            && [x, y, step].into_iter().all(|v| {
+                let q = v / n;
+                q.is_finite() && q * n == v && exact_product(q, n, v)
+            })
+            && progression(x / n, y / n, step / n),
+    )
 }
 
 impl Emitter<'_, '_> {
-    pub(in crate::jit) fn ticks(&mut self, x: Value) -> (Value, Value) {
-        self.counter_ticks(x, None)
+    // Choose a power of two that puts the largest endpoint below
+    // 2^60 ticks. Leave signed space for the span and terminal step.
+    // The unit can be subnormal. Division by the unit preserves
+    // such steps even when its reciprocal would overflow.
+    pub(in crate::jit) fn counter_scale(&mut self, a: Value, b: Value) -> Value {
+        let a = self.b.ins().fabs(a);
+        let b = self.b.ins().fabs(b);
+        let largest = self.b.ins().fmax(a, b);
+        let bits = self.b.ins().bitcast(I64, MEM, largest);
+        let power = self.b.ins().band_imm_s(bits, 0x7ff0_0000_0000_0000);
+        let magnitude = self.b.ins().bitcast(F64, MEM, power);
+        let fraction = self.b.ins().f64const(1.0 / (1_i64 << 59) as f64);
+        let unit = self.b.ins().fmul(magnitude, fraction);
+        let minimum = self.b.ins().f64const(f64::from_bits(1));
+        self.b.ins().fmax(minimum, unit)
     }
 
-    pub(in crate::jit) fn counter_ticks(&mut self, x: Value, test: Option<I>) -> (Value, Value) {
-        let unit = self.b.ins().f64const(UNIT as f64);
-        let scaled = self.b.ins().fmul(x, unit);
-        let scaled = self.round_limit(scaled, test);
+    pub(in crate::jit) fn counter_ticks(
+        &mut self,
+        x: Value,
+        test: Option<I>,
+        unit: Value,
+    ) -> (Value, Value) {
+        let scaled = self.b.ins().fdiv(x, unit);
+        let back = self.b.ins().fmul(scaled, unit);
+        let reversible = self.b.ins().fcmp(F::Equal, x, back);
+        let rounded = self.round_limit(scaled, test);
+        let (n, valid) = self.limited_ticks(rounded, LIMIT);
+        (n, self.b.ins().band(reversible, valid))
+    }
+
+    fn limited_ticks(&mut self, scaled: Value, limit: i64) -> (Value, Value) {
         let n = self.b.ins().fcvt_to_sint_sat(I64, scaled);
         let back = self.b.ins().fcvt_from_sint(F64, n);
         let exact = self.b.ins().fcmp(F::Equal, back, scaled);
@@ -44,12 +117,11 @@ impl Emitter<'_, '_> {
         let fits = self
             .b
             .ins()
-            .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, LIMIT);
+            .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, limit);
         (n, self.b.ins().band(exact, fits))
     }
 
-    pub(in crate::jit) fn tick_value(&mut self, x: Value) -> Value {
-        let scale = self.b.ins().f64const(1.0 / UNIT as f64);
+    pub(in crate::jit) fn tick_value(&mut self, x: Value, scale: Value) -> Value {
         let value = self.b.ins().fcvt_from_sint(F64, x);
         self.b.ins().fmul(value, scale)
     }
@@ -78,39 +150,71 @@ impl Emitter<'_, '_> {
         let exact = self
             .b
             .ins()
-            .icmp_imm_s(I::UnsignedLessThan, magnitude, 1_i64 << 53);
+            .icmp_imm_s(I::UnsignedLessThanOrEqual, magnitude, 1_i64 << 53);
         self.loop_test(exact, fallback);
     }
 }
 
 impl Span {
+    // Double arithmetic covers the full exponent range. Only induction
+    // counters and the floor/remainder proof need fixed-point units.
+    pub(super) fn doubles(self, e: &mut Emitter, scale: Value) -> Self {
+        self.map(|v| e.tick_value(v, scale))
+    }
+
+    pub(super) fn ticks(self, e: &mut Emitter, tail: Block) -> Self {
+        let unit = e.b.ins().f64const(UNIT as f64);
+        let mut convert = |x, limit| {
+            let scaled = e.b.ins().fmul(x, unit);
+            let (n, valid) = e.limited_ticks(scaled, limit);
+            e.loop_test(valid, tail);
+            n
+        };
+        Self {
+            first: convert(self.first, LIMIT),
+            last: convert(self.last, LIMIT),
+            step: convert(self.step, 2 * LIMIT),
+        }
+    }
+
+    fn prove(self, e: &mut Emitter, rhs: Self, proof: Proof, tail: Block) -> Option<()> {
+        let valid = e.r_api(
+            proof as *const (),
+            &[
+                self.first, self.last, self.step, rhs.first, rhs.last, rhs.step,
+            ],
+            Some(I64),
+        )?;
+        e.loop_test(valid, tail);
+        Some(())
+    }
+
+    pub(super) fn sum(self, e: &mut Emitter, rhs: Self, tail: Option<Block>) -> Option<Self> {
+        if let Some(fallback) = tail {
+            self.prove(e, rhs, sum, fallback)?;
+        }
+        Some(Self {
+            first: e.b.ins().fadd(self.first, rhs.first),
+            last: e.b.ins().fadd(self.last, rhs.last),
+            step: e.b.ins().fadd(self.step, rhs.step),
+        })
+    }
+
     pub(super) fn scaled_by(
         self,
         e: &mut Emitter,
-        factor: Value,
+        rhs: Self,
         divide: bool,
         tail: Block,
     ) -> Option<Self> {
-        let f = if divide { quotient } else { product };
-        let mut apply = |x| e.r_api(f as *const (), &[x, factor], Some(I64));
-        let first = apply(self.first)?;
-        let last = apply(self.last)?;
-        let step = apply(self.step)?;
-        let valid = e.b.ins().icmp_imm_s(I::NotEqual, step, i64::MIN);
-        e.loop_test(valid, tail);
-        Some(Self { first, last, step })
-    }
-
-    pub(super) fn positions(self, e: &mut Emitter, tail: Block) -> Self {
-        let bits = e.b.ins().bor(self.first, self.step);
-        let fraction = e.b.ins().band_imm_s(bits, UNIT - 1);
-        let whole = e.b.ins().icmp_imm_s(I::Equal, fraction, 0);
-        e.loop_test(whole, tail);
-        Self {
-            first: e.b.ins().sshr_imm_s(self.first, SHIFT),
-            last: e.b.ins().sshr_imm_s(self.last, SHIFT),
-            step: e.b.ins().sshr_imm_s(self.step, SHIFT),
-        }
+        self.prove(e, rhs, if divide { quotient } else { product }, tail)?;
+        Some(self.map(|v| {
+            if divide {
+                e.b.ins().fdiv(v, rhs.first)
+            } else {
+                e.b.ins().fmul(v, rhs.first)
+            }
+        }))
     }
 }
 
@@ -120,18 +224,25 @@ mod tests {
 
     #[test]
     fn exact_products_and_quotients() {
-        assert_eq!(product(3 * UNIT, -UNIT / 2), -3 * UNIT / 2);
-        assert_eq!(quotient(-UNIT / 2, UNIT / 4), -2 * UNIT);
-        assert_eq!(product(LIMIT, UNIT), LIMIT);
-        assert_eq!(quotient(-LIMIT, UNIT), -LIMIT);
+        assert_eq!(product(3., 9., 2., -0.5, 0., 0.), 1);
+        assert_eq!(quotient(-0.5, 1.5, 0.5, 0.25, 0., 0.), 1);
+        assert_eq!(product(1., 8., 1., 2_f64.powi(80), 0., 0.), 1);
+        assert_eq!(quotient(3., 9., 3., 3., 0., 0.), 1);
+        assert_eq!(product(10., 40., 10., 0.1, 0., 0.), 0);
+        assert_eq!(quotient(1., 4., 1., 0.1, 0., 0.), 0);
     }
 
     #[test]
-    fn invalid_ticks_cannot_wrap_into_a_valid_position() {
-        assert_eq!(product(1, UNIT / 2), i64::MIN);
-        assert_eq!(product(LIMIT, LIMIT), i64::MIN);
-        assert_eq!(quotient(UNIT, 3 * UNIT), i64::MIN);
-        assert_eq!(quotient(LIMIT, 1), i64::MIN);
-        assert_eq!(quotient(-LIMIT, 0), i64::MIN);
+    fn rounded_products_and_translations_are_rejected() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(quantum(tiny), -1074);
+        assert_eq!(product(tiny, tiny, 0., 0.5, 0., 0.), 0);
+        assert_eq!(product(1., 2., 1., f64::MAX, 0., 0.), 0);
+        assert_eq!(quotient(1., 2., 1., 0., 0., 0.), 0);
+        let offset = 2_f64.powi(53);
+        assert_eq!(sum(-8., 0., 1., offset, offset, 0.), 1);
+        assert_eq!(sum(0., 8., 1., offset, offset, 0.), 0);
+        assert_eq!(sum(0., 8., 2., offset, offset, 0.), 1);
+        assert_eq!(sum(1., 8., 1., offset, offset, 0.), 0);
     }
 }

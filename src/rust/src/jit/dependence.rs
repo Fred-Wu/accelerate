@@ -86,6 +86,10 @@ struct Selector {
 }
 
 impl Loop<'_> {
+    pub(super) fn counter_scale(&mut self, scale: Value) {
+        self.terms.scale = Some(scale);
+    }
+
     pub(super) fn guard_capture(&mut self, capture: Capture) {
         self.terms.selectors.extend(capture.selectors);
     }
@@ -99,7 +103,7 @@ impl Emitter<'_, '_> {
         body: &'a [Stmt],
         interior: bool,
     ) -> Option<Loop<'a>> {
-        if self.checked_path || self.counts.is_some() {
+        if self.counts.is_some() {
             return None;
         }
         let effects = Effects::inspect(body);
@@ -475,7 +479,7 @@ impl Emitter<'_, '_> {
                 }
                 Some(Input::Packed(e.splat_pair(value.0)))
             } else {
-                let (span, ticks) = terms.prepared(e, expr, index, tail)?;
+                let (span, scale) = terms.prepared(e, expr, index, tail)?;
                 let step = e.b.ins().imul(span.step, direction);
                 let adjustment = e.b.ins().imul(step, lower);
                 let first = e.b.ins().iadd(span.first, adjustment);
@@ -483,7 +487,7 @@ impl Emitter<'_, '_> {
                     first,
                     step,
                     origin: None,
-                    ticks,
+                    scale,
                 })
             }
         })?;
@@ -511,7 +515,7 @@ impl Emitter<'_, '_> {
                 first,
                 step,
                 origin,
-                ticks: matches!(terms.induction, Induction::Double),
+                scale: terms.scale,
             };
         }
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {

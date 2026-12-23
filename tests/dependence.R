@@ -1957,14 +1957,92 @@ local({
     scaled_rows(4L, a, c(0.5, 1))
     scaled_rows(4L, a, c(1, 1))
 
-    # A double intermediate may exceed the proof's integer range even
-    # though the final subscript is exact.
+    # A double intermediate may exceed the R integer range and still
+    # be exact. Losing an odd increment at 2^53 requires scalar order.
     translated <- verify(function(x, offset) {
         for (i in seq_along(x)) x[(i + offset) - offset] <- x[i] + 1
         x
     })
-    translated(40L, x, 0)
-    translated(0L, x, 2^31 - 1)
+    for (offset in c(0, 2^31 - 1, -2^40, 2^53 - 40, 0)) {
+        s <- translated(40L, x, offset)
+        stopifnot(s["kernels"] == 1)
+    }
+    rounded_translation <- verify(function(x, offset) {
+        for (i in seq_len(16L)) x[(i + offset) - offset + 1] <- i
+        list(x, i)
+    })
+    for (offset in c(2^48, 2^53, 2^48))
+        rounded_translation(if (offset == 2^53) 0L else 16L, x, offset)
+    scaled_translation <- verify(function(x, scale) {
+        for (i in seq_len(16L)) {
+            a <- i * scale
+            x[a / scale] <- a
+        }
+        list(x, i, a)
+    })
+    for (scale in c(2^100, 2^-100, -2^60, 0.5))
+        scaled_translation(16L, x, scale)
+
+    large_sequence <- verify(function(x, shift) {
+        for (i in seq(shift + 1, shift + 16, by = 1))
+            x[i - shift] <- x[i - shift] + 1
+        list(x, i)
+    })
+    large_counter <- verify(function(x, i, shift) {
+        while (i <= shift + 16) {
+            x[i - shift] <- x[i - shift] + 1
+            i <- i + 1
+        }
+        list(x, i)
+    })
+    large_reverse <- verify(function(x, i, shift) {
+        repeat {
+            x[i - shift] <- i
+            i <- i - 1
+            if (i <= shift) break
+        }
+        list(x, i)
+    })
+    for (shift in c(1, 2^31, -2^40, 2^41 + 0.5, 1)) {
+        large_sequence(16L, x, shift)
+        large_counter(16L, x, shift + 1, shift)
+        large_reverse(16L, x, shift + 16, shift)
+    }
+    small_counter <- verify(function(x, i, step) {
+        while (i <= 16 * step) {
+            x[i / step] <- i
+            i <- i + step
+        }
+        list(x, i)
+    })
+    for (step in c(2^-100, 2^100, 0.25, 2^-1074)) {
+        if (step > 0) small_counter(16L, x, step, step)
+    }
+
+    # A skipped optional access in an outer loop leaves independent
+    # inner bounds and dependences to their own proofs.
+    checked_inner <- verify(function(x, y, first) {
+        for (j in first:(first + 3L)) {
+            if (j > 0L) y[j] <- 0
+            for (i in seq_len(length(x) - 1L)) x[i] <- x[i + 1L] * 0.5
+        }
+        list(x, y, i, j)
+    })
+    checked_panel <- verify(function(a, x, y, first) {
+        for (k in first:(first + 3L)) {
+            if (k > 0L) y[k] <- 0
+            for (j in seq_len(4L)) for (i in seq_len(6L))
+                a[i, j] <- a[i, j] + x[i]
+        }
+        list(a, y, i, j, k)
+    })
+    for (call in seq_len(3L)) {
+        first <- call %% 2L
+        s <- checked_inner(64L, seq_len(17L) / 3, numeric(4L), first)
+        stopifnot(s["kernels"] == 1)
+        s <- checked_panel(96L, matrix(1, 6L, 4L), rep(1, 6L), numeric(4L), first)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == 4L * call * as.integer(packed))
+    }
 
     decreasing <- verify(function(x) {
         i <- length(x)
