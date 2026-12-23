@@ -26,17 +26,17 @@ Pass a function to `accelerate()`, then call the returned function with the same
 
 This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **228.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+In this run, `accelerate()` made the same loops **228.8× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
 
-### OLS benchmark — accelerate 0.0.3 (23 December 2026)
+### OLS benchmark — accelerate 0.0.4 (23 December 2026)
 
 | Method                                                                                             | Elapsed time |
 | -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     73.983 s |
+| Plain R loops                                                                                      |     74.132 s |
 | `accelerate(ols)` and first call                                                                   |      0.324 s |
 | Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
 | [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.076 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.909 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.897 s |
 
 Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
@@ -171,14 +171,14 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.027 ms shorter.
+Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.093 ms shorter.
 
-#### Rcpp benchmark with `native =` — accelerate 0.0.3 (23 December 2026)
+#### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.589 ms |
-| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.562 ms |
+| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.730 ms |
+| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.637 ms |
 
 Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 
