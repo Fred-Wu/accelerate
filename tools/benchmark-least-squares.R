@@ -19,37 +19,49 @@ local({
     ols <- function(x, y) {
         n <- nrow(x)
         p <- ncol(x)
-        rhs <- p + 1L
-        a <- matrix(0, p, rhs)
+        if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
+        a <- matrix(0, p, p)
+        b <- numeric(p)
 
-        # Store the upper triangle of X'X and the last column X'y.
+        # Form the upper triangle of X'X.
         for (j in seq_len(p)) {
             for (k in seq_len(j)) {
                 s <- 0
                 for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
                 a[k, j] <- s
             }
-            v <- 0
-            for (r in seq_len(n)) v <- v + x[r, j] * y[r]
-            a[j, rhs] <- v
         }
 
-        # Eliminate one column at a time using symmetry.
-        for (k in seq_len(p - 1L)) {
-            for (i in (k + 1L):p) {
-                mult <- a[k, i] / a[k, k]
-                for (j in i:rhs) a[i, j] <- a[i, j] - mult * a[k, j]
+        # Compute X'y in a separate pass over the columns.
+        for (j in seq_len(p)) {
+            s <- 0
+            for (i in seq_len(n)) s <- s + x[i, j] * y[i]
+            b[j] <- s
+        }
+
+        # Factor X'X = R'R and solve R'z = X'y in place.
+        for (k in seq_len(p)) {
+            pivot <- a[k, k]
+            if (!is.finite(pivot) || pivot <= 0) stop("Cholesky factorisation failed")
+            d <- sqrt(pivot)
+            a[k, k] <- d
+            b[k] <- b[k] / d
+            if (k < p) {
+                for (j in (k + 1L):p) {
+                    u <- a[k, j] / d
+                    a[k, j] <- u
+                    b[j] <- b[j] - u * b[k]
+                    for (i in (k + 1L):j) a[i, j] <- a[i, j] - a[k, i] * u
+                }
             }
         }
 
-        # Solve for the coefficients by back substitution.
-        b <- numeric(p)
-        for (i in p:1L) {
-            s <- a[i, rhs]
-            if (i < p) {
-                for (j in (i + 1L):p) s <- s - a[i, j] * b[j]
+        # Solve Rb = z by back substitution.
+        for (j in p:1L) {
+            b[j] <- b[j] / a[j, j]
+            if (j > 1L) {
+                for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
             }
-            b[i] <- s / a[i, i]
         }
         b
     }

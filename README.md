@@ -24,59 +24,71 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
+This ordinary least squares (OLS) example uses nested R loops to compute `X'X` and `X'y` separately and solve the normal equations by Cholesky factorisation. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **228.8× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+In this run, `accelerate()` made the same loops **252.8× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
 
 ### OLS benchmark — accelerate 0.0.4 (23 December 2026)
 
 | Method                                                                                             | Elapsed time |
 | -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     74.132 s |
-| `accelerate(ols)` and first call                                                                   |      0.324 s |
+| Plain R loops                                                                                      |     73.563 s |
+| `accelerate(ols)` and first call                                                                   |      0.291 s |
 | Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.076 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.897 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.078 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.892 s |
 
 Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
-The example assumes a well-conditioned, full-rank design because it solves the normal equations without pivoting.
+The example assumes a well-conditioned design with full column rank. For ill-conditioned data, prefer a QR solver such as `lm.fit()`.
 
 ```r
 ols <- function(x, y) {
     n <- nrow(x)
     p <- ncol(x)
-    rhs <- p + 1L
-    a <- matrix(0, p, rhs)
+    if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
+    a <- matrix(0, p, p)
+    b <- numeric(p)
 
-    # Store the upper triangle of X'X and the last column X'y.
+    # Form the upper triangle of X'X.
     for (j in seq_len(p)) {
         for (k in seq_len(j)) {
             s <- 0
             for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
             a[k, j] <- s
         }
-        v <- 0
-        for (r in seq_len(n)) v <- v + x[r, j] * y[r]
-        a[j, rhs] <- v
     }
 
-    # Eliminate one column at a time using symmetry.
-    for (k in seq_len(p - 1L)) {
-        for (i in (k + 1L):p) {
-            mult <- a[k, i] / a[k, k]
-            for (j in i:rhs) a[i, j] <- a[i, j] - mult * a[k, j]
+    # Compute X'y in a separate pass over the columns.
+    for (j in seq_len(p)) {
+        s <- 0
+        for (i in seq_len(n)) s <- s + x[i, j] * y[i]
+        b[j] <- s
+    }
+
+    # Factor X'X = R'R and solve R'z = X'y in place.
+    for (k in seq_len(p)) {
+        pivot <- a[k, k]
+        if (!is.finite(pivot) || pivot <= 0) stop("Cholesky factorisation failed")
+        d <- sqrt(pivot)
+        a[k, k] <- d
+        b[k] <- b[k] / d
+        if (k < p) {
+            for (j in (k + 1L):p) {
+                u <- a[k, j] / d
+                a[k, j] <- u
+                b[j] <- b[j] - u * b[k]
+                for (i in (k + 1L):j) a[i, j] <- a[i, j] - a[k, i] * u
+            }
         }
     }
 
-    # Solve for the coefficients by back substitution.
-    b <- numeric(p)
-    for (i in p:1L) {
-        s <- a[i, rhs]
-        if (i < p) {
-            for (j in (i + 1L):p) s <- s - a[i, j] * b[j]
+    # Solve Rb = z by back substitution.
+    for (j in p:1L) {
+        b[j] <- b[j] / a[j, j]
+        if (j > 1L) {
+            for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
         }
-        b[i] <- s / a[i, i]
     }
     b
 }
@@ -171,14 +183,14 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.093 ms shorter.
+Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.088 ms shorter.
 
 #### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.730 ms |
-| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.637 ms |
+| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.726 ms |
+| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.638 ms |
 
 Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 

@@ -149,7 +149,7 @@ The compiler traverses up to 1,024 input rows at a time across all complete 4 ×
 
 In an upper triangle, columns 4 through 7 share output rows 1 through 4, columns 8 through 11 share rows 1 through 8, and so on. The column loop resumes at the first uncovered result using the four-result and single-result paths. A fully covered column supplies the final accumulator from its last output cell and retains the final loop indices. Cells outside the requested region keep their original values.
 
-The outer loop may also compute an independent reduction for each `j`, such as the last column of the OLS example. The compiler checks the input and output bindings and the loop bounds before reordering work. When both reductions write to the same matrix, a runtime check requires the additional column to lie beyond the tiled loop's entire output range. Overlap keeps the original column order.
+The outer loop may also compute an independent reduction for each `j`. The compiler checks the input and output bindings and the loop bounds before reordering work. When both reductions write to the same matrix, a runtime check requires the additional column to lie beyond the tiled loop's entire output range. Overlap keeps the original column order.
 
 ### Matrix updates
 
@@ -271,6 +271,6 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root. The default design has 100,000 rows and 10 columns including the intercept. Supply two integers to change the row and column counts.
 
-The benchmark times the same nested loops in R and with `accelerate()`. They form the normal equations, eliminate one column at a time and solve by back substitution. The comparison uses base R and Matrix for `crossprod()` and `solve()`, and `stats::lm.fit()` for a QR reference. Each method runs once. The accelerated timing includes compilation. Data preparation and conversion to Matrix objects take place before timing.
+The benchmark times the same nested loops in R and with `accelerate()`. The loops form the upper triangle of `X'X` and compute `X'y` in a separate pass so the compiler can group independent dot products across columns. Cholesky factorisation builds the upper triangular factor `R` in place while forward substitution solves `R'z = X'y`. Back substitution then solves `Rb = z`. The comparison uses base R and Matrix for `crossprod()` and `solve()`, and `stats::lm.fit()` for a QR reference. Each method runs once. The accelerated timing includes compilation. Data preparation and conversion to Matrix objects take place before timing.
 
 The results compare each method’s coefficients with the QR solution. The script checks that the two loop implementations agree exactly and that the residual is orthogonal to the design columns within tolerance. It reports the number of plans, compiled kernels, native runs and retries. When sourced, the returned data frame includes the per-plan counters and coefficient estimates in its `plans` and `estimates` attributes.
