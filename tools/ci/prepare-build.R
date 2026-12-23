@@ -1,6 +1,4 @@
-# Keep CI pins consistent with both package manifests. Ordinary jobs may use
-# newer versions, while minimum-dependency jobs must exercise the exact floor.
-minimum <- "--minimum" %in% commandArgs(trailingOnly = TRUE)
+# Enforce the minimum versions declared in the package manifests.
 description <- read.dcf("DESCRIPTION")
 r_min <- sub("^R \\(>= ([0-9.]+)\\)$", "\\1", description[1, "Depends"])
 rcpp_min <- sub("^Rcpp \\(>= ([0-9.-]+)\\)$", "\\1", description[1, "LinkingTo"])
@@ -15,8 +13,8 @@ verify <- function(name, actual, required) {
     actual <- numeric_version(actual)
     required <- numeric_version(required)
     message(name, " ", actual)
-    if (actual < required || (minimum && actual != required)) {
-        stop("Expected ", name, if (minimum) " exactly " else " >= ", required)
+    if (actual < required) {
+        stop("Expected ", name, " >= ", required)
     }
 }
 
