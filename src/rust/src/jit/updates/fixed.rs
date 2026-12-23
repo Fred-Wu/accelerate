@@ -33,12 +33,12 @@ impl Update<'_> {
             return None;
         };
         let pass = self.repeat?.0;
-        if add != "+" || mul != "*" || *dst != self.dst || !super::cell(left, self.i, pass) {
+        if add != "+" || mul != "*" || *dst != self.dst || !super::cell(*x, left, self.i, pass) {
             return None;
         }
-        let by_column = if super::cell(right, self.j, pass) {
+        let by_column = if super::cell(*y, right, self.j, pass) {
             false
-        } else if super::cell(right, pass, self.j) {
+        } else if super::cell(*y, right, pass, self.j) {
             true
         } else {
             return None;

@@ -43,6 +43,7 @@ struct Counted<'a> {
     amount: &'a Expr,
     subtract: bool,
     selectors: Selectors<'a>,
+    terminal_reads: usize,
     enter: I,
     leading: bool,
     after: bool,
@@ -100,16 +101,21 @@ impl<'a> Counted<'a> {
                     && (after || (!leading && !matches!(amount, Expr::Literal(..)))))
                 || effects.writes(id)
                 || !selectors.collect(bounds, stop)
-                || !selectors.collect(bounds, amount)
             {
                 return None;
             }
+            let tests = selectors.0.len();
+            if !selectors.collect(bounds, amount) {
+                return None;
+            }
+            let terminal_reads = if leading { tests } else { selectors.0.len() };
             Some(Self {
                 id,
                 payload,
                 amount,
                 subtract,
                 selectors,
+                terminal_reads,
                 leading,
                 after,
                 stop,
@@ -249,6 +255,7 @@ impl Emitter<'_, '_> {
         if let Some(pairs) = guarded {
             self.check_counted_selectors(
                 &plan.selectors,
+                plan.terminal_reads,
                 pairs,
                 (initial, terminal, stride),
                 count,

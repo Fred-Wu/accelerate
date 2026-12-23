@@ -6,7 +6,10 @@ mod registers;
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
 use crate::jit::{
-    dependence::{Effects, Region, Selectors},
+    dependence::{
+        Effects, Region, Selectors,
+        coordinates::{axis, cell},
+    },
     lanes::Cells,
 };
 use crate::syntax::Sequence;
@@ -57,6 +60,7 @@ pub(super) struct Update<'a> {
     dst: usize,
     rows: &'a Sequence,
     selectors: Selectors<'a>,
+    pass_selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
     store: &'a Stmt,
@@ -70,10 +74,6 @@ fn statements(stmt: &Stmt) -> &[Stmt] {
         Stmt::Block(stmts) => stmts,
         _ => std::slice::from_ref(stmt),
     }
-}
-
-fn cell(at: &[Expr], i: usize, j: usize) -> bool {
-    matches!(at, [Expr::Scalar(r), Expr::Scalar(c)] if *r == i && *c == j)
 }
 
 struct UpdateShape {
@@ -242,15 +242,16 @@ impl Emitter<'_, '_> {
             return None;
         };
         let (i, dst) = (*i, *dst);
-        if !cell(at, i, j) || self.locals[dst].kind != DOUBLE {
+        if !cell(dst, at, i, j) || self.locals[dst].kind != DOUBLE {
             return None;
         }
 
         let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
         let pass = repeat.map(|(k, _)| k);
         let mut selectors = Selectors::default();
+        let mut pass_selectors = Selectors::default();
         if !selectors.collect(effects, limit)
-            || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
+            || matches!(repeat, Some((_, Sequence::Count(p))) if !pass_selectors.collect(effects, p))
         {
             return None;
         }
@@ -272,13 +273,13 @@ impl Emitter<'_, '_> {
                 }
                 let source = match at {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
-                    [Expr::Scalar(r)] if *r == i && id != dst => Source::Row,
-                    [Expr::Scalar(c)] if *c == j && id != dst => Source::Column,
-                    _ if cell(at, i, j) => Source::Cell,
-                    [Expr::Scalar(r), Expr::Scalar(c)] if id != dst => match pass {
-                        Some(k) if *r == i && *c == k => Source::RowByPass,
-                        Some(k) if *r == j && *c == k => Source::ColumnByPass,
-                        Some(k) if *r == k && *c == j => Source::PassByColumn,
+                    [r] if id != dst && axis(r, i) => Source::Row,
+                    [c] if id != dst && axis(c, j) => Source::Column,
+                    _ if cell(id, at, i, j) => Source::Cell,
+                    _ if id != dst => match pass {
+                        Some(k) if cell(id, at, i, k) => Source::RowByPass,
+                        Some(k) if cell(id, at, j, k) => Source::ColumnByPass,
+                        Some(k) if cell(id, at, k, j) => Source::PassByColumn,
                         _ => return None,
                     },
                     _ => return None,
@@ -316,6 +317,7 @@ impl Emitter<'_, '_> {
             dst,
             rows,
             selectors,
+            pass_selectors,
             repeat,
             prefix,
             store: stmt,
@@ -354,13 +356,32 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
+        // A row bound is observed after column setup. A pass bound
+        // is observed before any column. Only another pass can still
+        // need either bound after the last column starts its updates.
+        let single = if let Some(pass) = pass {
+            let n = self.b.ins().isub(pass.end, pass.start);
+            self.b.ins().icmp_imm_s(I::Equal, n, 1)
+        } else {
+            self.b.ins().icmp(I::Equal, zero, zero)
+        };
         let region = Region::Columns {
             rows,
             start,
             end: len,
             prefix,
+            single,
         };
-        let join = if let Some(clear) = plan.selectors.outside(self, &[(plan.dst, region)])? {
+        let regions = [(plan.dst, region)];
+        let mut safe = plan.selectors.outside(self, &regions)?;
+        if let Some(clear) = plan.pass_selectors.outside(self, &regions)? {
+            let pass_safe = self.b.ins().bor(single, clear);
+            safe = Some(match safe {
+                Some(rows_safe) => self.b.ins().band(rows_safe, pass_safe),
+                None => pass_safe,
+            });
+        }
+        let join = if let Some(clear) = safe {
             let fast = self.b.create_block();
             let join = self.b.create_block();
             let overlap = self.b.create_block();

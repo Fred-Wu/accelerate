@@ -8,7 +8,7 @@ use super::{
     simd,
 };
 use crate::{
-    jit::dependence::{Effects, Selectors},
+    jit::dependence::{Effects, Selectors, coordinates},
     syntax::Sequence,
 };
 use std::mem::offset_of;
@@ -61,14 +61,14 @@ impl Emitter<'_, '_> {
             return None;
         }
         let column = match at {
-            [Expr::Scalar(i)] if *i == row => None,
-            [Expr::Scalar(i), col]
-                if *i == row
-                    && (matches!(col, Expr::Scalar(j) if Some(*j) == group)
-                        || selectors.collect(effects, col)) =>
+            [i] if coordinates::axis(i, row) => None,
+            _ if let Some(col) = coordinates::column(id, at, row)
+                && (matches!(col, Expr::Scalar(j) if Some(*j) == group)
+                    || selectors.collect(effects, col)) =>
             {
                 Some(col)
             }
+            [i, col] if coordinates::axis(i, row) && selectors.collect(effects, col) => Some(col),
             _ => return None,
         };
         Some(Input { id, column })
@@ -240,17 +240,15 @@ impl Emitter<'_, '_> {
         let elements = if let Some(group) = &plan.group {
             let rows = self.sequence_len(group.rows)?;
             let (out, _) = self.reduction_base(group.output, limit, None)?;
-            // A conflicting count or column selector must be re-evaluated
-            // by the original column loop. No group stores have executed at this point.
+            // The last packed store follows the last selector evaluation.
+            // Any scalar tail reads selectors afresh after the group.
             for &(id, at) in &group.selectors.0 {
                 let address = self.address(id, at)?;
                 let bytes = self.b.ins().isub(address, out);
                 let cell = self.b.ins().ushr_imm_s(bytes, 3);
                 let before = self.b.ins().icmp(I::UnsignedLessThan, cell, start);
-                let after = self
-                    .b
-                    .ins()
-                    .icmp(I::UnsignedGreaterThanOrEqual, cell, limit);
+                let last = self.b.ins().iadd_imm_s(limit, -1);
+                let after = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, cell, last);
                 let clear = self.b.ins().bor(before, after);
                 limit = self.b.ins().select(clear, limit, start);
             }

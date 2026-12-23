@@ -25,7 +25,7 @@ struct Term {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Axis {
     Counter,
-    Element(usize, Location),
+    Element(usize, Location, usize),
     Constant(i64),
     Invariant(usize),
     Scalar(usize),
@@ -46,7 +46,8 @@ pub(super) struct Terms<'a> {
     definitions: Vec<Option<(Term, i32)>>,
     prepared: Vec<(&'a Expr, Term)>,
     nodes: Vec<(Axis, Option<Span>)>,
-    pub(super) selectors: Vec<(usize, Value)>,
+    pub(super) selectors: Vec<(usize, Value, usize)>,
+    pub(super) statement: usize,
 }
 
 impl<'a> Terms<'a> {
@@ -67,6 +68,7 @@ impl<'a> Terms<'a> {
             prepared: Vec::new(),
             nodes: Vec::new(),
             selectors: Vec::new(),
+            statement: 0,
         }
     }
 
@@ -196,7 +198,7 @@ impl<'a> Terms<'a> {
                 if !location.fixed() {
                     return None;
                 }
-                Axis::Element(*id, location)
+                Axis::Element(*id, location, self.statement)
             }
             Expr::Size(op, id) if e.locals[*id].buffer.is_some() => {
                 Axis::Size(*id, size_offset(op)?)
@@ -239,7 +241,7 @@ impl<'a> Terms<'a> {
         };
         self.scaled |= match axis {
             Axis::Div(..) | Axis::Invariant(_) => true,
-            Axis::Scalar(i) | Axis::Element(i, _) => {
+            Axis::Scalar(i) | Axis::Element(i, ..) => {
                 e.locals[i].kind == DOUBLE && e.locals[i].index.is_none()
             }
             _ => false,
@@ -277,11 +279,11 @@ impl<'a> Terms<'a> {
 
     fn numeric(&mut self, axis: Axis, e: &mut Emitter, index: Span, tail: Block) -> Option<Value> {
         match axis {
-            Axis::Element(id, location) => {
+            Axis::Element(id, location, statement) => {
                 e.read(id);
                 let offset = self.span(location, e, index, id, tail)?.first;
                 if self.effects.writes(id) {
-                    self.selectors.push((id, offset));
+                    self.selectors.push((id, offset, statement));
                 }
                 let address = e.element_address(id, offset);
                 Some(e.load_element(id, address).0)

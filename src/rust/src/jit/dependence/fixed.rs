@@ -6,7 +6,7 @@ use crate::jit::{I32, Local};
 #[derive(Default)]
 struct Inputs<'a> {
     locals: Vec<(usize, usize)>,
-    elements: Vec<(usize, &'a [Expr])>,
+    elements: Vec<(usize, &'a [Expr], usize)>,
 }
 
 struct Node<'a> {
@@ -19,6 +19,7 @@ pub(super) struct Fixed<'a> {
     nodes: Vec<Node<'a>>,
     definitions: Vec<Option<usize>>,
     effects: Effects,
+    statement: usize,
 }
 
 impl<'a> Fixed<'a> {
@@ -27,6 +28,7 @@ impl<'a> Fixed<'a> {
             nodes: Vec::new(),
             definitions: vec![None; slots],
             effects,
+            statement: 0,
         };
         fixed.scan(body);
         fixed
@@ -37,6 +39,7 @@ impl<'a> Fixed<'a> {
             match stmt {
                 Stmt::Block(stmts) => self.scan(stmts),
                 Stmt::Set(id, at, rhs) => {
+                    self.statement += 1;
                     let value = self.visit(rhs);
                     if at.is_empty() {
                         self.definitions[*id] = value;
@@ -93,7 +96,7 @@ impl<'a> Fixed<'a> {
                     return None;
                 }
                 if self.effects.writes(*id) {
-                    inputs.elements.push((*id, at));
+                    inputs.elements.push((*id, at, self.statement));
                 }
             }
             _ => return None,
@@ -123,7 +126,7 @@ impl<'a> Fixed<'a> {
         &mut self,
         id: usize,
         e: &mut Emitter,
-        selectors: &mut Vec<(usize, Value)>,
+        selectors: &mut Vec<(usize, Value, usize)>,
     ) -> Option<Number> {
         if let Some(value) = self.nodes[id].value {
             return Some(value);
@@ -144,8 +147,8 @@ impl<'a> Fixed<'a> {
         };
         swap(e);
         let node = &mut self.nodes[id];
-        for &(slot, at) in &node.inputs.elements {
-            selectors.push((slot, e.element_index(slot, at)?));
+        for &(slot, at, statement) in &node.inputs.elements {
+            selectors.push((slot, e.element_index(slot, at)?, statement));
         }
         node.value = e.expr(node.expr);
         swap(e);

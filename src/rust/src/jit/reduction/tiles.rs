@@ -21,6 +21,7 @@ pub(in crate::jit) struct Plan<'a> {
     reads: Vec<&'a Expr>,
     linear: Option<&'a Sequence>,
     following: Selectors<'a>,
+    bounds: Selectors<'a>,
     selectors: Selectors<'a>,
 }
 
@@ -137,11 +138,13 @@ impl Emitter<'_, '_> {
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        if !selectors.collect(effects, rows)
-            || (!triangular && !selectors.collect(effects, count))
+        let mut bounds = Selectors::default();
+        if !bounds.collect(effects, rows)
+            || (!triangular && !bounds.collect(effects, count))
             || selectors
                 .0
                 .iter()
+                .chain(&bounds.0)
                 .any(|(id, _)| *id != dst && !extra.is_some_and(|a| a.id == *id))
         {
             return None;
@@ -159,6 +162,7 @@ impl Emitter<'_, '_> {
             reads,
             linear,
             following,
+            bounds,
             selectors,
         })
     }
@@ -197,7 +201,7 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
-        // A bound used by the tile kernel must survive every store.
+        // A bound used by the tile kernel must survive through its last use.
         // The following reduction still runs in column order. It can
         // observe only stores moved ahead of it, in full future tiles.
         let future = self
@@ -216,10 +220,17 @@ impl Emitter<'_, '_> {
                 columns: len,
                 triangular: plan.triangular,
                 packed_from: None,
+                final_use: false,
             },
         )];
         if let Some(extra) = plan.extra
-            && (extra.id == out || plan.selectors.0.iter().any(|(id, _)| *id == extra.id))
+            && (extra.id == out
+                || plan
+                    .selectors
+                    .0
+                    .iter()
+                    .chain(&plan.bounds.0)
+                    .any(|(id, _)| *id == extra.id))
         {
             let start = if let Some(col) = extra.column {
                 let at = self.subscript(col, extra.id, offset_of!(Slot, cols))?;
@@ -237,11 +248,25 @@ impl Emitter<'_, '_> {
         if let Some(clear) = plan.selectors.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);
         }
+        // Bounds of the final dot product are consumed before its
+        // output and the last following result are stored. A tiled
+        // bottom-right cell implies a complete rectangular traversal.
+        for (_, region) in &mut regions {
+            match region {
+                Region::Tiles { final_use, .. } => *final_use = true,
+                Region::Linear { len, .. } => *len = self.b.ins().iadd_imm_s(*len, -1),
+                Region::Columns { .. } => unreachable!(),
+            }
+        }
+        if let Some(clear) = plan.bounds.outside(self, &regions)? {
+            eligible = self.b.ins().band(eligible, clear);
+        }
         let moved = Region::Tiles {
             rows: width,
             columns: end,
             triangular: plan.triangular,
             packed_from: Some(future),
+            final_use: false,
         };
         if let Some(clear) = plan.following.outside(self, &[(out, moved)])? {
             eligible = self.b.ins().band(eligible, clear);

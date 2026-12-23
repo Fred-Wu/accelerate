@@ -2,6 +2,8 @@
 //! have private buffers. Within a binding, track each distinct address in
 //! source order and check dynamic distances once per loop invocation.
 mod affine;
+mod conflicts;
+pub(super) mod coordinates;
 mod dyadic;
 mod effects;
 mod fixed;
@@ -97,15 +99,18 @@ impl Emitter<'_, '_> {
         let expressions = fixed.expressions();
         let mut terms = Terms::new(counter, effects, slots, fixed, induction);
         let mut addresses = Vec::<Access>::new();
-        let mut pos = 0;
+        let mut statement = 1;
         let mut plan = Plan::build(
             slots,
             body,
             None,
             Some(&expressions),
             |id, at, assignment| {
-                pos += 1;
+                // All reads in one assignment precede its store.
                 let write = assignment.is_some();
+                let pos = statement * 2 - usize::from(!write);
+                terms.statement = statement;
+                statement += usize::from(write);
                 if let Some((rhs, _)) = assignment {
                     terms.capture(self, rhs)?;
                 }
@@ -188,34 +193,6 @@ impl Emitter<'_, '_> {
         self.b.ins().bor(misses, outside)
     }
 
-    // A read before the first syntactically identical store can still
-    // be supplied by a preceding store through another expression. Equal
-    // starts and strides establish this for every iteration of the loop.
-    fn forwarded_inputs(&mut self, addresses: &[Access], spans: &[Span]) -> Vec<Option<Value>> {
-        let mut supplied = vec![None; addresses.len()];
-        for (j, b) in addresses.iter().enumerate() {
-            let Some(read) = b.usage.first_read.filter(|_| b.usage.input) else {
-                continue;
-            };
-            for (i, a) in addresses.iter().enumerate() {
-                if a.id != b.id
-                    || !a.usage.first_write.is_some_and(|w| w < read)
-                    || a.location.distance(&b.location).is_some()
-                {
-                    continue;
-                }
-                let same_start = self.b.ins().icmp(I::Equal, spans[i].first, spans[j].first);
-                let same_step = self.b.ins().icmp(I::Equal, spans[i].step, spans[j].step);
-                let same = self.b.ins().band(same_start, same_step);
-                supplied[j] = Some(match supplied[j] {
-                    Some(any) => self.b.ins().bor(any, same),
-                    None => same,
-                });
-            }
-        }
-        supplied
-    }
-
     fn legal_pairs(
         &mut self,
         plan: &mut Plan,
@@ -224,42 +201,48 @@ impl Emitter<'_, '_> {
         count: Value,
         direction: Value,
         lower: Value,
-    ) -> Value {
-        let supplied = self.forwarded_inputs(addresses, spans);
+    ) -> Option<Value> {
         let pairs = self.b.ins().ushr_imm_s(count, 1);
         let mut safe = self.b.ins().icmp_imm_s(I::NotEqual, pairs, 0);
+        let mut groups = vec![Vec::new(); self.locals.len()];
+        for (i, a) in addresses.iter().enumerate() {
+            groups[a.id].push(i);
+        }
+        let mut multiple = vec![false; groups.len()];
+        for (id, indices) in groups.iter().enumerate() {
+            if indices
+                .iter()
+                .filter(|&&i| addresses[i].usage.first_write.is_some())
+                .nth(1)
+                .is_some()
+            {
+                let legal = self.check_writers(indices, addresses, spans, pairs)?;
+                let clear = self.b.ins().icmp_imm_s(I::NotEqual, legal, 0);
+                safe = self.b.ins().band(safe, clear);
+                multiple[id] = true;
+            }
+        }
         for (i, a) in addresses.iter().enumerate() {
             let Some(write) = a.usage.first_write else {
                 continue;
             };
             let x = spans[i];
-            if a.usage.input {
+            if !multiple[a.id] && a.usage.input {
                 let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
-                let clear = if let Some(defined) = supplied[i] {
-                    self.b.ins().bor(distinct, defined)
-                } else {
-                    distinct
-                };
-                safe = self.b.ins().band(safe, clear);
+                safe = self.b.ins().band(safe, distinct);
             }
             for (j, b) in addresses.iter().enumerate() {
                 if i == j || a.id != b.id {
                     continue;
                 }
                 let y = spans[j];
-                // The first lane cannot supply an input to the second.
-                // A blind write in the second lane is safe when it commits
-                // later than the first lane's last write to that cell.
-                let waw = b.usage.first_write.is_some() && b.usage.last_write < a.usage.last_write;
-                let hazard = b.usage.input || waw;
+                // With one writer only a cross-lane input can conflict.
+                let hazard = !multiple[a.id] && b.usage.input;
                 if let Some(distance) = a.location.distance(&b.location) {
                     // Different literal shifts in one column cannot coincide
                     // in the same iteration, even when the direction varies.
                     if hazard {
-                        let mut clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
-                        if !waw && let Some(defined) = supplied[j] {
-                            clear = self.b.ins().bor(clear, defined);
-                        }
+                        let clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
                         safe = self.b.ins().band(safe, clear);
                     }
                     continue;
@@ -279,16 +262,9 @@ impl Emitter<'_, '_> {
                     // A store before B's first read therefore supplies it
                     // in both lanes, and the last store still wins.
                     let mut clear = clear;
-                    if !b.usage.input || b.usage.first_read.is_some_and(|r| write < r) {
+                    if b.usage.first_read.is_some_and(|r| write < r) {
                         let fixed = self.b.ins().icmp_imm_s(I::Equal, x.step, 0);
                         clear = self.b.ins().bor(clear, fixed);
-                    }
-                    if let Some(mut defined) = supplied[j] {
-                        if waw {
-                            let fixed = self.b.ins().icmp_imm_s(I::Equal, x.step, 0);
-                            defined = self.b.ins().band(defined, fixed);
-                        }
-                        clear = self.b.ins().bor(clear, defined);
                     }
                     safe = self.b.ins().band(safe, clear);
                 }
@@ -309,20 +285,29 @@ impl Emitter<'_, '_> {
                 }
             }
         }
-        safe
+        Some(safe)
     }
 
     fn check_selectors(
         &mut self,
-        selectors: &[(usize, Value)],
+        selectors: &[(usize, Value, usize)],
         addresses: &[Access],
         spans: &[Span],
         count: Value,
         fallback: Block,
     ) {
-        for &(id, pos) in selectors {
+        for &(id, pos, last_read) in selectors {
             for (a, span) in addresses.iter().zip(spans) {
-                if a.id == id && a.usage.first_write.is_some() {
+                if a.id == id
+                    && let Some(write) = a.usage.first_write
+                {
+                    // A selector may change after its final evaluation.
+                    // A loop exit test still observes the terminal store.
+                    let count = if last_read <= write / 2 {
+                        self.b.ins().iadd_imm_s(count, -1)
+                    } else {
+                        count
+                    };
                     let distance = self.b.ins().isub(span.first, pos);
                     let clear = self.disjoint(distance, span.step, count);
                     self.loop_test(clear, fallback);
@@ -336,6 +321,7 @@ impl Emitter<'_, '_> {
     pub(super) fn check_counted_selectors(
         &mut self,
         selectors: &Selectors,
+        terminal_reads: usize,
         mut pairs: Loop,
         range: (Value, Value, Value),
         count: Value,
@@ -350,11 +336,16 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|a| pairs.terms.span(a.location, self, index, a.id, general))
             .collect::<Option<_>>()?;
-        for &(id, at) in &selectors.0 {
+        for (index, &(id, at)) in selectors.0.iter().enumerate() {
+            let last = if index < terminal_reads {
+                usize::MAX
+            } else {
+                0
+            };
             pairs
                 .terms
                 .selectors
-                .push((id, self.element_index(id, at)?));
+                .push((id, self.element_index(id, at)?, last));
         }
         self.check_selectors(
             &pairs.terms.selectors,
@@ -447,7 +438,7 @@ impl Emitter<'_, '_> {
             }
         })?;
         self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
-        let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower);
+        let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower)?;
         self.loop_test(safe, tail);
         if let Induction::Elements(source) = terms.induction {
             let kind = self.locals[source].kind;

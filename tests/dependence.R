@@ -130,6 +130,86 @@ local({
     for (flag in c(TRUE, FALSE))
         stopifnot(identical(selected(x, flag), selection(x, flag)))
 
+    # At even positions the second lane reads its own previous store.
+    # At odd positions it requires the first lane's result instead.
+    covered <- verify(function(x, y, pos) {
+        for (i in 1L:8L) {
+            x[i + 1L] <- 2 * i
+            x[i] <- 100 + i
+            y[i] <- x[pos]
+        }
+        list(x, y, i)
+    })
+    for (pos in 1L:10L)
+        covered(if (pos <= 8L && pos %% 2L) 0L else 8L, numeric(10), numeric(8), pos)
+    # A later second-lane assignment can also supersede a conflicting
+    # first-lane write, even when its stream intersects only once.
+    final_store <- verify(function(x, pos) {
+        for (i in 1L:8L) {
+            x[pos] <- i * 2
+            x[i + 1L] <- i * 3
+            x[i] <- i * 4
+        }
+        list(x, i)
+    })
+    for (pos in 1L:10L)
+        final_store(if (pos <= 8L && pos %% 2L) 0L else 8L, numeric(10), pos)
+
+    # Selector lifetimes end at the last use in source order. A later
+    # statement, a trailing step or an exit test can extend that lifetime.
+    last_index <- verify(function(x, at) {
+        for (i in 1L:4L) x[i + x[at]] <- x[i + x[at]] + 1
+        list(i, x)
+    })
+    last_copy <- verify(function(x, at) {
+        for (i in 1L:4L) {
+            j <- abs(x[at])
+            x[i + j] <- x[i + j] + 1
+        }
+        list(i, x, j)
+    })
+    observed <- verify(function(x, y, at) {
+        for (i in 1L:4L) {
+            x[i] <- x[i] + 1
+            y[i] <- x[i + x[at]]
+        }
+        list(i, x, y)
+    })
+    for (at in 3L:5L) {
+        for (check in list(last_index, last_copy))
+            check(if (at == 3L) 0L else 4L, numeric(6), at)
+        observed(if (at == 5L) 4L else 0L, numeric(6), numeric(4), at)
+    }
+    exit_value <- verify(function(x, at) {
+        i <- 1L
+        while (i <= x[at]) {
+            x[i] <- x[i] + 1
+            i <- i + 1L
+        }
+        list(i, x)
+    })
+    exit_value(0L, rep(4, 6L), 4L)
+    exit_value(4L, rep(4, 6L), 5L)
+    first_step <- verify(function(x, at) {
+        i <- 0
+        while (i < 4L) {
+            i <- i + x[at]
+            x[i] <- x[i] + 1L
+        }
+        list(i, x)
+    })
+    first_step(4L, rep(1, 6L), 4L)
+    last_step <- verify(function(x, at) {
+        i <- 1
+        while (i <= 4) {
+            x[i] <- x[i] + 1
+            i <- i + x[at]
+        }
+        list(i, x)
+    })
+    last_step(0L, rep(1, 6L), 4L)
+    last_step(4L, rep(1, 6L), 5L)
+
     # Multiple writes and possible aliasing after a store. Distances of
     # two iterations are safe because each pair commits before the next.
     stores <- verify(function(x, d) {
@@ -521,6 +601,64 @@ local({
                         matrix(3, 4L, 5L), col)
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
     }
+
+    final_group <- verify(function(x, y, at) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(y[at])) s <- s + x[i, j]
+            y[j] <- s
+        }
+        list(s, i, j, y)
+    })
+    final_group(12L, matrix(2, 8L, 4L), rep(3, 5L), 4L)
+    final_panel <- verify(function(x, y, col) {
+        for (j in seq_len(4L))
+            for (i in seq_len(y[1L, col])) y[i, j] <- y[i, j] + x[i]
+        list(i, j, y)
+    })
+    s <- final_panel(8L, rep(1, 4L), matrix(3, 4L, 5L), 4L)
+    stopifnot(s["update_panels"] == as.integer(packed))
+    final_tile <- verify(function(x, y, col) {
+        for (j in seq_len(4L))
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(y[4L, col])) s <- s + x[i, k] * x[i, j]
+                y[k, j] <- s
+            }
+        list(s, i, j, k, y)
+    })
+    s <- final_tile(48L, matrix(1, 8L, 4L), matrix(3, 4L, 5L), 4L)
+    stopifnot(s["reduction_tiles"] == as.integer(packed))
+
+    # The same column-major coordinate can be spelled as a linear
+    # subscript on either side of an update and across reductions.
+    cell_read <- verify(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a)))
+                a[i, j] <- a[(j - 1L) * nrow(a) + i] + x[i]
+        list(a, i, j)
+    })
+    cell_write <- verify(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a)))
+                a[i + nrow(a) * (j - 1L)] <- a[i, j + 0L] + x[i]
+        list(a, i, j)
+    })
+    for (check in list(cell_read, cell_write)) {
+        s <- check(32L, matrix(seq_len(32L) / 7, 8L), rep(1, 8L))
+        stopifnot(s["update_panels"] == as.integer(packed))
+        s <- check(16L, matrix(seq_len(20L) / 7, 5L), rep(1, 5L))
+        stopifnot(s["update_panels"] == 2L * as.integer(packed))
+    }
+    flat_group <- verify(function(a, y) {
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (i in seq_len(nrow(a))) s <- s + a[(j - 1L) * nrow(a) + i]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    flat_group(20L, matrix(seq_len(20L) / 7, 5L), numeric(4L))
 
     # Only the upper triangle is written. The same location through a
     # linear index has exactly the same overlap with the triangular set.

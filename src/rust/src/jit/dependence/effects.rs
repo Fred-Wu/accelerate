@@ -16,12 +16,14 @@ pub(in crate::jit) enum Region {
         start: Value,
         end: Value,
         prefix: Option<Value>,
+        single: Value,
     },
     Tiles {
         rows: Value,
         columns: Value,
         triangular: bool,
         packed_from: Option<Value>,
+        final_use: bool,
     },
     Linear {
         start: Value,
@@ -45,8 +47,14 @@ impl Region {
                 start,
                 end,
                 prefix,
+                single,
             } => {
-                let mut inside = e.b.ins().icmp(I::UnsignedLessThan, row, rows);
+                let last = e.b.ins().iadd_imm_s(end, -1);
+                let final_column = e.b.ins().icmp(I::Equal, col, last);
+                let finished = e.b.ins().band(single, final_column);
+                let live = e.b.ins().icmp_imm_s(I::Equal, finished, 0);
+                let in_rows = e.b.ins().icmp(I::UnsignedLessThan, row, rows);
+                let mut inside = e.b.ins().band(in_rows, live);
                 if let Some(extra) = prefix {
                     let same = e.b.ins().icmp(I::Equal, row, extra);
                     inside = e.b.ins().bor(inside, same);
@@ -61,6 +69,7 @@ impl Region {
                 columns,
                 triangular,
                 packed_from,
+                final_use,
             } => {
                 let mut height = if triangular {
                     e.b.ins().iadd_imm_s(col, 1)
@@ -72,6 +81,12 @@ impl Region {
                     let past = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, begin);
                     active = e.b.ins().band(active, past);
                     height = e.b.ins().band_imm_s(height, -4);
+                }
+                if final_use {
+                    let last = e.b.ins().iadd_imm_s(columns, -1);
+                    let final_column = e.b.ins().icmp(I::Equal, col, last);
+                    let before_store = e.b.ins().iadd_imm_s(height, -1);
+                    height = e.b.ins().select(final_column, before_store, height);
                 }
                 let inside = e.b.ins().icmp(I::UnsignedLessThan, row, height);
                 e.b.ins().band(active, inside)

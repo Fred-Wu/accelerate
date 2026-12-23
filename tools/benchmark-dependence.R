@@ -26,6 +26,15 @@ cases <- list(
             }
         list(s, k, i, v)
     },
+    crossing_read = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                x[i + 1L] <- 2 * i
+                x[i] <- 100 + i
+                y[i] <- x[n]
+            }
+        list(x, y, k, i)
+    },
     logical_offset = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in seq_len(length(x) / 2)) y[i] <- x[i + n] * 2
@@ -197,6 +206,24 @@ cases <- list(
             }
         list(y, p, i, j, k, r, s, t)
     },
+    linear_panel = function(x, y, n, passes) {
+        for (p in seq_len(passes)) {
+            for (j in seq_len(ncol(y)))
+                for (i in seq_len(nrow(y)))
+                    y[i, j] <- y[(j - 1L) * nrow(y) + i] + x[i]
+            last <- j
+        }
+        list(y, p, i, j, last)
+    },
+    final_selector = function(x, y, n, passes) {
+        for (p in seq_len(passes)) {
+            y[1L, 8L] <- nrow(y)
+            for (j in seq_len(ncol(y)))
+                for (i in seq_len(y[1L, 8L])) y[i, j] <- y[i, j] + x[i]
+            last <- j
+        }
+        list(y, p, i, j, last)
+    },
     setup_row = function(x, y, n, passes) {
         for (p in seq_len(passes)) {
             for (j in seq_len(8L)) {
@@ -290,7 +317,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         dim(x) <- dim(y) <- c(rows, length(x) %/% rows)
     }
     if (name == "forwarded") dim(y) <- c(n, 2L)
-    if (name %in% c("panels", "shared_panel")) {
+    if (name %in% c("panels", "shared_panel", "linear_panel", "final_selector")) {
         y <- matrix(y[seq_len(n)], n %/% 8L, 8L)
         x <- x[seq_len(nrow(y) + 1L)]
     }
