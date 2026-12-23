@@ -3,34 +3,7 @@
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
-// Track stores to the selector as well as the vector supplying a limit.
-// A nested loop may have its own transfers and counter assignments.
-fn writes(stmt: &Stmt, changed: &mut u64, transfers: bool) -> bool {
-    match stmt {
-        Stmt::Set(id, ..) => *changed |= 1 << id,
-        Stmt::Block(stmts) => return stmts.iter().all(|s| writes(s, changed, transfers)),
-        Stmt::If(_, yes, no) => {
-            return writes(yes, changed, transfers)
-                && no.as_deref().is_none_or(|s| writes(s, changed, transfers));
-        }
-        Stmt::Break | Stmt::Next => return transfers,
-        _ => return false,
-    }
-    true
-}
-
-fn invariant(expr: &Expr, changed: u64) -> bool {
-    match expr {
-        Expr::Literal(..) | Expr::Size(..) => true,
-        Expr::Scalar(id) => changed & (1 << id) == 0,
-        Expr::Element(id, indices) => {
-            changed & (1 << id) == 0 && indices.iter().all(|i| invariant(i, changed))
-        }
-        Expr::Binary(_, a, b) => invariant(a, changed) && invariant(b, changed),
-        Expr::Unary(_, arg) => invariant(arg, changed),
-        _ => false,
-    }
-}
+use super::dependence::Effects;
 
 fn step(stmt: &Stmt, id: usize, kind: i32) -> Option<i64> {
     let Stmt::Set(dest, at, Expr::Binary(op, left, right)) = stmt else {
@@ -117,10 +90,11 @@ impl<'a> Counted<'a> {
             _ if equality => false,
             _ => return None,
         };
-        let mut changed = 0;
-        if !payload.iter().all(|s| writes(s, &mut changed, !after))
-            || changed & (1 << id) != 0
-            || !invariant(stop, changed | (1 << id))
+        let effects = Effects::inspect(payload);
+        if effects.nested
+            || (after && effects.transfer)
+            || effects.writes(id)
+            || !effects.with_counter(id).invariant(stop)
         {
             return None;
         }
@@ -228,19 +202,18 @@ impl Emitter<'_, '_> {
             Limits::Range(first, last)
         };
         self.bounded_loop(id, plan.payload, None, limits, |this| {
-            if step.abs() == 1
-                && let Some(pairs) = this.independent(id, plan.payload)
-            {
+            if let Some(pairs) = this.independent(id, plan.payload) {
                 let distance = this.b.ins().isub(last, first);
-                let distance = this.b.ins().iabs(distance);
-                let count = this.b.ins().iadd_imm_s(distance, 1);
                 let stride = this.b.ins().iconst(super::I64, step);
+                let steps = this.b.ins().sdiv(distance, stride);
+                let count = this.b.ins().iadd_imm_s(steps, 1);
                 let initial = if plan.leading {
                     this.b.ins().iadd_imm_s(first, step)
                 } else {
                     first
                 };
-                let processed = this.indexed_prefix(pairs, initial, stride, count)?;
+                let processed =
+                    this.indexed_prefix(pairs, initial, stride, count, step.abs() == 1)?;
                 let delta = this.b.ins().imul(processed, stride);
                 let tail = this.b.ins().iadd(first, delta);
                 this.advance_counter(id, tail)?;

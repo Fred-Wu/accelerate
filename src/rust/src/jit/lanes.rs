@@ -30,14 +30,6 @@ pub(super) struct Accumulator {
 }
 
 impl Emitter<'_, '_> {
-    pub(super) fn broadcast(&mut self, x: Value) -> Value {
-        if self.lane_mask.is_some() {
-            self.splat_pair(x)
-        } else {
-            x
-        }
-    }
-
     // Fold both validity bits across iterations.
     pub(super) fn check_lanes(&mut self, x: Value) {
         if let Some(mask) = self.lane_mask {

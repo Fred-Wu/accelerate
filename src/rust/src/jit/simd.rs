@@ -1,6 +1,7 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
-//! The callers supply the addresses and prove both lanes are in bounds.
-use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
+//! A register identifies a value within an iteration. Several distinct
+//! addresses in one R binding can therefore have separate registers.
+use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Stmt, Value};
 use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
@@ -8,21 +9,44 @@ use crate::{INTEGER, functions::Target};
 pub(super) enum Input {
     Fresh,
     Scalar,
-    Buffer(Value),
+    Buffer(Stream),
     Shared(usize),
     Packed(Value),
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct Stream {
+    pub base: Value,
+    // Bytes between consecutive cells. None denotes contiguous doubles.
+    pub pitch: Option<Value>,
+}
+
+impl Stream {
+    fn cells(self, e: &mut Emitter, delta: Value) -> Cells {
+        match self.pitch {
+            None => {
+                let bytes = e.b.ins().imul_imm_s(delta, 8);
+                Cells::Pair(e.b.ins().iadd(self.base, bytes), 0)
+            }
+            Some(step) => {
+                let bytes = e.b.ins().imul(delta, step);
+                Cells::Strided(e.b.ins().iadd(self.base, bytes), step)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Output {
-    Buffer(Value),
+    Buffer(Stream),
     Last,
 }
 
 pub(super) struct Plan<'a> {
     pub inputs: Vec<Input>,
-    pub outputs: Vec<(usize, Output)>,
-    statements: Vec<(usize, &'a Expr)>,
+    // Register, original R slot, destination.
+    pub outputs: Vec<(usize, usize, Output)>,
+    statements: Vec<(usize, Operand<'a>)>,
     operations: usize,
 }
 
@@ -33,28 +57,82 @@ pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> 
     }
 }
 
-// Only operations that propagate a missing double through every enclosing
-// expression can defer the validity check to the next assignment.
-// Count the numeric operations while proving that every access is safe.
+// Bind addresses once, in evaluation order. Only arithmetic that propagates
+// NaN through to the assignment can use the shared validity mask.
+enum Operand<'a> {
+    Constant(f64),
+    Register(usize),
+    Negate(Box<Self>),
+    Square(Box<Self>),
+    Binary(&'a str, Box<Self>, Box<Self>),
+}
+
+impl<'a> Operand<'a> {
+    fn bind(
+        expr: &'a Expr,
+        cost: &mut usize,
+        access: &mut impl FnMut(usize, &'a [Expr]) -> Option<usize>,
+    ) -> Option<Self> {
+        Some(match expr {
+            Expr::Literal(x, DOUBLE) => Self::Constant(*x),
+            Expr::Scalar(id) => Self::Register(access(*id, &[])?),
+            Expr::Element(id, at) => Self::Register(access(*id, at)?),
+            Expr::Call(target, args) => {
+                *cost += 1;
+                Self::Square(Box::new(Self::bind(square(target, args)?, cost, access)?))
+            }
+            Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
+                *cost += 1;
+                let arg = Self::bind(x, cost, access)?;
+                if op == "+" {
+                    arg
+                } else {
+                    Self::Negate(Box::new(arg))
+                }
+            }
+            Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+                *cost += if op == "/" { 4 } else { 1 };
+                Self::Binary(
+                    op,
+                    Box::new(Self::bind(x, cost, access)?),
+                    Box::new(Self::bind(y, cost, access)?),
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    fn emit(&self, e: &mut Emitter, values: &[Value]) -> Option<Value> {
+        Some(match self {
+            Self::Constant(x) => {
+                let x = e.b.ins().f64const(*x);
+                e.splat_pair(x)
+            }
+            Self::Register(id) => values[*id],
+            Self::Negate(x) => {
+                let x = x.emit(e, values)?;
+                e.b.ins().fneg(x)
+            }
+            Self::Square(x) => {
+                let x = x.emit(e, values)?;
+                e.b.ins().fmul(x, x)
+            }
+            Self::Binary(op, x, y) => {
+                let lhs = Number(x.emit(e, values)?, DOUBLE);
+                let rhs = Number(y.emit(e, values)?, DOUBLE);
+                e.binary(op, lhs, rhs)?.0
+            }
+        })
+    }
+}
+
 pub(super) fn arithmetic_cost(
     expr: &Expr,
     access: &mut impl FnMut(usize, &[Expr]) -> bool,
 ) -> Option<usize> {
-    match expr {
-        Expr::Literal(_, DOUBLE) => Some(0),
-        Expr::Scalar(id) => access(*id, &[]).then_some(0),
-        Expr::Element(id, at) => access(*id, at).then_some(0),
-        Expr::Call(target, args) => Some(1 + arithmetic_cost(square(target, args)?, access)?),
-        Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
-            Some(1 + arithmetic_cost(x, access)?)
-        }
-        Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
-            // Allow less duplication for a high-latency packed divide.
-            let cost = if op == "/" { 4 } else { 1 };
-            Some(cost + arithmetic_cost(x, access)? + arithmetic_cost(y, access)?)
-        }
-        _ => None,
-    }
+    let mut cost = 0;
+    Operand::bind(expr, &mut cost, &mut |id, at| access(id, at).then_some(id))?;
+    Some(cost)
 }
 
 impl<'a> Plan<'a> {
@@ -62,7 +140,7 @@ impl<'a> Plan<'a> {
         slots: usize,
         body: &'a [Stmt],
         output: Option<usize>,
-        mut access: impl FnMut(usize, &[Expr], bool) -> bool,
+        mut access: impl FnMut(usize, &'a [Expr], bool) -> Option<usize>,
     ) -> Option<Self> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
@@ -78,19 +156,21 @@ impl<'a> Plan<'a> {
     }
 
     fn cost(&self) -> LoopCost {
-        // Each assignment compares both lanes and combines the validity
-        // bits with a shared mask. Scalar broadcasts live across copies.
         LoopCost {
             operations: self.operations + self.outputs.len() + 2 * self.statements.len(),
             loads: self
                 .inputs
                 .iter()
-                .filter(|i| matches!(i, Input::Buffer(_)))
-                .count(),
+                .map(|i| match i {
+                    Input::Buffer(Stream { pitch: Some(_), .. }) => 2,
+                    Input::Buffer(_) => 1,
+                    _ => 0,
+                })
+                .sum(),
             live: 1 + self
                 .inputs
                 .iter()
-                .filter(|i| matches!(i, Input::Scalar))
+                .filter(|i| matches!(i, Input::Scalar | Input::Packed(_)))
                 .count(),
         }
     }
@@ -99,7 +179,7 @@ impl<'a> Plan<'a> {
         &mut self,
         body: &'a [Stmt],
         output: Option<usize>,
-        access: &mut impl FnMut(usize, &[Expr], bool) -> bool,
+        access: &mut impl FnMut(usize, &'a [Expr], bool) -> Option<usize>,
     ) -> Option<()> {
         for stmt in body {
             let (id, indices, rhs) = match stmt {
@@ -111,69 +191,66 @@ impl<'a> Plan<'a> {
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            self.operations += arithmetic_cost(rhs, &mut |id, at| access(id, at, false))?;
-            if !access(id, indices, true) {
-                return None;
-            }
-            self.statements.push((id, rhs));
+            let value = Operand::bind(rhs, &mut self.operations, &mut |id, at| {
+                access(id, at, false)
+            })?;
+            self.statements.push((access(id, indices, true)?, value));
         }
         Some(())
     }
 }
 
 impl Emitter<'_, '_> {
-    pub(super) fn packed_values(&mut self, plan: &Plan, bytes: Value) -> Option<Vec<Local>> {
-        let clean = self.b.ins().iconst(I32, 0);
+    pub(super) fn packed_values(&mut self, plan: &Plan, delta: Value) -> Option<Vec<Value>> {
         let empty = self.b.ins().f64const(0.);
-        let mut packed = Vec::with_capacity(self.locals.len());
+        let empty = self.splat_pair(empty);
+        let mut values = Vec::with_capacity(plan.inputs.len());
         for (id, input) in plan.inputs.iter().copied().enumerate() {
             let value = match input {
-                // A complete fill may have uninitialised output storage.
-                Input::Fresh => self.broadcast(empty),
+                Input::Fresh => empty,
                 Input::Scalar => {
                     let scalar = self.scalar_value(self.locals[id]);
-                    self.broadcast(scalar)
+                    self.splat_pair(scalar)
                 }
                 Input::Packed(value) => value,
-                Input::Shared(owner) => self.scalar_value(packed[owner]),
-                Input::Buffer(base) => {
-                    let addr = self.b.ins().iadd(base, bytes);
-                    self.load_cells(Cells::Pair(addr, 0))
+                Input::Shared(owner) => values[owner],
+                Input::Buffer(stream) => {
+                    let cells = stream.cells(self, delta);
+                    self.load_cells(cells)
                 }
             };
-            packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
+            values.push(value);
         }
-        let original = std::mem::replace(&mut self.locals, packed);
-        for &(id, rhs) in &plan.statements {
-            let result = self.expr(rhs)?;
-            self.assign(id, &[], result)?;
+        for (id, rhs) in &plan.statements {
+            let result = rhs.emit(self, &values)?;
+            self.check_lanes(result);
+            values[*id] = result;
         }
-        let packed = std::mem::replace(&mut self.locals, original);
-        Some(packed)
+        Some(values)
     }
 
-    // Return the number of logical iterations completed. The original
-    // emitter handles the tail and every non-contiguous traversal.
-    pub(super) fn simd_prefix(&mut self, plan: Plan, count: Value, stride: Value) -> Option<Value> {
+    // Each pair commits its stores before the next pair starts, including
+    // inside an unrolled group. The original loop handles a zero or odd tail.
+    pub(super) fn simd_prefix(
+        &mut self,
+        plan: Plan,
+        count: Value,
+        direction: Value,
+    ) -> Option<Value> {
         let zero = self.b.ins().iconst(I64, 0);
-        let magnitude = self.b.ins().iabs(stride);
-        let unit = self.b.ins().icmp_imm_s(I::Equal, magnitude, 1);
-        let even = self.b.ins().band_imm_s(count, -2);
-        let limit = self.b.ins().select(unit, even, zero);
-        let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0);
+        let limit = self.b.ins().band_imm_s(count, -2);
+        let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, direction, 0);
         self.pair_range(zero, limit, plan.cost().factor(), |this, k| {
-            let delta = this.b.ins().imul(k, stride);
-            let bytes = this.b.ins().imul_imm_s(delta, 8);
-            let packed = this.packed_values(&plan, bytes)?;
-            for &(id, output) in &plan.outputs {
-                let value = this.scalar_value(packed[id]);
+            let delta = this.b.ins().imul(k, direction);
+            let packed = this.packed_values(&plan, delta)?;
+            for &(register, id, output) in &plan.outputs {
+                let value = packed[register];
                 match output {
-                    Output::Buffer(base) => {
-                        let addr = this.b.ins().iadd(base, bytes);
-                        this.store_cells(Cells::Pair(addr, 0), value);
+                    Output::Buffer(stream) => {
+                        let cells = stream.cells(this, delta);
+                        this.store_cells(cells, value);
                     }
                     Output::Last => {
-                        // R retains the last logical iteration's local variables.
                         let [lo, hi] = this.unpack_pair(value);
                         let last = this.b.ins().select(descending, lo, hi);
                         this.locals[id].kind = DOUBLE;

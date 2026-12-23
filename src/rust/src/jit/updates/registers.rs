@@ -173,7 +173,7 @@ impl Emitter<'_, '_> {
                     plan.pairs.inputs[id] = Input::Packed(value);
                 }
                 let values = this.packed_values(&plan.pairs, zero)?;
-                let result = this.scalar_value(values[plan.dst]);
+                let result = values[plan.dst];
                 this.b.def_var(acc.value, result);
             }
             Some(())

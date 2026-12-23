@@ -1,0 +1,233 @@
+library(accelerate)
+
+local({
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    paired <- function(n) if (packed) n - n %% 2L else 0L
+    counts <- function(g) accelerate:::loop_stats(g)[[1L]]
+    verify <- function(f) {
+        g <- accelerate(f)
+        runs <- elements <- 0
+        function(n, ...) {
+            args <- list(...)
+            expected <- do.call(f, args)
+            actual <- do.call(g, args)
+            runs <<- runs + 1
+            elements <<- elements + paired(n)
+            s <- counts(g)
+            stopifnot(identical(actual, expected, num.eq = FALSE, single.NA = FALSE),
+                      s["runs"] == runs, s["retries"] == 0, s["simd_elements"] == elements)
+        }
+    }
+
+    # Reads of two different cells can share one R binding. Stores to the
+    # same cell forward their values to later expressions in source order.
+    neighbours <- verify(function(x, y) {
+        for (i in 2L:(length(x) - 1L)) {
+            y[i] <- x[i + 1L] - x[i - 1L]
+            z <- y[i] / 3
+            y[i] <- y[i] + z^2
+        }
+        list(y, i, z)
+    })
+    for (n in c(1:17, 129L, 262145L)) {
+        x <- seq_len(n + 2L) / 7
+        neighbours(n, x, x)
+    }
+
+    # The same cached kernel handles both directions. An earlier load may
+    # overlap a later store. A store feeding the next lane must serialize.
+    shifted <- verify(function(x, a, b, lag) {
+        for (i in a:b) x[i] <- x[i + lag] + x[i]
+        list(x, i)
+    })
+    x <- seq_len(40L) / 7
+    for (lag in -3:3) {
+        shifted(if (lag == -1L) 0L else 32L, x, 4L, 35L, lag)
+        shifted(if (lag == 1L) 0L else 31L, x, 35L, 5L, lag)
+    }
+
+    # Multiple writes and possible aliasing after a store. Distances of
+    # two iterations are safe because each pair commits before the next.
+    stores <- verify(function(x, d) {
+        for (i in 5L:34L) {
+            x[i] <- x[i] * 3
+            x[i + d] <- x[i] + 1
+        }
+        x
+    })
+    for (d in -3:3) stores(if (abs(d) <= 1L) 0L else 30L, x, d)
+    forward <- verify(function(x, y, d) {
+        for (i in 5L:34L) {
+            x[i] <- x[i] * 2
+            y[i] <- x[i + d]
+        }
+        list(x, y)
+    })
+    for (d in -2:2) forward(if (d %in% -1:0) 0L else 30L, x, x, d)
+
+    # Compare the compiler's distance test with an explicit enumeration
+    # of every two-lane group. Include crossing, reversed and fixed reads.
+    affine <- verify(function(x, a, u, b, v, n) {
+        for (i in seq_len(n)) x[a + u * i] <- x[b + v * i] + 0.5
+        list(x, i)
+    })
+    for (n in c(6L, 7L)) for (u in -2:2) for (v in -2:2) for (d in -4:4) {
+        k <- seq.int(1L, n - 1L, by = 2L)
+        hazard <- u == 0L || any(u * k == d + v * (k + 1L))
+        affine(if (hazard) 0L else n, x, 20L, u, 20L + d, v, n)
+    }
+
+    # Flatten all layouts relative to the same buffer, including a row
+    # traversal, a diagonal, and aliasing between vector and matrix syntax.
+    a <- matrix(seq_len(81L) / 5, 9L)
+    rows <- verify(function(a, r, c) {
+        for (j in ncol(a):1L) a[r, j] <- a[c, j] - a[j, j]
+        list(a, j)
+    })
+    rows(9L, a, 3L, 3L)
+    rows(9L, a, 5L, 4L)
+    columns <- verify(function(a, k) {
+        for (j in 2L:ncol(a))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j - 1L] + a[i, k]
+        list(a, i, j)
+    })
+    columns(64L, a, 1L)
+    columns(64L, a, 7L)
+    mixed <- verify(function(a, k) {
+        for (i in 2L:nrow(a)) a[i, k] <- a[i - 1L] + a[1L, 2L]
+        a
+    })
+    mixed(0L, a, 1L)
+    mixed(8L, a, 3L)
+
+    # An outer selector and an invariant element can be shared by all
+    # inner iterations. Mix a contiguous output with a strided input.
+    selected <- verify(function(a, index, y) {
+        for (j in seq_along(index))
+            for (i in nrow(a):1L)
+                y[i, j] <- a[i, index[j]] + a[j, i] - a[1L, j]
+        list(y, i, j)
+    })
+    selected(24L, a, c(1L, 5L, 2L), a)
+    selected(24L, a, c(9, 3, 4), a)
+    broadcast <- verify(function(x, k) {
+        for (i in 1L:20L) x[i] <- x[k] + x[i]
+        x
+    })
+    broadcast(0L, x, 3L)
+    broadcast(20L, x, 4L)
+    broadcast(20L, x, 30L)
+
+    # A computed invariant row bound allows the four-column reduction.
+    # A bound derived from the active column still changes every time.
+    grouped <- verify(function(a, limit) {
+        out <- numeric(ncol(a))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (i in seq_len(limit[1L] - 1L)) s <- s + a[i, j]
+            out[j] <- s
+        }
+        list(out, s, i, j)
+    })
+    grouped(72L, a[, 1:8], 10L)
+    triangle <- verify(function(a) {
+        out <- numeric(ncol(a))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (i in seq_len(1L + j)) s <- s + a[i, j]
+            out[j] <- s
+        }
+        list(out, s, i, j)
+    })
+    triangle(40L, a[, 1:8])
+
+    # Non-unit induction, bounds that are skipped and final counter types.
+    skipped <- verify(function(x) {
+        for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2
+        x
+    })
+    skipped(5L, as.double(1:9))
+    stepped <- verify(function(x, a, b, by) {
+        for (i in seq.int(a, b, by = by)) x[i] <- x[i - 2L] + 1
+        list(x, i)
+    })
+    stepped(0L, x, 3L, 40L, 2L)
+    stepped(18L, x, 39L, 4L, -2L)
+    stepped(12L, x, 3, 38, 3)
+    stepped(13L, x, 40, 3, -3)
+    fractional <- verify(function(x) {
+        for (i in seq(0.5, 5, by = 0.5)) x[2 * i] <- x[2 * i] / 3
+        list(x, i)
+    })
+    fractional(0L, x)
+    decreasing <- verify(function(x) {
+        i <- length(x)
+        while (i > 2L) {
+            x[i] <- x[i - 2L] + 1
+            i <- i - 2L
+        }
+        list(x, i)
+    })
+    decreasing(19L, x)
+    increasing <- verify(function(x) {
+        i <- 0
+        repeat {
+            i <- i + 3
+            x[i] <- x[i - 2] * 2
+            if (i >= 36) break
+        }
+        list(x, i)
+    })
+    increasing(12L, x)
+
+    # A changing selector, an indirect store and a scalar recurrence need
+    # source order. Bounds are recomputed for each iteration of the nest.
+    changing <- verify(function(x, k) {
+        for (i in 1L:8L) {
+            x[i] <- x[i + k] + 1
+            k <- k + 1L
+        }
+        x
+    })
+    changing(0L, x, 1L)
+    indirect <- verify(function(x, index) {
+        for (i in seq_along(index)) x[index[i]] <- x[i] + 1
+        x
+    })
+    indirect(0L, x, c(2L, 3L, 3L, 1L))
+    running <- verify(function(x) {
+        s <- 0
+        for (i in seq_along(x)) {
+            s <- s + x[i]
+            x[i] <- s
+        }
+        x
+    })
+    running(0L, x)
+
+    # Guard failure after several stores must restore all private buffers.
+    ratio <- function(x, y) {
+        for (i in 2L:length(x)) {
+            y[i] <- y[i] + 1
+            x[i] <- x[i] / y[i - 1L]
+        }
+        list(x, y, i)
+    }
+    g <- accelerate(ratio)
+    x[30L] <- NA_real_
+    stopifnot(identical(g(x, x), ratio(x, x)), counts(g)["retries"] == 1,
+              counts(g)["simd_elements"] == 0)
+    y <- seq_len(12L) / 3
+    extend <- function(y, k) {
+        for (i in 1L:10L) y[i + k] <- y[i] + 1
+        y
+    }
+    g <- accelerate(extend)
+    for (k in c(3, 0.5, 1, 0)) stopifnot(identical(g(y, k), extend(y, k)))
+    stopifnot(counts(g)["retries"] == 2, counts(g)["runs"] == 2)
+
+    expected <- y
+    for (i in 2L:11L) expected[i] <- expected[i + 1L] + expected[i]
+    accelerate(for (i in 2L:11L) y[i] <- y[i + 1L] + y[i])
+    stopifnot(identical(y, expected), identical(i, 11L))
+})

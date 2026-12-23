@@ -129,3 +129,30 @@ local(for (cols in c(5L, 2L)) {
               all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
               identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
+
+# Interrupt an overlapping read and write that is safe in forward order.
+# The original input and the cached kernel must survive the interrupt.
+local({
+    f <- function(x, passes) {
+        for (k in seq_len(passes))
+            for (i in 1L:(length(x) - 1L)) x[i] <- x[i + 1L] * 0.5 + x[i]
+        x
+    }
+    x <- seq_len(4097L) / 7
+    g <- accelerate(f)
+    run <- function(n) {
+        force(n)
+        g(x, n)
+    }
+    expected <- f(x, 3L)
+    stopifnot(identical(run(3L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["simd_elements"] == 4096 * 3)
+    result <- limited(run, 500000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              identical(x, seq_len(4097L) / 7),
+              identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(3L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+})

@@ -148,16 +148,28 @@ Run `Rscript --vanilla tools/benchmark-unrolling.R results.csv` with each instal
 
 ### SIMD vectorisation
 
-On x86-64 and ARM64, `jit/simd.rs` generates packed loops for element-wise expressions and independent iterations of explicit loops. Both use the same scalar arithmetic emitter with Cranelift `f64x2` values. Eligible expressions use doubles, unary signs, addition, subtraction, multiplication, division and local assignments. A base R power with a literal exponent of two multiplies the evaluated base by itself.
+On x86-64 and ARM64, `jit/simd.rs` generates packed loops for element-wise expressions and independent iterations of explicit loops. Both bind arithmetic operands to registers and emit Cranelift `f64x2` operations. Eligible expressions use doubles, unary signs, addition, subtraction, multiplication, division and local assignments. A base R power with a literal exponent of two multiplies the evaluated base by itself.
 
 The compiler checks how each input and output is accessed before it generates the packed loop.
 
 - For vector and matrix expressions, `jit/map.rs` uses the shape plan. Linear inputs have the output length. Repeated arguments can share a load, and scalar arguments and constants broadcast to both lanes.
-- For indexed `for` loops and counted `while` and `repeat` loops, `jit/dependence.rs` checks that iterations are independent. Each array uses one fixed offset from the counter, optionally within a column selected by an enclosing loop. The bounds proof covers the whole range. A scalar must be invariant or assigned before its first use in each iteration. A same-index update such as `y[i] <- y[i] + x[i]` can use pairs. A recurrence such as `y[i] <- y[i - 1L] + x[i]` stays sequential.
+- For indexed `for` loops and counted `while` and `repeat` loops, `jit/dependence.rs` proves whether pairs of consecutive iterations can execute together. This includes ranges in either direction and sequences with an integral step.
 
-The shared loop processes adjacent pairs in either direction. Each pair loads its inputs, evaluates assignments in source order and writes each output once. The last logical iteration supplies the final local variables. An odd final element runs through the original scalar loop. Integer and logical inputs, non-unit strides, recycling, branches and general function calls keep their scalar traversal.
+The shared loop loads the inputs of each pair, evaluates assignments in source order and writes each distinct destination once. Contiguous cells share a wide load or store. Strided accesses use the two logical addresses, preserving lane order across mixed layouts. The last logical iteration supplies the final local variables. An odd final element runs through the original scalar loop. Integer and logical arithmetic, recycling, branches and general function calls retain their existing scalar traversal.
 
 Each assignment contributes to a two-lane validity mask. A missing or NaN result in either lane causes the runtime to discard or restore all outputs and retry in R. The internal `simd_elements` counter accumulates iterations processed in pairs across successful calls, including nested loops.
+
+### Loop dependence analysis
+
+`jit/dependence/effects.rs` records assignments in blocks, branches and nested loops, including loop counters. Counted loops, grouped reductions, matrix tiles and rectangular updates use this information to check that a bound or selector remains invariant when moved outside a loop. A write to an element changes the buffer's contents while preserving its dimensions. A scalar read before its first assignment can carry state between iterations. The independent loop path leaves these recurrences in source order.
+
+`jit/dependence/affine.rs` represents a vector position or a matrix row and column as functions of the loop counter. It supports integral constants, invariant scalars, dimensions, fixed element selectors, signs, addition, subtraction and multiplication by an invariant factor. Each intermediate expression must stay within the exact R integer range at both endpoints. The bounds scan covers direct and shifted indices. Other affine expressions get endpoint checks for each dimension before conversion to zero-based column-major positions. A varying indirect selector or nonlinear expression retains per-iteration checks.
+
+Writable R bindings have exclusive storage for the invocation. Within one binding, each distinct subscript expression gets a register. A store followed by a load of the same expression forwards the assigned value. A fixed load from a read-only buffer can be shared across the loop. A fixed load from a writable buffer is refreshed for every pair.
+
+The dependence check uses the actual start, direction, step and dimensions on each invocation. For a writer `A` and a distinct read or write `B` in the same buffer, it tests whether `A(2k) = B(2k + 1)` for any zero-based pair `k`. It also checks same-iteration aliasing for two writes or a read following a write. Literal shifts and parallel streams use distance comparisons. For different strides the compiler solves the linear equality and checks whether its solution is integral and inside the packed prefix. A conflict selects the native scalar loop. An earlier read followed by a later write is safe because both lanes load before either stores. Each pair commits before the next pair begins, including within unrolled groups. This preserves dependencies spanning multiple pairs.
+
+`tests/dependence.R` compares native execution with R, enumerates cross-lane conflicts for varying strides and verifies packed counts across cached invocations. `tools/benchmark-dependence.R` measures compilation and cached execution over short and long loops, including an existing contiguous path and a sequential recurrence as controls.
 
 ### Ordered reductions in explicit loops
 

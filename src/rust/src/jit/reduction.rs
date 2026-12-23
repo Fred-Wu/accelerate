@@ -7,7 +7,7 @@ use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
     simd,
 };
-use crate::syntax::Sequence;
+use crate::{jit::dependence::Effects, syntax::Sequence};
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -81,11 +81,7 @@ impl Emitter<'_, '_> {
                     return None;
                 };
                 // Hoist the row count only if it is unchanged across columns.
-                let fixed = match limit {
-                    Expr::Literal(..) | Expr::Size(..) => true,
-                    Expr::Scalar(n) => n != s && *n != id && n != i,
-                    _ => false,
-                };
+                let fixed = Effects::inspect(stmts).with_counter(id).invariant(limit);
                 if !at.is_empty() || s != result || !fixed {
                     return None;
                 }

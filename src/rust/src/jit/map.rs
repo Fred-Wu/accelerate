@@ -1,6 +1,6 @@
 //! Emit one column-major pass for a single element-wise expression.
 //! Assignments between expressions are evaluated in the R frame.
-use super::simd::{Input, Output, Plan};
+use super::simd::{Input, Output, Plan, Stream};
 use super::{
     Access, DOUBLE, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable,
 };
@@ -15,7 +15,7 @@ impl Emitter<'_, '_> {
             self.locals.len(),
             std::slice::from_ref(body),
             Some(output),
-            |_, at, _| at.is_empty(),
+            |id, at, _| at.is_empty().then_some(id),
         )?;
         for (id, mode) in access.iter().enumerate() {
             let local = self.locals[id];
@@ -23,14 +23,23 @@ impl Emitter<'_, '_> {
                 return None;
             }
             plan.inputs[id] = match mode {
-                Access::Linear => Input::Buffer(local.buffer?.0),
+                Access::Linear => Input::Buffer(Stream {
+                    base: local.buffer?.0,
+                    pitch: None,
+                }),
                 Access::Scalar => Input::Scalar,
                 Access::Shared(owner) => Input::Shared(usize::from(*owner)),
                 _ => return None,
             };
         }
-        plan.outputs
-            .push((output, Output::Buffer(self.locals[output].buffer?.0)));
+        plan.outputs.push((
+            output,
+            output,
+            Output::Buffer(Stream {
+                base: self.locals[output].buffer?.0,
+                pitch: None,
+            }),
+        ));
         Some(plan)
     }
 

@@ -657,7 +657,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(match expr {
             Expr::Literal(x, kind) => {
                 let value = self.b.ins().f64const(*x);
-                Number(self.broadcast(value), *kind)
+                Number(value, *kind)
             }
             Expr::Scalar(id) => {
                 let local = self.locals[*id];
@@ -690,10 +690,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
             }
-            // The SIMD plan has already loaded each validated pair.
-            Expr::Element(id, _) if self.lane_mask.is_some() => {
-                Number(self.scalar_value(self.locals[*id]), DOUBLE)
-            }
             Expr::Element(id, indices) => {
                 let addr = self.address(*id, indices)?;
                 let number = self.load_element(*id, addr);
@@ -701,11 +697,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     self.require_value(number);
                 }
                 number
-            }
-            Expr::Call(target, args) if self.lane_mask.is_some() => {
-                // Base R_pow(x, 2) multiplies the base by itself.
-                let base = self.expr(simd::square(target, args)?)?;
-                self.binary("*", base, base)?
             }
             Expr::Call(target, args) => self.call(target, args)?,
             Expr::Stat(call) => self.stat(call)?,
@@ -839,7 +830,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let v = self.b.ins().fcvt_to_sint_sat(I64, rhs.0);
                 return self.assign_integer(id, v);
             }
-            self.check_lanes(rhs.0);
             self.locals[id].kind = rhs.1;
             self.b.def_var(self.locals[id].scalar, rhs.0);
         } else {
