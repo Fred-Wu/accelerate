@@ -413,6 +413,41 @@ local({
         list(x, i)
     })
     changing_bound(0L, rep(4, 10L))
+
+    # A speculative step or exit test must not force a skipped argument.
+    # Only a promise forced in the loop retains the original TRUE value.
+    for (f in list(
+        function(x, flag, replacement) {
+            i <- 1L
+            while (i <= 4L) {
+                x[i] <- replacement
+                i <- i + (1L + (x[1L] > 0 && flag))
+            }
+            function() flag
+        },
+        function(x, flag, replacement) {
+            i <- 1L
+            repeat {
+                x[i] <- replacement
+                i <- i + 1L
+                if (i > 4L + (x[1L] == 0 || flag)) break
+            }
+            function() flag
+        }
+    )) {
+        g <- accelerate(f)
+        input <- rep(1, 5L)
+        for (replacement in c(0, 1, 0)) {
+            value <- TRUE
+            expected <- f(input, value, replacement)
+            actual <- g(input, value, replacement)
+            value <- FALSE
+            stopifnot(identical(expected(), replacement == 1), identical(actual(), expected()))
+        }
+        s <- counts(g)
+        stopifnot(s["kernels"] == 1, s["runs"] == 3, s["retries"] == 0)
+    }
+
     direct <- verify(function(x) {
         s <- 0
         for (k in 1L:2L) {

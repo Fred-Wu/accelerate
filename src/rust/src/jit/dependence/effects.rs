@@ -118,7 +118,9 @@ impl Effects {
                 at.iter().all(|i| self.stable(i, check)) && (!self.writes(*id) || check(*id, at))
             }
             Expr::Binary(op, a, b) if matches!(op.as_str(), "&&" | "||") => {
-                self.stable(a, check) && self.invariant(b)
+                // A later overlap check cannot undo a speculative read of
+                // a promise that the left operand would have skipped.
+                self.invariant(a) && self.invariant(b)
             }
             Expr::Binary(_, a, b) => self.stable(a, check) && self.stable(b, check),
             Expr::Unary(_, arg) => self.stable(arg, check),
