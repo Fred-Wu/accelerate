@@ -26,17 +26,19 @@ Pass a function to `accelerate()`, then call the returned function with the same
 
 This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **59.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+In this run, `accelerate()` made the same loops **228.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+
+### OLS benchmark — accelerate 0.0.3 (23 December 2026)
 
 | Method                                                                                             | Elapsed time |
 | -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     77.740 s |
-| `accelerate(ols)` and first call                                                                 |      1.310 s |
-| Base R `crossprod()` and `solve()`                                                             |      0.089 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                 |      0.082 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR |      1.022 s |
+| Plain R loops                                                                                      |     73.983 s |
+| `accelerate(ols)` and first call                                                                   |      0.324 s |
+| Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.076 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.909 s |
 
-Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The `accelerate()` timing includes compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
 The example assumes a well-conditioned, full-rank design because it solves the normal equations without pivoting.
 
@@ -89,7 +91,7 @@ ols_fast <- accelerate(ols)
 ols_fast(x, y)
 ```
 
-From the project directory, run `Rscript --vanilla tools/benchmark-least-squares.R 1000000 50` to repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) at the dimensions shown above.
+To repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) with the installed package, run `Rscript --vanilla accelerate/tools/benchmark-least-squares.R 1000000 50` from the parent directory of the `accelerate` checkout.
 
 ## Supported loops and operations
 
@@ -163,9 +165,9 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-#### Benchmark
-
 All three versions returned the same result for 100,000 values. With the ordinary export, `via_export()` still ran the loop in R. The compiled loop in `via_scalar()` called `step_cpp()` directly and was **64.6× faster** than `via_export()` in this run.
+
+#### Rcpp benchmark with `native =` — accelerate 0.0.1 (21 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
