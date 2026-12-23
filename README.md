@@ -33,130 +33,132 @@ devtools::install_github("Fred-Wu/accelerate")
 library(accelerate)
 ```
 
-## Usage and benchmarks
+## Usage and benchmark
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-### Ordinary least squares with Householder QR
+This ordinary least squares (OLS) example uses nested R loops to compute `X'X` and `X'y` and solve the normal equations by LU decomposition with partial pivoting. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-The following R loops fit an ordinary least squares (OLS) model. Each Householder reflection acts on the remaining columns of the design matrix and the response. This gives the triangular factor `R` and the transformed response `Qᵀy` without forming `XᵀX` or storing `Q`. Back substitution gives the coefficients.
+`lu_factor()` uses explicit loops to swap rows, scale each pivot column and apply a BLAS-style rank-one update to the remaining submatrix. It stores both triangular factors in one matrix and returns the row permutation. We accelerate `lu_factor()` and `ols()` separately and pass the accelerated LU function to `ols_fast()`.
 
-This example assumes well-scaled columns and full column rank. Use [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) for a solver with pivoting.
+In this run, `accelerate()` made the same loops **227.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+
+### OLS benchmark — accelerate 0.0.4 (23 December 2026)
+
+| Method                                                                                             | Elapsed time |
+| -------------------------------------------------------------------------------------------------- | -----------: |
+| Plain R loops                                                                                      |     73.652 s |
+| Accelerated OLS and LU, first call                                                                 |      0.324 s |
+| Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.072 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.891 s |
+
+Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The accelerated timing includes both calls to `accelerate()` and JIT compilation of both functions. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+
+The example assumes a well-conditioned design with full column rank. For ill-conditioned data, prefer a QR solver such as `lm.fit()`.
 
 ```r
-library(accelerate)
-
-# Unpivoted Householder QR for well-scaled, full-rank double matrices.
-ols <- function(x, y) {
-    n <- nrow(x)
-    p <- ncol(x)
-    if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
-    a <- cbind(x, y, deparse.level = 0L)
-    last <- p + 1L
-    v <- numeric(n)
+lu_factor <- function(a) {
+    n <- nrow(a)
+    if (!is.matrix(a) || n < 1L || ncol(a) != n) stop("Expected a square matrix")
+    if (!is.numeric(a) || any(!is.finite(a))) stop("Expected finite numeric entries")
+    perm <- seq_len(n)
     singular <- FALSE
 
-    for (k in seq_len(p)) {
-        # Choose the sign to avoid cancellation in the first entry of v.
-        norm2 <- 0
-        for (i in k:n) {
-            v[i] <- a[i, k]
-            norm2 <- norm2 + v[i] * v[i]
+    for (k in seq_len(n)) {
+        # Pivot on the largest absolute entry and swap whole rows.
+        pivot <- k
+        for (r in k:n) {
+            if (abs(a[r, k]) > abs(a[pivot, k])) pivot <- r
         }
-        upper2 <- 0
-        if (k > 1L) {
-            for (h in seq_len(k - 1L)) upper2 <- upper2 + a[h, k] * a[h, k]
-        }
-        # Reject a remaining norm at most 1e-7 of the leading norm.
-        if (norm2 <= 1e-14 * upper2) {
+        if (a[pivot, k] == 0) {
             singular <- TRUE
             break
         }
-        diagonal <- sqrt(norm2)
-        if (v[k] >= 0) diagonal <- -diagonal
-        v[k] <- v[k] - diagonal
-        tau <- -1 / (diagonal * v[k])
-        a[k, k] <- diagonal
+        if (pivot != k) {
+            for (col in seq_len(n)) {
+                tmp <- a[k, col]
+                a[k, col] <- a[pivot, col]
+                a[pivot, col] <- tmp
+            }
+            old <- perm[k]
+            perm[k] <- perm[pivot]
+            perm[pivot] <- old
+        }
 
-        # Apply I - tau * v %*% t(v) to the trailing columns, including y.
-        for (j in (k + 1L):last) {
-            dot <- 0
-            for (r in k:n) dot <- dot + v[r] * a[r, j]
-            scale <- tau * dot
-            for (row in k:n) a[row, j] <- a[row, j] - v[row] * scale
+        # Scale the column and apply a rank-one update, one column at a time.
+        if (k < n) {
+            for (i in (k + 1L):n) a[i, k] <- a[i, k] / a[k, k]
+            for (j in (k + 1L):n) {
+                u <- a[k, j]
+                for (row in (k + 1L):n) a[row, j] <- a[row, j] - a[row, k] * u
+            }
         }
     }
-    if (singular) stop("Rank-deficient design")
-
-    # Solve R beta = (Q' y)[1:p] by back substitution.
-    beta <- a[seq_len(p), last]
-    for (j in p:1L) {
-        beta[j] <- beta[j] / a[j, j]
-        if (j > 1L) {
-            for (i in seq_len(j - 1L)) beta[i] <- beta[i] - a[i, j] * beta[j]
-        }
-    }
-    beta
+    if (singular) stop("Singular matrix")
+    list(lu = a, perm = perm)
 }
 
-set.seed(123L)
+ols <- function(x, y, factorise) {
+    n <- nrow(x)
+    p <- ncol(x)
+    if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
+    a <- matrix(0, p, p)
+    b <- numeric(p)
+
+    # Form the upper triangle of X'X and mirror it for LU.
+    for (j in seq_len(p)) {
+        for (k in seq_len(j)) {
+            s <- 0
+            for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
+            a[k, j] <- s
+        }
+    }
+    if (p > 1L) {
+        for (j in seq_len(p - 1L)) {
+            for (i in (j + 1L):p) a[i, j] <- a[j, i]
+        }
+    }
+
+    # Compute X'y in a separate pass over the columns.
+    for (j in seq_len(p)) {
+        s <- 0
+        for (i in seq_len(n)) s <- s + x[i, j] * y[i]
+        b[j] <- s
+    }
+
+    # Permute X'y and solve with the unit lower triangular factor L.
+    factors <- factorise(a)
+    a <- factors$lu
+    b <- b[factors$perm]
+    if (p > 1L) {
+        for (j in seq_len(p - 1L)) {
+            for (i in (j + 1L):p) b[i] <- b[i] - a[i, j] * b[j]
+        }
+    }
+
+    # Back substitute with the upper triangular factor U.
+    for (j in p:1L) {
+        b[j] <- b[j] / a[j, j]
+        if (j > 1L) {
+            for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
+        }
+    }
+    b
+}
+
+set.seed(123)
 n <- 1000000L
 p <- 50L
 x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
 y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
-system.time({
-    ols_fast <- accelerate(ols)
-    beta <- ols_fast(x, y)
-})
-stopifnot(max(abs(beta - stats::lm.fit(x, y)$coefficients)) < 1e-9)
+lu_fast <- accelerate(lu_factor)
+ols_fast <- accelerate(ols)
+ols_fast(x, y, lu_fast)
 ```
 
-#### OLS benchmark — accelerate 0.0.5
-
-| Method | Elapsed time |
-| --- | ---: |
-| Plain R Householder QR loops | 137.180 s |
-| Accelerated loops, first call | 4.886 s |
-| Accelerated loops, cached median | 4.208 s |
-| Base R `qr.solve()` | 2.249 s |
-| `stats::lm.fit()` | 1.855 s |
-
-The first accelerated call was **28.1× faster than the same R loops**. The two loop implementations produced bitwise identical coefficients. The largest absolute difference from `lm.fit()` was below `2.65e-14`. Both built-in QR solvers were faster than the accelerated loops.
-
-All benchmarks on this page used release builds on an AMD EPYC 9V45 running Debian 13, R 4.6.1 and reference BLAS 3.12.1. The design has 1,000,000 rows and 50 columns including the intercept. The first call includes `accelerate()` and JIT compilation. The cached result is the median of five further calls. Each other method ran once. Timings exclude data generation and verification.
-
-Run the [QR benchmark script](tools/benchmark-least-squares.R) from the checkout root with the release build installed.
-
-```sh
-Rscript --vanilla tools/benchmark-least-squares.R 1000000 50
-```
-
-### Loop unrolling — 0.0.4 to 0.0.5
-
-The compiler now estimates the work and register use of an eligible loop before emitting one, two or four copies of its body. A 128-bit SIMD instruction still handles two doubles. Four copies can update eight independent elements before the next loop test.
-
-The [indexed-loop benchmark](tools/benchmark-unrolling.R) runs `y[i] <- y[i] - x[i] * scale` in both directions, with 1,048,576 updates per call. The baseline is [0.0.4 after PR #12](https://github.com/Fred-Wu/accelerate/commit/87f1f69858d98571ca28a34ecf59788e39804b5d). The median speedup across the six cases was **1.34×**.
-
-| Elements × passes | Direction | 0.0.4 cached | 0.0.5 cached | Speedup |
-| --- | --- | ---: | ---: | ---: |
-| 1,024 × 1,024 | Forward | 0.796 ms | 0.426 ms | 1.87× |
-| 1,024 × 1,024 | Backward | 0.637 ms | 0.459 ms | 1.39× |
-| 32,768 × 32 | Forward | 0.571 ms | 0.461 ms | 1.24× |
-| 32,768 × 32 | Backward | 0.762 ms | 0.459 ms | 1.66× |
-| 262,144 × 4 | Forward | 0.744 ms | 0.853 ms | 0.87× |
-| 262,144 × 4 | Backward | 1.392 ms | 1.073 ms | 1.30× |
-
-The [matrix benchmark](tools/benchmark-update-width.R) tested 1–4 rows, 1–16 columns and both input layouts over 100,000 passes. The median speedup across the 128 direct comparisons was **1.02×**. For a 1 × 4 output, it was 1.32× with `y[j, k]` and 0.94× with `y[k, j]`.
-
-These are medians of three runs per version on one pinned CPU, alternating which version ran first. Each run used 15 samples of 10 calls for indexed loops or two calls for matrices. Speedups use unrounded times. Median JIT compilation time for the matrix cases rose from 4.73 ms to 4.86 ms. Timings vary with hardware and system load.
-
-Run both scripts from the 0.0.5 checkout with each release installed in turn. Save the CSV files under different names for each version. Compare the `direct` rows for matrices.
-
-```sh
-Rscript --vanilla tools/benchmark-unrolling.R indexed.csv
-Rscript --vanilla tools/benchmark-update-width.R matrices.csv
-```
+To repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) with the installed package, run `Rscript --vanilla accelerate/tools/benchmark-least-squares.R 1000000 50` from the parent directory of the `accelerate` checkout.
 
 ## Supported loops and operations
 
@@ -236,37 +238,16 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-#### Rcpp benchmark with `native =` — accelerate 0.0.5
+Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.088 ms shorter.
 
-| Method | Median time per call |
-| --- | ---: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.606 ms |
-| `f_cpp(x)` — entire loop in one Rcpp call | 0.554 ms |
+#### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
 
-With Rcpp 1.1.2 and 100,000 values, the C++ loop took 0.052 ms less per call. The recurrence depends on the previous result, so it stays scalar.
+| Method | Median time |
+| ------ | ----------: |
+| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.726 ms |
+| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.638 ms |
 
-Run the following code after the example above. It checks that the two results are identical, alternates the timing order and reports the median of 15 samples of 10 calls each. Timings exclude compilation, registration and warm-up.
-
-```r
-set.seed(123L)
-x <- runif(100000L)
-expected <- f_cpp(x)
-stopifnot(identical(via_scalar(x), expected, num.eq = FALSE))
-
-methods <- list(via_scalar = via_scalar, f_cpp = f_cpp)
-ms <- matrix(NA_real_, 15L, 2L, dimnames = list(NULL, names(methods)))
-for (trial in seq_len(nrow(ms))) {
-    for (j in if (trial %% 2L) 1:2 else 2:1) {
-        run <- methods[[j]]
-        start <- Sys.time()
-        for (i in seq_len(10L)) result <- run(x)
-        seconds <- as.numeric(difftime(Sys.time(), start, units = "secs"))
-        ms[trial, j] <- seconds * 1000 / 10
-        stopifnot(identical(result, expected, num.eq = FALSE))
-    }
-}
-apply(ms, 2L, median)
-```
+Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 
 See [release notes](https://github.com/Fred-Wu/accelerate/blob/main/NEWS.md) for the version history and [implementation details](https://github.com/Fred-Wu/accelerate/blob/main/IMPLEMENTATION.md) for the compiler design.
 
