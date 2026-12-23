@@ -26,19 +26,19 @@ Pass a function to `accelerate()`, then call the returned function with the same
 
 This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **228.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+In this run, `accelerate()` made the same loops **91.9× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
 
-### OLS benchmark — accelerate 0.0.3 (23 December 2026)
+### OLS benchmark — accelerate 0.0.4 (23 December 2026)
 
 | Method                                                                                             | Elapsed time |
 | -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     73.983 s |
-| `accelerate(ols)` and first call                                                                   |      0.324 s |
-| Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.076 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.909 s |
+| Plain R loops                                                                                      |     46.606 s |
+| `accelerate(ols)` and first call                                                                   |      0.507 s |
+| Base R `crossprod()` and `solve()`                                                                 |      0.724 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.728 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      2.875 s |
 
-Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+Each method ran once without warm-up on one virtual CPU of an AMD EPYC 9V45 running Debian Linux, R 4.6.1 and reference BLAS 3.12.1. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `3e-14`.
 
 The example assumes a well-conditioned, full-rank design because it solves the normal equations without pivoting.
 
@@ -92,6 +92,14 @@ ols_fast(x, y)
 ```
 
 To repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) with the installed package, run `Rscript --vanilla accelerate/tools/benchmark-least-squares.R 1000000 50` from the parent directory of the `accelerate` checkout.
+
+### Repeated matrix updates — accelerate 0.0.4 (23 December 2026)
+
+For loops that update `a[i, j] <- a[i, j] + x[i, k] * y[j, k]` in `k`, `j`, `i` order, the compiler can keep several cells in registers across all passes. It checks the shape on each call, so the same function can still accept other dimensions.
+
+With a 3 × 4 output and 100,000 passes, a cached call took **0.159 ms** in 0.0.4 and **1.064 ms** in 0.0.3 on the same AMD EPYC host. These are medians of three runs, each using 15 samples of two calls. The first call also incurred 4.27 ms of JIT compilation in 0.0.4.
+
+The [matrix update benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-update-width.R) covers one to four rows and one to 16 columns with both `y[j, k]` and `y[k, j]`. Run `Rscript --vanilla accelerate/tools/benchmark-update-width.R` with each installed version to compare cached execution and compilation separately.
 
 ## Supported loops and operations
 
@@ -171,16 +179,16 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.027 ms shorter.
+Both loops returned the same result for 100,000 values generated with `set.seed(293)` followed by `x <- runif(100000)`. In this run, the median time for the C++ loop was 0.069 ms shorter.
 
-#### Rcpp benchmark with `native =` — accelerate 0.0.3 (23 December 2026)
+#### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.589 ms |
-| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.562 ms |
+| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.617 ms |
+| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.548 ms |
 
-Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
+Each version ran 15 times after one warm-up call on one virtual CPU of an AMD EPYC 9V45 running Debian Linux, R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 
 See [release notes](https://github.com/Fred-Wu/accelerate/blob/main/NEWS.md) for the version history and [implementation details](https://github.com/Fred-Wu/accelerate/blob/main/IMPLEMENTATION.md) for the compiler design.
 
