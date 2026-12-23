@@ -9,6 +9,7 @@ use crate::jit::dependence::{Region, coordinates};
 const BLOCK_ROWS: i64 = 1024;
 
 pub(in crate::jit) struct Plan<'a> {
+    outer: usize,
     left: Input<'a>,
     right: Input<'a>,
     group: Group<'a>,
@@ -150,17 +151,20 @@ impl Emitter<'_, '_> {
                 }
             }
             // A linear store at j can only touch column j or earlier.
-            let column = if matches!(indices.as_slice(), [r] if coordinates::axis(r, j)) {
+            let mut checks = coordinates::Checks::default();
+            let column = if matches!(indices.as_slice(), [r] if checks.axis(r, j)) {
                 None
             } else {
-                let col =
-                    coordinates::column(*out, indices, j, |col| self.locals[col].index.is_some())?;
+                let col = coordinates::column(*out, indices, j, &mut checks, |col| {
+                    self.locals[col].index.is_some()
+                })?;
                 if !selectors.collect(effects, col.expression()) {
                     return None;
                 }
                 Some(col)
             };
             extra = Some(Input {
+                checks,
                 id: *out,
                 column,
                 pitch: None,
@@ -192,6 +196,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         Some(Plan {
+            outer: j,
             left,
             right,
             group,
@@ -218,6 +223,7 @@ impl Emitter<'_, '_> {
         start: Value,
         len: Value,
         width: Value,
+        rows: Value,
         end: Value,
     ) -> Option<Value> {
         let out = plan.group.output.id;
@@ -228,6 +234,24 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
+        let ranges = [
+            (plan.group.row, rows),
+            (plan.group.column, width),
+            (plan.outer, len),
+        ];
+        for input in [
+            Some(&plan.left),
+            Some(&plan.right),
+            Some(&plan.group.output),
+            plan.extra.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(valid) = input.checks.valid(self, &ranges)? {
+                eligible = self.b.ins().band(eligible, valid);
+            }
+        }
         for &(id, expr) in &plan.pitches {
             let same = self.matching_pitch(id, expr)?;
             eligible = self.b.ins().band(eligible, same);
@@ -399,7 +423,7 @@ impl Emitter<'_, '_> {
         // selector leaves all columns to the original traversal.
         let done = self.b.create_block();
         let scheduled = crate::jit::variable(self.b, first);
-        let eligible = self.prove(done, |e| e.tile_guards(&plan, start, len, width, end))?;
+        let eligible = self.prove(done, |e| e.tile_guards(&plan, start, len, width, rows, end))?;
         let stop = self.b.ins().select(eligible, end, first);
         self.b.def_var(scheduled, stop);
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);

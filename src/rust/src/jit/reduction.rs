@@ -16,6 +16,7 @@ use std::mem::offset_of;
 
 #[derive(Clone)]
 struct Input<'a> {
+    checks: coordinates::Checks<'a>,
     id: usize,
     column: Option<Column<'a>>,
     pitch: Option<(usize, Vec<&'a Expr>)>,
@@ -41,6 +42,7 @@ struct Group<'a> {
 }
 
 pub(super) struct Reduction<'a> {
+    row: usize,
     acc: usize,
     product: bool,
     x: Input<'a>,
@@ -63,21 +65,30 @@ impl Emitter<'_, '_> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
         }
+        let mut checks = coordinates::Checks::default();
         let mut pitch = None;
-        let column = if matches!(at, [i] if coordinates::axis(i, row)) {
+        let column = if matches!(at, [i] if checks.axis(i, row)) {
             None
         } else {
-            let ordinary = coordinates::column(id, at, row, |j| {
+            let ordinary = coordinates::column(id, at, row, &mut checks, |j| {
                 Some(j) == group || Some(j) == outer || self.locals[j].index.is_some()
             });
             let mut column = ordinary;
             if !matches!(ordinary, Some(Column::Index(_))) {
-                for j in [group, outer].into_iter().flatten() {
-                    if let Some((col, terms)) = coordinates::guarded_column(at, row, j)
+                // A residual or short group still has a live outer
+                // counter. Preserve arbitrary fixed offsets when available.
+                let live = self.locals.iter().enumerate().filter_map(|(id, local)| {
+                    (ordinary.is_none() && local.index.is_some()).then_some(id)
+                });
+                for j in [group, outer].into_iter().flatten().chain(live) {
+                    let mut candidate = coordinates::Checks::default();
+                    if let Some((col, terms)) =
+                        coordinates::guarded_column(id, at, row, j, &mut candidate)
                         && terms
                             .iter()
                             .all(|expr| selectors.collect(effects.with_counter(j), expr))
                     {
+                        checks = candidate;
                         pitch = Some((j, terms));
                         column = Some(col);
                         break;
@@ -94,6 +105,7 @@ impl Emitter<'_, '_> {
             Some(col)
         };
         Some(Input {
+            checks,
             id,
             column,
             pitch,
@@ -201,6 +213,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         Some(Reduction {
+            row,
             acc: *acc,
             product: op == "*",
             x,
@@ -292,18 +305,39 @@ impl Emitter<'_, '_> {
         let count = self.b.ins().isub(len, start);
         let width = if plan.group.is_some() { 4 } else { 2 };
         let (packed, mut limit) = self.full_groups(start, count, width);
-        let elements = if let Some(group) = &plan.group {
-            for input in [Some(&plan.x), plan.y.as_ref()].into_iter().flatten() {
-                if let Some((j, pitches)) = &input.pitch
-                    && *j == group.column
-                {
-                    for pitch in pitches {
-                        let fits = self.matching_pitch(input.id, pitch)?;
-                        limit = self.b.ins().select(fits, limit, start);
-                    }
+        let rows = if let Some(group) = &plan.group {
+            self.sequence_len(group.rows)?
+        } else {
+            len
+        };
+        let mut ranges = vec![(plan.row, rows)];
+        if let Some(group) = &plan.group {
+            ranges.push((group.column, len));
+        }
+        // Branch before calculating any base address. A mismatched
+        // pitch may describe a valid slice in a different column.
+        let mut skip = None;
+        let mut require = |e: &mut Self, valid| {
+            let (done, _) =
+                skip.get_or_insert_with(|| (e.b.create_block(), super::variable(e.b, start)));
+            e.loop_test(valid, *done);
+        };
+        let output = plan.group.as_ref().map(|g| &g.output);
+        for input in [Some(&plan.x), plan.y.as_ref(), output]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(valid) = input.checks.valid(self, &ranges)? {
+                require(self, valid);
+            }
+            if let Some((_, pitches)) = &input.pitch {
+                for pitch in pitches {
+                    let fits = self.matching_pitch(input.id, pitch)?;
+                    require(self, fits);
                 }
             }
-            let rows = self.sequence_len(group.rows)?;
+        }
+        let elements = if let Some(group) = &plan.group {
             let (out, _) = self.reduction_base(&group.output, limit, None)?;
             // The last packed store follows the last selector evaluation.
             // Any scalar tail reads selectors afresh after the group.
@@ -345,6 +379,12 @@ impl Emitter<'_, '_> {
             packed
         };
         self.add_count(self.simd_elements, elements);
+        if let Some((done, result)) = skip {
+            self.b.def_var(result, limit);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            limit = self.b.use_var(result);
+        }
         Some(limit)
     }
 

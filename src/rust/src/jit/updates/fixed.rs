@@ -35,7 +35,8 @@ impl Update<'_> {
         let pass = self.repeat?.0;
         // The enclosing update plan already guarded each dynamic pitch.
         let cell = |id, at: &[Expr], row, col| {
-            super::cell(id, at, row, col) || super::pitched_cell(at, row, col).is_some()
+            super::Checks::default().cell(id, at, row, col)
+                || super::pitched_cell(id, at, row, col, &mut super::Checks::default()).is_some()
         };
         if add != "+" || mul != "*" || *dst != self.dst || !cell(*x, left, self.i, pass) {
             return None;

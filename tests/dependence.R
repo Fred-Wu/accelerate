@@ -1456,6 +1456,62 @@ local({
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == used)
     }
 
+    # Every intermediate must fit on this shape. Grouped columns and
+    # the ordered reduction over residual columns share the same proof.
+    early_sum <- verify(function(x, y, p, n) {
+        for (j in seq_len(n)) {
+            s <- 0
+            for (i in seq_len(6L)) s <- s + x[i + j * p - p]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    early_difference <- verify(function(x, y, p, n) {
+        for (j in seq_len(n)) {
+            s <- 0
+            for (i in seq_len(6L)) s <- s + x[i - p + j * p]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    shifted_axes <- verify(function(x, y, n) {
+        for (j in seq_len(n)) {
+            s <- 0
+            for (i in seq_len(5L)) s <- s + x[(i + 1L) - 1L, j + 1L - 1L]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    early_panel <- verify(function(x, y, p) {
+        for (j in seq_len(4L)) for (i in seq_len(5L))
+            x[i, j] <- x[i + j * p - p] + y[i]
+        list(x, i, j)
+    })
+    early_tile <- verify(function(x, y, p) {
+        for (j in seq_len(4L)) for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L)) s <- s + x[i + k * p - p] * x[i, j]
+            y[k, j] <- s
+        }
+        list(y, i, j, k, s)
+    })
+    for (n in c(5L, 3L, 8L)) {
+        data <- matrix(seq_len(48L) / 7, 6L)
+        for (check in list(early_sum, early_difference)) for (p in c(6, 5, 6)) {
+            s <- check(if (p == 6) 6L * n else 0L, data, numeric(8L), p, n)
+            stopifnot(s["kernels"] == 1)
+        }
+        shifted_axes(4L * n + 4L * (n %/% 4L), data, numeric(8L), n)
+    }
+    used <- 0L
+    for (p in c(6L, 5L, 6L)) {
+        used <- used + as.integer(packed && p == 6L)
+        s <- early_panel(if (p == 6L) 16L else 12L, data, rep(1, 6L), p)
+        stopifnot(s["update_panels"] == used)
+        s <- early_tile(if (p == 6L) 80L else 0L, data, matrix(0, 4L, 4L), p)
+        stopifnot(s["reduction_tiles"] == used)
+    }
+
     intervening <- verify(function(x, y, offset) {
         for (i in seq_len(8L)) {
             x[1L] <- 1
@@ -2179,7 +2235,8 @@ local({
     for (pitch in c(4L, 3L, 4L))
         stopifnot(identical(observe_spill(g, pitch), observe_spill(spill_overflow, pitch)))
     s <- counts(g)
-    stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1)
+    stopifnot(s["kernels"] == 1, s["runs"] == 2, s["retries"] == 1,
+              s["update_panels"] == 2L * as.integer(packed))
 
     # A row copied through a local must fit the current row count, even
     # when the flattened address would fit inside the next column.

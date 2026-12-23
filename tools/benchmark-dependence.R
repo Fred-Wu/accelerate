@@ -288,7 +288,7 @@ cases <- list(
         for (k in seq_len(passes))
             for (j in seq_len(ncol(x))) {
                 s <- 0
-                for (i in seq_len(nrow(x) - 1L)) s <- s + x[j * n - n + i]
+                for (i in seq_len(nrow(x) - 1L)) s <- s + x[i + j * n - n]
                 y[j] <- s
             }
         list(y, k, i, j, s)

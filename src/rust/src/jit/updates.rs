@@ -8,7 +8,7 @@ use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, U
 use crate::jit::{
     dependence::{
         ColumnUse, Effects, Region, Selectors,
-        coordinates::{axis, cell, panel_row, pitched_cell},
+        coordinates::{Checks, panel_row, pitched_cell},
     },
     lanes::Cells,
 };
@@ -57,6 +57,7 @@ struct Passes {
 
 #[derive(Default)]
 struct Setup<'a> {
+    checks: Checks<'a>,
     selectors: Selectors<'a>,
     linear_rows: Vec<&'a Expr>,
     pitches: Vec<(usize, &'a Expr)>,
@@ -208,9 +209,9 @@ impl Emitter<'_, '_> {
             }
             match at {
                 [] => !effects.writes(id),
-                [c] if id != dst && axis(c, j) => true,
+                [c] if id != dst && setup.checks.axis(c, j) => true,
                 _ => {
-                    let Some((row, pitches)) = panel_row(id, at, j) else {
+                    let Some((row, pitches)) = panel_row(id, at, j, &mut setup.checks) else {
                         return false;
                     };
                     for pitch in pitches {
@@ -275,11 +276,11 @@ impl Emitter<'_, '_> {
         let (i, dst) = (*i, *dst);
         let mut setup = Setup::default();
         let (temp, block_rows) = self.column_setup(prefix, effects, j, dst, &mut setup)?;
-        let mut matches_cell = |id, at: &'a [Expr], row, col| {
-            if cell(id, at, row, col) {
+        let mut matches_cell = |id, at: &'a [Expr], row, col, checks: &mut Checks<'a>| {
+            if checks.cell(id, at, row, col) {
                 return true;
             }
-            let Some(pitches) = pitched_cell(at, row, col) else {
+            let Some(pitches) = pitched_cell(id, at, row, col, checks) else {
                 return false;
             };
             for pitch in pitches {
@@ -290,7 +291,7 @@ impl Emitter<'_, '_> {
             }
             true
         };
-        if !matches_cell(dst, at, i, j) || self.locals[dst].kind != DOUBLE {
+        if !matches_cell(dst, at, i, j, &mut setup.checks) || self.locals[dst].kind != DOUBLE {
             return None;
         }
         let mut selectors = Selectors::default();
@@ -319,13 +320,19 @@ impl Emitter<'_, '_> {
                 }
                 let source = match at {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
-                    [r] if id != dst && axis(r, i) => Source::Row,
-                    [c] if id != dst && axis(c, j) => Source::Column,
-                    _ if matches_cell(id, at, i, j) => Source::Cell,
+                    [r] if id != dst && setup.checks.axis(r, i) => Source::Row,
+                    [c] if id != dst && setup.checks.axis(c, j) => Source::Column,
+                    _ if matches_cell(id, at, i, j, &mut setup.checks) => Source::Cell,
                     _ if id != dst => match pass {
-                        Some(k) if matches_cell(id, at, i, k) => Source::RowByPass,
-                        Some(k) if matches_cell(id, at, j, k) => Source::ColumnByPass,
-                        Some(k) if matches_cell(id, at, k, j) => Source::PassByColumn,
+                        Some(k) if matches_cell(id, at, i, k, &mut setup.checks) => {
+                            Source::RowByPass
+                        }
+                        Some(k) if matches_cell(id, at, j, k, &mut setup.checks) => {
+                            Source::ColumnByPass
+                        }
+                        Some(k) if matches_cell(id, at, k, j, &mut setup.checks) => {
+                            Source::PassByColumn
+                        }
                         _ => return None,
                     },
                     _ => return None,
@@ -397,7 +404,7 @@ impl Emitter<'_, '_> {
             && plan.setup.pitch_selectors.0.is_empty())
             && let [_, Stmt::Set(_, at, _)] = plan.prefix
         {
-            let (row, _) = panel_row(plan.dst, at, plan.j)?;
+            let (row, _) = panel_row(plan.dst, at, plan.j, &mut Checks::default())?;
             if at.len() == 1 {
                 // The linear row is checked with a native fallback below.
                 let value = self.expr(row)?;
@@ -433,6 +440,16 @@ impl Emitter<'_, '_> {
         };
         let regions = writes(ColumnUse::RowBound);
         let mut safe = plan.selectors.outside(self, &regions)?;
+        let mut ranges = vec![(plan.i, rows), (plan.j, len)];
+        if let Some(pass) = pass {
+            ranges.push((pass.id, pass.end));
+        }
+        if let Some(valid) = plan.setup.checks.valid(self, &ranges)? {
+            safe = Some(match safe {
+                Some(prior) => self.b.ins().band(prior, valid),
+                None => valid,
+            });
+        }
         for (selectors, last_use) in [
             (&plan.setup.selectors, ColumnUse::Setup),
             (&plan.setup.pitch_selectors, ColumnUse::Cell),
