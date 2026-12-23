@@ -19,6 +19,8 @@ pub(in crate::jit) struct Plan<'a> {
     rest: &'a [Stmt],
     extra: Option<Input<'a>>,
     reads: Vec<&'a Expr>,
+    linear: Option<&'a Sequence>,
+    following: Selectors<'a>,
     selectors: Selectors<'a>,
 }
 
@@ -69,10 +71,12 @@ impl Emitter<'_, '_> {
         let mut selectors = Selectors::default();
         let mut extra = None;
         let mut reads = Vec::new();
+        let mut linear = None;
+        let mut following = Selectors::default();
         if !rest.is_empty() {
             let [
                 Stmt::Set(v, at, Expr::Literal(_, DOUBLE)),
-                Stmt::For(r, Sequence::Count(n), update),
+                Stmt::For(r, sequence @ Sequence::Count(n), update),
                 Stmt::Set(out, indices, Expr::Scalar(result)),
             ] = rest
             else {
@@ -82,7 +86,7 @@ impl Emitter<'_, '_> {
                 return None;
             }
             let last = self.reduction(*r, update, Some(j))?;
-            if last.group.is_some() || last.acc != *v || !selectors.collect(effects, n) {
+            if last.group.is_some() || last.acc != *v || !following.collect(effects, n) {
                 return None;
             }
             // The next reduction still sees the current outer counter,
@@ -93,21 +97,28 @@ impl Emitter<'_, '_> {
                 if input.id == dst && input.selector() != Some(j) {
                     // The current column is complete before the following
                     // reduction. A fixed column must avoid future stores.
-                    let col = input.column?;
-                    if !effects.invariant(col) {
-                        return None;
+                    if let Some(col) = input.column {
+                        if !selectors.collect(effects, col) {
+                            return None;
+                        }
+                        reads.push(col);
+                    } else {
+                        if !selectors.collect(effects, n) {
+                            return None;
+                        }
+                        linear = Some(sequence);
                     }
-                    reads.push(col);
                 }
                 if let Some(col) = input.column
                     && !body_effects.invariant(col)
-                    && !selectors.collect(effects, col)
+                    && !following.collect(effects, col)
                 {
                     return None;
                 }
             }
             match indices.as_slice() {
-                [Expr::Scalar(a)] if *a == j && *out != dst => {
+                // A linear store at j can only touch column j or earlier.
+                [Expr::Scalar(a)] if *a == j => {
                     extra = Some(Input {
                         id: *out,
                         column: None,
@@ -146,6 +157,8 @@ impl Emitter<'_, '_> {
             rest,
             extra,
             reads,
+            linear,
+            following,
             selectors,
         })
     }
@@ -184,12 +197,25 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
+        // A bound used by the tile kernel must survive every store.
+        // The following reduction still runs in column order. It can
+        // observe only stores moved ahead of it, in full future tiles.
+        let future = self
+            .b
+            .ins()
+            .iconst(I64, if plan.triangular { 3 } else { 1 });
+        let clear_column = |e: &mut Self, at| {
+            let before = e.b.ins().icmp(I::UnsignedLessThan, at, future);
+            let after = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, end);
+            e.b.ins().bor(before, after)
+        };
         let mut regions = vec![(
             out,
             Region::Tiles {
                 rows: width,
                 columns: len,
                 triangular: plan.triangular,
+                packed_from: None,
             },
         )];
         if let Some(extra) = plan.extra
@@ -198,7 +224,7 @@ impl Emitter<'_, '_> {
             let start = if let Some(col) = extra.column {
                 let at = self.subscript(col, extra.id, offset_of!(Slot, cols))?;
                 if extra.id == out {
-                    let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
+                    let separate = clear_column(self, at);
                     eligible = self.b.ins().band(eligible, separate);
                 }
                 let pitch = self.dim(extra.id, offset_of!(Slot, rows));
@@ -211,11 +237,28 @@ impl Emitter<'_, '_> {
         if let Some(clear) = plan.selectors.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);
         }
+        let moved = Region::Tiles {
+            rows: width,
+            columns: end,
+            triangular: plan.triangular,
+            packed_from: Some(future),
+        };
+        if let Some(clear) = plan.following.outside(self, &[(out, moved)])? {
+            eligible = self.b.ins().band(eligible, clear);
+        }
         for &col in &plan.reads {
             let at = self.subscript(col, out, offset_of!(Slot, cols))?;
-            let current = self.b.ins().icmp_imm_s(I::Equal, at, 0);
-            let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
-            let clear = self.b.ins().bor(current, separate);
+            let clear = clear_column(self, at);
+            eligible = self.b.ins().band(eligible, clear);
+        }
+        if let Some(sequence) = plan.linear {
+            let count = self.sequence_len(sequence)?;
+            let pitch = self.dim(out, offset_of!(Slot, rows));
+            let first_moved = self.b.ins().imul(pitch, future);
+            let clear = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, count, first_moved);
             eligible = self.b.ins().band(eligible, clear);
         }
         let stop = self.b.ins().select(eligible, end, first);

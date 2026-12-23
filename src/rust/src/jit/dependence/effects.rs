@@ -21,6 +21,7 @@ pub(in crate::jit) enum Region {
         rows: Value,
         columns: Value,
         triangular: bool,
+        packed_from: Option<Value>,
     },
     Linear {
         start: Value,
@@ -59,13 +60,20 @@ impl Region {
                 rows,
                 columns,
                 triangular,
+                packed_from,
             } => {
-                let inside = if triangular {
-                    e.b.ins().icmp(I::UnsignedLessThanOrEqual, row, col)
+                let mut height = if triangular {
+                    e.b.ins().iadd_imm_s(col, 1)
                 } else {
-                    e.b.ins().icmp(I::UnsignedLessThan, row, rows)
+                    rows
                 };
-                let active = e.b.ins().icmp(I::UnsignedLessThan, col, columns);
+                let mut active = e.b.ins().icmp(I::UnsignedLessThan, col, columns);
+                if let Some(begin) = packed_from {
+                    let past = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, begin);
+                    active = e.b.ins().band(active, past);
+                    height = e.b.ins().band_imm_s(height, -4);
+                }
+                let inside = e.b.ins().icmp(I::UnsignedLessThan, row, height);
                 e.b.ins().band(active, inside)
             }
             Self::Linear { .. } => unreachable!(),
@@ -100,8 +108,12 @@ impl<'a> Selectors<'a> {
     ) -> Option<Option<Value>> {
         let mut safe = None;
         for &(id, at) in &self.0 {
-            let pos = e.element_index(id, at)?;
+            let mut offset = None;
             for (_, region) in regions.iter().filter(|(slot, _)| *slot == id) {
+                let pos = match offset {
+                    Some(pos) => pos,
+                    None => *offset.insert(e.element_index(id, at)?),
+                };
                 let hit = region.contains(e, id, pos);
                 let clear = e.b.ins().icmp_imm_s(I::Equal, hit, 0);
                 safe = Some(match safe {

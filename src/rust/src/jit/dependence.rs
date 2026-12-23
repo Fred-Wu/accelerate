@@ -123,18 +123,18 @@ impl Emitter<'_, '_> {
                         {
                             return None;
                         }
-                        terms.define(self, id, rhs);
+                        terms.define(self, id, rhs, kind);
                         kinds[id] = kind;
                     }
-                    let numeric = matches!(kinds[id], DOUBLE | INTEGER);
-                    let logical =
-                        kinds[id] == LOGICAL && (id == counter || usage.first_write.is_some());
-                    return (numeric || logical).then_some((id, kinds[id]));
+                    return matches!(kinds[id], DOUBLE | INTEGER | LOGICAL)
+                        .then_some((id, kinds[id]));
                 }
                 let location = terms.location(self, at)?;
                 if local.buffer.is_none()
                     || !(local.kind == DOUBLE
-                        || (local.kind == INTEGER && location.fixed() && !effects.writes(id)))
+                        || (matches!(local.kind, INTEGER | LOGICAL)
+                            && location.fixed()
+                            && !effects.writes(id)))
                 {
                     return None;
                 }
@@ -483,7 +483,7 @@ impl Emitter<'_, '_> {
             {
                 let base = self.element_address(id, span.first);
                 let x = self.load_element(id, base);
-                if x.1 == INTEGER {
+                if x.1 != DOUBLE {
                     self.require_value(x);
                 }
                 plan.inputs[reg] = Input::Packed(self.splat_pair(x.0));

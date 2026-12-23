@@ -4,7 +4,7 @@
 use super::{DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, Number, Stmt, Value, size_offset};
 use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{
-    INTEGER,
+    INTEGER, LOGICAL,
     functions::{Arithmetic, Target},
 };
 
@@ -125,6 +125,9 @@ impl<'a> Operand<'a> {
         let fixed = || indexed.is_some_and(|list| list.iter().any(|x| std::ptr::eq(*x, expr)));
         let (value, kind) = match expr {
             Expr::Literal(x, DOUBLE) => return Some((Self::Constant(*x), DOUBLE)),
+            Expr::Literal(x @ (0.0 | 1.0), LOGICAL) if indexed.is_some() => {
+                return Some((Self::Constant(*x), LOGICAL));
+            }
             Expr::Literal(x, INTEGER) if indexed.is_some() => {
                 return Some((Self::Constant(*x), INTEGER));
             }
@@ -155,6 +158,18 @@ impl<'a> Operand<'a> {
                 let (base, _) = Self::bind(square(target, args)?, cost, indexed, access)?;
                 (Self::Square(Box::new(base)), DOUBLE)
             }
+            Expr::Unary(op, _) if fixed() && (op == "!" || op.starts_with("is.")) => {
+                return Some((Self::Prepared(expr, LOGICAL), LOGICAL));
+            }
+            Expr::Binary(op, _, _)
+                if fixed()
+                    && matches!(
+                        op.as_str(),
+                        "<" | "<=" | ">" | ">=" | "==" | "!=" | "&" | "|" | "xor"
+                    ) =>
+            {
+                return Some((Self::Prepared(expr, LOGICAL), LOGICAL));
+            }
             Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
                 *cost += 1;
                 let (arg, kind) = Self::bind(x, cost, indexed, access)?;
@@ -166,7 +181,7 @@ impl<'a> Operand<'a> {
             Expr::Binary(op, x, y) if matches!(op.as_str(), "min" | "max") && fixed() => {
                 let left = Self::bind(x, cost, indexed, access)?.1;
                 let right = Self::bind(y, cost, indexed, access)?.1;
-                let kind = left.max(right);
+                let kind = left.max(right).max(INTEGER);
                 return Some((Self::Prepared(expr, kind), kind));
             }
             Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {

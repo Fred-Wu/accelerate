@@ -5,7 +5,7 @@ use super::Induction;
 use super::dyadic::SHIFT;
 use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Slot, Value};
 use crate::{
-    DOUBLE, INTEGER,
+    DOUBLE, INTEGER, LOGICAL,
     functions::Arithmetic,
     jit::{bounds, size_offset},
 };
@@ -43,7 +43,7 @@ pub(super) struct Terms<'a> {
     pub(super) induction: Induction,
     scaled: bool,
     effects: Effects,
-    definitions: Vec<Option<Term>>,
+    definitions: Vec<Option<(Term, i32)>>,
     prepared: Vec<(&'a Expr, Term)>,
     nodes: Vec<(Axis, Option<Span>)>,
     pub(super) selectors: Vec<(usize, Value)>,
@@ -122,9 +122,9 @@ impl<'a> Terms<'a> {
         }
     }
 
-    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr) {
+    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr, kind: i32) {
         // A non-affine assignment kills the previous definition.
-        self.definitions[id] = self.parse(e, rhs);
+        self.definitions[id] = self.parse(e, rhs).map(|term| (term, kind));
     }
 
     // A quotient used as data (including an index local) must use the
@@ -179,16 +179,19 @@ impl<'a> Terms<'a> {
                 Induction::Elements(_) => return None,
                 _ => Axis::Counter,
             },
-            Expr::Scalar(id) if self.effects.writes(*id) => return self.definitions[*id],
+            Expr::Scalar(id) if self.effects.writes(*id) => {
+                return self.definitions[*id].map(|d| d.0);
+            }
             Expr::Scalar(id) => {
                 let l = e.locals[*id];
-                if l.index.is_none() && (l.buffer.is_some() || !matches!(l.kind, DOUBLE | INTEGER))
+                if l.index.is_none()
+                    && (l.buffer.is_some() || !matches!(l.kind, DOUBLE | INTEGER | LOGICAL))
                 {
                     return None;
                 }
                 Axis::Scalar(*id)
             }
-            Expr::Element(id, at) if matches!(e.locals[*id].kind, INTEGER | DOUBLE) => {
+            Expr::Element(id, at) if matches!(e.locals[*id].kind, INTEGER | DOUBLE | LOGICAL) => {
                 let location = self.location(e, at)?;
                 if !location.fixed() {
                     return None;
@@ -245,9 +248,28 @@ impl<'a> Terms<'a> {
     }
 
     pub(super) fn location(&mut self, e: &Emitter, at: &'a [Expr]) -> Option<Location> {
+        // A logical operand in arithmetic contributes zero or one. A
+        // logical subscript itself has R's selection and recycling rules.
+        let mut index = |x: &'a Expr| {
+            let logical = match x {
+                Expr::Scalar(i) if *i == self.counter => false,
+                Expr::Scalar(i) if self.effects.writes(*i) => self.definitions[*i]?.1 == LOGICAL,
+                Expr::Scalar(i) | Expr::Element(i, _) => e.locals[*i].kind == LOGICAL,
+                Expr::Literal(_, LOGICAL) => true,
+                Expr::Unary(op, _) => !matches!(op.as_str(), "+" | "-"),
+                Expr::Binary(op, _, _) => {
+                    !matches!(op.as_str(), "+" | "-" | "*" | "/" | "min" | "max")
+                }
+                _ => false,
+            };
+            if logical {
+                return None;
+            }
+            self.parse(e, x)
+        };
         let (row, column) = match at {
-            [i] => (self.parse(e, i)?, None),
-            [i, j] => (self.parse(e, i)?, Some(self.parse(e, j)?)),
+            [i] => (index(i)?, None),
+            [i, j] => (index(i)?, Some(index(j)?)),
             _ => return None,
         };
         Some(Location { row, column })

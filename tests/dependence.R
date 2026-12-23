@@ -91,6 +91,45 @@ local({
         shifted(if (lag == 1L) 0L else 31L, x, 35L, 5L, lag)
     }
 
+    # Logical values in arithmetic contribute zero or one. A bare logical
+    # selector instead selects a subset, and a missing offset stays missing.
+    logical_offset <- verify(function(x, off) {
+        for (i in 1L:8L) x[i] <- x[i + off] * 2
+        x
+    })
+    logical_element <- verify(function(x, off) {
+        for (i in 1L:8L) x[i] <- x[i + off[1L]] * 2
+        x
+    })
+    logical_copy <- verify(function(x, off) {
+        for (i in 1L:8L) {
+            a <- off[1L]
+            j <- !a
+            x[i] <- x[i + j] + a
+        }
+        list(x, a, j)
+    })
+    for (flag in c(TRUE, FALSE, TRUE)) {
+        for (check in list(logical_offset, logical_element, logical_copy))
+            stopifnot(check(8L, x, flag)["kernels"] == 1)
+    }
+    missing_offset <- function(x, off) {
+        for (i in 1L:8L) x[i] <- x[i + off[1L]] * 2
+        x
+    }
+    missing <- accelerate(missing_offset)
+    for (flag in c(TRUE, NA, FALSE))
+        stopifnot(identical(missing(x, flag), missing_offset(x, flag)))
+    stopifnot(counts(missing)["runs"] == 2, counts(missing)["retries"] == 1,
+              counts(missing)["simd_elements"] == paired(16L))
+    selection <- function(x, flag) {
+        for (i in 1L:8L) x[flag] <- i * 2
+        x
+    }
+    selected <- accelerate(selection)
+    for (flag in c(TRUE, FALSE))
+        stopifnot(identical(selected(x, flag), selection(x, flag)))
+
     # Multiple writes and possible aliasing after a store. Distances of
     # two iterations are safe because each pair commits before the next.
     stores <- verify(function(x, d) {
@@ -563,6 +602,81 @@ local({
     for (col in c(5L, 4L)) {
         s <- following(if (col == 5L) 48L else 46L, matrix(1, 2L, 4L),
                        matrix(4, 4L, 5L), numeric(4L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
+    # A following reduction can observe only the stores moved ahead of
+    # it. The first column, residual columns and residual rows are safe.
+    residual <- verify(function(x, out, v, col) {
+        for (j in seq_len(ncol(x))) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + out[r, col]
+            v[j] <- t
+        }
+        list(out, v, s, t, i, j, k, r)
+    })
+    triangular_read <- verify(function(x, out, v, col) {
+        for (j in seq_len(ncol(x))) {
+            for (k in seq_len(j)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + out[r, col]
+            v[j] <- t
+        }
+        list(out, v, s, t, i, j, k, r)
+    })
+    tiles <- 0L
+    for (col in 1:6) {
+        s <- residual(50L, matrix(seq_len(10L) / 7, 2L), matrix(1, 5L, 6L), numeric(5L), col)
+        tiles <- tiles + as.integer(col == 1L || col >= 5L)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) tiles else 0L)
+    }
+    tiles <- 0L
+    for (col in 1:8) {
+        s <- triangular_read(88L, matrix(seq_len(16L) / 7, 2L), matrix(1, 8L, 8L), numeric(8L), col)
+        tiles <- tiles + as.integer(col < 4L || col > 7L)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) tiles else 0L)
+    }
+    residual_row <- verify(function(x, out, v, row) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(5L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(out[row, 4L])) t <- t + x[r, j]
+            v[j] <- t
+        }
+        list(out, v, s, t, i, j, k, r)
+    })
+    for (row in c(5L, 4L)) {
+        s <- residual_row(54L, matrix(1, 4L, 5L), matrix(4, 5L, 4L), numeric(4L), row)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+    linear_read <- verify(function(x, out, n) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(n)) t <- t + out[r]
+            out[j] <- t
+        }
+        list(out, s, t, i, j, k, r)
+    })
+    for (n in c(4L, 5L)) {
+        s <- linear_read(48L, matrix(1, 2L, 4L), matrix(1, 4L, 4L), n)
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
     }
 

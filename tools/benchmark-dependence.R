@@ -26,6 +26,11 @@ cases <- list(
             }
         list(s, k, i, v)
     },
+    logical_offset = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(length(x) / 2)) y[i] <- x[i + n] * 2
+        list(y, k, i)
+    },
     neighbours = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in 2L:(n + 1L)) y[i] <- y[i] + (x[i + 1L] - x[i - 1L]) * 0.5
@@ -178,6 +183,20 @@ cases <- list(
                 }
         list(y, p, i, j, k, s)
     },
+    residual_column = function(x, y, n, passes) {
+        for (p in seq_len(passes))
+            for (j in seq_len(ncol(x))) {
+                for (k in seq_len(4L)) {
+                    s <- 0
+                    for (i in seq_len(nrow(x))) s <- s + x[i, k] * x[i, j]
+                    y[k, j] <- s
+                }
+                t <- 0
+                for (r in seq_len(2L)) t <- t + y[r, 5L]
+                y[j, 6L] <- t
+            }
+        list(y, p, i, j, k, r, s, t)
+    },
     setup_row = function(x, y, n, passes) {
         for (p in seq_len(passes)) {
             for (j in seq_len(8L)) {
@@ -256,6 +275,11 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
         y <- matrix(as.double(rows), 8L, 8L)
     }
+    if (name == "residual_column") {
+        rows <- n %/% 16L
+        x <- matrix(seq_len(rows * 5L) / 11, rows, 5L)
+        y <- matrix(1, 5L, 6L)
+    }
     if (name == "setup_row") {
         rows <- n %/% 8L
         y <- matrix(as.double(rows), rows + 1L, 9L)
@@ -276,7 +300,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
         y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
     }
-    parameter <- switch(name, dynamic_step = 2L, setup_row = nrow(y), n)
+    parameter <- switch(name, dynamic_step = 2L, setup_row = nrow(y), logical_offset = TRUE, n)
     f <- cases[[name]]
     expected <- f(x, y, parameter, passes)
     start <- Sys.time()
