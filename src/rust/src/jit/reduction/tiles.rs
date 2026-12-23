@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    DOUBLE, Emitter, Expr, F, F64, F64X2, Group, I, I64, InstBuilder, MEM, Sequence, Slot, Stmt,
-    Value, offset_of,
+    Cells, DOUBLE, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
+    offset_of,
 };
 
 const BLOCK_ROWS: i64 = 1024;
@@ -144,8 +144,7 @@ impl Emitter<'_, '_> {
         };
         let span = self.b.ins().isub(len, first);
         let span = self.b.ins().smax(span, zero);
-        let complete = self.b.ins().band_imm_s(span, -4);
-        let end = self.b.ins().iadd(first, complete);
+        let (_, end) = self.full_groups(first, span, 4);
         let initial = self.b.ins().icmp(I::Equal, start, zero);
         let wide = self
             .b
@@ -169,36 +168,21 @@ impl Emitter<'_, '_> {
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);
         self.loop_test(run, done);
 
-        let rpos = self.counter(zero);
-        let rtop = self.loop_header();
-        let begin = self.b.use_var(rpos);
-        let next = self.b.ins().iadd_imm_s(begin, BLOCK_ROWS);
-        let end = self.b.ins().umin(next, rows);
-
-        let jpos = self.counter(first);
-        let jtop = self.loop_header();
-        let j = self.b.use_var(jpos);
-        let count = if tiles.plan.triangular {
-            self.b.ins().iadd_imm_s(j, 1)
-        } else {
-            width
-        };
-        let limit = self.b.ins().band_imm_s(count, -4);
-        let kpos = self.counter(zero);
-        let ktop = self.loop_header();
-        let k = self.b.use_var(kpos);
-        self.dot_tile(&tiles.plan, j, k, begin, end);
-        let next = self.b.ins().iadd_imm_s(k, 4);
-        self.b.def_var(kpos, next);
-        let finished = self.b.ins().icmp(I::Equal, next, limit);
-        self.loop_test(finished, ktop);
-        let next = self.b.ins().iadd_imm_s(j, 4);
-        self.b.def_var(jpos, next);
-        let finished = self.b.ins().icmp(I::Equal, next, stop);
-        self.loop_test(finished, jtop);
-        self.b.def_var(rpos, end);
-        let finished = self.b.ins().icmp(I::Equal, end, rows);
-        self.b.ins().brif(finished, done, &[], rtop, &[]);
+        let block = self.b.ins().iconst(I64, BLOCK_ROWS);
+        self.block_range(zero, rows, block, |this, (begin, end)| {
+            this.nonempty_range(first, stop, 4, |this, j| {
+                let count = if tiles.plan.triangular {
+                    this.b.ins().iadd_imm_s(j, 1)
+                } else {
+                    width
+                };
+                let limit = this.b.ins().band_imm_s(count, -4);
+                this.nonempty_range(zero, limit, 4, |this, k| {
+                    this.dot_tile(&tiles.plan, j, k, begin, end)
+                })
+            })
+        })?;
+        self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         self.write(out);
         Some(tiles)
@@ -209,19 +193,25 @@ impl Emitter<'_, '_> {
         let start = self.b.ins().imul(stride, column);
         let start = self.b.ins().iadd(start, row);
         let step = self.b.ins().imul_imm_s(stride, 8);
-        let mut p = [self.element_address(id, start); 4];
-        for c in 1..4 {
-            p[c] = self.b.ins().iadd(p[c - 1], step);
-        }
-        p
+        let base = self.element_address(id, start);
+        self.column_bases(base, Some(step))
     }
 
-    fn dot_tile(&mut self, plan: &Plan, j: Value, k: Value, begin: Value, end: Value) {
+    fn dot_tile(
+        &mut self,
+        plan: &Plan,
+        j: Value,
+        k: Value,
+        begin: Value,
+        end: Value,
+    ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
         let x = self.four_columns(plan.left, k, zero);
         let y = self.four_columns(plan.right, j, zero);
         let out = self.four_columns(plan.group.output.id, j, k);
-        let sums = [(); 8].map(|_| self.b.declare_var(F64X2));
+        let sums: [_; 8] = std::array::from_fn(|idx| {
+            self.accumulator(Cells::Pair(out[idx / 2], (idx % 2 * 16) as i32))
+        });
         // The private output carries the exact running values across blocks.
         // Only the first block starts with the literal from the R loop.
         let resume = self.b.create_block();
@@ -229,59 +219,39 @@ impl Emitter<'_, '_> {
         let first = self.b.ins().icmp_imm_s(I::Equal, begin, 0);
         self.loop_test(first, resume);
         let seed = self.b.ins().f64const(plan.group.seed);
-        let seed = self.b.ins().splat(F64X2, seed);
+        let seed = self.splat_pair(seed);
         for sum in sums {
-            self.b.def_var(sum, seed);
+            self.b.def_var(sum.value, seed);
         }
         self.b.ins().jump(ready, &[]);
         self.b.switch_to_block(resume);
-        for (idx, sum) in sums.into_iter().enumerate() {
-            let value = self
-                .b
-                .ins()
-                .load(F64X2, MEM, out[idx / 2], (idx % 2 * 16) as i32);
-            self.b.def_var(sum, value);
+        for sum in sums {
+            self.resume_accumulator(sum);
         }
         self.b.ins().jump(ready, &[]);
         self.b.switch_to_block(ready);
 
-        let pos = self.counter(begin);
-        let top = self.loop_header();
-        let i = self.b.use_var(pos);
-        let bytes = self.b.ins().imul_imm_s(i, 8);
-        let mut load = |p| {
-            let addr = self.b.ins().iadd(p, bytes);
-            self.b.ins().load(F64, MEM, addr, 0)
-        };
-        let a = x.map(&mut load);
-        let b = y.map(load);
-        let pairs = [0, 2].map(|c| {
-            let lo = self.b.ins().scalar_to_vector(F64X2, a[c]);
-            self.b.ins().insertlane(lo, a[c + 1], 1)
-        });
-        for (c, value) in b.into_iter().enumerate() {
-            let rhs = self.b.ins().splat(F64X2, value);
-            for (p, lhs) in pairs.into_iter().enumerate() {
-                let sum = sums[2 * c + p];
-                let old = self.b.use_var(sum);
-                let term = self.b.ins().fmul(lhs, rhs);
-                let next = self.b.ins().fadd(old, term);
-                self.b.def_var(sum, next);
+        self.nonempty_range(begin, end, 1, |this, i| {
+            let bytes = this.b.ins().imul_imm_s(i, 8);
+            let mut load = |p| {
+                let addr = this.b.ins().iadd(p, bytes);
+                this.load_cells(Cells::Scalar(addr, 0))
+            };
+            let a = x.map(&mut load);
+            let b = y.map(load);
+            let pairs = [0, 2].map(|c| this.pair(a[c], a[c + 1]));
+            for (c, value) in b.into_iter().enumerate() {
+                let rhs = this.splat_pair(value);
+                for (p, lhs) in pairs.into_iter().enumerate() {
+                    this.add_product(sums[2 * c + p], lhs, rhs);
+                }
             }
+            Some(())
+        })?;
+        for sum in sums {
+            self.store_reduction(sum);
         }
-        let next = self.b.ins().iadd_imm_s(i, 1);
-        self.b.def_var(pos, next);
-        let finished = self.b.ins().icmp(I::Equal, next, end);
-        self.loop_test(finished, top);
-        for (idx, sum) in sums.into_iter().enumerate() {
-            let value = self.b.use_var(sum);
-            let valid = self.b.ins().fcmp(F::Equal, value, value);
-            let ok = self.b.ins().vall_true(valid);
-            self.guard(ok);
-            self.b
-                .ins()
-                .store(MEM, value, out[idx / 2], (idx % 2 * 16) as i32);
-        }
+        Some(())
     }
 
     // Resume each column at the first result outside a full tile. A fully
@@ -307,7 +277,7 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         let skip = self.b.ins().select(covered, packed, zero);
         let elements = self.b.ins().imul(skip, rows);
-        self.count_simd(elements);
+        self.add_count(self.simd_elements, elements);
         let full = self.b.create_block();
         let done = self.b.create_block();
         let more = self.b.ins().icmp(I::UnsignedLessThan, skip, count);

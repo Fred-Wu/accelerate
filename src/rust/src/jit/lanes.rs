@@ -1,0 +1,161 @@
+//! Scalar and paired doubles in the numeric kernels. Locations describe
+//! physical storage. The strategy decides which logical cells share a pair.
+use super::{Emitter, F, F64, I64, InstBuilder, MEM, Value, Variable, variable};
+use cranelift_codegen::ir::{
+    Type,
+    types::{F64X2, I64X2},
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Cells {
+    Scalar(Value, i32),
+    Pair(Value, i32),
+    // Byte stride between lanes. A single-row tail can have zero stride.
+    Strided(Value, Value),
+}
+
+impl Cells {
+    fn ty(self) -> Type {
+        match self {
+            Self::Scalar(..) => F64,
+            Self::Pair(..) | Self::Strided(..) => F64X2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Accumulator {
+    pub(super) value: Variable,
+    dst: Cells,
+}
+
+impl Emitter<'_, '_> {
+    pub(super) fn broadcast(&mut self, x: Value) -> Value {
+        if self.lane_mask.is_some() {
+            self.splat_pair(x)
+        } else {
+            x
+        }
+    }
+
+    // Fold both validity bits across iterations.
+    pub(super) fn check_lanes(&mut self, x: Value) {
+        if let Some(mask) = self.lane_mask {
+            let previous = self.b.use_var(mask);
+            let valid = self.b.ins().fcmp(F::Equal, x, x);
+            let combined = self.b.ins().band(previous, valid);
+            self.b.def_var(mask, combined);
+        }
+    }
+
+    // A packed expression checks every assignment, even if a later store
+    // overwrites that value. Keep the mask local to this traversal.
+    pub(super) fn with_pairs(&mut self, emit: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
+        debug_assert!(self.lane_mask.is_none());
+        let ones = self.b.ins().iconst(I64, -1);
+        let initial = self.b.ins().splat(I64X2, ones);
+        let mask = variable(self.b, initial);
+        self.lane_mask = Some(mask);
+        let result = emit(self);
+        self.lane_mask = None;
+        result?;
+
+        let valid = self.b.use_var(mask);
+        let ok = self.b.ins().vall_true(valid);
+        self.guard(ok);
+        Some(())
+    }
+
+    pub(super) fn pair_range(
+        &mut self,
+        start: Value,
+        stop: Value,
+        emit: impl FnOnce(&mut Self, Value) -> Option<()>,
+    ) -> Option<()> {
+        self.with_pairs(|this| this.for_range(start, stop, 2, emit))
+    }
+
+    pub(super) fn splat_pair(&mut self, x: Value) -> Value {
+        self.b.ins().splat(F64X2, x)
+    }
+
+    pub(super) fn pair(&mut self, lo: Value, hi: Value) -> Value {
+        let lanes = self.b.ins().scalar_to_vector(F64X2, lo);
+        self.b.ins().insertlane(lanes, hi, 1)
+    }
+
+    pub(super) fn unpack_pair(&mut self, value: Value) -> [Value; 2] {
+        [0, 1].map(|lane| self.b.ins().extractlane(value, lane))
+    }
+
+    pub(super) fn load_cells(&mut self, cells: Cells) -> Value {
+        match cells {
+            Cells::Scalar(base, offset) | Cells::Pair(base, offset) => {
+                self.b.ins().load(cells.ty(), MEM, base, offset)
+            }
+            Cells::Strided(base, stride) => {
+                let high = self.b.ins().iadd(base, stride);
+                let lo = self.b.ins().load(F64, MEM, base, 0);
+                let hi = self.b.ins().load(F64, MEM, high, 0);
+                self.pair(lo, hi)
+            }
+        }
+    }
+
+    pub(super) fn store_cells(&mut self, cells: Cells, value: Value) {
+        debug_assert_eq!(cells.ty(), self.b.func.dfg.value_type(value));
+        match cells {
+            Cells::Scalar(base, offset) | Cells::Pair(base, offset) => {
+                self.b.ins().store(MEM, value, base, offset);
+            }
+            Cells::Strided(base, stride) => {
+                let [lo, hi] = self.unpack_pair(value);
+                let high = self.b.ins().iadd(base, stride);
+                self.b.ins().store(MEM, lo, base, 0);
+                self.b.ins().store(MEM, hi, high, 0);
+            }
+        }
+    }
+
+    // A reduction can seed the register from a literal on its first block
+    // and resume from the same destination on subsequent blocks.
+    pub(super) fn accumulator(&mut self, dst: Cells) -> Accumulator {
+        Accumulator {
+            value: self.b.declare_var(dst.ty()),
+            dst,
+        }
+    }
+
+    pub(super) fn resume_accumulator(&mut self, acc: Accumulator) {
+        let initial = self.load_cells(acc.dst);
+        self.b.def_var(acc.value, initial);
+    }
+
+    // Both operations must round separately, with no reassociation of terms.
+    pub(super) fn add_product(&mut self, acc: Accumulator, x: Value, y: Value) {
+        let term = self.b.ins().fmul(x, y);
+        let prior = self.b.use_var(acc.value);
+        let update = self.b.ins().fadd(prior, term);
+        self.b.def_var(acc.value, update);
+    }
+
+    // Only for recurrences that propagate NaN to the end of the fold.
+    pub(super) fn store_reduction(&mut self, acc: Accumulator) {
+        let value = self.b.use_var(acc.value);
+        let ok = match acc.dst {
+            Cells::Scalar(..) => self.b.ins().fcmp(F::Ordered, value, value),
+            Cells::Pair(..) | Cells::Strided(..) => {
+                let valid = self.b.ins().fcmp(F::Equal, value, value);
+                self.b.ins().vall_true(valid)
+            }
+        };
+        self.guard(ok);
+        self.store_cells(acc.dst, value);
+    }
+
+    // General packed expressions have already checked every assignment.
+    pub(super) fn store_prechecked(&mut self, acc: Accumulator) {
+        let value = self.b.use_var(acc.value);
+        self.store_cells(acc.dst, value);
+    }
+}

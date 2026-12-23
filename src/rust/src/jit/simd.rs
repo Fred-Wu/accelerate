@@ -1,8 +1,8 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! The callers supply the addresses and prove both lanes are in bounds.
-use super::{DOUBLE, Emitter, Expr, F, I, I32, I64, InstBuilder, Local, MEM, Number, Stmt, Value};
+use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
+use crate::jit::lanes::Cells;
 use crate::{INTEGER, functions::Target};
-use cranelift_codegen::ir::types::{F64X2, I64X2};
 
 #[derive(Clone, Copy)]
 pub(super) enum Input {
@@ -95,43 +95,6 @@ impl<'a> Plan<'a> {
 }
 
 impl Emitter<'_, '_> {
-    pub(super) fn broadcast(&mut self, x: Value) -> Value {
-        if self.lane_mask.is_some() {
-            self.b.ins().splat(F64X2, x)
-        } else {
-            x
-        }
-    }
-
-    // Fold both validity bits across iterations. Checking every assignment
-    // also catches a NaN in a temporary overwritten before the final result.
-    pub(super) fn check_lanes(&mut self, x: Value) {
-        if let Some(mask) = self.lane_mask {
-            let previous = self.b.use_var(mask);
-            let valid = self.b.ins().fcmp(F::Equal, x, x);
-            let combined = self.b.ins().band(previous, valid);
-            self.b.def_var(mask, combined);
-        }
-    }
-
-    pub(super) fn begin_pairs(&mut self) {
-        let mask = self.b.declare_var(I64X2);
-        let ones = self.b.ins().iconst(I64, -1);
-        let initial = self.b.ins().splat(I64X2, ones);
-        self.b.def_var(mask, initial);
-        self.lane_mask = Some(mask);
-    }
-
-    pub(super) fn finish_pairs(&mut self) -> Option<()> {
-        let mask = self.lane_mask.take()?;
-
-        // Output storage is private until all packed and scalar checks pass.
-        let valid = self.b.use_var(mask);
-        let ok = self.b.ins().vall_true(valid);
-        self.guard(ok);
-        Some(())
-    }
-
     pub(super) fn packed_values(&mut self, plan: &Plan, bytes: Value) -> Option<Vec<Local>> {
         let clean = self.b.ins().iconst(I32, 0);
         let empty = self.b.ins().f64const(0.);
@@ -148,7 +111,7 @@ impl Emitter<'_, '_> {
                 Input::Shared(owner) => self.scalar_value(packed[owner]),
                 Input::Buffer(base) => {
                     let addr = self.b.ins().iadd(base, bytes);
-                    self.b.ins().load(F64X2, MEM, addr, 0)
+                    self.load_cells(Cells::Pair(addr, 0))
                 }
             };
             packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
@@ -165,53 +128,36 @@ impl Emitter<'_, '_> {
     // Return the number of logical iterations completed. The original
     // emitter handles the tail and every non-contiguous traversal.
     pub(super) fn simd_prefix(&mut self, plan: Plan, count: Value, stride: Value) -> Option<Value> {
-        self.begin_pairs();
         let zero = self.b.ins().iconst(I64, 0);
         let magnitude = self.b.ins().iabs(stride);
         let unit = self.b.ins().icmp_imm_s(I::Equal, magnitude, 1);
         let even = self.b.ins().band_imm_s(count, -2);
         let limit = self.b.ins().select(unit, even, zero);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0);
-        let position = self.b.declare_var(I64);
-        self.b.def_var(position, zero);
-        let (top, end) = self.start_loop();
-        let k = self.b.use_var(position);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, k, limit);
-        self.loop_test(more, end);
-
-        let delta = self.b.ins().imul(k, stride);
-        let bytes = self.b.ins().imul_imm_s(delta, 8);
-        let packed = self.packed_values(&plan, bytes)?;
-        for (id, output) in plan.outputs {
-            let value = self.scalar_value(packed[id]);
-            match output {
-                Output::Buffer(base) => {
-                    let addr = self.b.ins().iadd(base, bytes);
-                    self.b.ins().store(MEM, value, addr, 0);
+        self.pair_range(zero, limit, |this, k| {
+            let delta = this.b.ins().imul(k, stride);
+            let bytes = this.b.ins().imul_imm_s(delta, 8);
+            let packed = this.packed_values(&plan, bytes)?;
+            for (id, output) in plan.outputs {
+                let value = this.scalar_value(packed[id]);
+                match output {
+                    Output::Buffer(base) => {
+                        let addr = this.b.ins().iadd(base, bytes);
+                        this.store_cells(Cells::Pair(addr, 0), value);
+                    }
+                    Output::Last => {
+                        // R retains the last logical iteration's local variables.
+                        let [lo, hi] = this.unpack_pair(value);
+                        let last = this.b.ins().select(descending, lo, hi);
+                        this.locals[id].kind = DOUBLE;
+                        this.b.def_var(this.locals[id].scalar, last);
+                    }
                 }
-                Output::Last => {
-                    // R retains the last logical iteration's local variables.
-                    let lo = self.b.ins().extractlane(value, 0);
-                    let hi = self.b.ins().extractlane(value, 1);
-                    let last = self.b.ins().select(descending, lo, hi);
-                    self.locals[id].kind = DOUBLE;
-                    self.b.def_var(self.locals[id].scalar, last);
-                }
+                this.write(id);
             }
-            self.write(id);
-        }
-        let next = self.b.ins().iadd_imm_s(k, 2);
-        self.b.def_var(position, next);
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(end);
-        self.finish_pairs()?;
-        self.count_simd(limit);
+            Some(())
+        })?;
+        self.add_count(self.simd_elements, limit);
         Some(limit)
-    }
-
-    pub(super) fn count_simd(&mut self, elements: Value) {
-        let previous = self.b.use_var(self.simd_elements);
-        let total = self.b.ins().iadd(previous, elements);
-        self.b.def_var(self.simd_elements, total);
     }
 }

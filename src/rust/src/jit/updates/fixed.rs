@@ -1,10 +1,13 @@
 //! Emit one guarded specialization for the first short rectangle. Each lane
 //! owns one complete ordered sum. The number of passes remains dynamic.
 use super::{
-    Emitter, Expr, F64, F64X2, I, I64, InstBuilder, MEM, Passes, REGISTER_COLUMNS, Slot, Source,
-    Stmt, Update, Value, prepared_count,
+    Emitter, Expr, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Source, Stmt, Update,
+    Value, prepared_count,
 };
-use crate::jit::{Block, F, Variable};
+use crate::jit::{
+    Block,
+    lanes::{Accumulator, Cells},
+};
 use std::mem::offset_of;
 
 struct Product {
@@ -59,7 +62,7 @@ impl Update<'_> {
 
 // A full row pair occupies the two lanes of one column. The odd row
 // instead pairs cells in adjacent columns. Only an odd final cell is scalar.
-enum Cells {
+enum Axis {
     Rows,
     Columns,
     Single,
@@ -68,9 +71,8 @@ enum Cells {
 struct Sum {
     row: usize,
     col: usize,
-    offset: i32,
-    cells: Cells,
-    value: Variable,
+    axis: Axis,
+    acc: Accumulator,
 }
 
 impl Emitter<'_, '_> {
@@ -132,12 +134,10 @@ impl Emitter<'_, '_> {
         if height % 2 != 0 {
             let passes = self.b.ins().isub(pass.end, pass.start);
             let elements = self.b.ins().imul_imm_s(passes, width & !1);
-            self.count_simd(elements);
+            self.add_count(self.simd_elements, elements);
         }
-        self.count_register_columns(columns);
-        let count = self.b.use_var(self.fixed_updates);
-        let next = self.b.ins().iadd_imm_s(count, 1);
-        self.b.def_var(self.fixed_updates, next);
+        self.add_count(self.register_columns, columns);
+        self.count_one(self.fixed_updates);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(general);
         Some(())
@@ -149,30 +149,45 @@ impl Emitter<'_, '_> {
             let odd = row + 1 == height;
             for col in (0..width).step_by(if odd { 2 } else { 1 }) {
                 let offset = ((col * height + row) * 8) as i32;
-                let (cells, init) = if !odd {
-                    (Cells::Rows, self.b.ins().load(F64X2, MEM, dst, offset))
+                let (axis, cells) = if !odd {
+                    (Axis::Rows, Cells::Pair(dst, offset))
                 } else if col + 1 == width {
-                    (Cells::Single, self.b.ins().load(F64, MEM, dst, offset))
+                    (Axis::Single, Cells::Scalar(dst, offset))
                 } else if height == 1 {
-                    (Cells::Columns, self.b.ins().load(F64X2, MEM, dst, offset))
+                    (Axis::Columns, Cells::Pair(dst, offset))
                 } else {
                     let addr = self.b.ins().iadd_imm_s(dst, i64::from(offset));
                     let step = self.b.ins().iconst(I64, height * 8);
-                    (Cells::Columns, self.load_pair(addr, step))
+                    (Axis::Columns, Cells::Strided(addr, step))
                 };
-                let value = self.b.declare_var(self.b.func.dfg.value_type(init));
-                self.b.def_var(value, init);
+                let acc = self.accumulator(cells);
+                self.resume_accumulator(acc);
                 sums.push(Sum {
                     row: row as usize,
                     col: col as usize,
-                    offset,
-                    cells,
-                    value,
+                    axis,
+                    acc,
                 });
             }
         }
 
         sums
+    }
+
+    // Pack consecutive inputs only when both cells belong to this tile.
+    fn tile_inputs(&mut self, base: Value, count: i64, packed: bool) -> Vec<Value> {
+        (0..count)
+            .step_by(if packed { 2 } else { 1 })
+            .map(|i| {
+                let offset = (8 * i) as i32;
+                let cells = if packed && i + 1 < count {
+                    Cells::Pair(base, offset)
+                } else {
+                    Cells::Scalar(base, offset)
+                };
+                self.load_cells(cells)
+            })
+            .collect()
     }
 
     fn fixed_tile(&mut self, p: &Product, first: Value, width: i64, pass: Passes) -> Option<()> {
@@ -192,73 +207,45 @@ impl Emitter<'_, '_> {
         self.each_pass(pass, |this, k| {
             let i = this.b.ins().imul_imm_s(k, p.height);
             let left = this.element_address(p.x, i);
-            let mut x = Vec::new();
-            for row in (0..p.height).step_by(2) {
-                let ty = if row + 1 == p.height { F64 } else { F64X2 };
-                x.push(this.b.ins().load(ty, MEM, left, (8 * row) as i32));
-            }
+            let x = this.tile_inputs(left, p.height, true);
             let step = if p.by_column { 8 } else { 8 * p.width };
             let bytes = this.b.ins().imul_imm_s(k, step);
             let packed = !p.by_column && p.height == 1;
-            let mut y = Vec::new();
-            if p.by_column {
-                for &base in &bases {
-                    let addr = this.b.ins().iadd(base, bytes);
-                    y.push(this.b.ins().load(F64, MEM, addr, 0));
-                }
+            let y = if p.by_column {
+                bases
+                    .iter()
+                    .map(|&base| {
+                        let addr = this.b.ins().iadd(base, bytes);
+                        this.load_cells(Cells::Scalar(addr, 0))
+                    })
+                    .collect()
             } else {
                 let right = this.b.ins().iadd(bases[0], bytes);
-                for j in (0..width).step_by(if packed { 2 } else { 1 }) {
-                    let ty = if packed && j + 1 < width { F64X2 } else { F64 };
-                    y.push(this.b.ins().load(ty, MEM, right, (8 * j) as i32));
-                }
-            }
+                this.tile_inputs(right, width, packed)
+            };
             for sum in &sums {
                 let a = x[sum.row / 2];
                 let j = if packed { sum.col / 2 } else { sum.col };
-                let (lhs, rhs) = match sum.cells {
-                    Cells::Rows => (a, this.b.ins().splat(F64X2, y[j])),
-                    Cells::Columns => {
+                let (lhs, rhs) = match sum.axis {
+                    Axis::Rows => (a, this.splat_pair(y[j])),
+                    Axis::Columns => {
                         let values = if packed {
                             y[j]
                         } else {
-                            let lo = this.b.ins().scalar_to_vector(F64X2, y[j]);
-                            this.b.ins().insertlane(lo, y[j + 1], 1)
+                            this.pair(y[j], y[j + 1])
                         };
-                        (this.b.ins().splat(F64X2, a), values)
+                        (this.splat_pair(a), values)
                     }
-                    Cells::Single => (a, y[j]),
+                    Axis::Single => (a, y[j]),
                 };
-                let term = this.b.ins().fmul(lhs, rhs);
-                let prior = this.b.use_var(sum.value);
-                let update = this.b.ins().fadd(prior, term);
-                this.b.def_var(sum.value, update);
+                this.add_product(sum.acc, lhs, rhs);
             }
             Some(())
         })?;
 
-        // In this exact recurrence a NaN persists through every later add.
-        // A failed guard discards the entire private output, including tiles
-        // that have already completed.
+        // A failed guard discards earlier tiles in the private output too.
         for sum in sums {
-            let value = self.b.use_var(sum.value);
-            let ok = if matches!(sum.cells, Cells::Single) {
-                self.b.ins().fcmp(F::Ordered, value, value)
-            } else {
-                let valid = self.b.ins().fcmp(F::Equal, value, value);
-                self.b.ins().vall_true(valid)
-            };
-            self.guard(ok);
-            if matches!(sum.cells, Cells::Columns) && p.height != 1 {
-                let lo = self.b.ins().extractlane(value, 0);
-                let hi = self.b.ins().extractlane(value, 1);
-                self.b.ins().store(MEM, lo, dst, sum.offset);
-                self.b
-                    .ins()
-                    .store(MEM, hi, dst, sum.offset + (p.height * 8) as i32);
-            } else {
-                self.b.ins().store(MEM, value, dst, sum.offset);
-            }
+            self.store_reduction(sum.acc);
         }
         Some(())
     }

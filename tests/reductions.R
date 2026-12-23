@@ -97,6 +97,52 @@ local({
     stopifnot(equal(g(a), gram(a)), counts(g)["runs"] == 1,
               counts(g)["simd_elements"] == lanes(9 * 45 - sum((1:9) %% 4)))
 
+    # Two ways to accumulate the same rectangle. Resume a reduction tile
+    # after 1,024 rows without seeding it again. Reuse both kernels as the
+    # output crosses the register, tile and scalar remainder boundaries.
+    dots <- function(a, x, y) {
+        for (j in seq_len(ncol(y))) {
+            for (i in seq_len(ncol(x))) {
+                s <- 0.5
+                for (k in seq_len(nrow(x))) s <- s + x[k, i] * y[k, j]
+                a[i, j] <- s
+            }
+        }
+        list(a, i, j, k)
+    }
+    add <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(y)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+        list(a, i, j, k)
+    }
+    reduce <- accelerate(dots)
+    update <- accelerate(add)
+    compare <- function(n, p, passes, invalid = FALSE) {
+        # Only the update reads its initial matrix. The first dot-product
+        # block must use the literal seed even when the destination differs.
+        dest <- matrix(-1, n, p)
+        initial <- matrix(0.5, n, p)
+        x <- matrix(seq_len(passes * n) / 11, passes)
+        y <- matrix(seq_len(passes * p) / 7, passes)
+        if (invalid) y[passes, p] <- NaN
+        expected <- dots(dest, x, y)
+        stopifnot(equal(reduce(dest, x, y), expected),
+                  equal(update(initial, t(x), y), expected),
+                  all(dest == -1), all(initial == 0.5))
+    }
+    compare(4L, 4L, 1025L)
+    compare(2L, 5L, 1L)
+    compare(5L, 5L, 1024L)
+    compare(4L, 4L, 1025L, invalid = TRUE)
+    compare(4L, 4L, 1025L)
+    for (f in list(reduce, update))
+        stopifnot(counts(f)["kernels"] == 1, counts(f)["runs"] == 4,
+                  counts(f)["retries"] == 1)
+    stopifnot(counts(update)["fixed_updates"] == lanes(2),
+              counts(update)["register_columns"] == lanes(4 + 5 + 4),
+              counts(reduce)["simd_elements"] == lanes(2 * 16 * 1025 + 25 * 1024))
+
     # A different row count per column prevents grouping.
     triangular <- function(x) {
         out <- numeric(ncol(x))

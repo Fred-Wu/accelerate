@@ -45,58 +45,47 @@ impl Emitter<'_, '_> {
         } else {
             zero
         };
-        let position = self.counter(start);
         let recycled: Vec<_> = access
             .iter()
-            .map(|mode| (*mode == Access::Recycle).then(|| self.counter(zero)))
+            .map(|mode| (*mode == Access::Recycle).then(|| super::variable(self.b, zero)))
             .collect();
 
-        let (top, end) = self.start_loop();
-        let i = self.b.use_var(position);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, i, len);
-        self.loop_test(more, end);
-        let mut locals = Vec::with_capacity(self.locals.len());
-        let clean = self.b.ins().iconst(I32, 0);
-        for id in 0..self.locals.len() {
-            let source = self.locals[id];
-            let value = match access.get(id) {
-                Some(Access::Linear | Access::Recycle) => {
-                    let index = if let Some(&Some(cursor)) = recycled.get(id) {
-                        self.recycle_index(cursor, source.buffer?.1, zero)
-                    } else {
-                        i
-                    };
-                    let address = self.element_address(id, index);
-                    self.load_element(id, address)
-                }
-                Some(Access::Shared(owner)) => {
-                    Number(self.scalar_value(locals[usize::from(*owner)]), source.kind)
-                }
-                _ => Number(self.scalar_value(source), source.kind),
-            };
-            let mut local = Local::new(self.b, source.role, value, clean);
-            local.buffer = source.buffer;
-            locals.push(local);
-        }
-        self.locals = locals;
-        self.statement(body, None)?;
-        let result = self.locals[output];
-        let value = self.scalar_value(result);
-        let addr = self.element_address(output, i);
-        self.store(addr, result.kind, value);
-        let next = self.b.ins().iadd_imm_s(i, 1);
-        self.b.def_var(position, next);
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(end);
+        self.for_range(start, len, 1, |this, i| {
+            let mut locals = Vec::with_capacity(this.locals.len());
+            let clean = this.b.ins().iconst(I32, 0);
+            for id in 0..this.locals.len() {
+                let source = this.locals[id];
+                let value = match access.get(id) {
+                    Some(Access::Linear | Access::Recycle) => {
+                        let index = if let Some(&Some(cursor)) = recycled.get(id) {
+                            this.recycle_index(cursor, source.buffer?.1, zero)
+                        } else {
+                            i
+                        };
+                        let address = this.element_address(id, index);
+                        this.load_element(id, address)
+                    }
+                    Some(Access::Shared(owner)) => {
+                        Number(this.scalar_value(locals[usize::from(*owner)]), source.kind)
+                    }
+                    _ => Number(this.scalar_value(source), source.kind),
+                };
+                let mut local = Local::new(this.b, source.role, value, clean);
+                local.buffer = source.buffer;
+                locals.push(local);
+            }
+            this.locals = locals;
+            this.statement(body, None)?;
+            let result = this.locals[output];
+            let value = this.scalar_value(result);
+            let addr = this.element_address(output, i);
+            this.store(addr, result.kind, value);
+            Some(())
+        })?;
         // Only the output buffer escapes this traversal.
+        let kind = self.locals[output].kind;
         self.locals.clear();
-        Some(result.kind)
-    }
-
-    pub(super) fn counter(&mut self, initial: Value) -> Variable {
-        let counter = self.b.declare_var(I64);
-        self.b.def_var(counter, initial);
-        counter
+        Some(kind)
     }
 
     // Exact recycling uses a wrapping cursor instead of a division per item.
