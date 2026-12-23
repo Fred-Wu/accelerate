@@ -165,15 +165,15 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-All three versions returned the same result for 100,000 values. With the ordinary export, `via_export()` still ran the loop in R. The compiled loop in `via_scalar()` called `step_cpp()` directly and was **64.6× faster** than `via_export()` in this run.
+All three versions returned the same result for 100,000 values. With the ordinary export, `via_export()` still ran the loop in R. The compiled loop in `via_scalar()` called `step_cpp()` directly and was **62.5× faster** than `via_export()` in this run.
 
-#### Rcpp benchmark with `native =` — accelerate 0.0.1 (21 December 2026)
+#### Rcpp benchmark with `native =` — accelerate 0.0.3 (23 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
-| `f(x)` — R loop calling the Rcpp export | 35.686 ms |
-| `via_export(x)` — `accelerate()` with the Rcpp export | 35.678 ms |
-| `via_scalar(x)` — `accelerate()` with the registered scalar | 0.552 ms |
+| `f(x)` — R loop calling the Rcpp export | 34.752 ms |
+| `via_export(x)` — `accelerate()` with the Rcpp export | 34.419 ms |
+| `via_scalar(x)` — `accelerate()` with the registered scalar | 0.551 ms |
 
 Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 
