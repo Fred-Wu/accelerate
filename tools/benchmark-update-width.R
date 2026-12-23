@@ -1,7 +1,9 @@
 # Rscript --vanilla tools/benchmark-update-width.R [results.csv]
-# Run separately with each installed package. Keep compilation out of the
-# cached timings and check the path and the result for every measured case.
+# For the 0.0.5 comparison run this file with each installed release and
+# compare the direct rows by shape and layout. The general rows measure
+# the same version's fallback. JIT time is separate from cached execution.
 library(accelerate)
+version <- as.character(packageVersion("accelerate"))
 
 updates <- list(
     jk = function(a, x, y) {
@@ -65,7 +67,7 @@ measure <- function(rows, columns, passes = 100000L, trials = 15L, repeats = 2L)
                       stats["runs"] == 1 + (trials + 1) * repeats)
             if ("fixed_updates" %in% names(stats))
                 stopifnot(stats["fixed_updates"] == if (specialized && j == 1L) stats["runs"] else 0)
-            data.frame(rows, columns, layout, passes, path = names(paths)[j],
+            data.frame(version, rows, columns, layout, passes, path = names(paths)[j],
                        jit_ms = stats[["compile_seconds"]] * 1000,
                        cached_ms = median(samples[, j]))
         }))

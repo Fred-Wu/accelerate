@@ -245,7 +245,7 @@ dispatch_loop <- function(ptr, original, plain) {
 loop_stats <- function(f) {
     counters <- c("kernels", "runs", "retries", "compile_seconds")
     native <- c(counters, "simd_elements", "update_panels", "register_columns", "compact_kernels",
-                "fixed_updates")
+                "fixed_updates", "unrolled_by_2", "unrolled_by_4")
     helper <- c(counters, "iterations", "direct", "inlined")
     visit <- function(x) {
         if (!is.call(x)) return(NULL)

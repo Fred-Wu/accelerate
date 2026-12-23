@@ -16,14 +16,68 @@ local({
     g <- accelerate(linear)
     total <- 0
     # The long case keeps packed values live across two interrupt checks.
-    for (n in c(1L, 2L, 7L, 8L, 0L, 9L, 262145L)) {
+    for (n in c(1:17, 0L, 262145L)) {
         x <- as.double(seq_len(n))
         stopifnot(equal(g(x, 2), linear(x, 2)))
         total <- total + paired(n)
         stopifnot(counts(g)["simd_elements"] == total)
     }
-    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 6,
-              counts(g)["retries"] == 1)
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 18,
+              counts(g)["retries"] == 1, counts(g)["unrolled_by_2"] == 0,
+              counts(g)["unrolled_by_4"] == as.integer(packed))
+
+    # The additional assignment limits this loop to two copies. Descending
+    # stores must retain the last local with and without a scalar tail.
+    backwards <- function(x, y) {
+        for (i in length(x):1L) {
+            z <- x[i] * 0.5
+            y[i] <- y[i] - z
+        }
+        list(y, z, i)
+    }
+    g <- accelerate(backwards)
+    total <- 0
+    for (n in 1:17) {
+        x <- seq_len(n) / 7
+        stopifnot(equal(g(x, x), backwards(x, x)))
+        total <- total + paired(n)
+    }
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 17,
+              counts(g)["unrolled_by_2"] == as.integer(packed),
+              counts(g)["unrolled_by_4"] == 0,
+              counts(g)["simd_elements"] == total)
+
+    # The four-copy path can end with two pairs, one pair, or both.
+    # A descending traversal keeps the low lane of the final pair.
+    copy <- function(x, y) {
+        for (i in length(x):1L) {
+            z <- x[i]
+            y[i] <- z
+        }
+        list(y, z, i)
+    }
+    g <- accelerate(copy)
+    for (n in 1:17) {
+        x <- seq_len(n) / 7
+        y <- numeric(n)
+        stopifnot(equal(g(x, y), copy(x, y)))
+    }
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 17,
+              counts(g)["unrolled_by_4"] == as.integer(packed),
+              counts(g)["simd_elements"] == total)
+
+    # Fail in each copy, each remaining pair and the scalar tail. No
+    # stores or successful work counts may escape an unsuccessful group.
+    g <- accelerate(linear)
+    x <- seq_len(15L) / 7
+    stopifnot(equal(g(x, 2), linear(x, 2)))
+    for (j in c(1L, 4L, 5L, 8L, 9L, 12L, 14L, 15L)) {
+        bad <- x
+        bad[j] <- NA_real_
+        stopifnot(equal(g(bad, 2), linear(bad, 2)))
+    }
+    stopifnot(counts(g)["runs"] == 1, counts(g)["retries"] == 8,
+              counts(g)["simd_elements"] == paired(15))
 
     # Fully paired, odd and reverse traversals retain the last scalar local.
     # An intermediate array read sees the assignment from the same iteration.
@@ -44,7 +98,8 @@ local({
         y <- rev(x)
         stopifnot(equal(g(x, y), reverse(x, y)))
     }
-    stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 2 * paired(6))
+    stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 2 * paired(6),
+              counts(g)["unrolled_by_2"] == 0, counts(g)["unrolled_by_4"] == 0)
 
     # A shift on a separate input is safe. An aliased R argument retains its
     # initial value while the destination updates its own elements in place.

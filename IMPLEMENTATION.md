@@ -1,4 +1,4 @@
-# accelerate 0.0.4
+# accelerate 0.0.5
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.4.tar.gz
+R CMD check accelerate_0.0.5.tar.gz
 ```
 
 ```r
@@ -129,9 +129,26 @@ Maps, independent indexed loops, reductions and matrix updates share two parts o
 
 The strategy also chooses when to check for missing values. General expressions accumulate a validity mask across every assignment. A reduction may check the final accumulator only when every later operation propagates a NaN. Both checks use the kernel's existing fallback path.
 
+### Choosing an unroll factor
+
+For independent packed arithmetic and fixed matrix products, `LoopCost` in `jit/range.rs` estimates the cost of the loop body at JIT time and chooses how many copies to emit per iteration. Cranelift still emits 128-bit vectors containing two doubles.
+
+The compiler tries four copies, then two. The group must fit both budgets below. If neither factor fits, it emits the original loop.
+
+- **Work** is at most 32 estimated operations including loads. Packed expressions count arithmetic, output stores and two validity operations per assignment. Division counts as four operations. Fixed products count a multiply and an add per sum and allow for broadcasts or lane insertion.
+- **Register use** is at most 14 estimated live values, leaving room for temporaries on a target with 16 vector registers. The estimate adds the loaded operands of all copies to the persistent validity mask and scalar broadcasts, or to the live tile accumulators. A strided input can need more loads than a packed one.
+
+These limits are heuristics. The compiler uses the layout and expression available during compilation. It does not specialise on the trip count. For an independent loop, four copies cover eight elements. For a fixed product, four copies cover four successive passes through the same sums. The pass offsets are constants, and each multiply and add still rounds separately in source order.
+
+`unrolled_range` rounds down the span from its actual start to a whole number of groups. A shorter span skips the main loop. The remainder runs in source order as up to two straight-line groups. A four-copy loop can have two steps left followed by one final step. A two-copy loop can have one step left. Each step processes a pair of doubles or one matrix pass. Each group advances the interrupt counter by its actual step count. The validity mask covers all copies and remaining pairs. The caller handles any odd scalar element. General matrix panels, ordered reductions and scalar recurrences retain their original traversal.
+
+The internal `loop_stats()` fields `unrolled_by_2` and `unrolled_by_4` count loop headers emitted at each factor across the cached kernels. These counts stay fixed when a call reuses a kernel with a different input length. The work counters count logical elements once per successful execution.
+
+Run `Rscript --vanilla tools/benchmark-unrolling.R results.csv` with each installed release to compare ascending and descending indexed loops and repeated one-row, two-column matrix updates in both input layouts. The cases span short remainders, complete groups and long vectors. Each call makes approximately 1,048,576 cell updates. The script checks results against R and reports the compiled kernel's JIT time separately from median cached execution.
+
 ### SIMD vectorisation
 
-On x86-64 and ARM64, `jit/simd.rs` generates one packed loop for element-wise expressions and independent iterations of explicit loops. Both use the same scalar arithmetic emitter with Cranelift `f64x2` values. Eligible expressions use doubles, unary signs, addition, subtraction, multiplication, division and local assignments. A base R power with a literal exponent of two multiplies the evaluated base by itself.
+On x86-64 and ARM64, `jit/simd.rs` generates packed loops for element-wise expressions and independent iterations of explicit loops. Both use the same scalar arithmetic emitter with Cranelift `f64x2` values. Eligible expressions use doubles, unary signs, addition, subtraction, multiplication, division and local assignments. A base R power with a literal exponent of two multiplies the evaluated base by itself.
 
 The compiler checks how each input and output is accessed before it generates the packed loop.
 
@@ -172,7 +189,7 @@ For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x
 
 When the compiler sees this exact product or the `y[j, k]` variant, `jit/updates/fixed.rs` specialises the code for the initial rectangle if it has one to four rows and one to 16 columns. The compiler uses dimensions already available at loop entry. It checks the logical dimensions and any assumed storage strides on every call. The number of passes and the column stride of `y[k, j]` remain dynamic. A different shape reuses the general code in the same kernel. Shapes do not enter the cache key.
 
-A tile holds at most eight two-lane running sums. Its maximum width is 16 columns for one row, eight for two rows and four for three or four rows. Full tiles share one pass loop and a partial tile has its own. Each pass loads the relevant elements of `x[, k]` once per tile. A pair of rows occupies one vector in each column. In an odd final row, adjacent columns share a vector. Only an unpaired final cell needs a scalar accumulator. For this recurrence any NaN persists through all subsequent additions, so the kernel checks each sum before storing it in the private output. A failed check discards the whole call.
+A tile holds at most eight two-lane running sums. Its maximum width is 16 columns for one row, eight for two rows and four for three or four rows. Full tiles share a pass traversal and a partial tile has its own. Each pass loads the relevant elements of `x[, k]` once per tile. A pair of rows occupies one vector in each column. In an odd final row, adjacent columns share a vector. Only an unpaired final cell needs a scalar accumulator. For this recurrence any NaN persists through all subsequent additions, so the kernel checks each sum before storing it in the private output. A failed check discards the whole call.
 
 The general path in `jit/updates/registers.rs` keeps one or two rows and up to 16 columns in registers in groups of four columns. It handles remaining columns individually. For a single row, both lanes of an individual column address the same valid element. This path also handles other supported expressions and padded storage. It checks every assignment. Both paths poll for interrupts in the pass loop.
 
@@ -242,7 +259,7 @@ A failed search resumes R bytecode at the first unprocessed position. When a sea
 - Sequences include `seq_along(x)`, `seq_len(n)`, direct iteration over a plain vector, ascending and descending integer ranges `a:b`, and `seq(from, to, by)` or `seq.int(from, to, by)`. The step is optional. The compiler accepts positional arguments and the exact names `from`, `to` and `by`. It computes stepped values from the position to avoid accumulated rounding error. R handles cases where the sequence's type or rounding depends on runtime details, including some `seq.int` steps. Direct iteration over a vector modified by the loop uses R to preserve the original sequence. Control flow includes `while`, `repeat`, nested loops, statement `if` and `else`, `break` and `next`.
 - Scalars and plain vectors use logical, integer or double storage. Matrices can carry a two-element dimension attribute. Element access uses one-based integral subscripts and R's column-major layout. The compiler supports local assignments, arithmetic with `+`, `-`, `*`, `/`, `^`, `%%`, `%/%`, comparisons, `!`, `&`, `|`, `&&`, `||`, `xor`, `length`, `nrow` and `ncol`. The scalar function table lists the supported calls inside numerical expressions.
 - Class dispatch, names, active or locked bindings, nonlocal state, type-changing assignments and general delayed expressions can select R execution. Body inspection and call-stack introspection may observe the transformation. Keep an original function for those uses.
-- The syntax limits are 512 nodes, 64 variables and depth 64 per plan. Native loops have no cumulative iteration budget. All loop headers in a kernel share a counter. Every 65,536 visits, a generated helper saves the live registers and calls R's interrupt check under `R_tryCatch`. An interrupt or time limit exits the kernel, restores reused buffers and signals the condition in R without replaying the loop.
+- The syntax limits are 512 nodes, 64 variables and depth 64 per plan. Native loops have no cumulative iteration budget. All loop headers in a kernel share a counter. An unrolled header advances the counter by the number of copies. Whenever a step reaches or crosses a multiple of 65,536, a generated helper saves the live registers and calls R's interrupt check under `R_tryCatch`. This also works when a preceding loop leaves the counter misaligned. An interrupt or time limit exits the kernel, restores reused buffers and signals the condition in R without replaying the loop.
 
 ### Subscript checks by loop form
 
@@ -283,12 +300,10 @@ All jobs use stable Rust. Linux container system dependency setup has a five-min
 
 ### Least-squares benchmark
 
-Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root. The default design has 100,000 rows and 10 columns including the intercept. Supply two integers to change the row and column counts.
+Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root with a release build installed. The default design has 100,000 rows and 10 columns including the intercept. Supply `1000000 50` for the README case.
 
-The benchmark times the same nested loops in R and with `accelerate()`. The `ols()` function computes the upper triangle of `X'X`, mirrors it into the lower triangle and computes `X'y` in a separate pass so the compiler can group independent dot products across columns. It calls the supplied factorisation function on the full matrix.
+`qr_factor(x)` computes the unpivoted Householder QR factorisation of the design alone. The upper triangle of `qr` holds the triangular factor. Below the diagonal, column `k` stores the tail of the reflector vector whose first active entry is one. The corresponding weight is `tau[k]`. The example assumes well-scaled, full-rank inputs and rejects a remaining column norm at most `1e-7` times the norm of the leading entries.
 
-`lu_factor()` uses partial pivoting. At each step it swaps whole rows, including previously computed multipliers, and records the row permutation. It divides the entries below the pivot by the pivot and applies a rank-one update to the trailing submatrix in column order. The returned matrix stores the strict lower triangle of unit lower triangular `L` and the upper triangle of `U`. The factors satisfy `A[perm, ] = L %*% U`. The solver permutes `X'y` and uses forward and back substitution to obtain the coefficients.
+`ols(x, y, factorise)` calls `factorise(x)`, applies the stored reflectors in order to compute `Qᵀy` and solves the triangular system by back substitution. The response plays no part in the factorisation.
 
-The plain call passes `lu_factor` to `ols()`. The accelerated timing includes both calls to `accelerate()` and the first call to `ols_fast(x, y, lu_fast)`, including JIT compilation. The comparison uses base R and Matrix for `crossprod()` and `solve()`, and `stats::lm.fit()` for a QR reference. Each method runs once. Data preparation and conversion to Matrix objects take place before timing.
-
-The results compare each method’s coefficients with the QR solution. The script checks that the two loop implementations agree exactly and that the residual is orthogonal to the design columns within tolerance. It checks native execution separately for OLS and LU and reports the number of plans, compiled kernels, native runs and retries. A separate untimed case exercises two successive row swaps. When sourced, the returned data frame includes the per-plan counters and coefficient estimates in its `plans` and `estimates` attributes.
+The plain call passes `qr_factor` to `ols()`. The accelerated version compiles the two functions separately and passes `qr_fast` to `ols_fast()`. The first timing includes both calls to `accelerate()` and the first fit. Five more fits reuse compiled code and recompute the factors. The script checks native execution for both functions, bitwise agreement with the plain loops, agreement with `qr.solve()` and `stats::lm.fit()`, and residual orthogonality. An untimed case reconstructs the design from its factors and checks rejection of a dependent column.

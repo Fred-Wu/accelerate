@@ -191,23 +191,18 @@ impl Emitter<'_, '_> {
                 }
         };
         let mut block_rows = true;
-        if !simd::arithmetic(rhs, &mut |id, at| {
+        simd::arithmetic_cost(rhs, &mut |id, at| {
             block_rows &= id != dst;
             input(id, at)
-        }) {
-            return None;
-        }
+        })?;
         if !rest.is_empty() {
             let [Stmt::Set(out, at, value)] = rest else {
                 return None;
             };
-            if *out != dst
-                || at.len() != 2
-                || !input(*out, at)
-                || !simd::arithmetic(value, &mut |id, at| id == *t || input(id, at))
-            {
+            if *out != dst || at.len() != 2 || !input(*out, at) {
                 return None;
             }
+            simd::arithmetic_cost(value, &mut |id, at| id == *t || input(id, at))?;
             block_rows = false;
         }
         Some((Some(*t), block_rows))
@@ -475,7 +470,7 @@ impl Emitter<'_, '_> {
         pass: Passes,
         emit: impl FnOnce(&mut Self, Value) -> Option<()>,
     ) -> Option<()> {
-        self.nonempty_loop(pass.start, pass.end, |this, k| {
+        self.nonempty_loop(pass.start, pass.end, 1, |this, k| {
             let next = this.b.ins().iadd_imm_s(k, 1);
             this.locals[pass.id].index = Some(LoopIndex {
                 one_based: next,
@@ -557,7 +552,7 @@ impl Emitter<'_, '_> {
             self.b.switch_to_block(ready);
         }
 
-        self.pair_range(first, even, |this, i| {
+        self.pair_range(first, even, 1, |this, i| {
             let bytes = this.b.ins().imul_imm_s(i, 8);
             for (id, source) in plan.sources.iter().enumerate() {
                 if matches!(source, Some(Source::Row | Source::RowByPass)) {
@@ -569,13 +564,13 @@ impl Emitter<'_, '_> {
                     plan.pairs.inputs[id] = Input::Packed(this.load_cells(Cells::Pair(addr, 0)));
                 }
             }
-            for (base, inputs) in columns {
-                for (id, input) in inputs {
+            for (base, inputs) in &columns {
+                for &(id, input) in inputs {
                     plan.pairs.inputs[id] = input;
                 }
                 let values = this.packed_values(&plan.pairs, bytes)?;
                 let result = this.scalar_value(values[plan.dst]);
-                let addr = this.b.ins().iadd(base, bytes);
+                let addr = this.b.ins().iadd(*base, bytes);
                 this.store_cells(Cells::Pair(addr, 0), result);
             }
             Some(())

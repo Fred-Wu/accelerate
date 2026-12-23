@@ -435,8 +435,10 @@ fn stats(ptr: Robj) -> Robj {
             cache.simd_elements as f64,
             cache.update_panels as f64,
             cache.register_columns as f64,
-            kernels.filter(|kernel| kernel.compact_updates).count() as f64,
+            kernels.clone().filter(|k| k.compact_updates).count() as f64,
             cache.fixed_updates as f64,
+            kernels.clone().map(|k| k.unrolled.by_two).sum::<usize>() as f64,
+            kernels.map(|k| k.unrolled.by_four).sum::<usize>() as f64,
         ]);
     }
     counts.into()

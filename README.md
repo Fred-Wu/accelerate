@@ -12,7 +12,20 @@ R handles operations that **accelerate** does not compile, such as matrix multip
 
 ## Installation
 
-Installing from GitHub with [devtools](https://devtools.r-lib.org/) requires 64-bit R 4.6.0 or later, [Cargo](https://doc.rust-lang.org/cargo/) and [rustc](https://doc.rust-lang.org/rustc/) 1.97 or later, and R build tools with a C++17 compiler. The package includes the [Rust](https://rust-lang.org/) dependencies.
+### Requirements
+
+| Component | Version | Required for |
+| --- | --- | --- |
+| [R](https://cloud.r-project.org/) | $\geq$ 4.6.0, 64-bit | Running **accelerate**. The `compiler` package ships with R. |
+| R package [`Rcpp`](https://cran.r-project.org/package=Rcpp) | $\geq$ 1.1.1-1.1 | Headers for the source build and the Rcpp example below |
+| [Cargo and rustc](https://www.rust-lang.org/tools/install) | Both $\geq$ 1.97 | Building from source |
+| [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support | Compiling and linking the package and the Rcpp example |
+
+The package bundles its Rust dependencies.
+
+### Install from GitHub
+
+The following commands use [devtools](https://devtools.r-lib.org/). You can also build a local checkout with `R CMD INSTALL .`.
 
 ```r
 # install.packages("devtools")  # Run once if needed

@@ -97,12 +97,14 @@ check(function(n) {
     s
 }, 100000000L)
 
-# Interrupt repeated invocations of a specialized five-column update.
+# Interrupt a specialized update in a full group and in the remainder.
+# With two columns, one outer header plus 65,535 passes places each
+# interrupt poll on the final single step of a four-copy traversal.
 # Even completed inner rectangles must not contribute to the failed call.
-local({
-    a <- matrix(1, 1L, 5L)
-    x <- matrix(1, 1L, 65538L)
-    y <- matrix(1, 5L, ncol(x))
+local(for (cols in c(5L, 2L)) {
+    a <- matrix(1, 1L, cols)
+    x <- matrix(1, 1L, if (cols == 2L) 65535L else 65538L)
+    y <- matrix(1, cols, ncol(x))
     g <- accelerate(function(a, x, y, n) {
         for (batch in seq_len(n))
             for (k in seq_len(ncol(x)))
@@ -118,7 +120,9 @@ local({
     stopifnot(identical(run(1L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
-        stopifnot(before["fixed_updates"] == 1)
+        stopifnot(before["fixed_updates"] == 1,
+                  before["unrolled_by_4"] == as.integer(cols == 2L),
+                  before["unrolled_by_2"] == as.integer(cols == 5L))
     result <- limited(run, 100000L)
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),

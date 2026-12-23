@@ -70,9 +70,15 @@ impl Emitter<'_, '_> {
         &mut self,
         start: Value,
         stop: Value,
-        emit: impl FnOnce(&mut Self, Value) -> Option<()>,
+        factor: i64,
+        mut emit: impl FnMut(&mut Self, Value) -> Option<()>,
     ) -> Option<()> {
-        self.with_pairs(|this| this.for_range(start, stop, 2, emit))
+        self.with_pairs(|this| {
+            this.unrolled_range(start, stop, 2, factor, |this, first, offset| {
+                let i = this.b.ins().iadd_imm_s(first, offset);
+                emit(this, i)
+            })
+        })
     }
 
     pub(super) fn splat_pair(&mut self, x: Value) -> Value {

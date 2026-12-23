@@ -53,14 +53,33 @@ impl Emitter<'_, '_> {
     // Share the counter across nested loops. Every back edge, including
     // next, reaches a header even when the loop has no finite bound.
     pub(super) fn loop_header(&mut self) -> Block {
-        self.has_loops = true;
+        self.group_header(1)
+    }
+
+    pub(super) fn group_header(&mut self, factor: i64) -> Block {
+        // Record full loop headers only. A straight-line tail may poll
+        // for two steps without emitting another loop.
+        match factor {
+            2 => self.unrolled.by_two += 1,
+            4 => self.unrolled.by_four += 1,
+            _ => {}
+        }
         let top = self.b.create_block();
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(top);
+        self.poll_group(factor);
+        top
+    }
+
+    pub(super) fn poll_group(&mut self, factor: i64) {
+        debug_assert!(factor > 0 && factor <= 65536 && (factor & (factor - 1)) == 0);
+        self.has_loops = true;
         let count = self.b.use_var(self.poll_count);
-        let next = self.b.ins().iadd_imm_s(count, 1);
+        let next = self.b.ins().iadd_imm_s(count, factor);
         self.b.def_var(self.poll_count, next);
-        let skip = self.b.ins().band_imm_s(next, 0xffff);
+        // Poll if this group crosses a multiple of 65536. Other loops can
+        // leave the shared count unaligned, so test the whole first group.
+        let skip = self.b.ins().band_imm_s(next, 65536 - factor);
         let check = self.b.create_block();
         let resume = self.b.create_block();
         self.b.set_cold_block(check);
@@ -75,6 +94,5 @@ impl Emitter<'_, '_> {
         let ok = self.b.ins().icmp_imm_s(I::Equal, result, nil as i64);
         self.b.ins().brif(ok, resume, &[], self.bail, &[]);
         self.b.switch_to_block(resume);
-        top
     }
 }

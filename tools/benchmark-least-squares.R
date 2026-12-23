@@ -1,165 +1,162 @@
 # Rscript --vanilla tools/benchmark-least-squares.R [rows columns]
-# Or source("tools/benchmark-least-squares.R") from the project root.
-# The loop solver assumes a well-conditioned, full-rank design.
+# Use an installed release build. The README uses 1000000 50.
+library(accelerate)
+
+# Unpivoted Householder QR for well-scaled, full-rank double matrices.
+qr_factor <- function(x) {
+    n <- nrow(x)
+    p <- ncol(x)
+    if (p < 1L || n < p) stop("Expected at least as many rows as columns")
+    v <- numeric(n)
+    tau <- numeric(p)
+    singular <- FALSE
+
+    for (k in seq_len(p)) {
+        norm2 <- 0
+        for (i in k:n) norm2 <- norm2 + x[i, k] * x[i, k]
+        upper2 <- 0
+        if (k > 1L) {
+            for (h in seq_len(k - 1L)) upper2 <- upper2 + x[h, k] * x[h, k]
+        }
+        if (norm2 <= 1e-14 * upper2) {
+            singular <- TRUE
+            break
+        }
+
+        # Choose the opposite sign to avoid cancellation in the reflector.
+        diagonal <- sqrt(norm2)
+        if (x[k, k] >= 0) diagonal <- -diagonal
+        leading <- x[k, k] - diagonal
+        tau[k] <- -leading / diagonal
+        x[k, k] <- diagonal
+        v[k] <- 1
+        if (k < n) {
+            for (r in (k + 1L):n) {
+                v[r] <- x[r, k] / leading
+                x[r, k] <- v[r]
+            }
+        }
+
+        # Apply the reflector to the remaining columns of x.
+        if (k < p) {
+            for (j in (k + 1L):p) {
+                dot <- 0
+                for (t in k:n) dot <- dot + v[t] * x[t, j]
+                scale <- tau[k] * dot
+                for (row in k:n) x[row, j] <- x[row, j] - v[row] * scale
+            }
+        }
+    }
+    if (singular) stop("Rank-deficient design")
+    # R occupies the upper triangle. Reflector tails are stored below it.
+    list(qr = x, tau = tau)
+}
+
+ols <- function(x, y, factorise) {
+    n <- nrow(x)
+    p <- ncol(x)
+    if (length(y) != n) stop("Incompatible dimensions")
+    factors <- factorise(x)
+    a <- factors$qr
+    tau <- factors$tau
+
+    # Apply the stored reflectors in order to compute Q' y.
+    for (k in seq_len(p)) {
+        dot <- y[k]
+        if (k < n) {
+            for (i in (k + 1L):n) dot <- dot + a[i, k] * y[i]
+        }
+        scale <- tau[k] * dot
+        y[k] <- y[k] - scale
+        if (k < n) {
+            for (r in (k + 1L):n) y[r] <- y[r] - a[r, k] * scale
+        }
+    }
+
+    # Solve R beta = (Q' y)[1:p] by back substitution.
+    beta <- y[seq_len(p)]
+    for (j in p:1L) {
+        beta[j] <- beta[j] / a[j, j]
+        if (j > 1L) {
+            for (i in seq_len(j - 1L)) beta[i] <- beta[i] - a[i, j] * beta[j]
+        }
+    }
+    beta
+}
 
 local({
     args <- if (interactive()) character() else commandArgs(trailingOnly = TRUE)
     dims <- if (length(args)) as.numeric(args) else c(100000, 10)
     stopifnot(length(dims) == 2L, all(is.finite(dims)), all(dims == floor(dims)),
-              dims[2L] >= 1, dims[1L] > dims[2L], prod(dims) <= .Machine$integer.max)
+              dims[2L] >= 1, dims[1L] > dims[2L],
+              prod(dims) <= .Machine$integer.max)
     n <- as.integer(dims[1L])
     p <- as.integer(dims[2L])
-    if (file.exists("inst/include/accelerate.h")) {
-        devtools::load_all(".", quiet = TRUE, export_all = FALSE)
-    } else {
-        library(accelerate)
-    }
-    if (!requireNamespace("Matrix", quietly = TRUE)) stop("Install Matrix to run this benchmark")
-
-    lu_factor <- function(a) {
-        n <- nrow(a)
-        if (!is.matrix(a) || n < 1L || ncol(a) != n) stop("Expected a square matrix")
-        if (!is.numeric(a) || any(!is.finite(a))) stop("Expected finite numeric entries")
-        perm <- seq_len(n)
-        singular <- FALSE
-
-        for (k in seq_len(n)) {
-            # Pivot on the largest absolute entry and swap whole rows.
-            pivot <- k
-            for (r in k:n) {
-                if (abs(a[r, k]) > abs(a[pivot, k])) pivot <- r
-            }
-            if (a[pivot, k] == 0) {
-                singular <- TRUE
-                break
-            }
-            if (pivot != k) {
-                for (col in seq_len(n)) {
-                    tmp <- a[k, col]
-                    a[k, col] <- a[pivot, col]
-                    a[pivot, col] <- tmp
-                }
-                old <- perm[k]
-                perm[k] <- perm[pivot]
-                perm[pivot] <- old
-            }
-
-            # Scale the column and apply a rank-one update, one column at a time.
-            if (k < n) {
-                for (i in (k + 1L):n) a[i, k] <- a[i, k] / a[k, k]
-                for (j in (k + 1L):n) {
-                    u <- a[k, j]
-                    for (row in (k + 1L):n) a[row, j] <- a[row, j] - a[row, k] * u
-                }
-            }
-        }
-        if (singular) stop("Singular matrix")
-        list(lu = a, perm = perm)
-    }
-
-    ols <- function(x, y, factorise) {
-        n <- nrow(x)
-        p <- ncol(x)
-        if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
-        a <- matrix(0, p, p)
-        b <- numeric(p)
-
-        # Form the upper triangle of X'X and mirror it for LU.
-        for (j in seq_len(p)) {
-            for (k in seq_len(j)) {
-                s <- 0
-                for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
-                a[k, j] <- s
-            }
-        }
-        if (p > 1L) {
-            for (j in seq_len(p - 1L)) {
-                for (i in (j + 1L):p) a[i, j] <- a[j, i]
-            }
-        }
-
-        # Compute X'y in a separate pass over the columns.
-        for (j in seq_len(p)) {
-            s <- 0
-            for (i in seq_len(n)) s <- s + x[i, j] * y[i]
-            b[j] <- s
-        }
-
-        # Permute X'y and solve with the unit lower triangular factor L.
-        factors <- factorise(a)
-        a <- factors$lu
-        b <- b[factors$perm]
-        if (p > 1L) {
-            for (j in seq_len(p - 1L)) {
-                for (i in (j + 1L):p) b[i] <- b[i] - a[i, j] * b[j]
-            }
-        }
-
-        # Back substitute with the upper triangular factor U.
-        for (j in p:1L) {
-            b[j] <- b[j] / a[j, j]
-            if (j > 1L) {
-                for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
-            }
-        }
-        b
-    }
-    # Match the README's top-level functions for R byte compilation.
-    environment(lu_factor) <- globalenv()
-    environment(ols) <- globalenv()
-
-    # The intercept counts toward p. Keep generation and conversions untimed.
     set.seed(123L)
     x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
     y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
-    mx <- Matrix::Matrix(x, sparse = FALSE)
-    my <- Matrix::Matrix(y, sparse = FALSE)
 
+    cat(sprintf("accelerate %s, %s, %s, %d rows, %d columns\n",
+                packageVersion("accelerate"), R.version.string, R.version$platform, n, p))
     elapsed <- function(expr) system.time(expr)[["elapsed"]]
     times <- c(
-        "Plain R loops" = elapsed(beta_loop <- ols(x, y, lu_factor)),
-        "Accelerated OLS and LU, first call" = elapsed({
-            lu_fast <- accelerate::accelerate(lu_factor)
-            ols_fast <- accelerate::accelerate(ols)
-            beta_fast <- ols_fast(x, y, lu_fast)
+        "Plain R Householder QR" = elapsed(beta_loop <- ols(x, y, qr_factor)),
+        "Accelerated OLS and QR, first call" = elapsed({
+            qr_fast <- accelerate(qr_factor)
+            ols_fast <- accelerate(ols)
+            beta_fast <- ols_fast(x, y, qr_fast)
         }),
-        "Base R crossprod and solve" = elapsed(beta_base <- solve(crossprod(x), crossprod(x, y))),
-        "Matrix crossprod and solve" = elapsed({
-            beta_matrix <- Matrix::solve(Matrix::crossprod(mx), Matrix::crossprod(mx, my))
-        }),
-        "stats::lm.fit (QR)" = elapsed(beta_qr <- stats::lm.fit(x, y)$coefficients)
+        "Accelerated OLS and QR, cached median" = median(replicate(5L, {
+            seconds <- elapsed(beta_cached <- ols_fast(x, y, qr_fast))
+            stopifnot(identical(beta_cached, beta_fast, num.eq = FALSE))
+            seconds
+        })),
+        "Base R qr.solve" = elapsed(beta_base <- qr.solve(x, y)),
+        "stats::lm.fit" = elapsed(beta_qr <- stats::lm.fit(x, y)$coefficients)
     )
 
-    # Check the coefficients and inspect the timed call without running it again.
-    estimates <- list(beta_loop, beta_fast, beta_base, beta_matrix, beta_qr)
+    estimates <- list(beta_loop, beta_fast, beta_fast, beta_base, beta_qr)
     names(estimates) <- names(times)
-    stopifnot(all(lengths(estimates) == p), identical(beta_loop, beta_fast))
-    errors <- vapply(estimates, function(b) max(abs(as.numeric(b) - beta_qr)), numeric(1L))
+    stopifnot(all(lengths(estimates) == p), identical(beta_loop, beta_fast, num.eq = FALSE))
+    errors <- vapply(estimates, function(b) max(abs(b - beta_qr)), numeric(1L))
     normal_error <- max(abs(crossprod(x, y - x %*% beta_fast))) / n
     stopifnot(all(errors < 1e-9), normal_error < 1e-9)
 
+    qr_plans <- accelerate:::loop_stats(qr_fast)
     ols_plans <- accelerate:::loop_stats(ols_fast)
-    lu_plans <- accelerate:::loop_stats(lu_fast)
-    plans <- c(ols_plans, lu_plans)
+    plans <- c(qr_plans, ols_plans)
     runs <- function(plans) sum(vapply(plans, `[[`, numeric(1L), "runs"))
     total <- function(field) sum(vapply(plans, `[[`, numeric(1L), field))
-    stopifnot(runs(ols_plans) > 0, runs(lu_plans) > 0, total("retries") == 0)
+    stopifnot(runs(qr_plans) >= 6, runs(ols_plans) >= 6, total("retries") == 0)
+    # The first reflector tail needs two entries to use a SIMD pair.
+    if (n >= 3L && R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(total("simd_elements") > 0)
     result <- data.frame(method = names(times), elapsed_s = unname(times),
-                         max_abs_diff_vs_qr = unname(errors))
+                         max_abs_diff_vs_lm = unname(errors))
     print(result, row.names = FALSE)
+    cat(sprintf("Plain R / accelerated first call = %.2fx\n", times[1L] / times[2L]))
     cat(sprintf("Plans = %d, kernels = %d, native runs = %d, retries = %d\n",
                 length(plans), total("kernels"), total("runs"), total("retries")))
-    cat(sprintf("OLS native runs = %d, LU native runs = %d\n", runs(ols_plans), runs(lu_plans)))
+    cat(sprintf("QR native runs = %d, OLS native runs = %d\n", runs(qr_plans), runs(ols_plans)))
     cat(sprintf("Max absolute X'residual / n = %.3g\n", normal_error))
 
-    # Force two successive row swaps after capturing the timed counters.
-    design <- cbind(1, c(1, -2, -1, -2), c(1, 3, -2, 4))
+    # Recover the design by applying the stored reflectors to R in reverse.
+    design <- cbind(c(0, 2, 1, -1), c(1, -3, 2, 1))
     response <- c(3, 1, 4, 2)
-    factors <- lu_fast(crossprod(design))
-    stopifnot(identical(factors$perm, c(3L, 1L, 2L)),
-              max(abs(ols_fast(design, response, lu_fast) -
-                      stats::lm.fit(design, response)$coefficients)) < 1e-12)
-
+    factors <- qr_fast(design)
+    reconstructed <- factors$qr
+    reconstructed[lower.tri(reconstructed)] <- 0
+    for (k in ncol(design):1L) {
+        v <- numeric(nrow(design))
+        v[k] <- 1
+        below <- (k + 1L):nrow(design)
+        v[below] <- factors$qr[below, k]
+        reconstructed <- reconstructed - factors$tau[k] * v %*% crossprod(v, reconstructed)
+    }
+    stopifnot(identical(factors, qr_factor(design), num.eq = FALSE),
+              max(abs(reconstructed - design)) < 1e-12,
+              max(abs(ols_fast(design, response, qr_fast) - qr.solve(design, response))) < 1e-12,
+              inherits(try(qr_fast(cbind(design, design[, 1L])), silent = TRUE), "try-error"))
     attr(result, "plans") <- plans
     attr(result, "estimates") <- estimates
     invisible(result)
