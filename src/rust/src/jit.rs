@@ -59,6 +59,14 @@ pub struct Kernel {
     entry: Entry,
     pub output_kind: Option<i32>,
     pub compact_updates: bool,
+    pub unrolled: UnrolledLoops,
+}
+
+// Count emitted loops once at compilation, outside the generated code.
+#[derive(Clone, Copy, Default)]
+pub struct UnrolledLoops {
+    pub by_two: usize,
+    pub by_four: usize,
 }
 
 impl Kernel {
@@ -143,6 +151,7 @@ pub fn compile(
     };
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
+    let unrolled = emitter.unrolled;
     emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
@@ -176,6 +185,7 @@ pub fn compile(
         unwind: _unwind,
         output_kind,
         compact_updates,
+        unrolled,
         entry,
     })
 }
@@ -250,6 +260,7 @@ struct Emitter<'a, 'b> {
     run: Value,
     check: FuncRef,
     has_loops: bool,
+    unrolled: UnrolledLoops,
     poll_count: Variable,
     drawing: Variable,
     uses_rng: bool,
@@ -337,6 +348,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             run,
             check,
             has_loops: false,
+            unrolled: UnrolledLoops::default(),
             poll_count,
             drawing,
             uses_rng: false,

@@ -140,9 +140,11 @@ The compiler tries four copies, then two. The group must fit both budgets below.
 
 These limits are heuristics. The compiler uses the layout and expression available during compilation. It does not specialise on the trip count. For an independent loop, four copies cover eight elements. For a fixed product, four copies cover four successive passes through the same sums. The pass offsets are constants, and each multiply and add still rounds separately in source order.
 
-`unrolled_range` rounds down the span from its actual start to a whole number of groups. A shorter span skips the main loop. The original body handles remaining complete pairs or passes, followed by any scalar tail. The validity mask covers all copies and remaining pairs. Work counters count logical elements once. General matrix panels, ordered reductions and scalar recurrences retain their original traversal.
+`unrolled_range` rounds down the span from its actual start to a whole number of groups. A shorter span skips the main loop. The remainder runs in source order as up to two straight-line groups. A four-copy loop can have two steps left followed by one final step. A two-copy loop can have one step left. Each step processes a pair of doubles or one matrix pass. Each group advances the interrupt counter by its actual step count. The validity mask covers all copies and remaining pairs. The caller handles any odd scalar element. General matrix panels, ordered reductions and scalar recurrences retain their original traversal.
 
-Run `Rscript --vanilla tools/benchmark-unrolling.R results.csv` with each installed release to compare ascending and descending indexed loops. Each call makes 1,048,576 updates over one of three vector lengths. The script checks results against R and reports the compiled kernel's JIT time separately from median cached execution.
+The internal `loop_stats()` fields `unrolled_by_2` and `unrolled_by_4` count loop headers emitted at each factor across the cached kernels. These counts stay fixed when a call reuses a kernel with a different input length. The work counters count logical elements once per successful execution.
+
+Run `Rscript --vanilla tools/benchmark-unrolling.R results.csv` with each installed release to compare ascending and descending indexed loops and repeated one-row, two-column matrix updates in both input layouts. The cases span short remainders, complete groups and long vectors. Each call makes approximately 1,048,576 cell updates. The script checks results against R and reports the compiled kernel's JIT time separately from median cached execution.
 
 ### SIMD vectorisation
 

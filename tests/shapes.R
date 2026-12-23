@@ -220,7 +220,9 @@ local({
         if (packed) elements <- elements + length(input) - length(input) %% 2
         stopifnot(counts(g)["simd_elements"] == elements)
     }
-    stopifnot(counts(g)["runs"] == length(inputs), counts(g)["kernels"] == 1)
+    stopifnot(counts(g)["runs"] == length(inputs), counts(g)["kernels"] == 1,
+              counts(g)["unrolled_by_2"] == as.integer(packed),
+              counts(g)["unrolled_by_4"] == 0)
 
     # Keep signs of zeros, infinities, tiny values and rounding at each
     # arithmetic operation, including a scalar on the left of a vector.
@@ -231,9 +233,11 @@ local({
               counts(fast)["simd_elements"] == if (packed) 4 else 0)
     h <- function(x, a) x * a - 1
     fast <- accelerate(h)
-    values <- c(1 + 2^-27, 1 - 2^-27, 1 + 2^-27)
+    values <- rep(c(1 + 2^-27, 1 - 2^-27), length.out = 15L)
     scale <- 1 - 2^-27
-    stopifnot(identical(fast(values, scale), h(values, scale), num.eq = FALSE))
+    stopifnot(identical(fast(values, scale), h(values, scale), num.eq = FALSE),
+              counts(fast)["unrolled_by_4"] == as.integer(packed),
+              counts(fast)["unrolled_by_2"] == 0)
 
     # A missing value in either lane, in an earlier pair or in the scalar
     # tail invalidates the complete private result. A valid retry reuses code.

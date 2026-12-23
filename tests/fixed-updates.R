@@ -64,8 +64,26 @@ local({
             stopifnot(equal(g(a, x, y, 1L, 2L), f(a, x, y, 1L, 2L)))
         }
         stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 12,
+                  stats(g)["unrolled_by_4"] == as.integer(packed),
+                  stats(g)["unrolled_by_2"] == 0,
                   stats(g)["fixed_updates"] == if (packed) 12 else 0,
                   stats(g)["simd_elements"] == if (packed) 2 * sum(1:12) else 0)
+
+        # Fail in each remaining pass, with and without a full group.
+        before <- stats(g)
+        for (passes in c(3L, 7L)) {
+            x <- matrix(seq_len(passes) / 7, 1L)
+            y <- matrix(seq_len(2L * passes) / 11, 2L)
+            if (layout == 2L) y <- t(y)
+            for (k in (passes - 2L):passes) {
+                bad <- x
+                bad[1L, k] <- NA_real_
+                stopifnot(equal(g(a, bad, y, 1L, 2L), f(a, bad, y, 1L, 2L)))
+            }
+        }
+        delta <- stats(g) - before
+        stopifnot(delta["retries"] == 6, delta["runs"] == 0,
+                  delta["simd_elements"] == 0, delta["fixed_updates"] == 0)
 
         # A three-row update pairs the third row across columns and spans
         # several tiles. A late NaN must discard the earlier stores. The
@@ -103,7 +121,11 @@ local({
         x <- matrix(1 + 2^-27, 1L)
         y <- matrix(c(1 - 2^-27, -0, 1 - 2^-27, -0, 1 - 2^-27), 5L)
         if (layout == 2L) y <- t(y)
+        # Five packed columns fit two copies. The strided layout needs
+        # more loads and retains the original single pass body.
         stopifnot(equal(g(a, x, y, 1L, 5L), f(a, x, y, 1L, 5L)),
+                  stats(g)["unrolled_by_2"] == as.integer(packed && layout == 1L),
+                  stats(g)["unrolled_by_4"] == 0,
                   stats(g)["fixed_updates"] == if (packed) 2 else 0)
 
         # Fail in a vector lane and in the final scalar column. No partial

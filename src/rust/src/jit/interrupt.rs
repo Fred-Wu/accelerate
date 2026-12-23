@@ -57,11 +57,23 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn group_header(&mut self, factor: i64) -> Block {
-        debug_assert!(factor > 0 && factor <= 65536 && (factor & (factor - 1)) == 0);
-        self.has_loops = true;
+        // Record full loop headers only. A straight-line tail may poll
+        // for two steps without emitting another loop.
+        match factor {
+            2 => self.unrolled.by_two += 1,
+            4 => self.unrolled.by_four += 1,
+            _ => {}
+        }
         let top = self.b.create_block();
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(top);
+        self.poll_group(factor);
+        top
+    }
+
+    pub(super) fn poll_group(&mut self, factor: i64) {
+        debug_assert!(factor > 0 && factor <= 65536 && (factor & (factor - 1)) == 0);
+        self.has_loops = true;
         let count = self.b.use_var(self.poll_count);
         let next = self.b.ins().iadd_imm_s(count, factor);
         self.b.def_var(self.poll_count, next);
@@ -82,6 +94,5 @@ impl Emitter<'_, '_> {
         let ok = self.b.ins().icmp_imm_s(I::Equal, result, nil as i64);
         self.b.ins().brif(ok, resume, &[], self.bail, &[]);
         self.b.switch_to_block(resume);
-        top
     }
 }

@@ -58,10 +58,10 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    // The span is a whole number of steps, possibly zero. Emit copies in
-    // source order and leave any complete steps outside the group to the
-    // original loop. Pass the displacement separately so fixed layouts
-    // can fold it into each load. A paired caller owns the odd element.
+    // The span is a whole number of power-of-two steps, possibly zero.
+    // Emit copies in source order and pass the displacement separately
+    // so fixed layouts can fold it into each load. A paired caller owns
+    // the odd element.
     pub(super) fn unrolled_range(
         &mut self,
         start: Value,
@@ -73,6 +73,7 @@ impl Emitter<'_, '_> {
         if factor == 1 {
             return self.for_range(start, stop, step, |this, i| emit(this, i, 0));
         }
+        debug_assert!(matches!(factor, 2 | 4));
         let count = self.b.ins().isub(stop, start);
         let (full, split) = self.full_groups(start, count, step * factor);
         let tail = self.b.create_block();
@@ -85,7 +86,28 @@ impl Emitter<'_, '_> {
         })?;
         self.b.ins().jump(tail, &[]);
         self.b.switch_to_block(tail);
-        self.for_range(split, stop, step, |this, i| emit(this, i, 0))
+
+        // At most three steps remain. Each low bit selects a group of
+        // complete steps with its own poll and no loop back edge.
+        if factor == 4 {
+            let last = self.b.create_block();
+            let two = self.b.ins().band_imm_s(count, 2 * step);
+            self.loop_test(two, last);
+            self.poll_group(2);
+            emit(self, split, 0)?;
+            emit(self, split, step)?;
+            self.b.ins().jump(last, &[]);
+            self.b.switch_to_block(last);
+        }
+        let done = self.b.create_block();
+        let one = self.b.ins().band_imm_s(count, step);
+        self.loop_test(one, done);
+        self.poll_group(1);
+        let final_step = self.b.ins().iadd_imm_s(stop, -step);
+        emit(self, final_step, 0)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Some(())
     }
 
     // For a proven nonempty span, the body dominates the exit. The caller
