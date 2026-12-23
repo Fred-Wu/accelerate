@@ -56,7 +56,7 @@ local({
         }
         x
     })
-    for (d in -3:3) stores(if (abs(d) <= 1L) 0L else 30L, x, d)
+    for (d in -3:3) stores(if (d == 1L) 0L else 30L, x, d)
     forward <- verify(function(x, y, d) {
         for (i in 5L:34L) {
             x[i] <- x[i] * 2
@@ -64,7 +64,36 @@ local({
         }
         list(x, y)
     })
-    for (d in -2:2) forward(if (d %in% -1:0) 0L else 30L, x, x, d)
+    for (d in -2:2) forward(if (d == -1L) 0L else 30L, x, x, d)
+
+    # Commit order matters when both lanes write the same cell. An input
+    # consumed before the second lane's store always needs the prior value.
+    blind <- verify(function(x, lag) {
+        for (i in 2L:11L) {
+            x[i] <- i
+            x[i + lag] <- i + 100
+        }
+        x
+    })
+    for (lag in -1:2) blind(if (lag == 1L) 0L else 10L, x, lag)
+    # The two streams cross in just one lane. A final write through the
+    # earlier expression must also win at the point of intersection.
+    crossing <- verify(function(x, y, start, stop, at) {
+        for (i in start:stop) {
+            x[2L * i] <- x[2L * i] + 1
+            y[i] <- x[i + at]
+            x[i + at] <- y[i] * 2
+            x[2L * i] <- x[2L * i] + i
+        }
+        list(x, y)
+    })
+    for (at in 1L:10L) for (start in c(1L, 10L)) {
+        stop <- 11L - start
+        k <- seq.int(start, stop, by = if (start == 1L) 2L else -2L)
+        j <- k + if (start == 1L) 1L else -1L
+        hazard <- any(2L * k == j + at | k + at == 2L * j)
+        crossing(if (hazard) 0L else 10L, x, x, start, stop, at)
+    }
 
     # Compare the compiler's distance test with an explicit enumeration
     # of every two-lane group. Include crossing, reversed and fixed reads.
@@ -81,6 +110,14 @@ local({
     # Flatten all layouts relative to the same buffer, including a row
     # traversal, a diagonal, and aliasing between vector and matrix syntax.
     a <- matrix(seq_len(81L) / 5, 9L)
+    same_cell <- verify(function(a, col) {
+        for (i in seq_len(nrow(a))) {
+            a[i, col] <- a[i] + 1
+            a[i, 2L] <- a[i] * 2
+        }
+        a
+    })
+    for (col in 1L:3L) same_cell(9L, a, col)
     rows <- verify(function(a, r, c) {
         for (j in ncol(a):1L) a[r, j] <- a[c, j] - a[j, j]
         list(a, j)
@@ -172,9 +209,64 @@ local({
         }
         list(out, s, i, j, k)
     })
-    dots(9L * 8L * 9L, a, c(9L, 9L))
+    s <- dots(9L * 8L * 9L, a, c(9L, 9L))
+    stopifnot(s["reduction_tiles"] == if (packed) 4L else 0L)
     s <- dots(9L * (4L * 7L + 6L), a, c(7L, 6L))
-    stopifnot(s["kernels"] == 1)
+    stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) 6L else 0L)
+
+    # When the selector belongs to the destination, check the whole write
+    # region, including the unpaired tail, on every cached invocation.
+    selected_offset <- verify(function(x, at) {
+        for (i in 1L:12L) x[i + x[at]] <- x[i + x[at]] + 1
+        x
+    })
+    for (at in c(1L, 3L, 15L)) {
+        s <- selected_offset(if (at == 3L) 0L else 12L, rep(1, 16L), at)
+        stopifnot(s["kernels"] == 1)
+    }
+    writable_limit <- verify(function(x, at) {
+        i <- 1L
+        while (i <= x[at]) {
+            x[i + 1L] <- x[i + 1L] + 1
+            i <- i + 1L
+        }
+        list(x, i)
+    })
+    for (at in c(1L, 3L, 16L))
+        writable_limit(if (at == 3L) 0L else 12L, rep(12, 16L), at)
+    panel_limit <- verify(function(a, at, x) {
+        for (j in seq_len(4L))
+            for (i in seq_len(a[at])) a[i, j] <- a[i, j] + x[i]
+        list(a, i, j)
+    })
+    s <- panel_limit(32L, matrix(8, 8L, 5L), 33L, rep(1, 8L))
+    stopifnot(s["update_panels"] == as.integer(packed))
+    s <- panel_limit(14L, matrix(3, 8L, 5L), 1L, rep(1, 8L))
+    stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    group_limit <- verify(function(a, out, at) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(out[at])) s <- s + a[i, j]
+            out[j] <- s
+        }
+        list(out, s, i, j)
+    })
+    group_limit(12L, matrix(2, 8L, 4L), rep(3, 5L), 5L)
+    group_limit(20L, matrix(2, 8L, 4L), rep(3, 5L), 1L)
+    tile_limit <- verify(function(a, out, col) {
+        for (j in seq_len(4L))
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, col])) s <- s + a[i, k] * a[i, j]
+                out[k, j] <- s
+            }
+        list(out, i, j, k, s)
+    })
+    for (col in c(5L, 1L)) {
+        s <- tile_limit(48L - if (col == 1L) 4L else 0L, matrix(1, 8L, 4L),
+                        matrix(3, 4L, 5L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
 
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
@@ -195,6 +287,58 @@ local({
         list(x, i)
     })
     fractional(0L, x)
+
+    # A divisor must divide both the initial value and the difference.
+    divided <- verify(function(x, d) {
+        for (i in seq.int(2L, 20L, by = 2L)) {
+            j <- i / d + length(x) / 2
+            x[j] <- x[i] + i
+        }
+        list(x, i, j)
+    })
+    for (d in c(2, 1)) divided(10L, x, d)
+    fractional_term <- verify(function(x, d) {
+        for (i in seq.int(2L, 20L, by = 2L)) {
+            j <- (i / d) * d
+            x[j] <- x[i] + i
+        }
+        list(x, i, j)
+    })
+    fractional_term(10L, x, 2)
+    fractional_term(0L, x, 4)
+
+    increments <- verify(function(x, by) {
+        i <- 1L
+        while (i <= length(x) - 2L) {
+            x[i] <- x[i + 2L] + 1
+            i <- i + by
+        }
+        list(x, i)
+    })
+    for (by in 1L:4L) increments(1L + 11L %/% by, x[1L:14L], by)
+    decreasing_step <- verify(function(x, by) {
+        i <- length(x)
+        repeat {
+            i <- i - by[1L]
+            x[i] <- x[i] * 2
+            if (i == 2L) break
+        }
+        list(x, i)
+    })
+    decreasing_step(6L, x[1L:14L], c(2L, 3L))
+    decreasing_step(4L, x[1L:14L], c(3L, 2L))
+    variable_step <- verify(function(x, delta) {
+        i <- 1
+        while (i <= 10) {
+            x[2 * i] <- x[2 * i] + 1
+            i <- delta + i
+        }
+        list(x, i)
+    })
+    for (delta in c(1, 0.5, 2)) {
+        s <- variable_step(if (delta == 0.5) 0L else 10L / delta, x, delta)
+        stopifnot(s["kernels"] == 1)
+    }
 
     # The same kernel can pair whole factors and check the actual scalar
     # indices for fractional factors. Every visited counter here is even.

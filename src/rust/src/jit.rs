@@ -49,6 +49,7 @@ pub struct Counts {
     pub blocked_panels: u64,
     pub register_columns: u64,
     pub fixed_updates: u64,
+    pub reduction_tiles: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -271,6 +272,7 @@ struct Emitter<'a, 'b> {
     blocked_panels: Variable,
     register_columns: Variable,
     fixed_updates: Variable,
+    reduction_tiles: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -315,7 +317,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             blocked_panels,
             register_columns,
             fixed_updates,
-        ] = [(); 4].map(|_| variable(b, initial));
+            reduction_tiles,
+        ] = [(); 5].map(|_| variable(b, initial));
         let mut locals = Vec::new();
         for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
             let kind = slot.kind;
@@ -359,6 +362,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             blocked_panels,
             register_columns,
             fixed_updates,
+            reduction_tiles,
             nested: false,
             inlined: None,
         }
@@ -388,6 +392,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             (self.simd_elements, offset_of!(Run, counts.simd_elements)),
             (self.blocked_panels, offset_of!(Run, counts.blocked_panels)),
             (self.fixed_updates, offset_of!(Run, counts.fixed_updates)),
+            (
+                self.reduction_tiles,
+                offset_of!(Run, counts.reduction_tiles),
+            ),
             (
                 self.register_columns,
                 offset_of!(Run, counts.register_columns),
@@ -568,8 +576,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn address(&mut self, id: usize, indices: &[Expr]) -> Option<Value> {
+        let index = self.element_index(id, indices)?;
+        Some(self.element_address(id, index))
+    }
+
+    fn element_index(&mut self, id: usize, indices: &[Expr]) -> Option<Value> {
         self.read(id);
-        let index = match indices {
+        Some(match indices {
             [i] => self.subscript(i, id, offset_of!(Slot, len))?,
             [i, j] => {
                 let row = self.subscript(i, id, offset_of!(Slot, rows))?;
@@ -579,8 +592,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.b.ins().iadd(start, row)
             }
             _ => return None,
-        };
-        Some(self.element_address(id, index))
+        })
     }
 
     fn element_address(&mut self, id: usize, index: Value) -> Value {

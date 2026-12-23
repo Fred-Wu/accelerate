@@ -59,6 +59,59 @@ cases <- list(
             }
         list(y, k, i, j)
     },
+    quotient = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq.int(2L, 2L * n, by = 2L)) {
+                j <- i / 2
+                y[j] <- x[i] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
+    dynamic_step = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            i <- 1L
+            while (i <= length(x)) {
+                y[i] <- x[i] + y[i] * 0.5
+                i <- i + n
+            }
+        }
+        list(y, k, i)
+    },
+    forwarded = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                y[i, 1L] <- x[i] + y[i, 1L] * 0.5
+                y[i, 2L] <- y[i] * 2
+            }
+        list(y, k, i)
+    },
+    panels = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            for (j in seq_len(ncol(y)))
+                for (i in seq_len(length(x) - 1L)) y[i, j] <- y[i, j] + x[i]
+            last <- j
+        }
+        list(y, k, i, j, last)
+    },
+    groups = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (i in seq_len(nrow(x) - 1L)) s <- s + x[i, j]
+                y[j] <- s
+            }
+        list(y, k, i, j, s)
+    },
+    tiles = function(x, y, n, passes) {
+        for (p in seq_len(passes))
+            for (j in seq_len(ncol(x)))
+                for (k in seq_len(nrow(y) - 1L)) {
+                    s <- 0
+                    for (i in seq_len(nrow(x) - 1L)) s <- s + x[i, k] * x[i, j]
+                    y[k, j] <- s
+                }
+        list(y, p, k, i, j, s)
+    },
     columns = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in seq_len(n)) y[i, 2L] <- y[i, 1L] * 0.5 + x[i, 2L]
@@ -121,23 +174,37 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         rows <- if (name == "columns") n else 2L
         dim(x) <- dim(y) <- c(rows, length(x) %/% rows)
     }
+    if (name == "forwarded") dim(y) <- c(n, 2L)
+    if (name == "panels") {
+        y <- matrix(y[seq_len(n)], n %/% 8L, 8L)
+        x <- x[seq_len(nrow(y) + 1L)]
+    }
+    if (name %in% c("groups", "tiles")) {
+        # An odd group height distinguishes complete groups from paired rows.
+        rows <- if (name == "groups") n %/% 8L else n %/% 64L + 1L
+        x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
+        y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
+    }
+    parameter <- if (name == "dynamic_step") 2L else n
     f <- cases[[name]]
-    expected <- f(x, y, n, passes)
+    expected <- f(x, y, parameter, passes)
     start <- Sys.time()
     g <- accelerate(f)
-    first <- g(x, y, n, passes)
+    first <- g(x, y, parameter, passes)
     first_ms <- as.numeric(difftime(Sys.time(), start, units = "secs")) * 1000
     stopifnot(identical(first, expected, num.eq = FALSE))
     samples <- numeric(trials)
     for (trial in seq_len(trials)) {
         start <- Sys.time()
-        for (i in seq_len(repeats)) result <- g(x, y, n, passes)
+        for (i in seq_len(repeats)) result <- g(x, y, parameter, passes)
         samples[trial] <- as.numeric(difftime(Sys.time(), start, units = "secs")) * 1000 / repeats
         stopifnot(identical(result, expected, num.eq = FALSE))
     }
     s <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(s["kernels"] == 1, s["runs"] == 1 + trials * repeats, s["retries"] == 0)
     data.frame(name, n, passes, paired = s[["simd_elements"]] / s[["runs"]],
+               panels = unname(s["update_panels"]) / s[["runs"]],
+               tiles = unname(s["reduction_tiles"]) / s[["runs"]],
                jit_ms = s[["compile_seconds"]] * 1000, first_ms,
                cached_ms = median(samples), iqr_ms = IQR(samples))
 }

@@ -4,18 +4,19 @@
 mod affine;
 mod effects;
 
-use super::simd::{Input, Output, Plan, Stream};
+use super::simd::{Alias, Input, Output, Plan, Stream};
 use super::{
     Block, DOUBLE, Emitter, Expr, F64, I, I64, INTEGER, InstBuilder, Number, Slot, Stmt, UNBOUND,
     Value, variable,
 };
 use affine::{Location, Span, Terms};
-pub(super) use effects::Effects;
+pub(super) use effects::{Effects, Selectors};
 
 #[derive(Default)]
 struct Usage {
     input: bool,
     first_write: Option<usize>,
+    last_write: usize,
     last_read: Option<usize>,
 }
 
@@ -23,6 +24,7 @@ impl Usage {
     fn record(&mut self, pos: usize, write: bool) {
         if write {
             self.first_write.get_or_insert(pos);
+            self.last_write = pos;
         } else {
             self.input |= self.first_write.is_none();
             self.last_read = Some(pos);
@@ -142,9 +144,16 @@ impl Emitter<'_, '_> {
         self.b.ins().bor(misses, outside)
     }
 
-    fn legal_pairs(&mut self, addresses: &[Access], spans: &[Span], count: Value) -> Value {
+    fn legal_pairs(
+        &mut self,
+        plan: &mut Plan,
+        addresses: &[Access],
+        spans: &[Span],
+        count: Value,
+        direction: Value,
+        lower: Value,
+    ) -> Value {
         let pairs = self.b.ins().ushr_imm_s(count, 1);
-        let elements = self.b.ins().ishl_imm_s(pairs, 1);
         let mut safe = self.b.ins().icmp_imm_s(I::NotEqual, pairs, 0);
         for (i, a) in addresses.iter().enumerate() {
             let Some(write) = a.usage.first_write else {
@@ -158,41 +167,104 @@ impl Emitter<'_, '_> {
                     continue;
                 }
                 let y = spans[j];
-                // All loads precede all stores within a pair. A write in
-                // lane zero must not feed a read or write in lane one.
-                // Testing every writer covers both directions for WAW.
+                // The first lane cannot supply an input to the second.
+                // A blind write in the second lane is safe when it commits
+                // later than the first lane's last write to that cell.
+                let hazard = b.usage.input || b.usage.last_write < a.usage.last_write;
                 if let Some(distance) = a.location.distance(&b.location) {
                     // Different literal shifts in one column cannot coincide
                     // in the same iteration, even when the direction varies.
-                    let clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
-                    safe = self.b.ins().band(safe, clear);
+                    if hazard {
+                        let clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
+                        safe = self.b.ins().band(safe, clear);
+                    }
                     continue;
                 }
                 let delta = self.b.ins().isub(x.first, y.first);
                 let step = self.b.ins().isub(x.step, y.step);
                 let parallel = a.location.unit() && b.location.unit();
-                let clear = if parallel {
-                    self.b.ins().icmp(I::NotEqual, delta, y.step)
-                } else {
-                    let gap = self.b.ins().isub(delta, y.step);
-                    let stride = self.b.ins().ishl_imm_s(step, 1);
-                    self.disjoint(gap, stride, pairs)
-                };
-                safe = self.b.ins().band(safe, clear);
-                // Identical expressions already share a register. Distinct
-                // expressions may coincide at runtime. A same-lane read
-                // is then valid only if it precedes the first write.
-                if b.usage.first_write.is_some() || b.usage.last_read.is_some_and(|r| r > write) {
+                if hazard {
                     let clear = if parallel {
-                        self.b.ins().icmp_imm_s(I::NotEqual, delta, 0)
+                        self.b.ins().icmp(I::NotEqual, delta, y.step)
                     } else {
-                        self.disjoint(delta, step, elements)
+                        let gap = self.b.ins().isub(delta, y.step);
+                        let stride = self.b.ins().ishl_imm_s(step, 1);
+                        self.disjoint(gap, stride, pairs)
                     };
                     safe = self.b.ins().band(safe, clear);
+                }
+                // Different expressions may address the same cell within
+                // an iteration. Forward only to subsequent reads. Ordering
+                // the final stores by their last definition resolves WAW.
+                if b.usage.last_read.is_some_and(|r| r > write) {
+                    let alias = if parallel {
+                        Alias::Parallel(self.b.ins().icmp_imm_s(I::Equal, delta, 0))
+                    } else {
+                        let step = self.b.ins().imul(step, direction);
+                        let adjustment = self.b.ins().imul(step, lower);
+                        let gap = self.b.ins().iadd(delta, adjustment);
+                        Alias::Crossing { gap, step }
+                    };
+                    let slots = self.locals.len();
+                    plan.forwards.push((slots + i, slots + j, alias));
                 }
             }
         }
         safe
+    }
+
+    fn check_selectors(
+        &mut self,
+        selectors: &[(usize, Value)],
+        addresses: &[Access],
+        spans: &[Span],
+        count: Value,
+        fallback: Block,
+    ) {
+        for &(id, pos) in selectors {
+            for (a, span) in addresses.iter().zip(spans) {
+                if a.id == id && a.usage.first_write.is_some() {
+                    let distance = self.b.ins().isub(span.first, pos);
+                    let clear = self.disjoint(distance, span.step, count);
+                    self.loop_test(clear, fallback);
+                }
+            }
+        }
+    }
+
+    // A bound read from a writable buffer can be used for the trip count
+    // only if it and every selector used by the writes remain untouched.
+    pub(super) fn check_counted_selectors(
+        &mut self,
+        selectors: &Selectors,
+        mut pairs: Loop,
+        range: (Value, Value, Value),
+        count: Value,
+        general: Block,
+    ) -> Option<()> {
+        let (first, last, step) = range;
+        let index = Span { first, last, step };
+        let real_pair = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, count, 1);
+        self.loop_test(real_pair, general);
+        let spans: Vec<_> = pairs
+            .addresses
+            .iter()
+            .map(|a| pairs.terms.span(a.location, self, index, a.id, general))
+            .collect();
+        for &(id, at) in &selectors.0 {
+            pairs
+                .terms
+                .selectors
+                .push((id, self.element_index(id, at)?));
+        }
+        self.check_selectors(
+            &pairs.terms.selectors,
+            &pairs.addresses,
+            &spans,
+            count,
+            general,
+        );
+        Some(())
     }
 
     pub(super) fn indexed_prefix(
@@ -236,6 +308,10 @@ impl Emitter<'_, '_> {
         let tail = self.b.create_block();
         let zero = self.b.ins().iconst(I64, 0);
         let processed = variable(self.b, zero);
+        // A single point gives no bound on intermediate differences.
+        // Establish a real pair before computing or dividing any strides.
+        let pair = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, count, 1);
+        self.loop_test(pair, tail);
         let spans: Vec<_> = addresses
             .iter()
             .map(|a| {
@@ -243,8 +319,7 @@ impl Emitter<'_, '_> {
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect();
-        let safe = self.legal_pairs(&addresses, &spans, count);
-        self.loop_test(safe, tail);
+        self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
         let direction = if unit {
@@ -253,6 +328,8 @@ impl Emitter<'_, '_> {
             self.b.ins().iconst(I64, 1)
         };
         let lower = self.b.ins().smin(direction, zero);
+        let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower);
+        self.loop_test(safe, tail);
         if matches!(plan.inputs[counter], Input::Scalar) {
             let step = self.b.ins().imul(stride, direction);
             let adjustment = self.b.ins().imul(step, lower);
@@ -303,6 +380,16 @@ impl Emitter<'_, '_> {
                 plan.outputs.push((reg, id, Output::Buffer(stream)));
             }
         }
+        // A later write must win even when different streams overlap in
+        // only one lane. Each stream holds its final value for that lane.
+        let slots = self.locals.len();
+        plan.outputs.sort_by_key(|&(reg, _, _)| {
+            if reg < slots {
+                0
+            } else {
+                addresses[reg - slots].usage.last_write
+            }
+        });
         let elements = self.simd_prefix(plan, count, direction)?;
         self.b.def_var(processed, elements);
         self.b.ins().jump(tail, &[]);

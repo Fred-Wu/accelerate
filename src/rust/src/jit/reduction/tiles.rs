@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
-    offset_of,
+    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
+    Stmt, Value, offset_of,
 };
 
 const BLOCK_ROWS: i64 = 1024;
@@ -17,6 +17,7 @@ pub(in crate::jit) struct Plan<'a> {
     body: &'a Stmt,
     rest: &'a [Stmt],
     extra: Option<&'a Expr>,
+    selectors: Selectors<'a>,
 }
 
 pub(in crate::jit) struct Tiles<'a> {
@@ -92,7 +93,12 @@ impl Emitter<'_, '_> {
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        if !effects.invariant(rows) || (!triangular && !effects.invariant(count)) {
+        let mut selectors = Selectors::default();
+        if !selectors.collect(effects, rows)
+            || (!triangular && !selectors.collect(effects, count))
+            || selectors.0.iter().any(|(id, _)| *id != dst)
+            || (extra.is_some() && !selectors.0.is_empty())
+        {
             return None;
         }
         Some(Plan {
@@ -105,6 +111,7 @@ impl Emitter<'_, '_> {
             body: inner,
             rest,
             extra,
+            selectors,
         })
     }
 
@@ -142,6 +149,9 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
+        if let Some(clear) = plan.selectors.outside(self, width, zero, len)? {
+            eligible = self.b.ins().band(eligible, clear);
+        }
         if let Some(col) = plan.extra {
             let at = self.subscript(col, out, offset_of!(Slot, cols))?;
             let separate = self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, at, len);
@@ -169,6 +179,7 @@ impl Emitter<'_, '_> {
                 };
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
+                    this.count_one(this.reduction_tiles);
                     this.dot_tile(&tiles.plan, j, k, begin, end)
                 })
             })

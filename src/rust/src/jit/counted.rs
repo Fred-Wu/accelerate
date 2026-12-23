@@ -1,10 +1,10 @@
 //! Recognise an integer induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
-use super::dependence::Effects;
+use super::dependence::{Effects, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
-fn step(stmt: &Stmt, id: usize, kind: i32) -> Option<i64> {
+fn step(stmt: &Stmt, id: usize) -> Option<(&Expr, bool)> {
     let Stmt::Set(dest, at, Expr::Binary(op, left, right)) = single(stmt) else {
         return None;
     };
@@ -16,18 +16,9 @@ fn step(stmt: &Stmt, id: usize, kind: i32) -> Option<i64> {
         (amount, Expr::Scalar(i)) if *i == id && op == "+" => amount,
         _ => return None,
     };
-    let (amount, sign) = match amount {
-        Expr::Unary(op, x) if op == "-" => (&**x, -1),
-        Expr::Unary(op, x) if op == "+" => (&**x, 1),
-        x => (x, 1),
-    };
-    let n = sign * super::bounds::literal(amount)?;
-    if kind == INTEGER && !matches!(amount, Expr::Literal(_, INTEGER)) {
-        return None;
-    }
     match op.as_str() {
-        "+" if n != 0 => Some(n),
-        "-" if n != 0 => Some(-n),
+        "+" => Some((amount, false)),
+        "-" => Some((amount, true)),
         _ => None,
     }
 }
@@ -49,16 +40,17 @@ fn exit_test(stmt: &Stmt) -> Option<&Expr> {
 struct Counted<'a> {
     id: usize,
     payload: &'a [Stmt],
-    step: i64,
+    amount: &'a Expr,
+    subtract: bool,
+    selectors: Selectors<'a>,
+    enter: I,
     leading: bool,
     after: bool,
     stop: &'a Expr,
-    inclusive: bool,
-    equality: bool,
 }
 
 impl<'a> Counted<'a> {
-    fn parse(test: Option<&'a Expr>, body: &'a Stmt, locals: &[super::Local]) -> Option<Self> {
+    fn parse(test: Option<&'a Expr>, body: &'a Stmt) -> Option<Self> {
         let Stmt::Block(stmts) = body else {
             return None;
         };
@@ -84,43 +76,44 @@ impl<'a> Counted<'a> {
                 return None;
             };
             let (first, tail) = stmts.split_first()?;
-            let (delta, leading, payload) = if let Some(delta) = step(first, id, locals[id].kind) {
+            let (delta, leading, payload) = if let Some(delta) = step(first, id) {
                 (delta, true, tail)
             } else {
                 let (last, prefix) = stmts.split_last()?;
-                (step(last, id, locals[id].kind)?, false, prefix)
+                (step(last, id)?, false, prefix)
             };
-            let equality = matches!((test.is_some(), cmp), (false, "==") | (true, "!="));
             // A repeat guard describes when to exit, a while test when to enter.
-            let inclusive = match (test.is_some(), delta > 0, cmp) {
-                (true, true, "<=")
-                | (true, false, ">=")
-                | (false, true, ">")
-                | (false, false, "<") => true,
-                (true, true, "<")
-                | (true, false, ">")
-                | (false, true, ">=")
-                | (false, false, "<=") => false,
-                _ if equality => false,
+            let enter = match (test.is_some(), cmp) {
+                (true, "<=") | (false, ">") => I::SignedLessThanOrEqual,
+                (true, ">=") | (false, "<") => I::SignedGreaterThanOrEqual,
+                (true, "<") | (false, ">=") => I::SignedLessThan,
+                (true, ">") | (false, "<=") => I::SignedGreaterThan,
+                (true, "!=") | (false, "==") => I::NotEqual,
                 _ => return None,
             };
+            let (amount, subtract) = delta;
             let effects = Effects::inspect(payload);
+            let bounds = effects.with_counter(id);
+            let mut selectors = Selectors::default();
             if effects.nested
-                || (after && effects.transfer)
+                || (effects.transfer
+                    && (after || (!leading && !matches!(amount, Expr::Literal(..)))))
                 || effects.writes(id)
-                || !effects.with_counter(id).invariant(stop)
+                || !selectors.collect(bounds, stop)
+                || !selectors.collect(bounds, amount)
             {
                 return None;
             }
             Some(Self {
                 id,
                 payload,
-                step: delta,
+                amount,
+                subtract,
+                selectors,
                 leading,
                 after,
                 stop,
-                inclusive,
-                equality,
+                enter,
             })
         };
         candidate(left, right, cmp).or_else(|| {
@@ -138,13 +131,27 @@ impl<'a> Counted<'a> {
 
 impl Emitter<'_, '_> {
     pub(super) fn counted_loop(&mut self, test: Option<&Expr>, body: &Stmt) -> Option<bool> {
-        let Some(plan) = Counted::parse(test, body, &self.locals) else {
+        let Some(plan) = Counted::parse(test, body) else {
             return Some(false);
         };
-        let Counted { id, stop, step, .. } = plan;
+        let Counted {
+            id,
+            stop,
+            amount,
+            enter,
+            ..
+        } = plan;
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
+        let guarded = if plan.selectors.0.is_empty() {
+            None
+        } else {
+            let Some(pairs) = self.independent(id, self.locals[id].kind, plan.payload) else {
+                return Some(false);
+            };
+            Some(pairs)
+        };
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
         // Effects has proved the complete expression invariant. Let the
         // scalar emitter evaluate it with R's ordinary type and value checks.
@@ -154,50 +161,67 @@ impl Emitter<'_, '_> {
         for valid in [start_ok, stop_ok].into_iter().flatten() {
             self.loop_test(valid, general);
         }
-        let up = step > 0;
-        let cc = if up {
-            I::SignedLessThanOrEqual
+        // Do not force a step expression when a pre-test skips the body.
+        if !plan.after {
+            let run = self.b.ins().icmp(enter, first, limit);
+            self.loop_test(run, end);
+        }
+        let (stride, valid) = self.counter_value(amount)?;
+        if let Some(valid) = valid {
+            self.loop_test(valid, general);
+        }
+        let stride = if plan.subtract {
+            self.b.ins().ineg(stride)
         } else {
-            I::SignedGreaterThanOrEqual
+            stride
         };
-        let mut last = if plan.inclusive {
-            limit
-        } else {
-            self.b.ins().iadd_imm_s(limit, -step.signum())
+        let literal = super::bounds::literal(amount).map(|x| if plan.subtract { -x } else { x });
+        let unit = matches!(literal, Some(1 | -1));
+        let up = self.b.ins().icmp_imm_s(I::SignedGreaterThan, stride, 0);
+        let progress = match enter {
+            I::SignedLessThan | I::SignedLessThanOrEqual => up,
+            I::SignedGreaterThan | I::SignedGreaterThanOrEqual => {
+                self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0)
+            }
+            _ => self.b.ins().icmp_imm_s(I::NotEqual, stride, 0),
         };
-        if plan.equality {
-            // An equality break must actually be reachable in this direction.
-            let target = if plan.after { last } else { limit };
-            let reachable = self.b.ins().icmp(cc, first, target);
+        self.loop_test(progress, general);
+        // Convert both directions to a positive distance before rounding
+        // down to the last counter visited by the original predicate.
+        let forward = self.b.ins().isub(limit, first);
+        let reverse = self.b.ins().ineg(forward);
+        let distance = self.b.ins().select(up, forward, reverse);
+        let width = self.b.ins().iabs(stride);
+        if enter == I::NotEqual {
+            let reachable = self.b.ins().icmp_imm_s(I::SignedGreaterThan, distance, 0);
             self.loop_test(reachable, general);
-            if step.abs() != 1 {
-                let distance = self.b.ins().isub(limit, first);
-                let stride = self.b.ins().iconst(super::I64, step);
-                let remainder = self.b.ins().srem(distance, stride);
+            if !unit {
+                let remainder = self.b.ins().srem(distance, width);
                 let exact = self.b.ins().icmp_imm_s(I::Equal, remainder, 0);
                 self.loop_test(exact, general);
             }
         }
-        if plan.after {
-            // A post-tested repeat always executes at least once.
-            last = if up {
-                self.b.ins().smax(first, last)
-            } else {
-                self.b.ins().smin(first, last)
-            };
+        let mut span = if matches!(
+            enter,
+            I::SignedLessThanOrEqual | I::SignedGreaterThanOrEqual
+        ) {
+            distance
         } else {
-            let enter = self.b.ins().icmp(cc, first, last);
-            self.loop_test(enter, end);
+            self.b.ins().iadd_imm_s(distance, -1)
+        };
+        if plan.after {
+            let zero = self.b.ins().iconst(super::I64, 0);
+            span = self.b.ins().smax(span, zero);
         }
-        // Round toward the initial counter to find the last visited value.
-        if step.abs() != 1 {
-            let distance = self.b.ins().isub(last, first);
-            let stride = self.b.ins().iconst(super::I64, step);
-            let count = self.b.ins().sdiv(distance, stride);
-            let delta = self.b.ins().imul(count, stride);
-            last = self.b.ins().iadd(first, delta);
-        }
-        let final_value = self.b.ins().iadd_imm_s(last, step);
+        let steps = if unit {
+            span
+        } else {
+            self.b.ins().sdiv(span, width)
+        };
+        let count = self.b.ins().iadd_imm_s(steps, 1);
+        let offset = self.b.ins().imul(steps, stride);
+        let last = self.b.ins().iadd(first, offset);
+        let final_value = self.b.ins().iadd(last, stride);
         if self.locals[id].kind == INTEGER {
             let magnitude = self.b.ins().iabs(final_value);
             let fits =
@@ -206,29 +230,29 @@ impl Emitter<'_, '_> {
                     .icmp_imm_s(I::UnsignedLessThanOrEqual, magnitude, i32::MAX as i64);
             self.loop_test(fits, general);
         }
-        let limits = if plan.leading {
-            Limits::Range(self.b.ins().iadd_imm_s(first, step), final_value)
+        let (initial, terminal) = if plan.leading {
+            (self.b.ins().iadd(first, stride), final_value)
         } else {
-            Limits::Range(first, last)
+            (first, last)
         };
+        if let Some(pairs) = guarded {
+            self.check_counted_selectors(
+                &plan.selectors,
+                pairs,
+                (initial, terminal, stride),
+                count,
+                general,
+            )?;
+        }
+        let limits = Limits::Range(initial, terminal);
         self.bounded_loop(id, plan.payload, None, limits, |this| {
             if let Some(pairs) = this.independent(id, this.locals[id].kind, plan.payload) {
-                let distance = this.b.ins().isub(last, first);
-                let stride = this.b.ins().iconst(super::I64, step);
-                let steps = this.b.ins().sdiv(distance, stride);
-                let count = this.b.ins().iadd_imm_s(steps, 1);
-                let initial = if plan.leading {
-                    this.b.ins().iadd_imm_s(first, step)
-                } else {
-                    first
-                };
                 let origin = if this.locals[id].kind == DOUBLE && !plan.leading {
-                    Some((this.b.use_var(this.locals[id].scalar), step == -1))
+                    Some((this.b.use_var(this.locals[id].scalar), literal == Some(-1)))
                 } else {
                     None
                 };
-                let processed =
-                    this.indexed_prefix(pairs, initial, stride, count, step.abs() == 1, origin)?;
+                let processed = this.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
                 let scalar = this.b.create_block();
                 this.loop_test(processed, scalar);
                 let delta = this.b.ins().imul(processed, stride);
@@ -238,7 +262,7 @@ impl Emitter<'_, '_> {
                 this.b.ins().brif(more, scalar, &[], end, &[]);
                 this.b.switch_to_block(scalar);
             }
-            this.emit_counted(&plan, last)
+            this.emit_counted(&plan, last, stride)
         })?;
         self.b.ins().jump(end, &[]);
         // A fractional bound or an unproved exit can still be handled by
@@ -272,7 +296,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn emit_counted(&mut self, plan: &Counted<'_>, last: Value) -> Option<()> {
+    fn emit_counted(&mut self, plan: &Counted<'_>, last: Value, stride: Value) -> Option<()> {
         let id = plan.id;
         let (top, end) = self.start_loop();
         let advance = self.b.create_block();
@@ -282,7 +306,7 @@ impl Emitter<'_, '_> {
         } else {
             k
         };
-        let next = self.b.ins().iadd_imm_s(k, plan.step);
+        let next = self.b.ins().iadd(k, stride);
         let current = if plan.leading {
             self.advance_counter(id, next)?;
             next

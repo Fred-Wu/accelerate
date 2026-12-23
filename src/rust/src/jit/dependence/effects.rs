@@ -1,6 +1,58 @@
 //! The parser assigns at most 64 slots per kernel. Track every binding a
 //! loop can change, including nested counters and conditional assignments.
-use super::{Expr, Stmt};
+use super::{Emitter, Expr, I, InstBuilder, Slot, Stmt, Value};
+use std::mem::offset_of;
+
+// Fixed elements in a writable binding need an invocation-specific
+// check against the region that the proposed schedule would write.
+#[derive(Default)]
+pub(in crate::jit) struct Selectors<'a>(pub(in crate::jit) Vec<(usize, &'a [Expr])>);
+
+impl<'a> Selectors<'a> {
+    pub(in crate::jit) fn collect(&mut self, effects: Effects, expr: &'a Expr) -> bool {
+        match expr {
+            Expr::Element(id, at) => {
+                if effects.writes(*id) {
+                    self.0.push((*id, at));
+                }
+                at.iter().all(|x| self.collect(effects, x))
+            }
+            Expr::Binary(op, a, b) if !matches!(op.as_str(), "&&" | "||") => {
+                self.collect(effects, a) && self.collect(effects, b)
+            }
+            Expr::Unary(_, arg) => self.collect(effects, arg),
+            _ => effects.invariant(expr),
+        }
+    }
+
+    // Map both linear and matrix selectors into the destination rectangle.
+    pub(in crate::jit) fn outside(
+        &self,
+        e: &mut Emitter,
+        rows: Value,
+        begin: Value,
+        end: Value,
+    ) -> Option<Option<Value>> {
+        let mut safe = None;
+        for &(id, at) in &self.0 {
+            let pos = e.element_index(id, at)?;
+            let pitch = e.dim(id, offset_of!(Slot, rows));
+            e.guard(pitch);
+            let row = e.b.ins().urem(pos, pitch);
+            let col = e.b.ins().udiv(pos, pitch);
+            let below = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, row, rows);
+            let left = e.b.ins().icmp(I::UnsignedLessThan, col, begin);
+            let right = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, end);
+            let sides = e.b.ins().bor(left, right);
+            let clear = e.b.ins().bor(below, sides);
+            safe = Some(match safe {
+                None => clear,
+                Some(prior) => e.b.ins().band(prior, clear),
+            });
+        }
+        Some(safe)
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 pub(in crate::jit) struct Effects {

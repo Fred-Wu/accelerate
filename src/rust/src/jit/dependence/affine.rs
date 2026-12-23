@@ -29,6 +29,7 @@ enum Axis {
     Add(Term, Term),
     Sub(Term, Term),
     Mul(Term, Term),
+    Div(Term, Term),
 }
 
 pub(super) struct Terms {
@@ -36,6 +37,7 @@ pub(super) struct Terms {
     effects: Effects,
     definitions: Vec<Option<Term>>,
     nodes: Vec<(Axis, Option<Span>)>,
+    pub(super) selectors: Vec<(usize, Value)>,
 }
 
 impl Terms {
@@ -45,6 +47,7 @@ impl Terms {
             effects,
             definitions: vec![None; slots],
             nodes: Vec::new(),
+            selectors: Vec::new(),
         }
     }
 
@@ -72,7 +75,7 @@ impl Terms {
             });
         let (fixed, unit, shift) = match axis {
             Axis::Counter => (false, true, Some(0)),
-            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) => {
+            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
                 let shift = match (self.nodes[a.id].0, self.nodes[b.id].0, axis) {
                     (Axis::Counter, Axis::Constant(n), Axis::Add(..))
                     | (Axis::Constant(n), Axis::Counter, Axis::Add(..)) => Some(n),
@@ -113,9 +116,7 @@ impl Terms {
                 }
                 Axis::Scalar(*id)
             }
-            Expr::Element(id, at)
-                if !self.effects.writes(*id) && matches!(e.locals[*id].kind, INTEGER | DOUBLE) =>
-            {
+            Expr::Element(id, at) if matches!(e.locals[*id].kind, INTEGER | DOUBLE) => {
                 let location = self.location(e, at)?;
                 if !location.fixed() {
                     return None;
@@ -136,6 +137,7 @@ impl Terms {
                     "+" => Axis::Add(a, b),
                     "-" => Axis::Sub(a, b),
                     "*" if a.fixed || b.fixed => Axis::Mul(a, b),
+                    "/" if b.fixed => Axis::Div(a, b),
                     _ => return None,
                 }
             }
@@ -165,6 +167,9 @@ impl Terms {
             Axis::Element(id, location) => {
                 e.read(id);
                 let offset = self.span(location, e, index, id, tail).first;
+                if self.effects.writes(id) {
+                    self.selectors.push((id, offset));
+                }
                 let address = e.element_address(id, offset);
                 let x = e.load_element(id, address);
                 let (n, valid) = e.whole_number(x.0);
@@ -196,7 +201,7 @@ impl Terms {
                 }
                 Span::constant(e, n)
             }
-            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) => {
+            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
                 let x = self.evaluate(a, e, index, tail);
                 let y = self.evaluate(b, e, index, tail);
                 let result = match axis {
@@ -206,6 +211,7 @@ impl Terms {
                         last: e.b.ins().isub(x.last, y.last),
                         step: e.b.ins().isub(x.step, y.step),
                     },
+                    Axis::Div(..) => x.divide(e, y.first, tail),
                     _ if a.fixed => y.scale(e, x.first),
                     _ => x.scale(e, y.first),
                 };
@@ -301,6 +307,24 @@ impl Span {
             first: e.b.ins().imul(self.first, n),
             last: e.b.ins().imul(self.last, n),
             step: e.b.ins().imul(self.step, n),
+        }
+    }
+
+    // Exact division of the first term and the difference proves every
+    // quotient integral. The numerator already fits R's integer range.
+    fn divide(self, e: &mut Emitter, divisor: Value, tail: Block) -> Self {
+        e.loop_test(divisor, tail);
+        let mut exact = |value| {
+            let q = e.b.ins().sdiv(value, divisor);
+            let product = e.b.ins().imul(q, divisor);
+            let ok = e.b.ins().icmp(I::Equal, value, product);
+            e.loop_test(ok, tail);
+            q
+        };
+        Self {
+            first: exact(self.first),
+            step: exact(self.step),
+            last: e.b.ins().sdiv(self.last, divisor),
         }
     }
 

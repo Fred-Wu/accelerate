@@ -47,8 +47,34 @@ pub(super) enum Output {
     Last(i32),
 }
 
+// A write can feed a later read through a different subscript. Both
+// expressions have already passed all of their own dimension checks.
+pub(super) enum Alias {
+    Parallel(Value),
+    Crossing { gap: Value, step: Value },
+}
+
+impl Alias {
+    fn forward(&self, e: &mut Emitter, delta: Value, new: Value, old: Value) -> Value {
+        match *self {
+            Self::Parallel(same) => e.b.ins().select(same, new, old),
+            Self::Crossing { gap, step } => {
+                let offset = e.b.ins().imul(delta, step);
+                let lo = e.b.ins().iadd(gap, offset);
+                let hi = e.b.ins().iadd(lo, step);
+                let [a, b] = e.unpack_pair(new);
+                let [x, y] = e.unpack_pair(old);
+                let a = e.b.ins().select(lo, x, a);
+                let b = e.b.ins().select(hi, y, b);
+                e.pair(a, b)
+            }
+        }
+    }
+}
+
 pub(super) struct Plan<'a> {
     pub inputs: Vec<Input>,
+    pub forwards: Vec<(usize, usize, Alias)>,
     // Register, original R slot, destination.
     pub outputs: Vec<(usize, usize, Output)>,
     statements: Vec<(usize, Operand<'a>)>,
@@ -201,6 +227,7 @@ impl<'a> Plan<'a> {
         }
         let mut plan = Self {
             inputs: vec![Input::Fresh; slots],
+            forwards: Vec::new(),
             outputs: Vec::new(),
             statements: Vec::new(),
             operations: 0,
@@ -301,6 +328,11 @@ impl Emitter<'_, '_> {
             let result = rhs.emit(self, &values)?;
             self.check_lanes(result);
             values[*id] = result;
+            for (writer, reader, alias) in &plan.forwards {
+                if writer == id {
+                    values[*reader] = alias.forward(self, delta, result, values[*reader]);
+                }
+            }
         }
         Some(values)
     }
