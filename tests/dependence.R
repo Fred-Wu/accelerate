@@ -878,6 +878,35 @@ local({
     })
     s <- setup_after(14L, matrix(4, 6L, 5L), rep(1, 4L), rep(1, 4L))
     stopifnot(s["update_panels"] == 0)
+    repaired_rows <- verify(function(y, x, b) {
+        for (j in seq_len(4L)) {
+            v <- x[j]
+            y[6L, j] <- v + 1
+            for (i in seq_len(y[6L, 1L])) y[i, j] <- y[i, j] + b[i] + v
+        }
+        list(y, v, i, j)
+    })
+    repaired_column <- verify(function(y, x) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + x[i, k] * x[i, j]
+                y[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + y[r, y[1L, 1L]]
+            y[j, 5L] <- t
+        }
+        list(y, s, t, i, j, k, r)
+    })
+    for (initial in c(NA_real_, 0, 3)) {
+        data <- matrix(4, 6L, 5L)
+        data[6L, 1L] <- initial
+        repaired_rows(8L, data, rep(1, 4L), rep(1, 4L))
+        data[1L, 1L] <- initial
+        repaired_column(56L, data, matrix(1, 3L, 4L))
+    }
+
     # Both the input and the output address are evaluated before
     # the following reduction commits its last result.
     final_input <- verify(function(y, x, at) {
@@ -1380,6 +1409,53 @@ local({
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == used)
     }
 
+    # In j*p - q, both p and q have to equal the runtime row count.
+    distributed_panel <- verify(function(a, x, p, q) {
+        for (j in seq_len(4L)) for (i in seq_len(5L))
+            a[i, j] <- a[j * p - q + i] + x[i]
+        list(a, i, j)
+    })
+    dynamic_group <- verify(function(a, x, p, q) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L)) s <- s + a[p * j - q + i]
+            x[j] <- s
+        }
+        list(x, i, j, s)
+    })
+    reordered_group <- verify(function(a, x, p, q) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L)) s <- s + a[i - q + p * j]
+            x[j] <- s
+        }
+        list(x, i, j, s)
+    })
+    distributed_tile <- verify(function(a, x, p, q) {
+        for (j in seq_len(4L)) for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L))
+                s <- s + a[j * p - q + i] * a[k * p - q + i]
+            x[k, j] <- s
+        }
+        list(x, i, j, k, s)
+    })
+    used <- 0L
+    for (p in 5L:6L) for (q in c(5L, 4L, 5L)) {
+        data <- matrix(seq_len(30L) / 7, 5L)
+        matches <- p == 5L && q == 5L
+        used <- used + as.integer(packed && matches)
+        s <- distributed_panel(16L, data, rep(1, 5L), p, q)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == used)
+        s <- dynamic_group(if (matches) 20L else 16L, data, numeric(4L), p, q)
+        stopifnot(s["kernels"] == 1)
+        # The reordered expression only becomes a contiguous column
+        # after both runtime assumptions have been proved.
+        reordered_group(if (matches) 20L else 0L, data, numeric(4L), p, q)
+        s <- distributed_tile(if (matches) 80L else 64L, data, matrix(0, 4L, 4L), p, q)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == used)
+    }
+
     intervening <- verify(function(x, y, offset) {
         for (i in seq_len(8L)) {
             x[1L] <- 1
@@ -1436,6 +1512,76 @@ local({
         assigned_step(0L, seq_len(16L) / 3, as.double(step), 1L)
     }
     copied_limit(8L, seq_len(16L) / 3, 7L)
+    # Use the last store to this physical cell, including inside an
+    # arithmetic expression. Recheck the layout and selector on reuse.
+    aliased_step <- verify(function(x, y, k, at) {
+        i <- 1
+        while (i <= 8) {
+            x[1L, 2L] <- k
+            y[i] <- i
+            i <- i + 2 * x[at + 0L]
+        }
+        list(x, y, i)
+    })
+    aliased_limit <- verify(function(x, y, k) {
+        i <- 1
+        repeat {
+            x[1L] <- k
+            y[i] <- i
+            i <- i + 1
+            if (i > 8 * x[1L, 1L]) break
+        }
+        list(x, y, i)
+    })
+    assigned_offset <- verify(function(x, y, k) {
+        for (i in seq_len(8L)) {
+            x[1L, 1L] <- k
+            y[i] <- x[i + abs(x[1L])]
+        }
+        list(x, y, i)
+    })
+    for (rows in c(4L, 2L, 4L)) {
+        data <- matrix(1, rows, 8L)
+        for (at in c(3L, 5L)) {
+            s <- aliased_step(if (at == rows + 1L) 2L else 4L, data, numeric(8L), 2, at)
+            stopifnot(s["kernels"] == 1)
+        }
+        data[1L] <- NA_real_
+        aliased_limit(rows * 2L, data, numeric(8L), rows / 4)
+        assigned_offset(8L, data, numeric(8L), -as.double(rows))
+    }
+    # A varying store can repair an unusable incoming selector. Failed
+    # speculation must leave the first iteration to checked native code.
+    repaired_index <- verify(function(x, y) {
+        for (i in seq_len(8L)) {
+            x[i] <- 1
+            y[i] <- x[i + x[x[1L]]]
+        }
+        list(x, y, i)
+    })
+    repaired_step <- verify(function(x, y) {
+        i <- 1
+        while (i <= 8) {
+            x[i] <- 1
+            y[i] <- i
+            i <- i + x[1L]
+        }
+        list(x, y, i)
+    })
+    repaired_limit <- verify(function(x, y) {
+        i <- 1
+        repeat {
+            x[i] <- 1
+            y[i] <- i
+            i <- i + 1
+            if (i > 8 * x[1L]) break
+        }
+        list(x, y, i)
+    })
+    for (check in list(repaired_index, repaired_step, repaired_limit))
+        for (initial in c(NA_real_, 0.5, 1, 0))
+            check(0L, c(initial, rep(1, 15L)), numeric(8L))
+
     # A selector dependency survives several scalar definitions. It can
     # change after the last read, including in the final iteration.
     captured_step <- verify(function(x, at) {

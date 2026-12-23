@@ -254,10 +254,14 @@ struct Emitter<'a, 'b> {
     initial_slots: &'a [Slot],
     base: Value,
     bail: Block,
+    guard_failure: Block,
     locals: Vec<Local>,
     prechecked: Vec<bounds::Access>,
     checked_path: bool,
     offsets: offsets::Offsets,
+    // A captured scalar expression can read a value assigned earlier
+    // in the iteration. Keys identify live AST nodes by identity only.
+    forwarded: Vec<(*const Expr, Number)>,
     run: Value,
     check: FuncRef,
     has_loops: bool,
@@ -344,10 +348,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             initial_slots: slots,
             base,
             bail,
+            guard_failure: bail,
             locals,
             prechecked: Vec::new(),
             checked_path: false,
             offsets: offsets::Offsets::default(),
+            forwarded: Vec::new(),
             run,
             check,
             has_loops: false,
@@ -458,10 +464,23 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.ins().return_(&[result]);
     }
 
+    // Only pure, speculative evaluations may resume at a native loop.
+    // Execution checks and interrupt exits still use the kernel exit.
+    fn prove<T>(
+        &mut self,
+        fallback: Block,
+        emit: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let saved = std::mem::replace(&mut self.guard_failure, fallback);
+        let result = emit(self);
+        self.guard_failure = saved;
+        result
+    }
+
     fn guard(&mut self, ok: Value) {
         let pass = self.b.create_block();
         self.offsets.guard(self.b.current_block(), pass);
-        self.b.ins().brif(ok, pass, &[], self.bail, &[]);
+        self.b.ins().brif(ok, pass, &[], self.guard_failure, &[]);
         self.b.switch_to_block(pass);
     }
 
@@ -703,8 +722,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
             }
             Expr::Element(id, indices) => {
-                let addr = self.address(*id, indices)?;
-                let number = self.load_element(*id, addr);
+                let number = if let Some((_, value)) = self
+                    .forwarded
+                    .iter()
+                    .find(|(key, _)| *key == indices.as_ptr())
+                {
+                    *value
+                } else {
+                    let addr = self.address(*id, indices)?;
+                    self.load_element(*id, addr)
+                };
                 if !allow_missing {
                     self.require_value(number);
                 }

@@ -14,18 +14,19 @@ use crate::{
 use coordinates::Column;
 use std::mem::offset_of;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Input<'a> {
     id: usize,
     column: Option<Column<'a>>,
-    pitch: Option<(usize, &'a Expr)>,
+    pitch: Option<(usize, Vec<&'a Expr>)>,
     flat: bool,
 }
 
 impl Input<'_> {
-    fn selector(self) -> Option<usize> {
+    fn selector(&self) -> Option<usize> {
         self.pitch
-            .map(|(j, _)| j)
+            .as_ref()
+            .map(|(j, _)| *j)
             .or_else(|| self.column.and_then(Column::counter))
     }
 }
@@ -66,16 +67,25 @@ impl Emitter<'_, '_> {
         let column = if matches!(at, [i] if coordinates::axis(i, row)) {
             None
         } else {
-            let col = coordinates::column(id, at, row, |j| {
+            let ordinary = coordinates::column(id, at, row, |j| {
                 Some(j) == group || Some(j) == outer || self.locals[j].index.is_some()
-            })?;
-            pitch = [group, outer].into_iter().flatten().find_map(|j| {
-                let p = col.stride(j)?;
-                selectors
-                    .collect(effects.with_counter(j), p)
-                    .then_some((j, p))
             });
-            let counter = pitch.map(|(j, _)| j).or_else(|| col.counter());
+            let mut column = ordinary;
+            if !matches!(ordinary, Some(Column::Index(_))) {
+                for j in [group, outer].into_iter().flatten() {
+                    if let Some((col, terms)) = coordinates::guarded_column(at, row, j)
+                        && terms
+                            .iter()
+                            .all(|expr| selectors.collect(effects.with_counter(j), expr))
+                    {
+                        pitch = Some((j, terms));
+                        column = Some(col);
+                        break;
+                    }
+                }
+            }
+            let col = column?;
+            let counter = pitch.as_ref().map(|(j, _)| *j).or_else(|| col.counter());
             if !(group.is_some() && counter == group)
                 && !selectors.collect(effects, col.expression())
             {
@@ -177,14 +187,16 @@ impl Emitter<'_, '_> {
             Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),
             Expr::Call(target, args) => {
                 let x = input(simd::square(target, args)?)?;
-                (x, Some(x))
+                (x.clone(), Some(x))
             }
             x => (input(x)?, None),
         };
         if !ungrouped.0.is_empty() {
             return None;
         }
-        if column.is_some() && x.selector() != column && !y.is_some_and(|y| y.selector() == column)
+        if column.is_some()
+            && x.selector() != column
+            && !y.as_ref().is_some_and(|y| y.selector() == column)
         {
             return None;
         }
@@ -201,13 +213,13 @@ impl Emitter<'_, '_> {
     // are invocation data and may change on every use of the same kernel.
     fn reduction_base(
         &mut self,
-        input: Input<'_>,
+        input: &Input<'_>,
         n: Value,
         group: Option<(usize, Value, Value)>,
     ) -> Option<(Value, Option<Value>)> {
         let Input {
             id, column, flat, ..
-        } = input;
+        } = *input;
         self.read(id);
         let dim = if column.is_some() {
             offset_of!(Slot, rows)
@@ -281,16 +293,18 @@ impl Emitter<'_, '_> {
         let width = if plan.group.is_some() { 4 } else { 2 };
         let (packed, mut limit) = self.full_groups(start, count, width);
         let elements = if let Some(group) = &plan.group {
-            for input in [Some(plan.x), plan.y].into_iter().flatten() {
-                if let Some((j, pitch)) = input.pitch
-                    && j == group.column
+            for input in [Some(&plan.x), plan.y.as_ref()].into_iter().flatten() {
+                if let Some((j, pitches)) = &input.pitch
+                    && *j == group.column
                 {
-                    let fits = self.matching_pitch(input.id, pitch)?;
-                    limit = self.b.ins().select(fits, limit, start);
+                    for pitch in pitches {
+                        let fits = self.matching_pitch(input.id, pitch)?;
+                        limit = self.b.ins().select(fits, limit, start);
+                    }
                 }
             }
             let rows = self.sequence_len(group.rows)?;
-            let (out, _) = self.reduction_base(group.output, limit, None)?;
+            let (out, _) = self.reduction_base(&group.output, limit, None)?;
             // The last packed store follows the last selector evaluation.
             // Any scalar tail reads selectors afresh after the group.
             for &(id, at) in &group.selectors.0 {
@@ -306,7 +320,7 @@ impl Emitter<'_, '_> {
             // A group reads all four columns before storing. If an
             // earlier store feeds a later column, resume the original
             // traversal at the first conflicting group.
-            let shared = [Some(plan.x), plan.y]
+            let shared = [Some(&plan.x), plan.y.as_ref()]
                 .into_iter()
                 .flatten()
                 .any(|input| input.id == group.output.id);
@@ -338,8 +352,8 @@ impl Emitter<'_, '_> {
     fn reduce_pairs(&mut self, plan: &Reduction, start: Value, limit: Value) -> Option<()> {
         let acc = plan.acc;
         self.read(acc);
-        let (a, _) = self.reduction_base(plan.x, limit, None)?;
-        let b = match plan.y {
+        let (a, _) = self.reduction_base(&plan.x, limit, None)?;
+        let b = match &plan.y {
             Some(y) => Some(self.reduction_base(y, limit, None)?.0),
             None => None,
         };
@@ -385,8 +399,8 @@ impl Emitter<'_, '_> {
                 self.reduction_base(input, rows, Some((group.column, k, limit)))?;
             Some(self.column_bases(base, stride))
         };
-        let a = bases(plan.x)?;
-        let b = match plan.y {
+        let a = bases(&plan.x)?;
+        let b = match &plan.y {
             Some(y) => Some(bases(y)?),
             None => None,
         };
@@ -396,7 +410,7 @@ impl Emitter<'_, '_> {
         let address = self.b.ins().iadd(out, bytes);
         if let Some(resume) = resume {
             let size = self.b.ins().imul_imm_s(rows, 8);
-            for (input, columns) in [(Some(plan.x), Some(a)), (plan.y, b)] {
+            for (input, columns) in [(Some(&plan.x), Some(a)), (plan.y.as_ref(), b)] {
                 if !input.is_some_and(|v| v.id == group.output.id) {
                     continue;
                 }

@@ -74,8 +74,8 @@ impl Emitter<'_, '_> {
         let effects = body_effects.with_counter(j);
         let mut pitches = Vec::new();
         let mut bounds = Selectors::default();
-        for input in [left, right, group.output] {
-            if let Some((_, pitch)) = input.pitch {
+        for input in [&left, &right, &group.output] {
+            for &pitch in input.pitch.iter().flat_map(|(_, terms)| terms) {
                 if !bounds.collect(effects, pitch) {
                     return None;
                 }
@@ -110,13 +110,17 @@ impl Emitter<'_, '_> {
             // Check nested reads in both column selectors against that
             // rectangle, even when the data itself is a separate input.
             for input in [Some(last.x), last.y].into_iter().flatten() {
-                if input.id == dst
-                    && let Some((_, pitch)) = input.pitch
-                {
-                    if !selectors.collect(effects, pitch) {
-                        return None;
+                if let Some((_, terms)) = &input.pitch {
+                    for &pitch in terms {
+                        if input.id == dst {
+                            if !selectors.collect(effects, pitch) {
+                                return None;
+                            }
+                            pitches.push((input.id, pitch));
+                        } else if !following.collect(effects, pitch) {
+                            return None;
+                        }
                     }
-                    pitches.push((input.id, pitch));
                 }
                 if input.id == dst && input.flat {
                     if !selectors.collect(effects, n) {
@@ -183,7 +187,7 @@ impl Emitter<'_, '_> {
                 .iter()
                 .chain(&bounds.0)
                 .chain(&widths.0)
-                .any(|(id, _)| *id != dst && !extra.is_some_and(|a| a.id == *id))
+                .any(|(id, _)| *id != dst && !extra.as_ref().is_some_and(|a| a.id == *id))
         {
             return None;
         }
@@ -208,30 +212,16 @@ impl Emitter<'_, '_> {
         })
     }
 
-    pub(in crate::jit) fn emit_tiles<'a>(
+    fn tile_guards(
         &mut self,
-        plan: Plan<'a>,
+        plan: &Plan,
         start: Value,
         len: Value,
-    ) -> Option<Tiles<'a>> {
-        let rows = self.sequence_len(plan.group.rows)?;
-        let width = if plan.triangular {
-            len
-        } else {
-            self.sequence_len(plan.columns)?
-        };
+        width: Value,
+        end: Value,
+    ) -> Option<Value> {
         let out = plan.group.output.id;
-        // In an upper triangle, columns 4..7 share rows 1..4, columns
-        // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
         let zero = self.b.ins().iconst(I64, 0);
-        let first = if plan.triangular {
-            self.b.ins().iconst(I64, 3)
-        } else {
-            zero
-        };
-        let span = self.b.ins().isub(len, first);
-        let span = self.b.ins().smax(span, zero);
-        let (_, end) = self.full_groups(first, span, 4);
         let initial = self.b.ins().icmp(I::Equal, start, zero);
         let wide = self
             .b
@@ -305,7 +295,7 @@ impl Emitter<'_, '_> {
                 final_use: false,
             },
         )];
-        if let Some(extra) = plan.extra
+        if let Some(extra) = &plan.extra
             && (extra.id == out
                 || plan
                     .selectors
@@ -377,26 +367,52 @@ impl Emitter<'_, '_> {
         if let Some(clear) = plan.following.outside(self, &[(out, moved)])? {
             eligible = self.b.ins().band(eligible, clear);
         }
-        let stop = self.b.ins().select(eligible, end, first);
-        let tiles = Tiles {
-            plan,
-            rows,
-            width,
-            first,
-            stop,
+        Some(eligible)
+    }
+
+    pub(in crate::jit) fn emit_tiles<'a>(
+        &mut self,
+        plan: Plan<'a>,
+        start: Value,
+        len: Value,
+    ) -> Option<Tiles<'a>> {
+        let rows = self.sequence_len(plan.group.rows)?;
+        let width = if plan.triangular {
+            len
+        } else {
+            self.sequence_len(plan.columns)?
         };
+        let out = plan.group.output.id;
+        // In an upper triangle, columns 4..7 share rows 1..4, columns
+        // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
+        let zero = self.b.ins().iconst(I64, 0);
+        let first = if plan.triangular {
+            self.b.ins().iconst(I64, 3)
+        } else {
+            zero
+        };
+        let span = self.b.ins().isub(len, first);
+        let span = self.b.ins().smax(span, zero);
+        let (_, end) = self.full_groups(first, span, 4);
+        // A following reduction can observe a value just written by
+        // a dot product. Until any tile executes, an invalid speculative
+        // selector leaves all columns to the original traversal.
         let done = self.b.create_block();
+        let scheduled = crate::jit::variable(self.b, first);
+        let eligible = self.prove(done, |e| e.tile_guards(&plan, start, len, width, end))?;
+        let stop = self.b.ins().select(eligible, end, first);
+        self.b.def_var(scheduled, stop);
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);
         self.loop_test(run, done);
 
-        self.matrix_input_span(tiles.plan.left.id, rows, width, tiles.plan.left.flat);
-        self.matrix_input_span(tiles.plan.right.id, rows, len, tiles.plan.right.flat);
-        self.matrix_input_span(out, width, len, tiles.plan.group.output.flat);
+        self.matrix_input_span(plan.left.id, rows, width, plan.left.flat);
+        self.matrix_input_span(plan.right.id, rows, len, plan.right.flat);
+        self.matrix_input_span(out, width, len, plan.group.output.flat);
 
         let block = self.b.ins().iconst(I64, BLOCK_ROWS);
         self.block_range(zero, rows, block, |this, (begin, end)| {
             this.nonempty_range(first, stop, 4, |this, j| {
-                let count = if tiles.plan.triangular {
+                let count = if plan.triangular {
                     this.b.ins().iadd_imm_s(j, 1)
                 } else {
                     width
@@ -404,14 +420,20 @@ impl Emitter<'_, '_> {
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
                     this.count_one(this.reduction_tiles);
-                    this.dot_tile(&tiles.plan, j, k, begin, end)
+                    this.dot_tile(&plan, j, k, begin, end)
                 })
             })
         })?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         self.write(out);
-        Some(tiles)
+        Some(Tiles {
+            plan,
+            rows,
+            width,
+            first,
+            stop: self.b.use_var(scheduled),
+        })
     }
 
     fn four_columns(&mut self, id: usize, column: Value, row: Value) -> [Value; 4] {

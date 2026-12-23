@@ -41,6 +41,35 @@ fn product(a: Form, b: Form) -> Option<Form> {
 }
 
 fn form(expr: &Expr, row: usize, matrix: Option<(usize, usize)>) -> Option<Form> {
+    coordinate(expr, row, matrix, None)
+}
+
+fn mentions(expr: &Expr, row: usize, col: usize) -> bool {
+    match expr {
+        Expr::Scalar(i) => *i == row || *i == col,
+        Expr::Unary(_, arg) => mentions(arg, row, col),
+        Expr::Binary(_, a, b) => mentions(a, row, col) || mentions(b, row, col),
+        Expr::Element(_, args) | Expr::Call(_, args) => args.iter().any(|x| mentions(x, row, col)),
+        _ => false,
+    }
+}
+
+// A guarded pitch is a runtime hypothesis. Retain every occurrence,
+// including independently supplied multipliers and displacements.
+fn coordinate<'a>(
+    expr: &'a Expr,
+    row: usize,
+    matrix: Option<(usize, usize)>,
+    mut pitches: Option<&mut Vec<&'a Expr>>,
+) -> Option<Form> {
+    if let Some(checks) = pitches.as_deref_mut()
+        && let Some((_, col)) = matrix
+        && !matches!(literal(expr), Some(-1..=1))
+        && !mentions(expr, row, col)
+    {
+        checks.push(expr);
+        return Some([0, 0, 0, 1, 0]);
+    }
     let value = match expr {
         Expr::Scalar(i) if *i == row => ROW,
         Expr::Scalar(j) if matrix.is_some_and(|(_, col)| col == *j) => COL,
@@ -49,12 +78,12 @@ fn form(expr: &Expr, row: usize, matrix: Option<(usize, usize)>) -> Option<Form>
         }
         Expr::Literal(..) => [literal(expr)?, 0, 0, 0, 0],
         Expr::Unary(op, arg) if matches!(op.as_str(), "+" | "-") => {
-            let a = form(arg, row, matrix)?;
+            let a = coordinate(arg, row, matrix, pitches)?;
             if op == "-" { a.map(|x| -x) } else { a }
         }
         Expr::Binary(op, a, b) => {
-            let a = form(a, row, matrix)?;
-            let b = form(b, row, matrix)?;
+            let a = coordinate(a, row, matrix, pitches.as_deref_mut())?;
+            let b = coordinate(b, row, matrix, pitches)?;
             match op.as_str() {
                 "+" => std::array::from_fn(|k| a[k] + b[k]),
                 "-" => std::array::from_fn(|k| a[k] - b[k]),
@@ -99,45 +128,81 @@ fn parts(at: &[Expr]) -> Option<[(&Expr, &Expr); 2]> {
 
 // A stable expression can supply the physical stride. Its value must
 // match this binding's pitch on the invocation that uses the schedule.
-fn stride(base: &Expr, col: usize) -> Option<&Expr> {
-    let Expr::Binary(op, x, y) = base else {
-        return None;
-    };
-    if op != "*" {
-        return None;
+fn stride(base: &Expr, col: usize) -> Option<Vec<&Expr>> {
+    // A literal unit pitch also occurs in single-row matrices. Keep
+    // the complete factor for the guard, including any internal arithmetic.
+    if let Expr::Binary(op, a, b) = base
+        && op == "*"
+    {
+        for (index, pitch) in [(a, b), (b, a)] {
+            if form(index, col, None) == Some([-1, 1, 0, 0, 0]) {
+                return Some(vec![pitch]);
+            }
+        }
     }
-    [(x.as_ref(), y.as_ref()), (y.as_ref(), x.as_ref())]
-        .into_iter()
-        .find_map(|(index, pitch)| {
-            (form(index, col, None) == Some([-1, 1, 0, 0, 0])).then_some(pitch)
-        })
+    let mut pitches = Vec::new();
+    let offset = coordinate(
+        base,
+        usize::MAX,
+        Some((usize::MAX, col)),
+        Some(&mut pitches),
+    )?;
+    (offset == [0, 0, 0, -1, 1]).then_some(pitches)
 }
 
-pub(in crate::jit) fn pitched_cell(at: &[Expr], row: usize, col: usize) -> Option<&Expr> {
-    parts(at)?.into_iter().find_map(|(r, base)| {
-        if axis(r, row) {
-            stride(base, col)
-        } else {
-            None
+pub(in crate::jit) fn pitched_cell(at: &[Expr], row: usize, col: usize) -> Option<Vec<&Expr>> {
+    let [expr] = at else {
+        return None;
+    };
+    if let Some(parts) = parts(at) {
+        for (r, base) in parts {
+            if axis(r, row)
+                && let Some(pitches) = stride(base, col)
+            {
+                return Some(pitches);
+            }
         }
-    })
+    }
+    let mut pitches = Vec::new();
+    let value = coordinate(expr, row, Some((usize::MAX, col)), Some(&mut pitches))?;
+    (value == CELL).then_some(pitches)
+}
+
+// Group and tile plans can use the column counter itself after
+// validating a full linear coordinate, even if the row occurs inside
+// a difference. Ordinary slices still evaluate the original offset.
+pub(in crate::jit) fn guarded_column(
+    at: &[Expr],
+    row: usize,
+    col: usize,
+) -> Option<(Column<'_>, Vec<&Expr>)> {
+    fn counter(expr: &Expr, col: usize) -> Option<&Expr> {
+        match expr {
+            Expr::Scalar(j) if *j == col => Some(expr),
+            Expr::Unary(_, arg) => counter(arg, col),
+            Expr::Binary(_, a, b) => counter(a, col).or_else(|| counter(b, col)),
+            _ => None,
+        }
+    }
+    let pitches = pitched_cell(at, row, col)?;
+    Some((Column::Index(counter(&at[0], col)?), pitches))
 }
 
 pub(in crate::jit) fn panel_row(
     id: usize,
     at: &[Expr],
     column: usize,
-) -> Option<(&Expr, Option<&Expr>)> {
+) -> Option<(&Expr, Vec<&Expr>)> {
     if let [row, col] = at
         && axis(col, column)
     {
-        return Some((row, None));
+        return Some((row, Vec::new()));
     }
     parts(at)?.into_iter().find_map(|(row, base)| {
         if form(base, usize::MAX, Some((id, column))) == Some([0, 0, 0, -1, 1]) {
-            Some((row, None))
+            Some((row, Vec::new()))
         } else {
-            Some((row, Some(stride(base, column)?)))
+            Some((row, stride(base, column)?))
         }
     })
 }
@@ -178,13 +243,6 @@ impl<'a> Column<'a> {
                 axis(x, *id).then_some(*id)
             }
         }
-    }
-
-    pub(in crate::jit) fn stride(self, counter: usize) -> Option<&'a Expr> {
-        let Self::Offset(base) = self else {
-            return None;
-        };
-        stride(base, counter)
     }
 
     pub(in crate::jit) fn start(self, e: &mut Emitter, id: usize) -> Option<Value> {

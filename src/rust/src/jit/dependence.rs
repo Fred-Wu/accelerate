@@ -24,6 +24,7 @@ struct Usage {
     input: bool,
     first_write: Option<usize>,
     last_write: usize,
+    writes: Vec<usize>,
     first_read: Option<usize>,
     last_read: Option<usize>,
 }
@@ -33,6 +34,7 @@ impl Usage {
         if write {
             self.first_write.get_or_insert(pos);
             self.last_write = pos;
+            self.writes.push(pos / 2);
         } else {
             self.input |= self.first_write.is_none();
             self.first_read.get_or_insert(pos);
@@ -74,10 +76,13 @@ pub(super) struct Loop<'a> {
     step_at: usize,
 }
 
-pub(super) struct Reaching {
-    pub id: usize,
-    pub store: usize,
-    pub read: usize,
+struct Selector {
+    id: usize,
+    pos: Value,
+    read: usize,
+    // Zero denotes the incoming buffer. Any other value is the last
+    // stable store that reaches this position on the current invocation.
+    source: Option<Value>,
 }
 
 impl Loop<'_> {
@@ -162,9 +167,6 @@ impl Emitter<'_, '_> {
                             && !effects.writes(id)))
                 {
                     return None;
-                }
-                if let Some((rhs, _)) = assignment {
-                    terms.store(self, id, location, rhs);
                 }
                 let register = addresses
                     .iter()
@@ -314,13 +316,19 @@ impl Emitter<'_, '_> {
 
     fn check_selectors(
         &mut self,
-        selectors: &[(usize, Value, usize)],
+        selectors: &[Selector],
         addresses: &[Access],
         spans: &[Span],
         count: Value,
         fallback: Block,
     ) {
-        for &(id, pos, last_read) in selectors {
+        for &Selector {
+            id,
+            pos,
+            read: last_read,
+            source,
+        } in selectors
+        {
             for (a, span) in addresses.iter().zip(spans) {
                 if a.id == id
                     && let Some(write) = a.usage.first_write
@@ -333,7 +341,20 @@ impl Emitter<'_, '_> {
                         count
                     };
                     let distance = self.b.ins().isub(span.first, pos);
-                    let clear = self.disjoint(distance, span.step, count);
+                    let mut clear = self.disjoint(distance, span.step, count);
+                    if let Some(source) = source {
+                        // A reaching store replaces all preceding values
+                        // on every iteration. Only intervening writes can
+                        // obscure that definition before this use.
+                        let latest = a.usage.writes.iter().rev().find(|&&w| w < last_read);
+                        let minimum = latest.copied().unwrap_or(1);
+                        let replaced = self.b.ins().icmp_imm_s(
+                            I::UnsignedGreaterThanOrEqual,
+                            source,
+                            minimum as i64,
+                        );
+                        clear = self.b.ins().bor(clear, replaced);
+                    }
                     self.loop_test(clear, fallback);
                 }
             }
@@ -346,7 +367,6 @@ impl Emitter<'_, '_> {
         &mut self,
         selectors: &Selectors,
         terminal_reads: usize,
-        reaching: &[Reaching],
         mut pairs: Loop,
         range: (Value, Value, Value, Value),
         general: Block,
@@ -360,41 +380,18 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|a| pairs.terms.span(a.location, self, index, a.id, general))
             .collect::<Option<_>>()?;
-        for source in reaching {
-            let store = pairs
-                .terms
-                .stores
-                .iter()
-                .find(|s| s.statement == source.store)?;
-            let position = |loc| {
-                pairs
-                    .addresses
-                    .iter()
-                    .position(|a| a.id == source.id && a.location == loc)
-            };
-            let value = spans[position(store.location)?].first;
-            for other in &pairs.terms.stores {
-                if other.id == source.id
-                    && other.statement > source.store
-                    && other.statement < source.read
-                {
-                    let span = spans[position(other.location)?];
-                    let delta = self.b.ins().isub(span.first, value);
-                    let clear = self.disjoint(delta, span.step, count);
-                    self.loop_test(clear, general);
-                }
-            }
-        }
         for (index, &(id, at)) in selectors.0.iter().enumerate() {
             let last = if index < terminal_reads {
                 usize::MAX
             } else {
                 pairs.step_at
             };
-            pairs
-                .terms
-                .selectors
-                .push((id, self.element_index(id, at)?, last));
+            pairs.terms.selectors.push(Selector {
+                id,
+                pos: self.element_index(id, at)?,
+                read: last,
+                source: None,
+            });
         }
         self.check_selectors(
             &pairs.terms.selectors,
@@ -472,7 +469,7 @@ impl Emitter<'_, '_> {
         let lower = self.b.ins().smin(direction, zero);
         plan.prepare_scalars(self, |e, expr, kind| {
             if let Some(id) = terms.fixed.lookup(expr) {
-                let value = terms.fixed.evaluate(id, e, &mut terms.selectors)?;
+                let value = e.prove(tail, |e| terms.fixed.evaluate(id, e, &mut terms.selectors))?;
                 if value.1 != kind {
                     return None;
                 }

@@ -210,10 +210,10 @@ impl Emitter<'_, '_> {
                 [] => !effects.writes(id),
                 [c] if id != dst && axis(c, j) => true,
                 _ => {
-                    let Some((row, pitch)) = panel_row(id, at, j) else {
+                    let Some((row, pitches)) = panel_row(id, at, j) else {
                         return false;
                     };
-                    if let Some(pitch) = pitch {
+                    for pitch in pitches {
                         if !setup.selectors.collect(effects, pitch) {
                             return false;
                         }
@@ -279,13 +279,15 @@ impl Emitter<'_, '_> {
             if cell(id, at, row, col) {
                 return true;
             }
-            let Some(pitch) = pitched_cell(at, row, col) else {
+            let Some(pitches) = pitched_cell(at, row, col) else {
                 return false;
             };
-            if !setup.pitch_selectors.collect(effects, pitch) {
-                return false;
+            for pitch in pitches {
+                if !setup.pitch_selectors.collect(effects, pitch) {
+                    return false;
+                }
+                setup.pitches.push((id, pitch));
             }
-            setup.pitches.push((id, pitch));
             true
         };
         if !matches_cell(dst, at, i, j) || self.locals[dst].kind != DOUBLE {
@@ -381,27 +383,14 @@ impl Emitter<'_, '_> {
         })
     }
 
-    pub(super) fn emit_updates(
+    fn update_guards(
         &mut self,
-        mut plan: Update,
+        plan: &Update,
         start: Value,
         len: Value,
-        fallback: impl FnOnce(&mut Self) -> Option<()>,
-    ) -> Option<()> {
+        pass: Option<Passes>,
+    ) -> Option<(Value, Option<Value>)> {
         let zero = self.b.ins().iconst(I64, 0);
-        let (start, len, pass) = if let Some((k, columns)) = plan.repeat {
-            (
-                zero,
-                self.sequence_len(columns)?,
-                Some(Passes {
-                    id: k,
-                    start,
-                    end: len,
-                }),
-            )
-        } else {
-            (start, len, None)
-        };
         let rows = self.sequence_len(plan.rows)?;
         let prefix = if !(plan.selectors.0.is_empty()
             && plan.setup.selectors.0.is_empty()
@@ -492,10 +481,45 @@ impl Emitter<'_, '_> {
                 None => separate,
             });
         }
+        Some((rows, safe))
+    }
+
+    pub(super) fn emit_updates(
+        &mut self,
+        mut plan: Update,
+        start: Value,
+        len: Value,
+        fallback: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let zero = self.b.ins().iconst(I64, 0);
+        let (start, len, pass) = if let Some((k, columns)) = plan.repeat {
+            (
+                zero,
+                self.sequence_len(columns)?,
+                Some(Passes {
+                    id: k,
+                    start,
+                    end: len,
+                }),
+            )
+        } else {
+            (start, len, None)
+        };
+        let overlap = self.b.create_block();
+        // A setup store can initialise a bound or stride. A failed
+        // speculative read must replay setup in source order.
+        let writable = !plan.selectors.0.is_empty()
+            || !plan.setup.selectors.0.is_empty()
+            || !plan.setup.pitch_selectors.0.is_empty()
+            || !plan.pass_selectors.0.is_empty();
+        let (rows, safe) = if writable {
+            self.prove(overlap, |e| e.update_guards(&plan, start, len, pass))?
+        } else {
+            self.update_guards(&plan, start, len, pass)?
+        };
         let join = if let Some(clear) = safe {
             let fast = self.b.create_block();
             let join = self.b.create_block();
-            let overlap = self.b.create_block();
             self.b.ins().brif(clear, fast, &[], overlap, &[]);
             self.b.switch_to_block(overlap);
             fallback(self)?;
@@ -503,6 +527,7 @@ impl Emitter<'_, '_> {
             self.b.switch_to_block(fast);
             Some(join)
         } else {
+            debug_assert!(!writable);
             None
         };
         self.matrix_span(plan.dst, rows, len);
