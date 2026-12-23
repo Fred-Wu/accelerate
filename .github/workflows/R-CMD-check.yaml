@@ -6,26 +6,24 @@ on:
       - '**/*.md'
       - 'docs/**'
       - 'man/*.Rd'
-      - '.github/workflows/**'
 
 permissions:
   contents: read
 
 jobs:
   changes:
-    # paths-ignore checks the entire PR. On updates, also check just the push.
-    if: github.event.action == 'synchronize'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      checks-needed: ${{ steps.diff.outputs.checks-needed }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.after }}
           fetch-depth: 0
           persist-credentials: false
+      # paths-ignore checks the entire PR. On updates, also check just the push.
       - id: diff
+        if: github.event.action == 'synchronize'
         env:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
@@ -33,14 +31,24 @@ jobs:
           # Check both sides of renames. Run checks if the old head is unavailable.
           if git diff --quiet --no-renames "$BEFORE" "$AFTER" -- . \
               ':(exclude,glob)**/*.md' ':(exclude,glob)docs/**' \
-              ':(exclude,glob)man/*.Rd' ':(exclude,glob).github/workflows/**'; then
+              ':(exclude,glob)man/*.Rd'; then
             echo "checks-needed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "checks-needed=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Select supported CRAN checks
+        id: plan
+        if: steps.diff.outputs.checks-needed != 'false'
+        shell: bash
+        run: |
+          bash tools/ci/test-check-matrix.sh
+          matrix=$(curl -fsSL --retry 2 --connect-timeout 5 --max-time 20 \
+            https://api.r-hub.io/rversions/available |
+            jq -ec --rawfile description DESCRIPTION -f tools/ci/check-matrix.jq)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: changes
     # Only a new matrix run can cancel a previous one.
-    if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.checks-needed == 'true') }}
+    if: needs.changes.outputs.matrix != ''
     uses: ./.github/workflows/check-matrix.yaml
+    with:
+      matrix: ${{ needs.changes.outputs.matrix }}
