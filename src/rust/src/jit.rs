@@ -6,6 +6,7 @@ mod emit_stats;
 mod helper;
 mod integer;
 mod interrupt;
+mod jam;
 mod lanes;
 mod map;
 mod offsets;
@@ -50,6 +51,8 @@ pub struct Counts {
     pub register_columns: u64,
     pub fixed_updates: u64,
     pub reduction_tiles: u64,
+    pub jammed_by_2: u64,
+    pub jammed_by_4: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -274,6 +277,8 @@ struct Emitter<'a, 'b> {
     register_columns: Variable,
     fixed_updates: Variable,
     reduction_tiles: Variable,
+    jammed_by_2: Variable,
+    jammed_by_4: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -319,7 +324,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             register_columns,
             fixed_updates,
             reduction_tiles,
-        ] = [(); 5].map(|_| variable(b, initial));
+            jammed_by_2,
+            jammed_by_4,
+        ] = [(); 7].map(|_| variable(b, initial));
         let mut locals = Vec::new();
         for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
             let kind = slot.kind;
@@ -365,6 +372,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             register_columns,
             fixed_updates,
             reduction_tiles,
+            jammed_by_2,
+            jammed_by_4,
             nested: false,
             inlined: None,
         }
@@ -394,6 +403,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             (self.simd_elements, offset_of!(Run, counts.simd_elements)),
             (self.blocked_panels, offset_of!(Run, counts.blocked_panels)),
             (self.fixed_updates, offset_of!(Run, counts.fixed_updates)),
+            (self.jammed_by_2, offset_of!(Run, counts.jammed_by_2)),
+            (self.jammed_by_4, offset_of!(Run, counts.jammed_by_4)),
             (
                 self.reduction_tiles,
                 offset_of!(Run, counts.reduction_tiles),

@@ -1,0 +1,427 @@
+library(accelerate)
+
+local({
+    stats <- function(g) accelerate:::loop_stats(g)[[1L]]
+    groups <- function(s) unname(s["jammed_by_2"] + s["jammed_by_4"])
+    exact <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
+    check <- function(f, ..., grouped = TRUE) {
+        args <- list(...)
+        g <- accelerate(f)
+        stopifnot(exact(do.call(g, args), do.call(f, args)))
+        s <- stats(g)
+        stopifnot(s["runs"] == 1, s["retries"] == 0, (groups(s) > 0) == grouped)
+        s
+    }
+    a <- matrix(seq_len(99L) / 7, 11L)
+    x <- seq_len(nrow(a)) / 11
+    paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+
+    # All outer remainders, paired and odd rows, including no full group.
+    sweep <- function(a, x, n, p) {
+        for (j in p:1L)
+            for (i in n:1L) a[i, j] <- a[i, j] + x[i] * 0.5
+        list(a, i, j)
+    }
+    g <- accelerate(sweep)
+    for (p in 1:9) for (n in c(1L, 2L, 11L)) {
+        before <- stats(g)
+        stopifnot(exact(g(a, x, n, p), sweep(a, x, n, p)))
+        delta <- stats(g) - before
+        stopifnot(delta["jammed_by_4"] == p %/% 4L, delta["jammed_by_2"] == 0,
+                  delta["simd_elements"] == if (paired) p * (n - n %% 2L) else 0)
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 27)
+    # A failed store in a later group publishes neither data nor work counts.
+    bad <- a
+    bad[9L, 3L] <- NA_real_
+    before <- stats(g)
+    stopifnot(exact(g(bad, x, 11L, 9L), sweep(bad, x, 11L, 9L)),
+              stats(g)["retries"] == 1, groups(stats(g)) == groups(before),
+              exact(g(a, x, 11L, 9L), sweep(a, x, 11L, 9L)),
+              stats(g)["kernels"] == 1, stats(g)["runs"] == 28)
+
+    # Two independent results keep their own accumulators. A smaller
+    # register budget selects a narrower group.
+    s <- check(function(a, x) {
+        left <- right <- numeric(ncol(a))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            t <- 0
+            for (i in seq_along(x)) {
+                s <- s + a[i, j] * x[i]
+                t <- t + a[i, j] * (x[i] * x[i])
+            }
+            left[j] <- s
+            right[j] <- t
+        }
+        list(left, right, i, j, s, t)
+    }, a, x)
+    arm <- R.version$arch %in% c("aarch64", "arm64")
+    stopifnot(s["jammed_by_4"] == if (arm) 2 else 0, s["jammed_by_2"] == if (arm) 0 else 4)
+
+    # Per-column setup, ordered recurrence, finalisation and another traversal.
+    x[1:4] <- c(1e16, 1, -1e16, -0)
+    check(function(a, x, k) {
+        out <- numeric(ncol(a))
+        for (j in k:ncol(a)) {
+            dot <- 0
+            for (t in k:nrow(a)) dot <- dot + x[t] * a[t, j]
+            scale <- dot / 2
+            out[j] <- dot
+            for (r in k:nrow(a)) a[r, j] <- a[r, j] - scale * x[r]
+        }
+        list(a, out, j, t, r, dot, scale)
+    }, a, x, 1L)
+    check(function(a, x) {
+        for (i in seq.int(1L, nrow(a), by = 2L))
+            for (j in seq.int(ncol(a), 1L, by = -2L))
+                a[i, j] <- a[i, j] + x[j]
+        list(a, i, j)
+    }, matrix(1L, 11L, 9L), 1:9)
+    check(function(a, x) {
+        for (j in seq.int(1, 9, by = 2))
+            for (i in seq_along(x)) a[i, j] <- is.na(x[i]) | x[i] > 0
+        list(a, i, j)
+    }, matrix(FALSE, 11L, 9L), 1:11)
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a)) a[i, j] <- sqrt(x[i]) + a[i, j]
+        list(a, i, j)
+    }, a, abs(x))
+
+    # Direct iteration can repeat a column. Stop grouping before the
+    # conflicting group and resume the original native loop at that position.
+    direct <- function(a, cols, values) {
+        for (j in cols) {
+            s <- 0
+            for (v in values) s <- s + v * v
+            a[1L, j] <- a[1L, j] + s
+        }
+        list(a, s, j, v)
+    }
+    g <- accelerate(direct)
+    for (cols in list(1:8, c(1:4, 6L, 6L, 8L, 9L), rep(2L, 8L)))
+        stopifnot(exact(g(a, cols, x), direct(a, cols, x)))
+    stopifnot(stats(g)["runs"] == 3, 2 * stats(g)["jammed_by_4"] + stats(g)["jammed_by_2"] == 6, stats(g)["kernels"] == 1)
+
+    # Counted loops have distinct final counter rules. Exercise both test
+    # positions and a leading step, with integer and double counters.
+    check(function(a, x) {
+        j <- 0
+        while (j < ncol(a)) {
+            j <- j + 1
+            i <- 1L
+            repeat {
+                a[i, j] <- x[i] + j
+                i <- i + 1L
+                if (i > nrow(a)) break
+            }
+        }
+        list(a, i, j)
+    }, a, x)
+    check(function(a, x) {
+        j <- ncol(a)
+        repeat {
+            if (j < 1L) break
+            i <- 1L
+            while (i <= nrow(a)) {
+                a[i, j] <- a[i, j] - x[i]
+                i <- i + 2L
+            }
+            j <- j - 1L
+        }
+        list(a, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in ncol(a):1L) {
+            s <- 0
+            for (i in seq_len(j)) s <- s + x[i] * a[i, j]
+            a[1L, j] <- s
+        }
+        list(a, i, j, s)
+    }, a, x)
+
+    # An initial -0 has a visible sign before a trailing step. A positive
+    # zero can still use the combined schedule in the same cached kernel.
+    nonzero <- seq_along(x)
+    for (f in list(
+        function(a, x, j) {
+            while (j < ncol(a)) {
+                for (i in seq_along(x)) a[i, j + 1] <- x[i] / j
+                j <- j + 1
+            }
+            list(a, i, j)
+        },
+        function(a, x, j) {
+            repeat {
+                for (i in seq_along(x)) a[i, j + 1] <- x[i] / j
+                j <- j + 1
+                if (j >= ncol(a)) break
+            }
+            list(a, i, j)
+        }
+    )) {
+        g <- accelerate(f)
+        for (start in c(0, -0, 0)) {
+            before <- stats(g)
+            stopifnot(exact(g(a, nonzero, start), f(a, nonzero, start)),
+                      (groups(stats(g) - before) > 0) == (1 / start > 0))
+        }
+        stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
+    }
+
+    # Cross-column input, loop-carried local and a transfer all need the
+    # original schedule. Independent work with no reuse keeps its SIMD loop.
+    check(function(a, x) {
+        for (j in 2L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- a[i, j - 1L] + x[i]
+        a
+    }, a, x, grouped = FALSE)
+    check(function(a, x) {
+        s <- 0
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_along(x)) s <- s + a[i, j] * x[i]
+            a[1L, j] <- s
+        }
+        list(a, s)
+    }, a, x, grouped = FALSE)
+    check(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                if (x[i] < 0) break
+                a[i, j] <- x[i]
+            }
+        list(a, i, j)
+    }, a, x, grouped = FALSE)
+    check(function(a) {
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a)) a[i, j] <- a[i, j] * 2
+        a
+    }, a, grouped = FALSE)
+
+    # Different directions can meet at just the common endpoint. Preserve
+    # each private final index for use by the finalisation statement.
+    for (f in list(
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                for (i in j:4L) a[i, j] <- a[i, j] + x[i]
+                a[10L, j] <- i
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                for (i in 4L:j) a[i, j] <- a[i, j] + x[i]
+                a[10L, j] <- i
+            }
+            list(a, i, j)
+        }
+    )) check(f, a, x)
+
+    # A skipped branch must leave the argument promise untouched.
+    guarded <- function(a, x, flag) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x))
+                if (x[i] < 0 && flag) a[i, j] <- x[i] + 1
+        function() flag
+    }
+    g <- accelerate(guarded)
+    positive <- abs(x)
+    value <- TRUE
+    observed <- g(a, positive, value)
+    value <- FALSE
+    stopifnot(!observed(), groups(stats(g)) > 0, stats(g)["runs"] == 1)
+
+    # Integer overflow in a private temporary must warn once in R.
+    overflow <- function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- x[i] + j
+        a
+    }
+    g <- accelerate(overflow)
+    integers <- matrix(0L, 3L, 8L)
+    small <- 1:3
+    stopifnot(identical(g(integers, small), overflow(integers, small)), groups(stats(g)) > 0)
+    warnings <- function(expr) {
+        messages <- character()
+        result <- withCallingHandlers(expr, warning = function(w) {
+            messages <<- c(messages, conditionMessage(w))
+            invokeRestart("muffleWarning")
+        })
+        list(result, messages)
+    }
+    big <- c(1L, .Machine$integer.max - 7L, 2L)
+    expected <- warnings(overflow(integers, big))
+    stopifnot(length(expected[[2L]]) == 1L, identical(warnings(g(integers, big)), expected),
+              stats(g)["retries"] == 1, all(integers == 0L))
+
+    # Random draws retain their original order across columns.
+    draws <- function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- x[i] + runif(1L)
+        a
+    }
+    set.seed(45)
+    expected <- draws(a, x)
+    seed <- .Random.seed
+    set.seed(45)
+    g <- accelerate(draws)
+    stopifnot(identical(g(a, x), expected), identical(seed, .Random.seed),
+              groups(stats(g)) == 0, stats(g)["runs"] == 1)
+
+    # Match a varying sequence at its first visit. A clipped double endpoint
+    # and the final counter still belong to their own column.
+    for (f in list(
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq.int(1L, j, by = 2L)) a[i, j] <- x[i] + a[i, j]
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq(1, j + 0, by = 2)) a[i, j] <- x[i] + a[i, j]
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                i <- 1L
+                while (i <= j) {
+                    a[i, j] <- x[i] + a[i, j]
+                    i <- i + 1L
+                }
+                a[11L, j] <- i
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in ncol(a):1L) {
+                i <- 0L
+                repeat {
+                    i <- i + 1L
+                    a[i, j] <- x[i] + a[i, j]
+                    if (i >= j) break
+                }
+                a[11L, j] <- i
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:5L)
+                for (i in seq_along(x))
+                    a[i, 2L * j - 1L] <- x[i] + a[i, 2L * j - 1L]
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq_along(x))
+                    if (a[i, j] > 5) a[i, j] <- x[i] - a[i, j] else a[i, j] <- x[i] + a[i, j]
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq_along(x))
+                    for (k in 1L:3L) a[i, j] <- a[i, j] + x[i] * k
+            list(a, i, j, k)
+        }
+    )) check(f, a, x)
+    check(function(a, rows) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(rows)) a[rows[i], j] <- a[rows[i], j] + 1
+        list(a, i, j)
+    }, a, c(4L, 7L, 7L, 3L))
+    check(function(a, x) {
+        for (j in 1L:9L)
+            for (i in seq_along(x))
+                a[(j - 1L) * length(x) + i] <- x[i] + a[(j - 1L) * length(x) + i]
+        list(a, i, j)
+    }, as.numeric(a), x)
+    # Overlapping blocks cannot use the disjoint column proof.
+    check(function(a, x) {
+        for (j in 1L:9L)
+            for (i in seq_along(x))
+                a[(j - 1L) * 10L + i] <- x[i] + a[(j - 1L) * 10L + i]
+        list(a, i, j)
+    }, as.numeric(a), x, grouped = FALSE)
+    # Multiple simultaneous read-modify-write streams keep their packed path.
+    check(function(a, b, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                a[i, j] <- a[i, j] - x[i]
+                b[i, j] <- b[i, j] + x[i]
+            }
+        list(a, b)
+    }, a, a, x, grouped = FALSE)
+
+    check(function(a, b, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                a[i, j] <- sqrt(x[i]) + a[i, j]
+                b[i, j] <- sqrt(x[i]) - b[i, j]
+            }
+        list(a, b)
+    }, a, a, abs(x))
+
+    # The varying counted loop uses scalar shared tests. Only the private
+    # suffixes contribute paired elements, each exactly once.
+    s <- check(function(a, x) {
+        for (j in seq_len(ncol(a))) {
+            i <- 1L
+            while (i <= j * 4L) {
+                a[i, j] <- x[i] + a[i, j]
+                i <- i + 1L
+            }
+        }
+        list(a, i, j)
+    }, matrix(1, 32L, 8L), as.double(1:32))
+    tails <- 24L * s[["jammed_by_4"]] + 4L * s[["jammed_by_2"]]
+    stopifnot(s["simd_elements"] == if (paired) tails else 0)
+
+    # A setup copy and literal reversal select distinct columns. Reads
+    # from a common condition or element sequence also justify sharing.
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            k <- j
+            for (i in seq_along(x)) a[i, k] <- sqrt(x[i]) + a[i, k]
+        }
+        list(a, j, k, i)
+    }, a, abs(x))
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x))
+                if (x[i] > 0) a[i, 10L - j] <- a[i, 10L - j] + 1
+        list(a, j, i)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            s <- 0
+            for (v in x) s <- s + v
+            a[1L, j] <- s
+        }
+        list(a, j, s, v)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:9L)
+            for (i in 1L:length(x))
+                a[(j - 1L) * length(x) + i] <- x[i] + a[(j - 1L) * length(x) + i]
+        list(a, i, j)
+    }, as.numeric(a), x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            k <- j
+            for (i in seq_along(x)) {
+                a[i, k] <- x[i] + a[i, k]
+                k <- 1L
+            }
+        }
+        list(a, k, i, j)
+    }, a, x, grouped = FALSE)
+
+    # The standalone path updates the caller's bindings.
+    probe <- function() NULL
+    body(probe) <- accelerate:::prepare_loop(quote(for (j in 1L:8L)
+        for (i in seq_along(x)) a[i, j] <- a[i, j] + x[i]), NULL, environment())
+    expected <- a
+    expected[, 1:8] <- a[, 1:8] + x
+    eval(body(probe), envir = environment())
+    stopifnot(exact(a, expected), i == 11L, j == 8L, groups(stats(probe)) > 0)
+})

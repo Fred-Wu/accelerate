@@ -1,0 +1,118 @@
+# Rscript --vanilla tools/benchmark-jam.R [results.csv]
+# Use separate release installations and identical inputs on the same host.
+library(accelerate)
+
+sweep_columns <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a)) a[i, j] <- a[i, j] + x[i]
+    list(a, i, j)
+}
+multiple <- function(a, x, passes) {
+    b <- a
+    for (k in seq_len(passes))
+        for (j in ncol(a):1L)
+            for (i in seq_along(x)) {
+                a[i, j] <- a[i, j] - x[i] * 0.25
+                b[i, j] <- b[i, j] + x[i]
+            }
+    list(a, b, i, j)
+}
+blocks <- function(a, x, passes) {
+    p <- ncol(a)
+    a <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(p))
+            for (i in seq_along(x))
+                a[(j - 1L) * length(x) + i] <- a[(j - 1L) * length(x) + i] + x[i]
+    list(a, i, j)
+}
+outputs <- function(a, x, passes) {
+    b <- a
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                a[i, j] <- a[i, j] - x[i] * 0.25
+                b[i, j] <- a[i, j] + x[i]
+            }
+    list(a, b, i, j)
+}
+multi_dots <- function(a, x, passes) {
+    left <- right <- numeric(ncol(a))
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            t <- 0
+            for (i in seq_along(x)) {
+                s <- s + a[i, j] * x[i]
+                t <- t + a[i, j] * (x[i] * x[i])
+            }
+            left[j] <- s
+            right[j] <- t
+        }
+    list(left, right, i, j, s, t)
+}
+dots <- function(a, x, passes) {
+    out <- numeric(ncol(a))
+    for (k in seq_len(passes))
+        for (j in seq_along(out)) {
+            s <- 0
+            for (i in 1L:nrow(a)) s <- s + a[i, j] * x[i]
+            out[j] <- s
+        }
+    list(out, s, i, j)
+}
+varying <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a)))
+            for (i in j:nrow(a)) a[i, j] <- a[i, j] - x[i]
+    list(a, i, j)
+}
+no_reuse <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a)) a[i, j] <- a[i, j] * 0.75
+    list(a, i, j)
+}
+single <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (i in seq_along(a)) a[i] <- a[i] * 0.75
+    list(a, i)
+}
+
+measure <- function(name, f, p = 16L, n = 8193L) {
+    make <- function(n, passes) {
+        a <- matrix(seq_len(n * p) / (n * p), n)
+        x <- seq_len(n) / n
+        list(a, x, passes)
+    }
+    # Check small cases separately so the timed kernel starts cold.
+    small <- make(37L, 3L)
+    stopifnot(identical(do.call(f, small), do.call(accelerate(f), small), num.eq = FALSE))
+    args <- make(n, as.integer(ceiling(2^24 / (n * p))))
+    g <- accelerate(f)
+    run <- function() {
+        start <- proc.time()[["elapsed"]]
+        invisible(do.call(g, args))
+        proc.time()[["elapsed"]] - start
+    }
+    gc()
+    first <- run()
+    initial <- accelerate:::loop_stats(g)[[1L]]
+    cached <- replicate(9L, run())
+    counts <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(counts[["runs"]] == 10, counts[["retries"]] == 0)
+    count <- function(key) if (key %in% names(initial)) initial[[key]] else 0
+    data.frame(name, n, p, first, median = median(cached), min = min(cached), max = max(cached),
+               groups2 = count("jammed_by_2"), groups4 = count("jammed_by_4"),
+               simd = count("simd_elements"), unroll4 = count("unrolled_by_4"))
+}
+
+results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
+                 measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
+                 measure("outputs", outputs), measure("blocks", blocks),
+                 measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
+                 measure("no_reuse", no_reuse), measure("single", single))
+print(results, row.names = FALSE)
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)

@@ -73,6 +73,19 @@ apply_fun <- function(x, fun) {
 }
 stats_of <- function(g) accelerate:::loop_stats(g)[[1L]]
 
+# An external scalar provider retains R's call order across columns.
+local({
+    f <- function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- x[i] + test_fun(a[i, j])
+        a
+    }
+    g <- accelerate(f, native = list(test_fun = step_provider))
+    a <- matrix(1, length(x), 8L)
+    stopifnot(identical(g(a, x), a * 2 + x), stats_of(g)["runs"] == 1,
+              stats_of(g)["jammed_by_2"] == 0, stats_of(g)["jammed_by_4"] == 0)
+})
+
 # A factory can use a provider defined with its exports in another frame.
 factory <- function(provider) accelerate(mapped, native = list(test_fun = provider))
 created <- factory(step_provider)

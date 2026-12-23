@@ -3,12 +3,14 @@
 use super::{Expr, Parser, VECTOR, functions, runtime};
 use extendr_api::prelude::*;
 
+#[derive(Clone)]
 pub enum StatArg {
     Constant,
     Scalar(Expr),
     Vector(usize),
 }
 
+#[derive(Clone)]
 pub struct StatCall {
     pub template: Robj,
     pub namespace: Environment,

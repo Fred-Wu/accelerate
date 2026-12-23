@@ -3,13 +3,16 @@ use crate::{native_registry::Native, runtime};
 use extendr_api::prelude::*;
 
 // R's public argument conventions can differ from the scalar library ABI.
+#[derive(Clone)]
 pub enum Adjustment {
     ScaleFromRate(usize),
     Factorial,
     BesselScale,
 }
 
+#[derive(Clone)]
 pub struct Target {
+    pub reorderable: bool,
     pub native: Native,
     pub source_order: Vec<usize>,
     pub draw_kind: Option<i32>,
@@ -363,6 +366,7 @@ pub fn resolve(record: Record) -> Option<Function> {
         primitive,
         target: Target {
             native,
+            reorderable: !matches!(binding, Binding::User(_)) && draw_kind.is_none(),
             source_order: Vec::new(),
             draw_kind,
             adjustment: None,

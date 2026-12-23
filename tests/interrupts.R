@@ -173,3 +173,31 @@ local(for (f in list(
     after <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(after["runs"] == warmups + 1L, after["kernels"] == 1, after["retries"] == 0)
 })
+
+# Interrupt a shared traversal after earlier column groups have written.
+local({
+    f <- function(a, x, n) {
+        for (k in seq_len(n))
+            for (j in 1L:ncol(a))
+                for (i in 1L:nrow(a)) a[i, j] <- a[i, j] + x[i]
+        a
+    }
+    a <- matrix(1, 4097L, 9L)
+    x <- seq_len(nrow(a)) / 7
+    g <- accelerate(f)
+    run <- function(n) {
+        force(n)
+        g(a, x, n)
+    }
+    expected <- f(a, x, 2L)
+    for (warmup in 1:3) stopifnot(identical(run(2L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(before["jammed_by_4"] == 12, before["runs"] == 3)
+    result <- limited(run, 100000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(2L), expected))
+    after <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(after["kernels"] == 1, after["runs"] == 4, after["retries"] == 0)
+})
