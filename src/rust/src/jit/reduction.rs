@@ -4,11 +4,10 @@
 mod tiles;
 
 use super::{
-    DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, MEM, Number, Slot, Stmt, UNBOUND, Value,
+    DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
     simd,
 };
 use crate::syntax::Sequence;
-use cranelift_codegen::ir::types::F64X2;
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -192,6 +191,17 @@ impl Emitter<'_, '_> {
         Some((self.element_address(id, start), stride))
     }
 
+    // An invariant input repeats its base so each pair can share the load.
+    fn column_bases(&mut self, base: Value, stride: Option<Value>) -> [Value; 4] {
+        let mut cols = [base; 4];
+        if let Some(step) = stride {
+            for i in 1..cols.len() {
+                cols[i] = self.b.ins().iadd(cols[i - 1], step);
+            }
+        }
+        cols
+    }
+
     fn combine(&mut self, acc: Value, term: Value, product: bool) -> Value {
         if product {
             self.b.ins().fmul(acc, term)
@@ -238,7 +248,7 @@ impl Emitter<'_, '_> {
             let offset = this.b.ins().imul_imm_s(i, 8);
             let mut load = |base| {
                 let addr = this.b.ins().iadd(base, offset);
-                this.b.ins().load(F64X2, MEM, addr, 0)
+                this.load_cells(Cells::Pair(addr, 0))
             };
             let mut term = load(a);
             if let Some(b) = b {
@@ -246,8 +256,7 @@ impl Emitter<'_, '_> {
                 term = this.b.ins().fmul(term, rhs);
             }
             let mut value = this.b.use_var(scalar);
-            for lane in 0..2 {
-                let item = this.b.ins().extractlane(term, lane);
+            for item in this.unpack_pair(term) {
                 value = this.combine(value, item, plan.product);
             }
             this.b.def_var(scalar, value);
@@ -274,13 +283,7 @@ impl Emitter<'_, '_> {
         let mut bases = |input| {
             let (base, stride) =
                 self.reduction_base(input, rows, Some((group.column, k, limit)))?;
-            let mut cols = [base; 4];
-            if let Some(step) = stride {
-                for i in 1..4 {
-                    cols[i] = self.b.ins().iadd(cols[i - 1], step);
-                }
-            }
-            Some(cols)
+            Some(self.column_bases(base, stride))
         };
         let a = bases(plan.x)?;
         let b = match plan.y {
@@ -288,46 +291,45 @@ impl Emitter<'_, '_> {
             None => None,
         };
         let initial = self.b.ins().f64const(group.seed);
-        let initial = self.b.ins().splat(F64X2, initial);
-        let sums = [(); 2].map(|_| super::variable(self.b, initial));
+        let initial = self.splat_pair(initial);
+        let bytes = self.b.ins().imul_imm_s(k, 8);
+        let address = self.b.ins().iadd(out, bytes);
+        let sums = [0, 16].map(|offset| {
+            let acc = self.accumulator(Cells::Pair(address, offset));
+            self.b.def_var(acc.value, initial);
+            acc
+        });
         let zero = self.b.ins().iconst(I64, 0);
         self.nonempty_range(zero, rows, 1, |this, i| {
             let offset = this.b.ins().imul_imm_s(i, 8);
             for (pair, sum) in sums.into_iter().enumerate() {
                 let mut load = |cols: [Value; 4]| {
                     let lo = this.b.ins().iadd(cols[2 * pair], offset);
-                    let lo = this.b.ins().load(F64, MEM, lo, 0);
+                    let lo = this.load_cells(Cells::Scalar(lo, 0));
                     if cols[0] == cols[1] {
-                        return this.b.ins().splat(F64X2, lo);
+                        return this.splat_pair(lo);
                     }
-                    let both = this.b.ins().scalar_to_vector(F64X2, lo);
                     let hi = this.b.ins().iadd(cols[2 * pair + 1], offset);
-                    let hi = this.b.ins().load(F64, MEM, hi, 0);
-                    this.b.ins().insertlane(both, hi, 1)
+                    let hi = this.load_cells(Cells::Scalar(hi, 0));
+                    this.pair(lo, hi)
                 };
                 let mut term = load(a);
                 if let Some(b) = b {
                     let rhs = load(b);
                     term = this.b.ins().fmul(term, rhs);
                 }
-                let value = this.b.use_var(sum);
+                let value = this.b.use_var(sum.value);
                 let updated = this.combine(value, term, plan.product);
-                this.b.def_var(sum, updated);
+                this.b.def_var(sum.value, updated);
             }
             Some(())
         })?;
-        let bytes = self.b.ins().imul_imm_s(k, 8);
-        let address = self.b.ins().iadd(out, bytes);
-        for (pair, sum) in sums.into_iter().enumerate() {
-            let value = self.b.use_var(sum);
-            let valid = self.b.ins().fcmp(F::Equal, value, value);
-            let ok = self.b.ins().vall_true(valid);
-            self.guard(ok);
-            self.b.ins().store(MEM, value, address, (pair * 16) as i32);
+        for sum in sums {
+            self.store_reduction(sum);
         }
         self.write(group.output.id);
         // These bindings are visible to R even when there is no scalar tail.
-        let last = self.b.use_var(sums[1]);
+        let last = self.b.use_var(sums[1].value);
         let last = self.b.ins().extractlane(last, 1);
         self.assign(plan.acc, &[], Number(last, DOUBLE))?;
         self.assign_integer(group.row, rows)

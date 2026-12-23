@@ -4,11 +4,9 @@ mod fixed;
 mod registers;
 
 use super::simd::{self, Input};
-use super::{
-    DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, LoopIndex, MEM, Slot, Stmt, UNBOUND, Value,
-};
+use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
+use crate::jit::lanes::Cells;
 use crate::syntax::Sequence;
-use cranelift_codegen::ir::types::F64X2;
 use std::mem::offset_of;
 
 // A 4-column panel of 512 doubles per column occupies 16 KiB. For a
@@ -506,9 +504,9 @@ impl Emitter<'_, '_> {
                 Source::Column => self.element_address(id, j),
                 _ => return None,
             };
-            self.b.ins().load(F64, MEM, addr, 0)
+            self.load_cells(Cells::Scalar(addr, 0))
         };
-        Some(self.b.ins().splat(F64X2, value))
+        Some(self.splat_pair(value))
     }
 
     // Column broadcasts stay live across the panel. Each adjacent row
@@ -559,8 +557,7 @@ impl Emitter<'_, '_> {
             self.b.switch_to_block(ready);
         }
 
-        self.begin_pairs();
-        self.for_range(first, even, 2, |this, i| {
+        self.pair_range(first, even, |this, i| {
             let bytes = this.b.ins().imul_imm_s(i, 8);
             for (id, source) in plan.sources.iter().enumerate() {
                 if matches!(source, Some(Source::Row | Source::RowByPass)) {
@@ -569,7 +566,7 @@ impl Emitter<'_, '_> {
                     } else {
                         this.matrix_address(id, i, pass?)
                     };
-                    plan.pairs.inputs[id] = Input::Packed(this.b.ins().load(F64X2, MEM, addr, 0));
+                    plan.pairs.inputs[id] = Input::Packed(this.load_cells(Cells::Pair(addr, 0)));
                 }
             }
             for (base, inputs) in columns {
@@ -579,11 +576,10 @@ impl Emitter<'_, '_> {
                 let values = this.packed_values(&plan.pairs, bytes)?;
                 let result = this.scalar_value(values[plan.dst]);
                 let addr = this.b.ins().iadd(base, bytes);
-                this.b.ins().store(MEM, result, addr, 0);
+                this.store_cells(Cells::Pair(addr, 0), result);
             }
             Some(())
-        })?;
-        self.finish_pairs()
+        })
     }
 
     fn matrix_address(&mut self, id: usize, row: Value, col: Value) -> Value {

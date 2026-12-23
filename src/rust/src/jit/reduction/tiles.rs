@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    DOUBLE, Emitter, Expr, F, F64, F64X2, Group, I, I64, InstBuilder, MEM, Sequence, Slot, Stmt,
-    Value, offset_of,
+    Cells, DOUBLE, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
+    offset_of,
 };
 
 const BLOCK_ROWS: i64 = 1024;
@@ -193,11 +193,8 @@ impl Emitter<'_, '_> {
         let start = self.b.ins().imul(stride, column);
         let start = self.b.ins().iadd(start, row);
         let step = self.b.ins().imul_imm_s(stride, 8);
-        let mut p = [self.element_address(id, start); 4];
-        for c in 1..4 {
-            p[c] = self.b.ins().iadd(p[c - 1], step);
-        }
-        p
+        let base = self.element_address(id, start);
+        self.column_bases(base, Some(step))
     }
 
     fn dot_tile(
@@ -212,7 +209,9 @@ impl Emitter<'_, '_> {
         let x = self.four_columns(plan.left, k, zero);
         let y = self.four_columns(plan.right, j, zero);
         let out = self.four_columns(plan.group.output.id, j, k);
-        let sums = [(); 8].map(|_| self.b.declare_var(F64X2));
+        let sums: [_; 8] = std::array::from_fn(|idx| {
+            self.accumulator(Cells::Pair(out[idx / 2], (idx % 2 * 16) as i32))
+        });
         // The private output carries the exact running values across blocks.
         // Only the first block starts with the literal from the R loop.
         let resume = self.b.create_block();
@@ -220,18 +219,14 @@ impl Emitter<'_, '_> {
         let first = self.b.ins().icmp_imm_s(I::Equal, begin, 0);
         self.loop_test(first, resume);
         let seed = self.b.ins().f64const(plan.group.seed);
-        let seed = self.b.ins().splat(F64X2, seed);
+        let seed = self.splat_pair(seed);
         for sum in sums {
-            self.b.def_var(sum, seed);
+            self.b.def_var(sum.value, seed);
         }
         self.b.ins().jump(ready, &[]);
         self.b.switch_to_block(resume);
-        for (idx, sum) in sums.into_iter().enumerate() {
-            let value = self
-                .b
-                .ins()
-                .load(F64X2, MEM, out[idx / 2], (idx % 2 * 16) as i32);
-            self.b.def_var(sum, value);
+        for sum in sums {
+            self.resume_accumulator(sum);
         }
         self.b.ins().jump(ready, &[]);
         self.b.switch_to_block(ready);
@@ -240,34 +235,21 @@ impl Emitter<'_, '_> {
             let bytes = this.b.ins().imul_imm_s(i, 8);
             let mut load = |p| {
                 let addr = this.b.ins().iadd(p, bytes);
-                this.b.ins().load(F64, MEM, addr, 0)
+                this.load_cells(Cells::Scalar(addr, 0))
             };
             let a = x.map(&mut load);
             let b = y.map(load);
-            let pairs = [0, 2].map(|c| {
-                let lo = this.b.ins().scalar_to_vector(F64X2, a[c]);
-                this.b.ins().insertlane(lo, a[c + 1], 1)
-            });
+            let pairs = [0, 2].map(|c| this.pair(a[c], a[c + 1]));
             for (c, value) in b.into_iter().enumerate() {
-                let rhs = this.b.ins().splat(F64X2, value);
+                let rhs = this.splat_pair(value);
                 for (p, lhs) in pairs.into_iter().enumerate() {
-                    let sum = sums[2 * c + p];
-                    let old = this.b.use_var(sum);
-                    let term = this.b.ins().fmul(lhs, rhs);
-                    let next = this.b.ins().fadd(old, term);
-                    this.b.def_var(sum, next);
+                    this.add_product(sums[2 * c + p], lhs, rhs);
                 }
             }
             Some(())
         })?;
-        for (idx, sum) in sums.into_iter().enumerate() {
-            let value = self.b.use_var(sum);
-            let valid = self.b.ins().fcmp(F::Equal, value, value);
-            let ok = self.b.ins().vall_true(valid);
-            self.guard(ok);
-            self.b
-                .ins()
-                .store(MEM, value, out[idx / 2], (idx % 2 * 16) as i32);
+        for sum in sums {
+            self.store_reduction(sum);
         }
         Some(())
     }

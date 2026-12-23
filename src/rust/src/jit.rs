@@ -6,6 +6,7 @@ mod emit_stats;
 mod helper;
 mod integer;
 mod interrupt;
+mod lanes;
 mod map;
 mod offsets;
 mod range;

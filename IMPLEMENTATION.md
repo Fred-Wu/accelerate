@@ -120,6 +120,15 @@ For a function with assignments, `R/accelerate.R` also prepares a version with a
 
 A new element-wise operation uses the scalar emitter and declares any special shape rules in `shape/infer.rs`. New traversal modes belong in `shape.rs` and `jit/map.rs`. R evaluates calls such as `sum(x)`, matrix products, partial recycling, incompatible dimensions, names and class dispatch.
 
+### Shared numeric emitter
+
+Maps, independent indexed loops, reductions and matrix updates share two parts of the Cranelift emitter. Each strategy still decides whether a loop is eligible, which values can share a register and how to finish a partial group.
+
+- `jit/range.rs` emits the loop around a strategy's calculation. `for_range` tests the bound before the first load. Callers use `nonempty_range` only after proving that the span contains a positive whole number of steps. `block_range` clips the last block to the end of the span. All three use the same interrupt-polling header.
+- `jit/lanes.rs` loads and stores individual doubles, adjacent pairs and strided pairs. An accumulator keeps its destination with its Cranelift variable so a resumed tile reads the same cells it writes. Fixed products and dot-product tiles share the separate multiply and add instructions.
+
+The strategy also chooses when to check for missing values. General expressions accumulate a validity mask across every assignment. A reduction may check the final accumulator only when every later operation propagates a NaN. Both checks use the kernel's existing fallback path.
+
 ### SIMD vectorisation
 
 On x86-64 and ARM64, `jit/simd.rs` generates one packed loop for element-wise expressions and independent iterations of explicit loops. Both use the same scalar arithmetic emitter with Cranelift `f64x2` values. Eligible expressions use doubles, unary signs, addition, subtraction, multiplication, division and local assignments. A base R power with a literal exponent of two multiplies the evaluated base by itself.

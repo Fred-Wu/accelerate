@@ -1,9 +1,7 @@
 //! The same cached function can see different extents on later calls.
 //! Keep small groups in registers for the general arithmetic emitter.
-use super::{
-    COLUMNS, Emitter, F64, F64X2, I, I64, Input, InstBuilder, MEM, Passes, Slot, Source, Update,
-    Value,
-};
+use super::{COLUMNS, Emitter, I, I64, Input, InstBuilder, Passes, Slot, Source, Update, Value};
+use crate::jit::lanes::Cells;
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -55,14 +53,6 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    pub(super) fn load_pair(&mut self, base: Value, step: Value) -> Value {
-        let high = self.b.ins().iadd(base, step);
-        let lo = self.b.ins().load(F64, MEM, base, 0);
-        let hi = self.b.ins().load(F64, MEM, high, 0);
-        let pair = self.b.ins().scalar_to_vector(F64X2, lo);
-        self.b.ins().insertlane(pair, hi, 1)
-    }
-
     fn lane_stride(&mut self, id: usize, lanes: Lanes) -> Value {
         match lanes {
             Lanes::Columns => {
@@ -77,11 +67,11 @@ impl Emitter<'_, '_> {
     fn shared_rows(&mut self, addr: Value, lanes: Lanes) -> Value {
         match lanes {
             Lanes::Columns => {
-                let value = self.b.ins().load(F64, MEM, addr, 0);
-                self.b.ins().splat(F64X2, value)
+                let value = self.load_cells(Cells::Scalar(addr, 0));
+                self.splat_pair(value)
             }
-            Lanes::Rows => self.b.ins().load(F64X2, MEM, addr, 0),
-            Lanes::Tail(step) => self.load_pair(addr, step),
+            Lanes::Rows => self.load_cells(Cells::Pair(addr, 0)),
+            Lanes::Tail(step) => self.load_cells(Cells::Strided(addr, step)),
         }
     }
 
@@ -123,9 +113,8 @@ impl Emitter<'_, '_> {
         for c in (0..width).step_by(step) {
             let j = self.b.ins().iadd_imm_s(first, c);
             let dst = self.column_base(plan.dst, j);
-            let initial = self.load_pair(dst, stride);
-            let acc = self.b.declare_var(F64X2);
-            self.b.def_var(acc, initial);
+            let acc = self.accumulator(Cells::Strided(dst, stride));
+            self.resume_accumulator(acc);
             // Capture pass-invariant inputs separately for each accumulator.
             let mut fixed = Vec::new();
             for (id, src) in plan.sources.iter().copied().enumerate() {
@@ -133,11 +122,11 @@ impl Emitter<'_, '_> {
                     Some(Source::Cell) if id != plan.dst => {
                         let base = self.column_base(id, j);
                         let bytes = self.lane_stride(id, lanes);
-                        self.load_pair(base, bytes)
+                        self.load_cells(Cells::Strided(base, bytes))
                     }
                     Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
                         let addr = self.element_address(id, j);
-                        self.b.ins().load(F64X2, MEM, addr, 0)
+                        self.load_cells(Cells::Pair(addr, 0))
                     }
                     Some(s @ (Source::Column | Source::Scalar)) => {
                         self.column_value(s, id, j, None)?
@@ -150,32 +139,31 @@ impl Emitter<'_, '_> {
                 };
                 fixed.push((id, value));
             }
-            groups.push((j, dst, acc, fixed));
+            groups.push((j, acc, fixed));
         }
 
-        self.begin_pairs();
-        self.each_pass(pass, |this, k| {
+        let update = |this: &mut Self, k| {
             for (id, src) in plan.sources.iter().copied().enumerate() {
                 if src == Some(Source::RowByPass) {
                     let addr = this.column_base(id, k);
                     plan.pairs.inputs[id] = Input::Packed(this.shared_rows(addr, lanes));
                 }
             }
-            for &(j, _, acc, ref fixed) in &groups {
+            for &(j, acc, ref fixed) in &groups {
                 for &(id, value) in fixed {
                     plan.pairs.inputs[id] = Input::Packed(value);
                 }
-                plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc));
+                plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc.value));
                 for (id, src) in plan.sources.iter().copied().enumerate() {
                     let value = match src {
                         Some(Source::ColumnByPass) if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, j, k);
-                            this.b.ins().load(F64X2, MEM, addr, 0)
+                            this.load_cells(Cells::Pair(addr, 0))
                         }
                         Some(Source::PassByColumn) if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, k, j);
                             let step = this.lane_stride(id, lanes);
-                            this.load_pair(addr, step)
+                            this.load_cells(Cells::Strided(addr, step))
                         }
                         Some(s @ (Source::ColumnByPass | Source::PassByColumn)) => {
                             this.column_value(s, id, j, Some(k))?
@@ -186,18 +174,13 @@ impl Emitter<'_, '_> {
                 }
                 let values = this.packed_values(&plan.pairs, zero)?;
                 let result = this.scalar_value(values[plan.dst]);
-                this.b.def_var(acc, result);
+                this.b.def_var(acc.value, result);
             }
             Some(())
-        })?;
-        self.finish_pairs()?;
-        for (_, dst, acc, _) in groups {
-            let result = self.b.use_var(acc);
-            let lo = self.b.ins().extractlane(result, 0);
-            let hi = self.b.ins().extractlane(result, 1);
-            let high = self.b.ins().iadd(dst, stride);
-            self.b.ins().store(MEM, lo, dst, 0);
-            self.b.ins().store(MEM, hi, high, 0);
+        };
+        self.with_pairs(|this| this.each_pass(pass, update))?;
+        for (_, acc, _) in groups {
+            self.store_prechecked(acc);
         }
         Some(())
     }
