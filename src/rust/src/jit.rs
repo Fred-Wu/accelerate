@@ -49,6 +49,7 @@ pub struct Counts {
     pub blocked_panels: u64,
     pub register_columns: u64,
     pub fixed_updates: u64,
+    pub reduction_tiles: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -266,11 +267,13 @@ struct Emitter<'a, 'b> {
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
     lane_mask: Option<Variable>,
+    packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,
     blocked_panels: Variable,
     register_columns: Variable,
     fixed_updates: Variable,
+    reduction_tiles: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -315,7 +318,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             blocked_panels,
             register_columns,
             fixed_updates,
-        ] = [(); 4].map(|_| variable(b, initial));
+            reduction_tiles,
+        ] = [(); 5].map(|_| variable(b, initial));
         let mut locals = Vec::new();
         for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
             let kind = slot.kind;
@@ -354,11 +358,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
             uses_rng: false,
             counts: None,
             lane_mask: None,
+            packed_reads: Vec::new(),
             simd_elements,
             compact_updates: false,
             blocked_panels,
             register_columns,
             fixed_updates,
+            reduction_tiles,
             nested: false,
             inlined: None,
         }
@@ -388,6 +394,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             (self.simd_elements, offset_of!(Run, counts.simd_elements)),
             (self.blocked_panels, offset_of!(Run, counts.blocked_panels)),
             (self.fixed_updates, offset_of!(Run, counts.fixed_updates)),
+            (
+                self.reduction_tiles,
+                offset_of!(Run, counts.reduction_tiles),
+            ),
             (
                 self.register_columns,
                 offset_of!(Run, counts.register_columns),
@@ -691,8 +701,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
             }
             // The SIMD plan has already loaded each validated pair.
-            Expr::Element(id, _) if self.lane_mask.is_some() => {
-                Number(self.scalar_value(self.locals[*id]), DOUBLE)
+            Expr::Element(..) if self.lane_mask.is_some() => {
+                let register = self.packed_reads.pop()?;
+                Number(self.scalar_value(self.locals[register]), DOUBLE)
             }
             Expr::Element(id, indices) => {
                 let addr = self.address(*id, indices)?;

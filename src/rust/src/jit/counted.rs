@@ -1,46 +1,28 @@
 //! Recognise an integer induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
+use super::dependence::Effects;
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
-// Track stores to the selector as well as the vector supplying a limit.
-// A nested loop may have its own transfers and counter assignments.
-fn writes(stmt: &Stmt, changed: &mut u64, transfers: bool) -> bool {
-    match stmt {
-        Stmt::Set(id, ..) => *changed |= 1 << id,
-        Stmt::Block(stmts) => return stmts.iter().all(|s| writes(s, changed, transfers)),
-        Stmt::If(_, yes, no) => {
-            return writes(yes, changed, transfers)
-                && no.as_deref().is_none_or(|s| writes(s, changed, transfers));
-        }
-        Stmt::Break | Stmt::Next => return transfers,
-        _ => return false,
-    }
-    true
-}
-
-fn invariant(expr: &Expr, changed: u64) -> bool {
-    match expr {
-        Expr::Literal(..) | Expr::Size(..) => true,
-        Expr::Scalar(id) => changed & (1 << id) == 0,
-        Expr::Element(id, indices) => {
-            changed & (1 << id) == 0 && indices.iter().all(|i| invariant(i, changed))
-        }
-        Expr::Binary(_, a, b) => invariant(a, changed) && invariant(b, changed),
-        Expr::Unary(_, arg) => invariant(arg, changed),
-        _ => false,
-    }
-}
-
 fn step(stmt: &Stmt, id: usize, kind: i32) -> Option<i64> {
-    let Stmt::Set(dest, at, Expr::Binary(op, left, right)) = stmt else {
+    let Stmt::Set(dest, at, Expr::Binary(op, left, right)) = single(stmt) else {
         return None;
     };
-    if *dest != id || !at.is_empty() || !matches!(**left, Expr::Scalar(i) if i == id) {
+    if *dest != id || !at.is_empty() {
         return None;
     }
-    let n = super::bounds::literal(right)?;
-    if kind == INTEGER && !matches!(**right, Expr::Literal(_, INTEGER)) {
+    let amount = match (&**left, &**right) {
+        (Expr::Scalar(i), amount) if *i == id => amount,
+        (amount, Expr::Scalar(i)) if *i == id && op == "+" => amount,
+        _ => return None,
+    };
+    let (amount, sign) = match amount {
+        Expr::Unary(op, x) if op == "-" => (&**x, -1),
+        Expr::Unary(op, x) if op == "+" => (&**x, 1),
+        x => (x, 1),
+    };
+    let n = sign * super::bounds::literal(amount)?;
+    if kind == INTEGER && !matches!(amount, Expr::Literal(_, INTEGER)) {
         return None;
     }
     match op.as_str() {
@@ -92,47 +74,64 @@ impl<'a> Counted<'a> {
                 }
             }
         };
-        let Expr::Binary(cmp, left, stop) = condition else {
+        let Expr::Binary(cmp, left, right) = condition else {
             return None;
         };
-        let Expr::Scalar(id) = **left else {
-            return None;
-        };
-        let (first, tail) = stmts.split_first()?;
-        let (delta, leading, payload) = if let Some(delta) = step(first, id, locals[id].kind) {
-            (delta, true, tail)
-        } else {
-            let (last, prefix) = stmts.split_last()?;
-            (step(last, id, locals[id].kind)?, false, prefix)
-        };
-        let equality = test.is_none() && cmp == "==" && delta.abs() == 1;
-        // A repeat guard describes when to exit, a while test when to enter.
-        let inclusive = match (test.is_some(), delta > 0, cmp.as_str()) {
-            (true, true, "<=") | (true, false, ">=") | (false, true, ">") | (false, false, "<") => {
-                true
+        // Identify the updated operand before normalising the comparison.
+        // Either side can be a scalar and the other can be a computed bound.
+        let candidate = |counter: &Expr, stop, cmp: &str| {
+            let Expr::Scalar(id) = *counter else {
+                return None;
+            };
+            let (first, tail) = stmts.split_first()?;
+            let (delta, leading, payload) = if let Some(delta) = step(first, id, locals[id].kind) {
+                (delta, true, tail)
+            } else {
+                let (last, prefix) = stmts.split_last()?;
+                (step(last, id, locals[id].kind)?, false, prefix)
+            };
+            let equality = matches!((test.is_some(), cmp), (false, "==") | (true, "!="));
+            // A repeat guard describes when to exit, a while test when to enter.
+            let inclusive = match (test.is_some(), delta > 0, cmp) {
+                (true, true, "<=")
+                | (true, false, ">=")
+                | (false, true, ">")
+                | (false, false, "<") => true,
+                (true, true, "<")
+                | (true, false, ">")
+                | (false, true, ">=")
+                | (false, false, "<=") => false,
+                _ if equality => false,
+                _ => return None,
+            };
+            let effects = Effects::inspect(payload);
+            if effects.nested
+                || (after && effects.transfer)
+                || effects.writes(id)
+                || !effects.with_counter(id).invariant(stop)
+            {
+                return None;
             }
-            (true, true, "<") | (true, false, ">") | (false, true, ">=") | (false, false, "<=") => {
-                false
-            }
-            _ if equality => false,
-            _ => return None,
+            Some(Self {
+                id,
+                payload,
+                step: delta,
+                leading,
+                after,
+                stop,
+                inclusive,
+                equality,
+            })
         };
-        let mut changed = 0;
-        if !payload.iter().all(|s| writes(s, &mut changed, !after))
-            || changed & (1 << id) != 0
-            || !invariant(stop, changed | (1 << id))
-        {
-            return None;
-        }
-        Some(Self {
-            id,
-            payload,
-            step: delta,
-            leading,
-            after,
-            stop,
-            inclusive,
-            equality,
+        candidate(left, right, cmp).or_else(|| {
+            let reversed = match cmp.as_str() {
+                "<" => ">",
+                ">" => "<",
+                "<=" => ">=",
+                ">=" => "<=",
+                op => op,
+            };
+            candidate(right, left, reversed)
         })
     }
 }
@@ -143,39 +142,17 @@ impl Emitter<'_, '_> {
             return Some(false);
         };
         let Counted { id, stop, step, .. } = plan;
-        if !matches!(self.locals[id].kind, INTEGER | DOUBLE)
-            || !(self.integer_expr(stop)
-                || matches!(stop, Expr::Size(..) | Expr::Literal(_, DOUBLE))
-                || matches!(stop, Expr::Scalar(s) | Expr::Element(s, _) if self.locals[*s].kind == DOUBLE))
-        {
+        if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
-        let (limit, stop_ok) = if let Expr::Size(op, source) = stop {
-            self.read(*source);
-            let n = self.dim(*source, super::size_offset(op)?);
-            if op != "length" {
-                self.guard(n);
-            }
-            (n, None)
-        } else {
-            self.counter_value(stop)?
-        };
+        // Effects has proved the complete expression invariant. Let the
+        // scalar emitter evaluate it with R's ordinary type and value checks.
+        let (limit, stop_ok) = self.counter_value(stop)?;
         let end = self.b.create_block();
-        // A cached double signature can also receive fractional values.
-        // Keep the general native loop for those invocations.
-        let whole = match (start_ok, stop_ok) {
-            (Some(a), Some(b)) => Some(self.b.ins().band(a, b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(whole) = whole {
-            let counted = self.b.create_block();
-            let general = self.b.create_block();
-            self.b.ins().brif(whole, counted, &[], general, &[]);
-            self.b.switch_to_block(general);
-            self.general_while(test, body)?;
-            self.b.ins().jump(end, &[]);
-            self.b.switch_to_block(counted);
+        let general = self.b.create_block();
+        for valid in [start_ok, stop_ok].into_iter().flatten() {
+            self.loop_test(valid, general);
         }
         let up = step > 0;
         let cc = if up {
@@ -192,7 +169,14 @@ impl Emitter<'_, '_> {
             // An equality break must actually be reachable in this direction.
             let target = if plan.after { last } else { limit };
             let reachable = self.b.ins().icmp(cc, first, target);
-            self.guard(reachable);
+            self.loop_test(reachable, general);
+            if step.abs() != 1 {
+                let distance = self.b.ins().isub(limit, first);
+                let stride = self.b.ins().iconst(super::I64, step);
+                let remainder = self.b.ins().srem(distance, stride);
+                let exact = self.b.ins().icmp_imm_s(I::Equal, remainder, 0);
+                self.loop_test(exact, general);
+            }
         }
         if plan.after {
             // A post-tested repeat always executes at least once.
@@ -220,7 +204,7 @@ impl Emitter<'_, '_> {
                 self.b
                     .ins()
                     .icmp_imm_s(I::UnsignedLessThanOrEqual, magnitude, i32::MAX as i64);
-            self.guard(fits);
+            self.loop_test(fits, general);
         }
         let limits = if plan.leading {
             Limits::Range(self.b.ins().iadd_imm_s(first, step), final_value)
@@ -228,27 +212,34 @@ impl Emitter<'_, '_> {
             Limits::Range(first, last)
         };
         self.bounded_loop(id, plan.payload, None, limits, |this| {
-            if step.abs() == 1
-                && let Some(pairs) = this.independent(id, plan.payload)
-            {
+            if let Some(pairs) = this.independent(id, plan.payload) {
                 let distance = this.b.ins().isub(last, first);
-                let distance = this.b.ins().iabs(distance);
-                let count = this.b.ins().iadd_imm_s(distance, 1);
                 let stride = this.b.ins().iconst(super::I64, step);
+                let steps = this.b.ins().sdiv(distance, stride);
+                let count = this.b.ins().iadd_imm_s(steps, 1);
                 let initial = if plan.leading {
                     this.b.ins().iadd_imm_s(first, step)
                 } else {
                     first
                 };
-                let processed = this.indexed_prefix(pairs, initial, stride, count)?;
+                let processed =
+                    this.indexed_prefix(pairs, initial, stride, count, step.abs() == 1)?;
+                let scalar = this.b.create_block();
+                this.loop_test(processed, scalar);
                 let delta = this.b.ins().imul(processed, stride);
                 let tail = this.b.ins().iadd(first, delta);
                 this.advance_counter(id, tail)?;
                 let more = this.b.ins().icmp(I::UnsignedLessThan, processed, count);
-                this.loop_test(more, end);
+                this.b.ins().brif(more, scalar, &[], end, &[]);
+                this.b.switch_to_block(scalar);
             }
             this.emit_counted(&plan, last)
         })?;
+        self.b.ins().jump(end, &[]);
+        // A fractional bound or an unproved exit can still be handled by
+        // the ordinary native test, including early exits before overflow.
+        self.b.switch_to_block(general);
+        self.general_while(test, body)?;
         self.b.ins().jump(end, &[]);
         self.b.switch_to_block(end);
         Some(true)
@@ -259,6 +250,9 @@ impl Emitter<'_, '_> {
             Some((self.integer_value(expr)?, None))
         } else {
             let n = self.expr(expr)?;
+            if n.1 == INTEGER {
+                return Some((self.b.ins().fcvt_to_sint_sat(super::I64, n.0), None));
+            }
             let (value, exact) = self.whole_number(n.0);
             Some((value, Some(exact)))
         }

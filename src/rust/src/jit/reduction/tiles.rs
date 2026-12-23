@@ -1,7 +1,7 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
+    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Sequence, Slot, Stmt, Value,
     offset_of,
 };
 
@@ -25,14 +25,6 @@ pub(in crate::jit) struct Tiles<'a> {
     width: Value,
     first: Value,
     stop: Value,
-}
-
-fn invariant(expr: &Expr, written: &[usize]) -> bool {
-    match expr {
-        Expr::Scalar(s) => !written.contains(s),
-        Expr::Literal(..) | Expr::Size(..) => true,
-        _ => false,
-    }
 }
 
 impl Emitter<'_, '_> {
@@ -63,7 +55,7 @@ impl Emitter<'_, '_> {
 
         // A following independent reduction may write a vector or a separate
         // output column. Its bounds and inputs must survive loop interchange.
-        let mut written = vec![j, *k, group.row, dots.acc];
+        let effects = Effects::inspect(stmts).with_counter(j);
         let mut extra = None;
         if !rest.is_empty() {
             let [
@@ -77,11 +69,10 @@ impl Emitter<'_, '_> {
             if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
                 return None;
             }
-            written.extend([*r, *v]);
             let last = self.reduction(*r, update, Some(j))?;
             if last.group.is_some()
                 || last.acc != *v
-                || !invariant(n, &written)
+                || !effects.invariant(n)
                 || last.x.id == dst
                 || last.y.is_some_and(|y| y.id == dst)
             {
@@ -89,7 +80,7 @@ impl Emitter<'_, '_> {
             }
             match indices.as_slice() {
                 [Expr::Scalar(a)] if *a == j && *out != dst => {}
-                [Expr::Scalar(a), col] if *a == j && invariant(col, &written) => {
+                [Expr::Scalar(a), col] if *a == j && effects.invariant(col) => {
                     if *out == dst {
                         extra = Some(col);
                     }
@@ -101,7 +92,7 @@ impl Emitter<'_, '_> {
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        if !invariant(rows, &written) || (!triangular && !invariant(count, &written)) {
+        if !effects.invariant(rows) || (!triangular && !effects.invariant(count)) {
             return None;
         }
         Some(Plan {
@@ -178,6 +169,7 @@ impl Emitter<'_, '_> {
                 };
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
+                    this.count_one(this.reduction_tiles);
                     this.dot_tile(&tiles.plan, j, k, begin, end)
                 })
             })

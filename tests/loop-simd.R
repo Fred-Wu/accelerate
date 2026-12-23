@@ -422,7 +422,7 @@ local({
                   counts(g)["simd_elements"] == 0)
     }
 
-    # Dependence, skipped positions, calls, control flow and integer input
+    # Dependence, calls, control flow and integer input
     # stay on the checked scalar path. Require actual native completion.
     x <- as.double(1:9)
     for (f in list(
@@ -436,10 +436,6 @@ local({
                 s <- s + x[i]
                 x[i] <- s
             }
-            x
-        },
-        function(x) {
-            for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2
             x
         },
         function(x) {

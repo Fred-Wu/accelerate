@@ -5,7 +5,7 @@ mod registers;
 
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
-use crate::jit::lanes::Cells;
+use crate::jit::{dependence::Effects, lanes::Cells};
 use crate::syntax::Sequence;
 use std::mem::offset_of;
 
@@ -212,6 +212,7 @@ impl Emitter<'_, '_> {
         if self.compact_updates || self.checked_path || self.counts.is_some() {
             return None;
         }
+        let effects = Effects::inspect(statements(body)).with_counter(j);
         // Interchange a third, outer loop only for a perfect rectangle.
         // Every cell still visits its sequence of updates in source order.
         let (j, body, repeat) = match statements(body) {
@@ -236,12 +237,9 @@ impl Emitter<'_, '_> {
 
         let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
         let pass = repeat.map(|(k, _)| k);
-        let invariant = |limit: &Expr| match limit {
-            Expr::Literal(..) | Expr::Size(..) => true,
-            Expr::Scalar(n) => *n != i && *n != j && Some(*n) != temp && Some(*n) != pass,
-            _ => false,
-        };
-        if !invariant(limit) || matches!(repeat, Some((_, Sequence::Count(p))) if !invariant(p)) {
+        if !effects.invariant(limit)
+            || matches!(repeat, Some((_, Sequence::Count(p))) if !effects.invariant(p))
+        {
             return None;
         }
         let mut sources = vec![None; self.locals.len()];
@@ -251,14 +249,14 @@ impl Emitter<'_, '_> {
             None,
             |id, at, write| {
                 if write {
-                    return true;
+                    return Some(id);
                 }
                 if id == i
                     || id == j
                     || Some(id) == pass
                     || (Some(id) != temp && self.locals[id].kind != DOUBLE)
                 {
-                    return false;
+                    return None;
                 }
                 let source = match at {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
@@ -269,12 +267,15 @@ impl Emitter<'_, '_> {
                         Some(k) if *r == i && *c == k => Source::RowByPass,
                         Some(k) if *r == j && *c == k => Source::ColumnByPass,
                         Some(k) if *r == k && *c == j => Source::PassByColumn,
-                        _ => return false,
+                        _ => return None,
                     },
-                    _ => return false,
+                    _ => return None,
                 };
-                // Packed expressions have one value per slot.
-                sources[id].replace(source).is_none_or(|old| old == source)
+                // A panel shares one load per input binding.
+                sources[id]
+                    .replace(source)
+                    .is_none_or(|old| old == source)
+                    .then_some(id)
             },
         )?;
         if !sources
@@ -529,7 +530,10 @@ impl Emitter<'_, '_> {
             let mut inputs = Vec::new();
             for (id, source) in plan.sources.iter().enumerate() {
                 let input = match *source {
-                    Some(Source::Cell) => Input::Buffer(self.column_base(id, j)),
+                    Some(Source::Cell) => Input::Buffer(simd::Stream {
+                        base: self.column_base(id, j),
+                        pitch: None,
+                    }),
                     None | Some(Source::Row | Source::RowByPass) => continue,
                     Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
                 };
@@ -568,7 +572,7 @@ impl Emitter<'_, '_> {
                 for &(id, input) in inputs {
                     plan.pairs.inputs[id] = input;
                 }
-                let values = this.packed_values(&plan.pairs, bytes)?;
+                let values = this.packed_values(&plan.pairs, i)?;
                 let result = this.scalar_value(values[plan.dst]);
                 let addr = this.b.ins().iadd(*base, bytes);
                 this.store_cells(Cells::Pair(addr, 0), result);

@@ -1,9 +1,9 @@
-use super::bounds::Limits;
 use super::{
     Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
     size_offset,
 };
-use crate::{DOUBLE, INTEGER, LOGICAL, WRITE, syntax::Sequence};
+use super::{bounds::Limits, dependence::Effects};
+use crate::{DOUBLE, INTEGER, LOGICAL, syntax::Sequence};
 use std::mem::offset_of;
 
 // The counter always counts positions. These values are computed once at
@@ -13,6 +13,7 @@ enum Items {
     Indices {
         first: Value,
         stride: Value,
+        unit: bool,
         last: Option<Value>,
         bound: Option<(usize, usize)>,
     },
@@ -40,6 +41,13 @@ impl Emitter<'_, '_> {
         body: &Stmt,
         start: Value,
     ) -> Option<()> {
+        // Direct iteration reads a snapshot taken on entry. Only writes
+        // during this traversal could change that snapshot.
+        if let Sequence::Elements(source) = sequence
+            && Effects::inspect(std::slice::from_ref(body)).writes(*source)
+        {
+            return None;
+        }
         let (len, items) = self.sequence(sequence)?;
         // Empty sequences already use R. Checking the initial position
         // once lets the body dominate normal exits, including its writes.
@@ -82,12 +90,35 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
-        } else if let Items::Indices { first, stride, .. } = items
+        } else if !matches!(items, Items::Elements(_))
             && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
         {
+            let (first, stride, unit) = match items {
+                Items::Indices {
+                    first,
+                    stride,
+                    unit,
+                    ..
+                } => (first, stride, unit),
+                Items::Steps { from, by, .. } => {
+                    // The fast branch of bounded_loop proves integral inputs.
+                    let a = self.b.ins().fcvt_to_sint_sat(I64, from);
+                    let step = self.b.ins().fcvt_to_sint_sat(I64, by);
+                    (a, step, false)
+                }
+                Items::Elements(_) => unreachable!(),
+            };
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
-            let processed = self.indexed_prefix(pairs, initial, stride, count)?;
+            if matches!(items, Items::Steps { .. }) {
+                // A scalar tail will overwrite this value, including for a
+                // singleton where the sign of zero may be significant.
+                let k = self.b.ins().iadd_imm_s(len, -1);
+                let last = self.index_at(first, stride, k);
+                let value = self.b.ins().fcvt_from_sint(F64, last);
+                self.assign(id, &[], Number(value, DOUBLE))?;
+            }
+            let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
             Some(self.b.ins().iadd(start, processed))
         } else {
             None
@@ -191,16 +222,13 @@ impl Emitter<'_, '_> {
                     Items::Indices {
                         first: one,
                         stride: one,
+                        unit: true,
                         last: None,
                         bound,
                     },
                 )
             }
             Sequence::Elements(source) => {
-                // R retains the sequence as it was at loop entry.
-                if self.locals[*source].role & WRITE != 0 {
-                    return None;
-                }
                 self.read(*source);
                 (
                     self.dim(*source, offset_of!(Slot, len)),
@@ -333,6 +361,7 @@ impl Emitter<'_, '_> {
             Items::Indices {
                 first,
                 stride,
+                unit: true,
                 last: Some(last),
                 bound: None,
             },
@@ -414,6 +443,7 @@ impl Emitter<'_, '_> {
                 Items::Indices {
                     first,
                     stride,
+                    unit: false,
                     last: Some(last),
                     bound: None,
                 },

@@ -146,7 +146,12 @@ impl Emitter<'_, '_> {
             scan.statement(stmt);
         }
         let optional = scan.optional;
-        if self.prechecked.len() == mark {
+        // Affine expressions can use the induction step even if there
+        // are no simple shifted accesses to precheck.
+        if self.prechecked.len() == mark
+            && (!matches!(limits, Limits::Steps { .. })
+                || self.independent(counter, body).is_none())
+        {
             return emit(self);
         }
         let (low, high, mut fits) = match limits {

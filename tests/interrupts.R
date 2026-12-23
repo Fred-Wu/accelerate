@@ -129,3 +129,47 @@ local(for (cols in c(5L, 2L)) {
               all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
               identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
+
+# Interrupt overlapping reads and writes in both a range and a counted
+# loop with a computed limit. Preserve the input and the cached kernel.
+local(for (f in list(
+    function(x, passes) {
+        for (k in seq_len(passes))
+            for (i in 1L:(length(x) - 1L)) x[i] <- x[i + 1L] * 0.5 + x[i]
+        x
+    },
+    function(x, passes) {
+        for (k in seq_len(passes)) {
+            i <- 1L
+            while (i <= length(x) - 1L) {
+                j <- i + 1L
+                x[i] <- x[j] * 0.5 + x[i]
+                i <- i + 1L
+            }
+        }
+        list(x, i, j)
+    }
+)) {
+    x <- seq_len(4097L) / 7
+    g <- accelerate(f)
+    run <- function(n) {
+        force(n)
+        g(x, n)
+    }
+    expected <- f(x, 3L)
+    # Warm the R wrapper and cached kernel before starting the short timer.
+    warmups <- 3L
+    for (i in seq_len(warmups)) stopifnot(identical(run(3L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(before["runs"] == warmups, before["kernels"] == 1, before["retries"] == 0)
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["simd_elements"] == warmups * 4096 * 3)
+    result <- limited(run, 500000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              identical(x, seq_len(4097L) / 7),
+              identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(3L), expected))
+    after <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(after["runs"] == warmups + 1L, after["kernels"] == 1, after["retries"] == 0)
+})
