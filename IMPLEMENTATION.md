@@ -253,15 +253,20 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 ## Validation
 
-`.github/workflows/R-CMD-check.yaml` skips pull requests limited to Markdown, `docs/**`, `man/*.Rd` and `.github/workflows/**`. For updates to other pull requests, a read-only job compares the head commits before and after the push. A push limited to those paths leaves any existing checks running and starts no package checks. If the previous head is unavailable, the full matrix runs.
+`.github/workflows/R-CMD-check.yaml` runs on pull requests, including changes to the workflows themselves. It skips pull requests limited to Markdown, `docs/**` and `man/*.Rd`. On updates, the planning job compares both sides of each change between the previous and current head commits. A documentation-only push leaves existing checks running. If the previous head is unavailable, the full supported matrix runs.
+
+`tools/ci/check-matrix.jq` compares the minimum R version in `DESCRIPTION` with R-hub's release history and development builds. Each release series uses its latest patch. Once the preceding series satisfies the minimum, the matrix includes the three R-oldrel checks. The planning job tests this transition with fixed version data before resolving the live matrix.
 
 `.github/workflows/check-matrix.yaml` runs the package checks with read-only repository access. A new matrix run cancels the previous run for the same pull request. Manual reruns use separate concurrency groups. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs.
 
-| Group | Platforms | Toolchains |
-| --- | --- | --- |
-| Release and development | Ubuntu, Windows, macOS 15 and 26 on Intel and Apple Silicon | R release and R-devel with stable Rust |
-| Minimum dependencies | Ubuntu 22.04 and 24.04, Windows, macOS 15 on Intel and Apple Silicon | R 4.6.0 with Rcpp 1.1.1-1.1 and Rust and Cargo 1.97.0 |
-| Linux compilers | Debian and Fedora R-hub containers | R-devel with both GCC and Clang, plus stable Rust |
+| R build | Platforms | Checks |
+| --- | --- | ---: |
+| R-devel | Debian and Fedora with GCC and Clang, Windows | 5 |
+| R-patched | Ubuntu using R-hub's `next` channel | 1 |
+| R-release | Ubuntu, Windows, macOS 15 on Intel and Apple Silicon | 4 |
+| R-oldrel | Windows, macOS 15 on Intel and Apple Silicon | 3 when eligible |
+
+All jobs use stable Rust. Linux container system dependency setup has a five-minute limit. R setup, Rust setup and installation of R dependencies each have a ten-minute limit. A timeout fails the affected job and the other configurations continue.
 
 `tools/ci/prepare-build.R` verifies the toolchain versions, bundled sources and vendor configuration. Every job runs `tools/ci/check-compiled.R` to require a clean compiled-code result, including failure on a NOTE. The Ubuntu release job runs `Rscript tools/build-rust.R --test` for Rust formatting, Clippy and Cargo tests. It also inspects the development rlib with `nm` for direct process termination calls in the Rust crate and Rcpp bridge. The final shared library includes Rust runtime code that can reference `abort` independently of package code. `Rscript tools/build-rust.R --test-provider` builds an independent extendr library against the installed macro and checks registration, native calls, fallback and library unloading. Linux compiler jobs select matching C and C++ drivers for R, the Rcpp bridge and Cargo's linker.
 
