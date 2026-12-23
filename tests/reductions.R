@@ -119,13 +119,17 @@ local({
     reduce <- accelerate(dots)
     update <- accelerate(add)
     compare <- function(n, p, passes, invalid = FALSE) {
-        a <- matrix(0.5, n, p)
+        # Only the update reads its initial matrix. The first dot-product
+        # block must use the literal seed even when the destination differs.
+        dest <- matrix(-1, n, p)
+        initial <- matrix(0.5, n, p)
         x <- matrix(seq_len(passes * n) / 11, passes)
         y <- matrix(seq_len(passes * p) / 7, passes)
         if (invalid) y[passes, p] <- NaN
-        expected <- dots(a, x, y)
-        stopifnot(equal(reduce(a, x, y), expected),
-                  equal(update(a, t(x), y), expected), all(a == 0.5))
+        expected <- dots(dest, x, y)
+        stopifnot(equal(reduce(dest, x, y), expected),
+                  equal(update(initial, t(x), y), expected),
+                  all(dest == -1), all(initial == 0.5))
     }
     compare(4L, 4L, 1025L)
     compare(2L, 5L, 1L)
