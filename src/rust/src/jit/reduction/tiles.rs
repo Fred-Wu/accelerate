@@ -54,6 +54,12 @@ impl Emitter<'_, '_> {
             _ => return None,
         };
 
+        // The tiled output and both input rectangles include the first
+        // cell. Shared buffers need the per-group source-order checks.
+        if [left, right].contains(&dst) {
+            return None;
+        }
+
         // A following independent reduction may write a vector or a separate
         // output column. Its bounds and inputs must survive loop interchange.
         let effects = Effects::inspect(stmts).with_counter(j);

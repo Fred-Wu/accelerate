@@ -1,7 +1,7 @@
 //! A subscript is affine when every product has at least one invariant
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
-use super::{Block, Effects, Emitter, Expr, I, I64, InstBuilder, Slot, Value};
+use super::{Block, Effects, Emitter, Expr, F64, I, I64, InstBuilder, Slot, Value};
 use crate::{
     DOUBLE, INTEGER,
     jit::{bounds, size_offset},
@@ -24,6 +24,7 @@ enum Axis {
     Counter,
     Element(usize, Location),
     Constant(i64),
+    Invariant(usize),
     Scalar(usize),
     Size(usize, usize),
     Add(Term, Term),
@@ -32,7 +33,8 @@ enum Axis {
     Div(Term, Term),
 }
 
-pub(super) struct Terms {
+pub(super) struct Terms<'a> {
+    invariants: Vec<&'a Expr>,
     counter: usize,
     effects: Effects,
     definitions: Vec<Option<Term>>,
@@ -40,10 +42,11 @@ pub(super) struct Terms {
     pub(super) selectors: Vec<(usize, Value)>,
 }
 
-impl Terms {
+impl<'a> Terms<'a> {
     pub(super) fn new(counter: usize, effects: Effects, slots: usize) -> Self {
         Self {
             counter,
+            invariants: Vec::new(),
             effects,
             definitions: vec![None; slots],
             nodes: Vec::new(),
@@ -99,12 +102,12 @@ impl Terms {
         }
     }
 
-    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &Expr) {
+    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr) {
         // A non-affine assignment kills the previous definition.
         self.definitions[id] = self.parse(e, rhs);
     }
 
-    fn parse(&mut self, e: &Emitter, x: &Expr) -> Option<Term> {
+    fn parse(&mut self, e: &Emitter, x: &'a Expr) -> Option<Term> {
         let axis = match x {
             Expr::Scalar(id) if *id == self.counter => Axis::Counter,
             Expr::Scalar(id) if self.effects.writes(*id) => return self.definitions[*id],
@@ -126,10 +129,26 @@ impl Terms {
             Expr::Size(op, id) if e.locals[*id].buffer.is_some() => {
                 Axis::Size(*id, size_offset(op)?)
             }
-            Expr::Literal(..) => Axis::Constant(bounds::literal(x)?),
+            Expr::Literal(..) if let Some(n) = bounds::literal(x) => Axis::Constant(n),
             Expr::Unary(op, x) if op == "+" => return self.parse(e, x),
             Expr::Unary(op, x) if op == "-" => {
                 Axis::Sub(self.intern(Axis::Constant(0)), self.parse(e, x)?)
+            }
+            // Invariant numeric calls, min/max and other stable
+            // subexpressions use the ordinary checked scalar evaluator.
+            Expr::Literal(..) | Expr::Call(..) | Expr::Binary(..)
+                if self.effects.with_counter(self.counter).invariant(x) =>
+            {
+                let id = self.invariants.len();
+                self.invariants.push(x);
+                Axis::Invariant(id)
+            }
+            Expr::Call(target, args) => {
+                let base = self.parse(e, super::super::simd::square(target, args)?)?;
+                if !base.fixed {
+                    return None;
+                }
+                Axis::Mul(base, base)
             }
             Expr::Binary(op, x, y) => {
                 let (a, b) = (self.parse(e, x)?, self.parse(e, y)?);
@@ -146,7 +165,7 @@ impl Terms {
         Some(self.intern(axis))
     }
 
-    pub(super) fn location(&mut self, e: &Emitter, at: &[Expr]) -> Option<Location> {
+    pub(super) fn location(&mut self, e: &Emitter, at: &'a [Expr]) -> Option<Location> {
         let (row, column) = match at {
             [i] => (self.parse(e, i)?, None),
             [i, j] => (self.parse(e, i)?, Some(self.parse(e, j)?)),
@@ -155,42 +174,48 @@ impl Terms {
         Some(Location { row, column })
     }
 
-    // Evaluate only terms actually needed for addresses. A nonintegral
-    // double used solely as data has no bearing on the index proof.
-    fn evaluate(&mut self, term: Term, e: &mut Emitter, index: Span, tail: Block) -> Span {
-        if let Some(span) = self.nodes[term.id].1 {
-            return span;
-        }
-        let axis = self.nodes[term.id].0;
-        let span = match axis {
-            Axis::Counter => index,
+    fn numeric(&mut self, axis: Axis, e: &mut Emitter, index: Span, tail: Block) -> Option<Value> {
+        match axis {
             Axis::Element(id, location) => {
                 e.read(id);
-                let offset = self.span(location, e, index, id, tail).first;
+                let offset = self.span(location, e, index, id, tail)?.first;
                 if self.effects.writes(id) {
                     self.selectors.push((id, offset));
                 }
                 let address = e.element_address(id, offset);
-                let x = e.load_element(id, address);
-                let (n, valid) = e.whole_number(x.0);
+                Some(e.load_element(id, address).0)
+            }
+            Axis::Invariant(i) => Some(e.expr(self.invariants[i])?.0),
+            Axis::Scalar(id) => {
+                let local = e.locals[id];
+                if let Some(i) = local.index {
+                    Some(e.b.ins().fcvt_from_sint(F64, i.one_based))
+                } else {
+                    e.read(id);
+                    Some(e.scalar_value(local))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // Evaluate only terms actually needed for addresses. A nonintegral
+    // double used solely as data has no bearing on the index proof.
+    fn evaluate(&mut self, term: Term, e: &mut Emitter, index: Span, tail: Block) -> Option<Span> {
+        if let Some(span) = self.nodes[term.id].1 {
+            return Some(span);
+        }
+        let axis = self.nodes[term.id].0;
+        let span = match axis {
+            Axis::Counter => index,
+            Axis::Element(..) | Axis::Invariant(_) | Axis::Scalar(_) => {
+                let x = self.numeric(axis, e, index, tail)?;
+                let (n, valid) = e.whole_number(x);
                 e.loop_test(valid, tail);
                 Span::constant(e, n)
             }
             Axis::Constant(n) => {
                 let value = e.b.ins().iconst(I64, n);
-                Span::constant(e, value)
-            }
-            Axis::Scalar(id) => {
-                let local = e.locals[id];
-                let value = if let Some(i) = local.index {
-                    i.one_based
-                } else {
-                    e.read(id);
-                    let x = e.scalar_value(local);
-                    let (n, valid) = e.whole_number(x);
-                    e.loop_test(valid, tail);
-                    n
-                };
                 Span::constant(e, value)
             }
             Axis::Size(id, dim) => {
@@ -202,18 +227,35 @@ impl Terms {
                 Span::constant(e, n)
             }
             Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
-                let x = self.evaluate(a, e, index, tail);
-                let y = self.evaluate(b, e, index, tail);
-                let result = match axis {
-                    Axis::Add(..) => x.add(e, y),
-                    Axis::Sub(..) => Span {
-                        first: e.b.ins().isub(x.first, y.first),
-                        last: e.b.ins().isub(x.last, y.last),
-                        step: e.b.ins().isub(x.step, y.step),
-                    },
-                    Axis::Div(..) => x.divide(e, y.first, tail),
-                    _ if a.fixed => y.scale(e, x.first),
-                    _ => x.scale(e, y.first),
+                let result = if matches!(axis, Axis::Mul(..)) && a.fixed != b.fixed {
+                    let (factor, varying) = if a.fixed { (a, b) } else { (b, a) };
+                    let x = self.evaluate(varying, e, index, tail)?;
+                    let source = self.nodes[factor.id].0;
+                    let fractional = match source {
+                        Axis::Scalar(id) | Axis::Element(id, _) => e.locals[id].kind == DOUBLE,
+                        Axis::Invariant(_) => true,
+                        _ => false,
+                    };
+                    if fractional {
+                        let scale = self.numeric(source, e, index, tail)?;
+                        x.scale_exact(e, scale, tail)
+                    } else {
+                        let n = self.evaluate(factor, e, index, tail)?.first;
+                        x.scale(e, n)
+                    }
+                } else {
+                    let x = self.evaluate(a, e, index, tail)?;
+                    let y = self.evaluate(b, e, index, tail)?;
+                    match axis {
+                        Axis::Add(..) => x.add(e, y),
+                        Axis::Sub(..) => Span {
+                            first: e.b.ins().isub(x.first, y.first),
+                            last: e.b.ins().isub(x.last, y.last),
+                            step: e.b.ins().isub(x.step, y.step),
+                        },
+                        Axis::Div(..) => x.divide(e, y.first, tail),
+                        _ => x.scale(e, y.first),
+                    }
                 };
                 for v in [result.first, result.last] {
                     let abs = e.b.ins().iabs(v);
@@ -226,7 +268,7 @@ impl Terms {
             }
         };
         self.nodes[term.id].1 = Some(span);
-        span
+        Some(span)
     }
 
     pub(super) fn span(
@@ -236,9 +278,9 @@ impl Terms {
         index: Span,
         id: usize,
         tail: Block,
-    ) -> Span {
+    ) -> Option<Span> {
         let mut offset = |axis, dim| {
-            let mut x = self.evaluate(axis, e, index, tail);
+            let mut x = self.evaluate(axis, e, index, tail)?;
             x.first = e.b.ins().iadd_imm_s(x.first, -1);
             x.last = e.b.ins().iadd_imm_s(x.last, -1);
             // A counter copied through a local may have no direct bounds
@@ -248,15 +290,15 @@ impl Terms {
                 let fits = e.b.ins().icmp(I::UnsignedLessThan, v, limit);
                 e.loop_test(fits, tail);
             }
-            x
+            Some(x)
         };
         let Some(col) = location.column else {
             return offset(location.row, offset_of!(Slot, len));
         };
-        let row = offset(location.row, offset_of!(Slot, rows));
-        let column = offset(col, offset_of!(Slot, cols));
+        let row = offset(location.row, offset_of!(Slot, rows))?;
+        let column = offset(col, offset_of!(Slot, cols))?;
         let rows = e.dim(id, offset_of!(Slot, rows));
-        column.scale(e, rows).add(e, row)
+        Some(column.scale(e, rows).add(e, row))
     }
 }
 
@@ -308,6 +350,28 @@ impl Span {
             last: e.b.ins().imul(self.last, n),
             step: e.b.ins().imul(self.step, n),
         }
+    }
+
+    // A binary64 factor is a dyadic rational. Remove the largest
+    // common power of two from the start and stride, and multiply
+    // the factor by that power exactly. A whole coefficient then
+    // proves every product integral without trusting rounded endpoints.
+    fn scale_exact(self, e: &mut Emitter, factor: Value, tail: Block) -> Self {
+        let bits = e.b.ins().bor(self.first, self.step);
+        let one = e.b.ins().iconst(I64, 1);
+        let bits = e.b.ins().select(bits, bits, one);
+        let shift = e.b.ins().ctz(bits);
+        let power = e.b.ins().ishl(one, shift);
+        let power = e.b.ins().fcvt_from_sint(F64, power);
+        let scaled = e.b.ins().fmul(factor, power);
+        let (coefficient, valid) = e.whole_number(scaled);
+        e.loop_test(valid, tail);
+        Self {
+            first: e.b.ins().sshr(self.first, shift),
+            last: e.b.ins().sshr(self.last, shift),
+            step: e.b.ins().sshr(self.step, shift),
+        }
+        .scale(e, coefficient)
     }
 
     // Exact division of the first term and the difference proves every

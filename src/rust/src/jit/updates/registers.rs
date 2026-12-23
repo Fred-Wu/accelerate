@@ -117,36 +117,44 @@ impl Emitter<'_, '_> {
             self.resume_accumulator(acc);
             // Capture pass-invariant inputs separately for each accumulator.
             let mut fixed = Vec::new();
-            for (id, src) in plan.sources.iter().copied().enumerate() {
+            for &super::Access {
+                id,
+                source: src,
+                reg,
+            } in &plan.sources
+            {
                 let value = match src {
-                    Some(Source::Cell) if id != plan.dst => {
+                    Source::Cell if id != plan.dst => {
                         let base = self.column_base(id, j);
                         let bytes = self.lane_stride(id, lanes);
                         self.load_cells(Cells::Strided(base, bytes))
                     }
-                    Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
+                    Source::Column if matches!(lanes, Lanes::Columns) => {
                         let addr = self.element_address(id, j);
                         self.load_cells(Cells::Pair(addr, 0))
                     }
-                    Some(s @ (Source::Column | Source::Scalar)) => {
-                        self.column_value(s, id, j, None)?
-                    }
-                    Some(Source::Row) => {
+                    s @ (Source::Column | Source::Scalar) => self.column_value(s, id, j, None)?,
+                    Source::Row => {
                         let addr = self.element_address(id, zero);
                         self.shared_rows(addr, lanes)
                     }
                     _ => continue,
                 };
-                fixed.push((id, value));
+                fixed.push((reg, value));
             }
             groups.push((j, acc, fixed));
         }
 
         let update = |this: &mut Self, k| {
-            for (id, src) in plan.sources.iter().copied().enumerate() {
-                if src == Some(Source::RowByPass) {
+            for &super::Access {
+                id,
+                source: src,
+                reg,
+            } in &plan.sources
+            {
+                if src == Source::RowByPass {
                     let addr = this.column_base(id, k);
-                    plan.pairs.inputs[id] = Input::Packed(this.shared_rows(addr, lanes));
+                    plan.pairs.inputs[reg] = Input::Packed(this.shared_rows(addr, lanes));
                 }
             }
             for &(j, acc, ref fixed) in &groups {
@@ -154,23 +162,28 @@ impl Emitter<'_, '_> {
                     plan.pairs.inputs[id] = Input::Packed(value);
                 }
                 plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc.value));
-                for (id, src) in plan.sources.iter().copied().enumerate() {
+                for &super::Access {
+                    id,
+                    source: src,
+                    reg,
+                } in &plan.sources
+                {
                     let value = match src {
-                        Some(Source::ColumnByPass) if matches!(lanes, Lanes::Columns) => {
+                        Source::ColumnByPass if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, j, k);
                             this.load_cells(Cells::Pair(addr, 0))
                         }
-                        Some(Source::PassByColumn) if matches!(lanes, Lanes::Columns) => {
+                        Source::PassByColumn if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, k, j);
                             let step = this.lane_stride(id, lanes);
                             this.load_cells(Cells::Strided(addr, step))
                         }
-                        Some(s @ (Source::ColumnByPass | Source::PassByColumn)) => {
+                        s @ (Source::ColumnByPass | Source::PassByColumn) => {
                             this.column_value(s, id, j, Some(k))?
                         }
                         _ => continue,
                     };
-                    plan.pairs.inputs[id] = Input::Packed(value);
+                    plan.pairs.inputs[reg] = Input::Packed(value);
                 }
                 let values = this.packed_values(&plan.pairs, zero)?;
                 let result = values[plan.dst];

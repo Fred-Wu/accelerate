@@ -95,6 +95,61 @@ local({
         crossing(if (hazard) 0L else 10L, x, x, start, stop, at)
     }
 
+    # Fixed writes keep the last logical value, even when the two physical
+    # lanes run in reverse order. Reading the old value creates a recurrence.
+    fixed_cell <- verify(function(x, y, start, stop, pos, stride) {
+        for (i in start:stop) {
+            y[i] <- x[i] * 2
+            y[16L] <- x[i]
+            y[pos + stride * i] <- y[16L] + i
+        }
+        list(y, i)
+    })
+    for (n in c(7L, 8L)) for (start in c(1L, n)) {
+        fixed_cell(n, x, x, start, n + 1L - start, 20L, 0L)
+        fixed_cell(n, x, x, start, n + 1L - start, 20L, 1L)
+    }
+    carried_cell <- verify(function(x, y) {
+        for (i in seq_along(x)) y[1L] <- y[1L] + x[i]
+        y
+    })
+    carried_cell(0L, x, x)
+
+    # The same scalar evaluator handles invariant calls in a limit,
+    # a computed offset and an assignment used for both addressing and data.
+    fixed_expr <- verify(function(x, p) {
+        i <- 1L
+        while (i <= p^2) {
+            j <- i + abs(p)
+            x[i] <- x[j] + x[i + min(p, 8L)] + x[i + p^2 / 2]
+            i <- i + 1L
+        }
+        list(x, i, j)
+    })
+    fixed_expr(16L, x, 4L)
+    fixed_expr(16L, x, 4)
+    local_square <- verify(function(x, p) {
+        for (i in 1L:8L) {
+            k <- p + 1L
+            j <- i + k^2
+            x[j] <- x[j] + 1
+        }
+        list(x, i, j, k)
+    })
+    local_square(8L, x, 2L)
+    # A random call cannot be evaluated once for the whole loop.
+    draws <- function(x) {
+        for (i in 1L:8L) x[i] <- x[i + floor(runif(1) * 2)]
+        list(x, i)
+    }
+    g <- accelerate(draws)
+    set.seed(104)
+    expected <- draws(x)
+    seed <- .Random.seed
+    set.seed(104)
+    stopifnot(identical(g(x), expected), identical(.Random.seed, seed),
+              counts(g)["simd_elements"] == 0)
+
     # Compare the compiler's distance test with an explicit enumeration
     # of every two-lane group. Include crossing, reversed and fixed reads.
     affine <- verify(function(x, a, u, b, v, n) {
@@ -103,7 +158,7 @@ local({
     })
     for (n in c(6L, 7L)) for (u in -2:2) for (v in -2:2) for (d in -4:4) {
         k <- seq.int(1L, n - 1L, by = 2L)
-        hazard <- u == 0L || any(u * k == d + v * (k + 1L))
+        hazard <- any(u * k == d + v * (k + 1L))
         affine(if (hazard) 0L else n, x, 20L, u, 20L + d, v, n)
     }
 
@@ -213,6 +268,43 @@ local({
     stopifnot(s["reduction_tiles"] == if (packed) 4L else 0L)
     s <- dots(9L * (4L * 7L + 6L), a, c(7L, 6L))
     stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) 6L else 0L)
+
+    # One binding supplies two layouts in a sweep and in repeated
+    # matrix updates. The first shape also uses the fixed register path.
+    shared_panel <- verify(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i] + x[j]
+        list(a, i, j)
+    })
+    s <- shared_panel(72L, a, x)
+    stopifnot(s["update_panels"] == if (packed) 3L else 0L)
+    outer_product <- verify(function(a, x) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * x[j, k]
+        list(a, i, j, k)
+    })
+    for (n in c(4L, 9L, 2L)) {
+        m <- a[seq_len(n), seq_len(n)]
+        s <- outer_product(paired(n) * n * n, m, m)
+        stopifnot(s["kernels"] == 1, s["fixed_updates"] == as.integer(packed))
+    }
+
+    # A group loads all four columns before committing any sum. A
+    # destination in a later input column needs the ordinary column loop.
+    shared_group <- verify(function(a, col) {
+        for (j in col:col)
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + a[i, k]
+                a[k, j] <- s
+            }
+        list(a, i, j, k, s)
+    })
+    for (col in c(5L, 2L, 1L, 4L, 5L)) {
+        s <- shared_group(if (col %in% 2L:4L) 8L else 12L, a, col)
+        stopifnot(s["kernels"] == 1)
+    }
 
     # When the selector belongs to the destination, check the whole write
     # region, including the unpaired tail, on every cached invocation.
@@ -340,15 +432,26 @@ local({
         stopifnot(s["kernels"] == 1)
     }
 
-    # The same kernel can pair whole factors and check the actual scalar
-    # indices for fractional factors. Every visited counter here is even.
+    # Every counter is even, so 0.5 is exact across the entire sequence.
     scaled <- verify(function(x, scale) {
         y <- numeric(length(x))
         for (i in seq.int(2L, length(x), by = 2L)) y[i * scale] <- x[i]
         y
     })
     for (scale in c(1, 0.5, 1, 0.5, 1)) {
-        s <- scaled(if (scale == 1) 20L else 0L, x, scale)
+        s <- scaled(20L, x, scale)
+        stopifnot(s["kernels"] == 1)
+    }
+
+    # The rounded products of 0.1 happen to be integral for these
+    # counters. Without an exact proof, check each index natively.
+    tenths <- verify(function(x, scale) {
+        y <- numeric(length(x))
+        for (i in seq.int(10L, length(x), by = 10L)) y[i * scale] <- x[i]
+        y
+    })
+    for (scale in c(1, 0.1, 0.5, 0.1, 1)) {
+        s <- tenths(if (scale == 0.1) 0L else 4L, x, scale)
         stopifnot(s["kernels"] == 1)
     }
 
@@ -361,7 +464,7 @@ local({
         }
         list(a, i)
     })
-    scaled_rows(0L, a, c(0.5, 1))
+    scaled_rows(4L, a, c(0.5, 1))
     scaled_rows(4L, a, c(1, 1))
 
     # A double intermediate may exceed the proof's integer range even
@@ -445,7 +548,7 @@ local({
         }
         list(x, i, j)
     })
-    for (scale in c(1, 0.5, 1)) stepped_local(if (scale == 1) 20L else 0L, x, scale)
+    for (scale in c(1, 0.5, 1)) stepped_local(20L, x, scale)
     # Redefining a previously affine local with a varying selector must
     # prevent reuse of the original position.
     overwritten <- verify(function(x, idx) {

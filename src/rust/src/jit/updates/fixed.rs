@@ -1,8 +1,8 @@
 //! Emit one guarded specialization for the first short rectangle. Each lane
 //! owns one complete ordered sum. The number of passes remains dynamic.
 use super::{
-    Emitter, Expr, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Source, Stmt, Update,
-    Value, prepared_count,
+    Emitter, Expr, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Stmt, Update, Value,
+    prepared_count,
 };
 use crate::jit::{
     Block,
@@ -21,8 +21,7 @@ struct Product {
 }
 
 impl Update<'_> {
-    // update_plan has already proven that each slot has a single access
-    // pattern. Match the exact expression, including the operand order.
+    // Match each operand by its actual subscripts, even for a shared input.
     fn product(&self, slots: &[Slot]) -> Option<Product> {
         let Stmt::Set(_, _, Expr::Binary(add, a, term)) = self.store else {
             return None;
@@ -30,20 +29,19 @@ impl Update<'_> {
         let (Expr::Element(dst, _), Expr::Binary(mul, x, y)) = (&**a, &**term) else {
             return None;
         };
-        let (Expr::Element(x, _), Expr::Element(y, _)) = (&**x, &**y) else {
+        let (Expr::Element(x, left), Expr::Element(y, right)) = (&**x, &**y) else {
             return None;
         };
-        if add != "+"
-            || mul != "*"
-            || *dst != self.dst
-            || self.sources[*x] != Some(Source::RowByPass)
-        {
+        let pass = self.repeat?.0;
+        if add != "+" || mul != "*" || *dst != self.dst || !super::cell(left, self.i, pass) {
             return None;
         }
-        let by_column = match self.sources[*y]? {
-            Source::ColumnByPass => false,
-            Source::PassByColumn => true,
-            _ => return None,
+        let by_column = if super::cell(right, self.j, pass) {
+            false
+        } else if super::cell(right, pass, self.j) {
+            true
+        } else {
+            return None;
         };
         let height = prepared_count(self.rows, slots)?;
         let width = prepared_count(self.repeat?.1, slots)?;

@@ -41,7 +41,7 @@ struct Access {
 pub(super) struct Loop<'a> {
     plan: Plan<'a>,
     addresses: Vec<Access>,
-    terms: Terms,
+    terms: Terms<'a>,
     counter: usize,
 }
 
@@ -67,50 +67,55 @@ impl Emitter<'_, '_> {
         let mut terms = Terms::new(counter, effects, slots);
         let mut addresses = Vec::<Access>::new();
         let mut pos = 0;
-        let mut plan = Plan::build(slots, body, None, true, |id, at, assignment| {
-            pos += 1;
-            let write = assignment.is_some();
-            let local = self.locals[id];
-            if at.is_empty() {
-                let usage = &mut scalars[id];
-                usage.record(pos, write);
-                if local.buffer.is_some() || (usage.input && effects.writes(id)) {
-                    return None;
-                }
-                if let Some((rhs, kind)) = assignment {
-                    if id == counter
-                        || local.index.is_some()
-                        || (kinds[id] != UNBOUND && kinds[id] != kind)
-                    {
+        let mut plan = Plan::build(
+            slots,
+            body,
+            None,
+            Some(effects.with_counter(counter)),
+            |id, at, assignment| {
+                pos += 1;
+                let write = assignment.is_some();
+                let local = self.locals[id];
+                if at.is_empty() {
+                    let usage = &mut scalars[id];
+                    usage.record(pos, write);
+                    if local.buffer.is_some() || (usage.input && effects.writes(id)) {
                         return None;
                     }
-                    terms.define(self, id, rhs);
-                    kinds[id] = kind;
+                    if let Some((rhs, kind)) = assignment {
+                        if id == counter
+                            || local.index.is_some()
+                            || (kinds[id] != UNBOUND && kinds[id] != kind)
+                        {
+                            return None;
+                        }
+                        terms.define(self, id, rhs);
+                        kinds[id] = kind;
+                    }
+                    return matches!(kinds[id], DOUBLE | INTEGER).then_some((id, kinds[id]));
                 }
-                return matches!(kinds[id], DOUBLE | INTEGER).then_some((id, kinds[id]));
-            }
-            let location = terms.location(self, at)?;
-            if local.buffer.is_none()
-                || !(local.kind == DOUBLE
-                    || (local.kind == INTEGER && location.fixed() && !effects.writes(id)))
-                || (write && location.fixed())
-            {
-                return None;
-            }
-            let register = addresses
-                .iter()
-                .position(|a| a.id == id && a.location == location)
-                .unwrap_or_else(|| {
-                    addresses.push(Access {
-                        id,
-                        location,
-                        usage: Usage::default(),
+                let location = terms.location(self, at)?;
+                if local.buffer.is_none()
+                    || !(local.kind == DOUBLE
+                        || (local.kind == INTEGER && location.fixed() && !effects.writes(id)))
+                {
+                    return None;
+                }
+                let register = addresses
+                    .iter()
+                    .position(|a| a.id == id && a.location == location)
+                    .unwrap_or_else(|| {
+                        addresses.push(Access {
+                            id,
+                            location,
+                            usage: Usage::default(),
+                        });
+                        addresses.len() - 1
                     });
-                    addresses.len() - 1
-                });
-            addresses[register].usage.record(pos, write);
-            Some((slots + register, local.kind))
-        })?;
+                addresses[register].usage.record(pos, write);
+                Some((slots + register, local.kind))
+            },
+        )?;
         if !addresses.iter().any(|a| a.usage.first_write.is_some()) {
             return None;
         }
@@ -160,8 +165,10 @@ impl Emitter<'_, '_> {
                 continue;
             };
             let x = spans[i];
-            let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
-            safe = self.b.ins().band(safe, distinct);
+            if a.usage.input {
+                let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
+                safe = self.b.ins().band(safe, distinct);
+            }
             for (j, b) in addresses.iter().enumerate() {
                 if i == j || a.id != b.id {
                     continue;
@@ -250,7 +257,7 @@ impl Emitter<'_, '_> {
             .addresses
             .iter()
             .map(|a| pairs.terms.span(a.location, self, index, a.id, general))
-            .collect();
+            .collect::<Option<_>>()?;
         for &(id, at) in &selectors.0 {
             pairs
                 .terms
@@ -318,7 +325,7 @@ impl Emitter<'_, '_> {
                 self.read(a.id);
                 terms.span(a.location, self, index, a.id, tail)
             })
-            .collect();
+            .collect::<Option<_>>()?;
         self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
@@ -390,6 +397,7 @@ impl Emitter<'_, '_> {
                 addresses[reg - slots].usage.last_write
             }
         });
+        plan.prepare_scalars(self)?;
         let elements = self.simd_prefix(plan, count, direction)?;
         self.b.def_var(processed, elements);
         self.b.ins().jump(tail, &[]);

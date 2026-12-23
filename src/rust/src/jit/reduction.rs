@@ -130,9 +130,6 @@ impl Emitter<'_, '_> {
             let Expr::Element(src, at) = expr else {
                 return None;
             };
-            if group.as_ref().is_some_and(|g| g.output.id == *src) {
-                return None;
-            }
             self.reduction_input(*src, at, row, column, outer)
         };
         let (x, y) = match term.as_ref() {
@@ -238,9 +235,27 @@ impl Emitter<'_, '_> {
                 let clear = self.b.ins().bor(before, after);
                 limit = self.b.ins().select(clear, limit, start);
             }
+            // A group reads all four columns before storing. If an
+            // earlier store feeds a later column, resume the original
+            // traversal at the first conflicting group.
+            let shared = [Some(plan.x), plan.y]
+                .into_iter()
+                .flatten()
+                .any(|input| input.id == group.output.id);
+            let resume = shared.then(|| (self.b.create_block(), super::variable(self.b, start)));
             self.for_range(start, limit, 4, |this, k| {
-                this.reduce_group(&plan, group, rows, k, limit, out)
+                this.reduce_group(&plan, group, rows, k, (limit, out), resume.map(|r| r.0))?;
+                if let Some((_, pos)) = resume {
+                    let next = this.b.ins().iadd_imm_s(k, 4);
+                    this.b.def_var(pos, next);
+                }
+                Some(())
             })?;
+            if let Some((end, pos)) = resume {
+                self.b.ins().jump(end, &[]);
+                self.b.switch_to_block(end);
+                limit = self.b.use_var(pos);
+            }
             let columns = self.b.ins().isub(limit, start);
             self.b.ins().imul(rows, columns)
         } else {
@@ -292,8 +307,8 @@ impl Emitter<'_, '_> {
         group: &Group,
         rows: Value,
         k: Value,
-        limit: Value,
-        out: Value,
+        (limit, out): (Value, Value),
+        resume: Option<super::Block>,
     ) -> Option<()> {
         // Two independent vector accumulators. Compute column addresses
         // once per group, sharing the row load for a fixed input column.
@@ -311,6 +326,25 @@ impl Emitter<'_, '_> {
         let initial = self.splat_pair(initial);
         let bytes = self.b.ins().imul_imm_s(k, 8);
         let address = self.b.ins().iadd(out, bytes);
+        if let Some(resume) = resume {
+            let size = self.b.ins().imul_imm_s(rows, 8);
+            for (input, columns) in [(Some(plan.x), Some(a)), (plan.y, b)] {
+                if !input.is_some_and(|v| v.id == group.output.id) {
+                    continue;
+                }
+                for (q, base) in columns?.into_iter().enumerate().skip(1) {
+                    let end = self.b.ins().iadd(base, size);
+                    let earlier = self.b.ins().iadd_imm_s(address, 8 * q as i64);
+                    let before = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, address);
+                    let after = self
+                        .b
+                        .ins()
+                        .icmp(I::UnsignedGreaterThanOrEqual, base, earlier);
+                    let clear = self.b.ins().bor(before, after);
+                    self.loop_test(clear, resume);
+                }
+            }
+        }
         let sums = [0, 16].map(|offset| {
             let acc = self.accumulator(Cells::Pair(address, offset));
             self.b.def_var(acc.value, initial);

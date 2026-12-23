@@ -67,6 +67,14 @@ cases <- list(
             }
         list(y, k, i, j)
     },
+    exact_factor = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq.int(2L, 2L * n, by = 2L)) {
+                j <- i * 0.5
+                y[j] <- x[i] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
     dynamic_step = function(x, y, n, passes) {
         for (k in seq_len(passes)) {
             i <- 1L
@@ -89,6 +97,14 @@ cases <- list(
         for (k in seq_len(passes)) {
             for (j in seq_len(ncol(y)))
                 for (i in seq_len(length(x) - 1L)) y[i, j] <- y[i, j] + x[i]
+            last <- j
+        }
+        list(y, k, i, j, last)
+    },
+    shared_panel = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            for (j in seq_len(ncol(y)))
+                for (i in seq_len(nrow(y))) y[i, j] <- y[i, j] + x[i] + x[j]
             last <- j
         }
         list(y, k, i, j, last)
@@ -175,7 +191,7 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         dim(x) <- dim(y) <- c(rows, length(x) %/% rows)
     }
     if (name == "forwarded") dim(y) <- c(n, 2L)
-    if (name == "panels") {
+    if (name %in% c("panels", "shared_panel")) {
         y <- matrix(y[seq_len(n)], n %/% 8L, 8L)
         x <- x[seq_len(nrow(y) + 1L)]
     }

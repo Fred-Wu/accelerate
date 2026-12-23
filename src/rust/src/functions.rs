@@ -17,6 +17,7 @@ pub struct Target {
     pub preserve_integer: bool,
     pub arithmetic: bool,
     pub power: bool,
+    pub pure_numeric: bool,
     pub callable: Option<usize>,
 }
 
@@ -359,7 +360,7 @@ pub fn resolve(record: Record) -> Option<Function> {
     } else {
         None
     };
-    Some(Function {
+    let mut function = Function {
         primitive,
         target: Target {
             native,
@@ -367,6 +368,7 @@ pub fn resolve(record: Record) -> Option<Function> {
             draw_kind,
             adjustment: None,
             callable: None,
+            pure_numeric: false,
             power: matches!(binding, Binding::Base) && name.as_str() == "^",
             arithmetic: matches!(binding, Binding::Base)
                 && matches!(name.as_str(), "^" | "%%" | "%/%"),
@@ -378,5 +380,10 @@ pub fn resolve(record: Record) -> Option<Function> {
         binding,
         params,
         alternative,
-    })
+    };
+    // Only non-signalling base operations can participate in a scalar
+    // address proof. User mappings and random draws are observable.
+    function.target.pure_numeric =
+        matches!(function.binding, Binding::Base) && !function.can_signal();
+    Some(function)
 }

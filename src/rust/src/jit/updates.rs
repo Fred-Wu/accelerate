@@ -38,6 +38,13 @@ enum Source {
 }
 
 #[derive(Clone, Copy)]
+struct Access {
+    id: usize,
+    source: Source,
+    reg: usize,
+}
+
+#[derive(Clone, Copy)]
 struct Passes {
     id: usize,
     start: Value,
@@ -53,7 +60,7 @@ pub(super) struct Update<'a> {
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
     store: &'a Stmt,
-    sources: Vec<Option<Source>>,
+    sources: Vec<Access>,
     pairs: simd::Plan<'a>,
     block_rows: bool,
 }
@@ -249,9 +256,9 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let mut sources = vec![None; self.locals.len()];
-        let pairs = simd::Plan::analyze(
-            sources.len(),
+        let mut sources = Vec::<Access>::new();
+        let mut pairs = simd::Plan::analyze(
+            self.locals.len(),
             std::slice::from_ref(stmt),
             None,
             |id, at, write| {
@@ -278,20 +285,33 @@ impl Emitter<'_, '_> {
                     },
                     _ => return None,
                 };
-                // A panel shares one load per input binding.
-                sources[id]
-                    .replace(source)
-                    .is_none_or(|old| old == source)
-                    .then_some(id)
+                // The same input may supply rows, columns and cells.
+                // Only repeated uses of the same layout share a load.
+                if let Some(old) = sources.iter().find(|a| a.id == id && a.source == source) {
+                    return Some(old.reg);
+                }
+                let reg = if id == dst {
+                    dst
+                } else {
+                    self.locals.len() + sources.len()
+                };
+                sources.push(Access { id, source, reg });
+                Some(reg)
             },
         )?;
         if !sources
             .iter()
-            .any(|x| matches!(x, Some(Source::Row | Source::RowByPass)))
-            || (repeat.is_some() && sources[dst] != Some(Source::Cell))
+            .any(|a| matches!(a.source, Source::Row | Source::RowByPass))
+            || (repeat.is_some()
+                && !sources
+                    .iter()
+                    .any(|a| a.id == dst && a.source == Source::Cell))
         {
             return None;
         }
+        pairs
+            .inputs
+            .resize(self.locals.len() + sources.len(), Input::Fresh);
         Some(Update {
             i,
             j,
@@ -343,19 +363,15 @@ impl Emitter<'_, '_> {
             None
         };
         self.matrix_span(plan.dst, rows, len);
-        for (id, source) in plan.sources.iter().enumerate() {
+        for &Access { id, source, .. } in &plan.sources {
             match source {
-                Some(Source::Cell) if id != plan.dst => self.matrix_span(id, rows, len),
-                Some(Source::RowByPass) => self.matrix_span(id, rows, pass?.end),
-                Some(Source::ColumnByPass) => self.matrix_span(id, len, pass?.end),
-                Some(Source::PassByColumn) => self.matrix_span(id, pass?.end, len),
-                Some(Source::Row | Source::Column) => {
+                Source::Cell if id != plan.dst => self.matrix_span(id, rows, len),
+                Source::RowByPass => self.matrix_span(id, rows, pass?.end),
+                Source::ColumnByPass => self.matrix_span(id, len, pass?.end),
+                Source::PassByColumn => self.matrix_span(id, pass?.end, len),
+                Source::Row | Source::Column => {
                     self.read(id);
-                    let n = if *source == Some(Source::Row) {
-                        rows
-                    } else {
-                        len
-                    };
+                    let n = if source == Source::Row { rows } else { len };
                     let size = self.dim(id, offset_of!(Slot, len));
                     let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, n, size);
                     self.guard(fits);
@@ -432,7 +448,11 @@ impl Emitter<'_, '_> {
     ) -> (Value, Value) {
         let mut height = self.b.ins().iconst(I64, PANEL_ROWS);
         let mut step = passes;
-        if plan.sources.contains(&Some(Source::ColumnByPass)) {
+        if plan
+            .sources
+            .iter()
+            .any(|a| a.source == Source::ColumnByPass)
+        {
             // Revisit adjacent j values before striding through too many
             // columns of y. The transposed y[k, j] is contiguous in k.
             let short = self
@@ -442,7 +462,7 @@ impl Emitter<'_, '_> {
             let batch = self.b.ins().iconst(I64, PASS_BATCH);
             step = self.b.ins().select(short, batch, step);
         }
-        if plan.sources.contains(&Some(Source::RowByPass)) {
+        if plan.sources.iter().any(|a| a.source == Source::RowByPass) {
             // Without a full group of output columns, read each tall x[, k]
             // contiguously and reuse it across the remaining columns.
             let narrow = self.b.ins().icmp_imm_s(I::Equal, full, 0);
@@ -555,16 +575,16 @@ impl Emitter<'_, '_> {
             });
             self.block(plan.prefix, None)?;
             let mut inputs = Vec::new();
-            for (id, source) in plan.sources.iter().enumerate() {
-                let input = match *source {
-                    Some(Source::Cell) => Input::Buffer(simd::Stream {
+            for &Access { id, source, reg } in &plan.sources {
+                let input = match source {
+                    Source::Cell => Input::Buffer(simd::Stream {
                         base: self.column_base(id, j),
                         pitch: None,
                     }),
-                    None | Some(Source::Row | Source::RowByPass) => continue,
-                    Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
+                    Source::Row | Source::RowByPass => continue,
+                    source => Input::Packed(self.column_value(source, id, j, pass)?),
                 };
-                inputs.push((id, input));
+                inputs.push((reg, input));
             }
             columns.push((self.column_base(plan.dst, j), inputs));
 
@@ -585,14 +605,14 @@ impl Emitter<'_, '_> {
 
         self.pair_range(first, even, 1, |this, i| {
             let bytes = this.b.ins().imul_imm_s(i, 8);
-            for (id, source) in plan.sources.iter().enumerate() {
-                if matches!(source, Some(Source::Row | Source::RowByPass)) {
-                    let addr = if *source == Some(Source::Row) {
+            for &Access { id, source, reg } in &plan.sources {
+                if matches!(source, Source::Row | Source::RowByPass) {
+                    let addr = if source == Source::Row {
                         this.element_address(id, i)
                     } else {
                         this.matrix_address(id, i, pass?)
                     };
-                    plan.pairs.inputs[id] = Input::Packed(this.load_cells(Cells::Pair(addr, 0)));
+                    plan.pairs.inputs[reg] = Input::Packed(this.load_cells(Cells::Pair(addr, 0)));
                 }
             }
             for (base, inputs) in &columns {

@@ -20,6 +20,9 @@ impl<'a> Selectors<'a> {
             Expr::Binary(op, a, b) if !matches!(op.as_str(), "&&" | "||") => {
                 self.collect(effects, a) && self.collect(effects, b)
             }
+            Expr::Call(target, args) if target.pure_numeric => {
+                args.iter().all(|arg| self.collect(effects, arg))
+            }
             Expr::Unary(_, arg) => self.collect(effects, arg),
             _ => effects.invariant(expr),
         }
@@ -115,6 +118,9 @@ impl Effects {
             Expr::Scalar(id) => !self.writes(*id),
             Expr::Element(id, at) => !self.writes(*id) && at.iter().all(|i| self.invariant(i)),
             Expr::Binary(_, a, b) => self.invariant(a) && self.invariant(b),
+            Expr::Call(target, args) if target.pure_numeric => {
+                args.iter().all(|arg| self.invariant(arg))
+            }
             Expr::Unary(_, arg) => self.invariant(arg),
             _ => false,
         }
