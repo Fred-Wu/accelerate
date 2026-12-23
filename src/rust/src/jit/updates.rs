@@ -244,8 +244,6 @@ impl Emitter<'_, '_> {
         let mut selectors = Selectors::default();
         if !selectors.collect(effects, limit)
             || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
-            // An extra prefix store is outside the rectangular write set.
-            || (!selectors.0.is_empty() && prefix.len() > 1)
         {
             return None;
         }
@@ -328,19 +326,32 @@ impl Emitter<'_, '_> {
         } else {
             (start, len, None)
         };
-        let rows = self.sequence_len(plan.rows)?;
-        let join = if let Some(clear) = plan.selectors.outside(self, rows, start, len)? {
+        let (rows, join) = if plan.selectors.0.is_empty() {
+            (self.sequence_len(plan.rows)?, None)
+        } else {
+            let overlap = self.b.create_block();
+            // The prefix can replace an invalid count before R reads it.
+            // Failed speculative reads must resume the original column loop.
+            let bail = std::mem::replace(&mut self.bail, overlap);
+            let extra_row = match plan.prefix {
+                [_, Stmt::Set(_, at, _)] => {
+                    Some(self.subscript(&at[0], plan.dst, offset_of!(Slot, rows))?)
+                }
+                _ => None,
+            };
+            let rows = self.sequence_len(plan.rows)?;
+            let clear = plan
+                .selectors
+                .outside(self, plan.dst, rows, start..len, extra_row)??;
+            self.bail = bail;
             let fast = self.b.create_block();
             let join = self.b.create_block();
-            let overlap = self.b.create_block();
             self.b.ins().brif(clear, fast, &[], overlap, &[]);
             self.b.switch_to_block(overlap);
             fallback(self)?;
             self.b.ins().jump(join, &[]);
             self.b.switch_to_block(fast);
-            Some(join)
-        } else {
-            None
+            (rows, Some(join))
         };
         self.matrix_span(plan.dst, rows, len);
         for (id, source) in plan.sources.iter().enumerate() {

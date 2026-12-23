@@ -228,6 +228,21 @@ local({
     stopifnot(s["update_panels"] == as.integer(packed))
     s <- panel_limit(14L, matrix(3, 8L, 5L), 1L, rep(1, 8L))
     stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    # The pivot row can lie beyond the rectangle and change the count
+    # before its first use. Other cells in the same column remain stable.
+    pivot <- verify(function(a, x, k, at) {
+        for (j in seq_len(4L)) {
+            u <- a[k, j]
+            a[k, j] <- u * 2
+            for (i in seq_len(a[at])) a[i, j] <- a[i, j] + x[i] * u
+        }
+        list(a, u, i, j)
+    })
+    s <- pivot(8L, matrix(2, 8L, 5L), rep(1, 8L), 7L, 8L)
+    stopifnot(s["update_panels"] == as.integer(packed))
+    pivot(16L, matrix(2, 8L, 5L), rep(1, 8L), 7L, 7L)
+    s <- pivot(8L, matrix(1.5, 8L, 5L), rep(1, 8L), 7L, 7L)
+    stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
     group_limit <- verify(function(a, out, at) {
         for (j in seq_len(4L)) {
             s <- 0
@@ -250,6 +265,27 @@ local({
     for (col in c(5L, 1L)) {
         s <- tile_limit(48L - if (col == 1L) 4L else 0L, matrix(1, 8L, 4L),
                         matrix(3, 4L, 5L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
+    # Only the fifth column receives the additional reduction. A count
+    # stored there changes after the first group of four dot products.
+    extra_column <- verify(function(a, out, col) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, col])) s <- s + a[i, k] * a[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(4L)) t <- t + a[r, j]
+            out[j, 5L] <- t
+        }
+        list(out, s, t, i, j, k, r)
+    })
+    for (col in c(6L, 5L)) {
+        s <- extra_column(if (col == 6L) 48L else 72L, matrix(1, 4L, 4L),
+                          matrix(2, 4L, 6L), col)
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
     }
 
