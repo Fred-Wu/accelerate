@@ -98,11 +98,19 @@ impl Terms {
         }
     }
 
-    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &Expr) -> Option<()> {
-        let term = self.parse(e, rhs)?;
-        self.definitions[id] = Some(term);
-        self.assigned.push(term);
-        Some(())
+    pub(super) fn define(
+        &mut self,
+        e: &Emitter,
+        id: usize,
+        rhs: &Expr,
+        packed: bool,
+    ) -> Option<bool> {
+        let term = self.parse(e, rhs);
+        self.definitions[id] = term;
+        if !packed {
+            self.assigned.push(term?);
+        }
+        Some(term.is_some())
     }
 
     pub(super) fn check_definitions(&mut self, e: &mut Emitter, index: Span, tail: Block) {

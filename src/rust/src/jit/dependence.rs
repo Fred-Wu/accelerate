@@ -45,32 +45,11 @@ pub(super) struct Loop<'a> {
     selectors: Vec<&'a Stmt>,
 }
 
-// Identify scalar assignments that compute subscripts. Other temporaries
-// keep the ordinary packed arithmetic path.
-fn selectors<'a>(body: &'a [Stmt], statements: &mut Vec<&'a Stmt>, used: &mut u64) -> Option<()> {
-    fn visit(expr: &Expr, index: bool, used: &mut u64) {
-        match expr {
-            Expr::Scalar(id) if index => *used |= 1 << id,
-            Expr::Element(_, at) => at.iter().for_each(|x| visit(x, true, used)),
-            Expr::Unary(_, arg) => visit(arg, index, used),
-            Expr::Binary(_, a, b) => {
-                visit(a, index, used);
-                visit(b, index, used);
-            }
-            Expr::Call(_, args) => args.iter().for_each(|x| visit(x, index, used)),
-            _ => {}
-        }
-    }
-    for stmt in body.iter().rev() {
+fn assignments<'a>(body: &'a [Stmt], statements: &mut Vec<&'a Stmt>) -> Option<()> {
+    for stmt in body {
         match stmt {
-            Stmt::Block(list) => selectors(list, statements, used)?,
-            Stmt::Set(id, at, rhs) => {
-                for x in at {
-                    visit(x, true, used);
-                }
-                visit(rhs, at.is_empty() && *used & (1 << id) != 0, used);
-                statements.push(stmt);
-            }
+            Stmt::Block(list) => assignments(list, statements)?,
+            Stmt::Set(..) => statements.push(stmt),
             _ => return None,
         }
     }
@@ -89,29 +68,44 @@ impl Emitter<'_, '_> {
         let mut pos = 0;
         let mut plan = Plan::new(slots)?;
         let mut statements = Vec::new();
-        let mut used = 0;
-        selectors(body, &mut statements, &mut used)?;
+        assignments(body, &mut statements)?;
         let mut terms = Terms::new(counter, effects, slots);
         let mut setup = Vec::new();
-        for stmt in statements.into_iter().rev() {
+        let mut index_only = 0u64;
+        let mut replay = false;
+        for stmt in statements {
             if let Stmt::Set(id, at, rhs) = stmt
                 && at.is_empty()
-                && used & (1 << id) != 0
             {
-                terms.define(self, *id, rhs)?;
-                setup.push(stmt);
-                continue;
+                // Track the definition reaching each subscript. A double
+                // temporary may also be used as ordinary packed data.
+                let packed = super::simd::arithmetic_cost(rhs, &mut |i, _| {
+                    i != counter
+                        && self.locals[i].index.is_none()
+                        && index_only & (1 << i) == 0
+                        && (self.locals[i].kind == DOUBLE || scalars[i].first_write.is_some())
+                })
+                .is_some();
+                if terms.define(self, *id, rhs, packed)? {
+                    setup.push(stmt);
+                }
+                if !packed {
+                    index_only |= 1 << id;
+                    replay = true;
+                    continue;
+                }
             }
             plan.scan(std::slice::from_ref(stmt), None, &mut |id, at, write| {
                 pos += 1;
                 let local = self.locals[id];
-                if id == counter
-                    || local.index.is_some()
-                    || (at.is_empty() && used & (1 << id) != 0 && effects.writes(id))
+                if id == counter || local.index.is_some() || (!write && index_only & (1 << id) != 0)
                 {
                     return None;
                 }
                 if at.is_empty() {
+                    if write {
+                        index_only &= !(1 << id);
+                    }
                     let usage = &mut scalars[id];
                     usage.record(pos, write);
                     if local.buffer.is_some()
@@ -151,9 +145,12 @@ impl Emitter<'_, '_> {
         for (id, usage) in scalars.iter().enumerate() {
             if usage.input {
                 plan.inputs[id] = Input::Scalar;
-            } else if usage.first_write.is_some() {
+            } else if usage.first_write.is_some() && index_only & (1 << id) == 0 {
                 plan.outputs.push((id, id, Output::Last));
             }
+        }
+        if !replay {
+            setup.clear();
         }
         Some(Loop {
             plan,
@@ -344,13 +341,10 @@ impl Emitter<'_, '_> {
                 addresses[reg - slots].usage.last_write
             }
         });
-        let elements = self.simd_prefix(plan, count, direction)?;
-        // The scalar emitter restores the final selector assignments with
-        // R's own numeric types. An odd tail overwrites these in turn.
+        // Restore index temporaries with R's scalar types. Every selector
+        // reads stable inputs or a preceding definition. The last packed
+        // data assignment to the same name must win over an earlier index.
         if !selectors.is_empty() {
-            let k = self.b.ins().iadd_imm_s(elements, -1);
-            let delta = self.b.ins().imul(k, stride);
-            let last = self.b.ins().iadd(first, delta);
             if self.locals[counter].kind == DOUBLE {
                 let value = self.b.ins().fcvt_from_sint(super::F64, last);
                 self.assign(counter, &[], super::Number(value, DOUBLE))?;
@@ -365,6 +359,7 @@ impl Emitter<'_, '_> {
             }
             self.locals[counter].index = None;
         }
+        let elements = self.simd_prefix(plan, count, direction)?;
         self.b.def_var(processed, elements);
         self.b.ins().jump(tail, &[]);
         self.b.switch_to_block(tail);

@@ -294,6 +294,43 @@ local({
     })
     for (lag in -2:2) replaced(if (lag == -1L) 0L else 32L, x, lag)
 
+    # A double local can supply both data and an index. Subsequent
+    # assignments must neither change an earlier access nor be lost.
+    shared_local <- verify(function(x, y, d) {
+        for (i in seq_along(y)) {
+            j <- d
+            y[i] <- x[i + j] + j
+            j <- x[i] * 2
+        }
+        list(y, i, j)
+    })
+    for (d in c(1, 2, 0)) shared_local(8L, x, numeric(8L), d)
+    reuse <- verify(function(x, y) {
+        for (i in seq_along(y)) {
+            j <- i * 2
+            y[i] <- x[j]
+            j <- x[i] * 2
+        }
+        list(y, i, j)
+    })
+    for (n in 8:9) reuse(n, x, numeric(n))
+
+    # A type change between an index and a data assignment requires R.
+    retyped <- function(x, y, scale) {
+        for (i in seq_along(y)) {
+            j <- i * scale
+            y[i] <- x[j]
+            j <- x[i] * 2
+        }
+        list(y, i, j)
+    }
+    g <- accelerate(retyped)
+    for (scale in list(2L, 2, 2L)) {
+        y <- numeric(8L)
+        stopifnot(identical(g(x, y, scale), retyped(x, y, scale)))
+    }
+    stopifnot(counts(g)["runs"] == 1, counts(g)["simd_elements"] == paired(8L))
+
     # A computed limit and the pre-tested form of repeat.
     limit <- verify(function(x, omit) {
         i <- length(x)
@@ -348,6 +385,49 @@ local({
               identical(g(a, 0L), invalid(a, 0L)), counts(g)["retries"] == 1,
               counts(g)["kernels"] == 1)
 
+
+    # Recheck the step and the dependence distance on each call.
+    variable_step <- verify(function(x, by) {
+        i <- 3L
+        while (i <= length(x)) {
+            x[i] <- x[i - 2L] + 1
+            i <- i + by
+        }
+        list(x, i)
+    })
+    for (by in c(1L, 2L, 3L, 1L)) {
+        s <- variable_step(if (by == 2L) 0L else length(seq.int(3L, length(x), by)), x, by)
+        stopifnot(s["kernels"] == 1)
+    }
+    backwards <- verify(function(x, by) {
+        i <- length(x)
+        repeat {
+            x[i] <- x[i] * 2
+            i <- i - by
+            if (i <= 0L) break
+        }
+        list(x, i)
+    })
+    for (by in 1:4) backwards(length(seq.int(length(x), 1L, -by)), x, by)
+    computed_step <- verify(function(x, z) {
+        i <- 1L
+        while (i <= length(x)) {
+            x[i] <- x[i] * 2
+            i <- i + (length(z) - 1L)
+        }
+        list(x, i)
+    })
+    for (n in 2:5) computed_step(length(seq.int(1L, length(x), n - 1L)), x, seq_len(n))
+    varying <- verify(function(x, by) {
+        i <- 1L
+        while (i <= length(x)) {
+            x[i] <- x[i] + 2
+            by <- by + 1L
+            i <- i + by
+        }
+        list(x, i, by)
+    })
+    varying(0L, x, 1L)
 
     # A changing selector, an indirect store and a scalar recurrence need
     # source order. Bounds are recomputed for each iteration of the nest.

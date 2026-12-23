@@ -1,6 +1,6 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! The callers supply the addresses and prove both lanes are in bounds.
-use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
+use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, UNBOUND, Value};
 use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
@@ -250,6 +250,11 @@ impl Emitter<'_, '_> {
                         this.store_cells(cells, value);
                     }
                     Output::Last => {
+                        // An index assignment may have established an integer
+                        // local since planning. Preserve scalar type checks.
+                        if !matches!(this.locals[id].kind, UNBOUND | DOUBLE) {
+                            return None;
+                        }
                         let [lo, hi] = this.unpack_pair(value);
                         let last = this.b.ins().select(descending, lo, hi);
                         this.locals[id].kind = DOUBLE;
