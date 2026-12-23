@@ -61,6 +61,7 @@ pub(super) struct Update<'a> {
     dst: usize,
     rows: &'a Sequence,
     selectors: Selectors<'a>,
+    setup_selectors: Selectors<'a>,
     pass_selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
@@ -265,9 +266,16 @@ impl Emitter<'_, '_> {
         }
 
         let mut linear_rows = Vec::new();
+        let mut setup_selectors = Selectors::default();
+        let (temp, block_rows) = self.column_setup(
+            prefix,
+            effects,
+            j,
+            dst,
+            &mut linear_rows,
+            &mut setup_selectors,
+        )?;
         let mut selectors = Selectors::default();
-        let (temp, block_rows) =
-            self.column_setup(prefix, effects, j, dst, &mut linear_rows, &mut selectors)?;
         let pass = repeat.map(|(k, _)| k);
         let mut pass_selectors = Selectors::default();
         if !selectors.collect(effects, limit)
@@ -346,6 +354,7 @@ impl Emitter<'_, '_> {
             dst,
             rows,
             selectors,
+            setup_selectors,
             pass_selectors,
             repeat,
             prefix,
@@ -379,7 +388,7 @@ impl Emitter<'_, '_> {
             (start, len, None)
         };
         let rows = self.sequence_len(plan.rows)?;
-        let prefix = if !plan.selectors.0.is_empty()
+        let prefix = if !(plan.selectors.0.is_empty() && plan.setup_selectors.0.is_empty())
             && let [_, Stmt::Set(_, at, _)] = plan.prefix
         {
             let row = panel_row(plan.dst, at, plan.j)?;
@@ -403,15 +412,27 @@ impl Emitter<'_, '_> {
         } else {
             self.b.ins().icmp(I::Equal, zero, zero)
         };
-        let region = Region::Columns {
-            rows,
-            start,
-            end: len,
-            prefix,
-            single,
+        let writes = |before_setup| {
+            [(
+                plan.dst,
+                Region::Columns {
+                    rows,
+                    start,
+                    end: len,
+                    prefix,
+                    before_setup,
+                    single,
+                },
+            )]
         };
-        let regions = [(plan.dst, region)];
+        let regions = writes(false);
         let mut safe = plan.selectors.outside(self, &regions)?;
+        if let Some(clear) = plan.setup_selectors.outside(self, &writes(true))? {
+            safe = Some(match safe {
+                Some(prior) => self.b.ins().band(prior, clear),
+                None => clear,
+            });
+        }
         if let Some(clear) = plan.pass_selectors.outside(self, &regions)? {
             let pass_safe = self.b.ins().bor(single, clear);
             safe = Some(match safe {

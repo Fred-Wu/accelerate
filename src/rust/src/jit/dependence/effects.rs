@@ -16,6 +16,7 @@ pub(in crate::jit) enum Region {
         start: Value,
         end: Value,
         prefix: Option<Value>,
+        before_setup: bool,
         single: Value,
     },
     Tiles {
@@ -47,6 +48,7 @@ impl Region {
                 start,
                 end,
                 prefix,
+                before_setup,
                 single,
             } => {
                 let last = e.b.ins().iadd_imm_s(end, -1);
@@ -57,7 +59,14 @@ impl Region {
                 let mut inside = e.b.ins().band(in_rows, live);
                 if let Some(extra) = prefix {
                     let same = e.b.ins().icmp(I::Equal, row, extra);
-                    inside = e.b.ins().bor(inside, same);
+                    // Setup reads precede the column-local store. The
+                    // inner loop bound is evaluated after that store.
+                    let active = if before_setup {
+                        e.b.ins().band(same, live)
+                    } else {
+                        same
+                    };
+                    inside = e.b.ins().bor(inside, active);
                 }
                 let left = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, start);
                 let right = e.b.ins().icmp(I::UnsignedLessThan, col, end);

@@ -301,7 +301,10 @@ impl Emitter<'_, '_> {
             } else {
                 zero
             };
-            regions.push((extra.id, Region::Linear { start, len }));
+            // All following reads and address evaluations precede
+            // the last additional store, including its own selector.
+            let prior = self.b.ins().iadd_imm_s(len, -1);
+            regions.push((extra.id, Region::Linear { start, len: prior }));
         }
         if let Some(clear) = plan.selectors.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);
@@ -309,12 +312,8 @@ impl Emitter<'_, '_> {
         // Bounds of the final dot product are consumed before its
         // output and the last following result are stored. A tiled
         // bottom-right cell implies a complete rectangular traversal.
-        for (_, region) in &mut regions {
-            match region {
-                Region::Tiles { final_use, .. } => *final_use = true,
-                Region::Linear { len, .. } => *len = self.b.ins().iadd_imm_s(*len, -1),
-                Region::Columns { .. } => unreachable!(),
-            }
+        if let Region::Tiles { final_use, .. } = &mut regions[0].1 {
+            *final_use = true;
         }
         if let Some(clear) = plan.bounds.outside(self, &regions)? {
             eligible = self.b.ins().band(eligible, clear);

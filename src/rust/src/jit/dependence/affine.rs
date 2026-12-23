@@ -388,6 +388,53 @@ impl<'a> Terms<'a> {
         Some(span)
     }
 
+    // For a final sum or difference with a stable double, round the
+    // smallest subscript in R arithmetic. The other exact sums differ by
+    // integral steps. Once the minimum rounds to a positive R integer,
+    // spacing cannot decrease and all ties still round to that integer
+    // plus the step. Intermediate expressions retain their own proofs.
+    fn positions(&mut self, term: Term, e: &mut Emitter, index: Span, tail: Block) -> Option<Span> {
+        if !self.scaled {
+            return self.evaluate(term, e, index, tail);
+        }
+        let axis = self.nodes[term.id].0;
+        if let Axis::Add(a, b) | Axis::Sub(a, b) = axis
+            && a.fixed != b.fixed
+        {
+            let (fixed, varying) = if a.fixed { (a, b) } else { (b, a) };
+            let source = self.nodes[fixed.id].0;
+            let numeric = match source {
+                Axis::Element(id, ..) | Axis::Scalar(id) => e.locals[id].kind == DOUBLE,
+                Axis::Invariant(_) => true,
+                _ => false,
+            };
+            if numeric {
+                let mut x = self.evaluate(varying, e, index, tail)?;
+                let mut shift = self.numeric(source, e, index, tail)?;
+                if matches!(axis, Axis::Sub(..)) {
+                    if a.fixed {
+                        x.first = e.b.ins().ineg(x.first);
+                        x.last = e.b.ins().ineg(x.last);
+                        x.step = e.b.ins().ineg(x.step);
+                    } else {
+                        shift = e.b.ins().fneg(shift);
+                    }
+                }
+                let low = e.b.ins().smin(x.first, x.last);
+                let value = e.tick_value(low);
+                let rounded = e.b.ins().fadd(value, shift);
+                let (start, whole) = e.whole_number(rounded);
+                e.loop_test(whole, tail);
+                x.first = e.b.ins().isub(x.first, low);
+                x.last = e.b.ins().isub(x.last, low);
+                let offsets = x.positions(e, tail);
+                let base = Span::constant(e, start);
+                return Some(offsets.add(e, base));
+            }
+        }
+        Some(self.evaluate(term, e, index, tail)?.positions(e, tail))
+    }
+
     pub(super) fn span(
         &mut self,
         location: Location,
@@ -397,10 +444,7 @@ impl<'a> Terms<'a> {
         tail: Block,
     ) -> Option<Span> {
         let mut offset = |axis, dim| {
-            let mut x = self.evaluate(axis, e, index, tail)?;
-            if self.scaled {
-                x = x.positions(e, tail);
-            }
+            let mut x = self.positions(axis, e, index, tail)?;
             x.first = e.b.ins().iadd_imm_s(x.first, -1);
             x.last = e.b.ins().iadd_imm_s(x.last, -1);
             // A counter copied through a local may have no direct bounds

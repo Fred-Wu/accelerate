@@ -780,6 +780,32 @@ local({
         s <- rounded_offset(8L, seq_len(16L) / 13, shift)
         stopifnot(s["kernels"] == 1)
     }
+    # The minimum address, in either direction, has the tightest
+    # rounding interval. Test both signs and a decreasing expression.
+    shifted_read <- verify(function(x, shift) {
+        y <- numeric(8L)
+        for (i in seq_len(8L)) y[i] <- x[i + shift]
+        y
+    })
+    shifted_count <- verify(function(x, shift) {
+        y <- numeric(8L)
+        i <- 8L
+        while (i >= 1L) {
+            y[i] <- x[i - shift]
+            i <- i - 1L
+        }
+        list(y, i)
+    })
+    shifted_matrix <- verify(function(x, shift) {
+        for (i in seq_len(8L)) x[shift - (i - 9L), 2L] <- x[i, 1L] + 1
+        x
+    })
+    for (shift in c(0, 1e-20, -1e-20)) {
+        data <- seq_len(16L) / 13
+        shifted_read(8L, data, shift)
+        shifted_count(8L, data, shift)
+        shifted_matrix(8L, matrix(data, 8L), shift)
+    }
     for (check in list(verify(function(a, flag) {
         s <- 0
         for (i in seq_len(4L)) s <- s + a[i + nrow(a) * (flag - 1L)]
@@ -827,6 +853,66 @@ local({
     changing[6L, 1L] <- 6
     s <- mutable_setup(16L, changing, rep(1, 4L), 1L)
     stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    # A setup read precedes the store to the same row. A row count
+    # evaluated after that store must still see the new value.
+    setup_before <- verify(function(y, x, b, at) {
+        for (j in seq_len(4L)) {
+            v <- x[y[6L, at], j]
+            y[6L, j] <- v + 1
+            for (i in seq_len(4L)) y[i, j] <- y[i, j] + b[i] + v
+        }
+        list(y, v, i, j)
+    })
+    for (at in c(4L, 1L)) {
+        s <- setup_before(16L, matrix(1, 6L, 5L), matrix(rep(c(1, 2, 3), 4L), 3L),
+                          rep(1, 4L), at)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    }
+    setup_after <- verify(function(y, x, b) {
+        for (j in seq_len(4L)) {
+            v <- x[j]
+            y[6L, j] <- v + 1
+            for (i in seq_len(y[6L, 4L])) y[i, j] <- y[i, j] + b[i] + v
+        }
+        list(y, v, i, j)
+    })
+    s <- setup_after(14L, matrix(4, 6L, 5L), rep(1, 4L), rep(1, 4L))
+    stopifnot(s["update_panels"] == 0)
+    # Both the input and the output address are evaluated before
+    # the following reduction commits its last result.
+    final_input <- verify(function(y, x, at) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + x[i, k] * x[i, j]
+                y[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + y[r, y[at, 5L]]
+            y[j, 5L] <- t
+        }
+        list(y, s, t, i, j, k, r)
+    })
+    final_output <- verify(function(y, x, at) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(3L)) s <- s + x[i, k] * x[i, j]
+                y[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(2L)) t <- t + x[r, j]
+            y[j, y[at, 5L]] <- t
+        }
+        list(y, s, t, i, j, k, r)
+    })
+    for (check in list(final_input, final_output)) for (at in c(4L, 1L)) {
+        y <- matrix(5, 5L, 5L)
+        y[1L:2L, 5L] <- c(1, -2)
+        y[at, 5L] <- 5
+        s <- check(56L, y, matrix(1, 3L, 4L), at)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
     flat_result <- verify(function(x, out, col) {
         for (j in seq_len(4L)) {
             for (k in seq_len(4L)) {
