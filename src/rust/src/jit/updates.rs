@@ -349,8 +349,7 @@ impl Emitter<'_, '_> {
         }
 
         let count = self.b.ins().isub(len, start);
-        let full = self.b.ins().band_imm_s(count, -COLUMNS);
-        let split = self.b.ins().iadd(start, full);
+        let (full, split) = self.full_groups(start, count, COLUMNS);
         let columns = (start, split, len);
         if let Some(pass) = pass {
             let done = self.b.create_block();
@@ -366,7 +365,7 @@ impl Emitter<'_, '_> {
             let fits = self.b.ins().band(short, narrow);
             let blocked = self.b.create_block();
             self.loop_test(fits, blocked);
-            self.count_register_columns(len);
+            self.add_count(self.register_columns, len);
             self.register_columns(&mut plan, rows, full, len, pass)?;
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(blocked);
@@ -395,16 +394,10 @@ impl Emitter<'_, '_> {
         } else {
             elements
         };
-        self.count_simd(elements);
+        self.add_count(self.simd_elements, elements);
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
         self.assign_integer(plan.j, len)
-    }
-
-    fn count_register_columns(&mut self, columns: Value) {
-        let previous = self.b.use_var(self.register_columns);
-        let total = self.b.ins().iadd(previous, columns);
-        self.b.def_var(self.register_columns, total);
     }
 
     // The access patterns belong to the kernel. The extents can change on
@@ -441,27 +434,6 @@ impl Emitter<'_, '_> {
         (height, step)
     }
 
-    // Both spans are nonempty after the sequence guards. Advance to the
-    // exclusive end of each block, including a partial final block.
-    fn block_range(
-        &mut self,
-        start: Value,
-        stop: Value,
-        step: Value,
-        emit: impl FnOnce(&mut Self, (Value, Value)) -> Option<()>,
-    ) -> Option<()> {
-        let position = self.counter(start);
-        let top = self.loop_header();
-        let first = self.b.use_var(position);
-        let next = self.b.ins().iadd(first, step);
-        let end = self.b.ins().umin(next, stop);
-        emit(self, (first, end))?;
-        self.b.def_var(position, end);
-        let done = self.b.ins().icmp(I::Equal, end, stop);
-        self.loop_test(done, top);
-        Some(())
-    }
-
     fn update_blocks(
         &mut self,
         plan: &mut Update,
@@ -486,27 +458,18 @@ impl Emitter<'_, '_> {
         width: i64,
         pass: Option<Passes>,
     ) -> Option<()> {
-        let pos = self.counter(start);
-        let (top, done) = self.start_loop();
-        let column = self.b.use_var(pos);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, column, stop);
-        self.loop_test(more, done);
-        let panels = self.b.use_var(self.blocked_panels);
-        let next = self.b.ins().iadd_imm_s(panels, 1);
-        self.b.def_var(self.blocked_panels, next);
+        self.for_range(start, stop, width, |this, column| {
+            this.count_one(this.blocked_panels);
 
-        if let Some(pass) = pass {
-            self.each_pass(pass, |this, k| {
-                this.update_panel(plan, first, end, column, width, Some(k))
-            })?;
-        } else {
-            self.update_panel(plan, first, end, column, width, None)?;
-        }
-        let next = self.b.ins().iadd_imm_s(column, width);
-        self.b.def_var(pos, next);
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(done);
-        Some(())
+            if let Some(pass) = pass {
+                this.each_pass(pass, |this, k| {
+                    this.update_panel(plan, first, end, column, width, Some(k))
+                })?;
+            } else {
+                this.update_panel(plan, first, end, column, width, None)?;
+            }
+            Some(())
+        })
     }
 
     fn each_pass(
@@ -514,20 +477,16 @@ impl Emitter<'_, '_> {
         pass: Passes,
         emit: impl FnOnce(&mut Self, Value) -> Option<()>,
     ) -> Option<()> {
-        let counter = self.counter(pass.start);
-        let header = self.loop_header();
-        let k = self.b.use_var(counter);
-        let next = self.b.ins().iadd_imm_s(k, 1);
-        self.locals[pass.id].index = Some(LoopIndex {
-            one_based: next,
-            bound: None,
-        });
-        emit(self, k)?;
-        self.locals[pass.id].index = None;
-        self.b.def_var(counter, next);
-        let finished = self.b.ins().icmp(I::Equal, next, pass.end);
-        self.loop_test(finished, header);
-        Some(())
+        self.nonempty_loop(pass.start, pass.end, |this, k| {
+            let next = this.b.ins().iadd_imm_s(k, 1);
+            this.locals[pass.id].index = Some(LoopIndex {
+                one_based: next,
+                bound: None,
+            });
+            emit(this, k)?;
+            this.locals[pass.id].index = None;
+            Some(next)
+        })
     }
 
     fn column_value(
@@ -601,35 +560,29 @@ impl Emitter<'_, '_> {
         }
 
         self.begin_pairs();
-        let row = self.counter(first);
-        let (inner, finished) = self.start_loop();
-        let i = self.b.use_var(row);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, i, even);
-        self.loop_test(more, finished);
-        let bytes = self.b.ins().imul_imm_s(i, 8);
-        for (id, source) in plan.sources.iter().enumerate() {
-            if matches!(source, Some(Source::Row | Source::RowByPass)) {
-                let addr = if *source == Some(Source::Row) {
-                    self.element_address(id, i)
-                } else {
-                    self.matrix_address(id, i, pass?)
-                };
-                plan.pairs.inputs[id] = Input::Packed(self.b.ins().load(F64X2, MEM, addr, 0));
+        self.for_range(first, even, 2, |this, i| {
+            let bytes = this.b.ins().imul_imm_s(i, 8);
+            for (id, source) in plan.sources.iter().enumerate() {
+                if matches!(source, Some(Source::Row | Source::RowByPass)) {
+                    let addr = if *source == Some(Source::Row) {
+                        this.element_address(id, i)
+                    } else {
+                        this.matrix_address(id, i, pass?)
+                    };
+                    plan.pairs.inputs[id] = Input::Packed(this.b.ins().load(F64X2, MEM, addr, 0));
+                }
             }
-        }
-        for (base, inputs) in columns {
-            for (id, input) in inputs {
-                plan.pairs.inputs[id] = input;
+            for (base, inputs) in columns {
+                for (id, input) in inputs {
+                    plan.pairs.inputs[id] = input;
+                }
+                let values = this.packed_values(&plan.pairs, bytes)?;
+                let result = this.scalar_value(values[plan.dst]);
+                let addr = this.b.ins().iadd(base, bytes);
+                this.b.ins().store(MEM, result, addr, 0);
             }
-            let values = self.packed_values(&plan.pairs, bytes)?;
-            let result = self.scalar_value(values[plan.dst]);
-            let addr = self.b.ins().iadd(base, bytes);
-            self.b.ins().store(MEM, result, addr, 0);
-        }
-        let next = self.b.ins().iadd_imm_s(i, 2);
-        self.b.def_var(row, next);
-        self.b.ins().jump(inner, &[]);
-        self.b.switch_to_block(finished);
+            Some(())
+        })?;
         self.finish_pairs()
     }
 

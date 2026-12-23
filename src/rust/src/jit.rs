@@ -8,6 +8,7 @@ mod integer;
 mod interrupt;
 mod map;
 mod offsets;
+mod range;
 mod reduction;
 mod sequence;
 mod simd;
@@ -131,11 +132,7 @@ pub fn compile(
     }
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
-        emitter.counts = Some([(); 2].map(|_| {
-            let count = emitter.b.declare_var(I64);
-            emitter.b.def_var(count, zero);
-            count
-        }));
+        emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
     let output_kind = if access.is_empty() {
         emitter.statement(&program.body, None)?;
@@ -203,31 +200,32 @@ struct Local {
     dirty: Variable,
 }
 
+fn variable(b: &mut FunctionBuilder<'_>, initial: Value) -> Variable {
+    let var = b.declare_var(b.func.dfg.value_type(initial));
+    b.def_var(var, initial);
+    var
+}
+
 impl Local {
     fn may_be_missing(&self) -> bool {
         self.role & INDEX != 0 || self.buffer.is_some()
     }
 
     fn new(b: &mut FunctionBuilder<'_>, role: u8, initial: Number, zero: Value) -> Self {
-        let (scalar, value) = if initial.1 == INTEGER {
-            (b.declare_var(I64), b.ins().fcvt_to_sint_sat(I64, initial.0))
+        let value = if initial.1 == INTEGER {
+            b.ins().fcvt_to_sint_sat(I64, initial.0)
         } else {
-            (b.declare_var(b.func.dfg.value_type(initial.0)), initial.0)
+            initial.0
         };
-        let read = b.declare_var(I32);
-        let dirty = b.declare_var(I32);
-        b.def_var(scalar, value);
-        b.def_var(read, zero);
-        b.def_var(dirty, zero);
         Self {
             role,
             kind: initial.1,
             needs_init: initial.1 == UNBOUND || role & INDEX != 0,
             index: None,
             buffer: None,
-            scalar,
-            read,
-            dirty,
+            scalar: variable(b, value),
+            read: variable(b, zero),
+            dirty: variable(b, zero),
         }
     }
 }
@@ -297,21 +295,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let bail = b.create_block();
         b.set_cold_block(bail);
         let zero = b.ins().iconst(I32, 0);
-        let poll_count = b.declare_var(I32);
-        b.def_var(poll_count, zero);
-        let drawing = b.declare_var(I32);
-        b.def_var(drawing, zero);
+        let poll_count = variable(b, zero);
+        let drawing = variable(b, zero);
         let initial = b.ins().iconst(I64, 0);
         let [
             simd_elements,
             blocked_panels,
             register_columns,
             fixed_updates,
-        ] = [(); 4].map(|_| {
-            let counter = b.declare_var(I64);
-            b.def_var(counter, initial);
-            counter
-        });
+        ] = [(); 4].map(|_| variable(b, initial));
         let mut locals = Vec::new();
         for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
             let kind = slot.kind;
@@ -359,11 +351,21 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
+    fn add_count(&mut self, counter: Variable, amount: Value) {
+        let previous = self.b.use_var(counter);
+        let total = self.b.ins().iadd(previous, amount);
+        self.b.def_var(counter, total);
+    }
+
+    fn count_one(&mut self, counter: Variable) {
+        let previous = self.b.use_var(counter);
+        let next = self.b.ins().iadd_imm_s(previous, 1);
+        self.b.def_var(counter, next);
+    }
+
     fn increment(&mut self, counter: usize) {
         if let Some(counts) = self.counts {
-            let v = self.b.use_var(counts[counter]);
-            let next = self.b.ins().iadd_imm_s(v, 1);
-            self.b.def_var(counts[counter], next);
+            self.count_one(counts[counter]);
         }
     }
 

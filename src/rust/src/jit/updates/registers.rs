@@ -36,7 +36,7 @@ impl Emitter<'_, '_> {
         self.loop_test(single, two);
         let passes = self.b.ins().isub(pass.end, pass.start);
         let elements = self.b.ins().imul(full, passes);
-        self.count_simd(elements);
+        self.add_count(self.simd_elements, elements);
         self.register_range(plan, pass, zero, full, Lanes::Columns)?;
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(two);
@@ -93,15 +93,31 @@ impl Emitter<'_, '_> {
         stop: Value,
         lanes: Lanes,
     ) -> Option<()> {
-        let (width, step) = match lanes {
-            Lanes::Columns => (COLUMNS, 2),
-            Lanes::Rows => (COLUMNS, 1),
-            Lanes::Tail(_) => (1, 1),
+        let width = if matches!(lanes, Lanes::Tail(_)) {
+            1
+        } else {
+            COLUMNS
         };
         let zero = self.b.ins().iconst(I64, 0);
-        let pos = self.counter(start);
-        let top = self.loop_header();
-        let first = self.b.use_var(pos);
+        self.nonempty_range(start, stop, width, |this, first| {
+            this.register_group(plan, pass, first, lanes, width, zero)
+        })
+    }
+
+    fn register_group(
+        &mut self,
+        plan: &mut Update,
+        pass: Passes,
+        first: Value,
+        lanes: Lanes,
+        width: i64,
+        zero: Value,
+    ) -> Option<()> {
+        let step = if matches!(lanes, Lanes::Columns) {
+            2
+        } else {
+            1
+        };
         let stride = self.lane_stride(plan.dst, lanes);
         let mut groups = Vec::new();
         for c in (0..width).step_by(step) {
@@ -183,10 +199,6 @@ impl Emitter<'_, '_> {
             self.b.ins().store(MEM, lo, dst, 0);
             self.b.ins().store(MEM, hi, high, 0);
         }
-        let next = self.b.ins().iadd_imm_s(first, width);
-        self.b.def_var(pos, next);
-        let done = self.b.ins().icmp(I::Equal, next, stop);
-        self.loop_test(done, top);
         Some(())
     }
 }

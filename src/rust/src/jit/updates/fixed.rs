@@ -132,12 +132,10 @@ impl Emitter<'_, '_> {
         if height % 2 != 0 {
             let passes = self.b.ins().isub(pass.end, pass.start);
             let elements = self.b.ins().imul_imm_s(passes, width & !1);
-            self.count_simd(elements);
+            self.add_count(self.simd_elements, elements);
         }
-        self.count_register_columns(columns);
-        let count = self.b.use_var(self.fixed_updates);
-        let next = self.b.ins().iadd_imm_s(count, 1);
-        self.b.def_var(self.fixed_updates, next);
+        self.add_count(self.register_columns, columns);
+        self.count_one(self.fixed_updates);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(general);
         Some(())

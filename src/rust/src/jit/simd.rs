@@ -172,46 +172,32 @@ impl Emitter<'_, '_> {
         let even = self.b.ins().band_imm_s(count, -2);
         let limit = self.b.ins().select(unit, even, zero);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, stride, 0);
-        let position = self.b.declare_var(I64);
-        self.b.def_var(position, zero);
-        let (top, end) = self.start_loop();
-        let k = self.b.use_var(position);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, k, limit);
-        self.loop_test(more, end);
-
-        let delta = self.b.ins().imul(k, stride);
-        let bytes = self.b.ins().imul_imm_s(delta, 8);
-        let packed = self.packed_values(&plan, bytes)?;
-        for (id, output) in plan.outputs {
-            let value = self.scalar_value(packed[id]);
-            match output {
-                Output::Buffer(base) => {
-                    let addr = self.b.ins().iadd(base, bytes);
-                    self.b.ins().store(MEM, value, addr, 0);
+        self.for_range(zero, limit, 2, |this, k| {
+            let delta = this.b.ins().imul(k, stride);
+            let bytes = this.b.ins().imul_imm_s(delta, 8);
+            let packed = this.packed_values(&plan, bytes)?;
+            for (id, output) in plan.outputs {
+                let value = this.scalar_value(packed[id]);
+                match output {
+                    Output::Buffer(base) => {
+                        let addr = this.b.ins().iadd(base, bytes);
+                        this.b.ins().store(MEM, value, addr, 0);
+                    }
+                    Output::Last => {
+                        // R retains the last logical iteration's local variables.
+                        let lo = this.b.ins().extractlane(value, 0);
+                        let hi = this.b.ins().extractlane(value, 1);
+                        let last = this.b.ins().select(descending, lo, hi);
+                        this.locals[id].kind = DOUBLE;
+                        this.b.def_var(this.locals[id].scalar, last);
+                    }
                 }
-                Output::Last => {
-                    // R retains the last logical iteration's local variables.
-                    let lo = self.b.ins().extractlane(value, 0);
-                    let hi = self.b.ins().extractlane(value, 1);
-                    let last = self.b.ins().select(descending, lo, hi);
-                    self.locals[id].kind = DOUBLE;
-                    self.b.def_var(self.locals[id].scalar, last);
-                }
+                this.write(id);
             }
-            self.write(id);
-        }
-        let next = self.b.ins().iadd_imm_s(k, 2);
-        self.b.def_var(position, next);
-        self.b.ins().jump(top, &[]);
-        self.b.switch_to_block(end);
+            Some(())
+        })?;
         self.finish_pairs()?;
-        self.count_simd(limit);
+        self.add_count(self.simd_elements, limit);
         Some(limit)
-    }
-
-    pub(super) fn count_simd(&mut self, elements: Value) {
-        let previous = self.b.use_var(self.simd_elements);
-        let total = self.b.ins().iadd(previous, elements);
-        self.b.def_var(self.simd_elements, total);
     }
 }

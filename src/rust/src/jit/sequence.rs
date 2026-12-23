@@ -73,7 +73,7 @@ impl Emitter<'_, '_> {
         if counted && let Some(plan) = self.update_plan(id, body) {
             return self.emit_updates(plan, start, len);
         }
-        let counter = self.counter(start);
+        let counter = super::variable(self.b, start);
         let end = self.b.create_block();
         let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {
             Some(self.emit_tiles(plan, start, len)?)
