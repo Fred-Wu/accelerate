@@ -16,6 +16,7 @@ local({
             s <- counts(g)
             stopifnot(identical(actual, expected, num.eq = FALSE, single.NA = FALSE),
                       s["runs"] == runs, s["retries"] == 0, s["simd_elements"] == elements)
+            invisible(s)
         }
     }
 
@@ -160,6 +161,40 @@ local({
         list(x, i)
     })
     fractional(0L, x)
+
+    # The same kernel can pair whole factors and check the actual scalar
+    # indices for fractional factors. Every visited counter here is even.
+    scaled <- verify(function(x, scale) {
+        y <- numeric(length(x))
+        for (i in seq.int(2L, length(x), by = 2L)) y[i * scale] <- x[i]
+        y
+    })
+    for (scale in c(1, 0.5, 1, 0.5, 1)) {
+        s <- scaled(if (scale == 1) 20L else 0L, x, scale)
+        stopifnot(s["kernels"] == 1)
+    }
+
+    # A fixed element can also supply the factor in a counted loop.
+    scaled_rows <- verify(function(a, factors) {
+        i <- 8L
+        while (i > 0L) {
+            a[i * factors[1L], 2L] <- a[i, 1L]
+            i <- i - 2L
+        }
+        list(a, i)
+    })
+    scaled_rows(0L, a, c(0.5, 1))
+    scaled_rows(4L, a, c(1, 1))
+
+    # A double intermediate may exceed the proof's integer range even
+    # though the final subscript is exact.
+    translated <- verify(function(x, offset) {
+        for (i in seq_along(x)) x[(i + offset) - offset] <- x[i] + 1
+        x
+    })
+    translated(40L, x, 0)
+    translated(0L, x, 2^31 - 1)
+
     decreasing <- verify(function(x) {
         i <- length(x)
         while (i > 2L) {
@@ -205,18 +240,29 @@ local({
     })
     running(0L, x)
 
-    # Guard failure after several stores must restore all private buffers.
-    ratio <- function(x, y) {
-        for (i in 2L:length(x)) {
+    # A late guard failure must restore both buffers. Confirm the path
+    # with a clean run at each distance before introducing a missing value.
+    ratio <- function(x, y, lag) {
+        for (i in 3L:length(x)) {
             y[i] <- y[i] + 1
-            x[i] <- x[i] / y[i - 1L]
+            x[i] <- x[i] / y[i - lag]
         }
         list(x, y, i)
     }
     g <- accelerate(ratio)
-    x[30L] <- NA_real_
-    stopifnot(identical(g(x, x), ratio(x, x)), counts(g)["retries"] == 1,
-              counts(g)["simd_elements"] == 0)
+    bad <- x
+    bad[30L] <- NA_real_
+    for (lag in 1:2) {
+        stopifnot(identical(g(x, x, lag), ratio(x, x, lag)))
+        before <- counts(g)
+        stopifnot(before["runs"] == lag, before["retries"] == lag - 1L,
+                  before["simd_elements"] == if (lag == 2L) paired(38L) else 0L)
+        expected <- ratio(bad, bad, lag)
+        stopifnot(identical(g(bad, bad, lag), expected))
+        after <- counts(g)
+        stopifnot(after["runs"] == before["runs"], after["retries"] == lag,
+                  after["simd_elements"] == before["simd_elements"])
+    }
     y <- seq_len(12L) / 3
     extend <- function(y, k) {
         for (i in 1L:10L) y[i + k] <- y[i] + 1

@@ -1,7 +1,7 @@
 //! A subscript is affine when every product has at least one invariant
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
-use super::{Effects, Emitter, Expr, I, I64, InstBuilder, Slot, Value};
+use super::{Block, Effects, Emitter, Expr, I, I64, InstBuilder, Slot, Value};
 use crate::{
     DOUBLE, INTEGER,
     jit::{bounds, size_offset},
@@ -80,7 +80,7 @@ impl Axis {
         }
     }
 
-    fn evaluate(&self, e: &mut Emitter, index: Span) -> Span {
+    fn evaluate(&self, e: &mut Emitter, index: Span, tail: Block) -> Span {
         let span = match self {
             Self::Counter(shift) => {
                 return Span {
@@ -91,11 +91,11 @@ impl Axis {
             }
             Self::Element(id, location) => {
                 e.read(*id);
-                let offset = location.span(e, index, *id).first;
+                let offset = location.span(e, index, *id, tail).first;
                 let address = e.element_address(*id, offset);
                 let x = e.load_element(*id, address);
                 let (n, valid) = e.whole_number(x.0);
-                e.guard(valid);
+                e.loop_test(valid, tail);
                 return Span::constant(e, n);
             }
             Self::Constant(n) => {
@@ -110,7 +110,7 @@ impl Axis {
                     e.read(*id);
                     let x = e.scalar_value(local);
                     let (n, valid) = e.whole_number(x);
-                    e.guard(valid);
+                    e.loop_test(valid, tail);
                     n
                 };
                 return Span::constant(e, value);
@@ -119,13 +119,13 @@ impl Axis {
                 e.read(*id);
                 let n = e.dim(*id, *dim);
                 if *dim != offset_of!(Slot, len) {
-                    e.guard(n);
+                    e.loop_test(n, tail);
                 }
                 return Span::constant(e, n);
             }
             Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) => {
-                let x = a.evaluate(e, index);
-                let y = b.evaluate(e, index);
+                let x = a.evaluate(e, index, tail);
+                let y = b.evaluate(e, index, tail);
                 match self {
                     Self::Add(..) => x.add(e, y),
                     Self::Sub(..) => Span {
@@ -143,21 +143,21 @@ impl Axis {
             let fits =
                 e.b.ins()
                     .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
-            e.guard(fits);
+            e.loop_test(fits, tail);
         }
         span
     }
 
-    fn offset(&self, e: &mut Emitter, index: Span, id: usize, dim: usize) -> Span {
+    fn offset(&self, e: &mut Emitter, index: Span, id: usize, dim: usize, tail: Block) -> Span {
         // The bounds scan has already validated the complete shifted range.
-        let mut x = self.evaluate(e, index);
+        let mut x = self.evaluate(e, index, tail);
         x.first = e.b.ins().iadd_imm_s(x.first, -1);
         x.last = e.b.ins().iadd_imm_s(x.last, -1);
         if !matches!(self, Self::Counter(_)) {
             let limit = e.dim(id, dim);
             for v in [x.first, x.last] {
                 let fits = e.b.ins().icmp(I::UnsignedLessThan, v, limit);
-                e.guard(fits);
+                e.loop_test(fits, tail);
             }
         }
         x
@@ -208,12 +208,12 @@ impl Location {
         }
     }
 
-    pub(super) fn span(&self, e: &mut Emitter, index: Span, id: usize) -> Span {
+    pub(super) fn span(&self, e: &mut Emitter, index: Span, id: usize, tail: Block) -> Span {
         let Some(col) = &self.column else {
-            return self.row.offset(e, index, id, offset_of!(Slot, len));
+            return self.row.offset(e, index, id, offset_of!(Slot, len), tail);
         };
-        let row = self.row.offset(e, index, id, offset_of!(Slot, rows));
-        let column = col.offset(e, index, id, offset_of!(Slot, cols));
+        let row = self.row.offset(e, index, id, offset_of!(Slot, rows), tail);
+        let column = col.offset(e, index, id, offset_of!(Slot, cols), tail);
         let rows = e.dim(id, offset_of!(Slot, rows));
         let start = column.scale(e, rows);
         start.add(e, row)

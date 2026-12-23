@@ -145,14 +145,19 @@ local({
         g(x, n)
     }
     expected <- f(x, 3L)
-    stopifnot(identical(run(3L), expected))
+    # Warm the R wrapper and cached kernel before starting the short timer.
+    warmups <- 3L
+    for (i in seq_len(warmups)) stopifnot(identical(run(3L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(before["runs"] == warmups, before["kernels"] == 1, before["retries"] == 0)
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
-        stopifnot(before["simd_elements"] == 4096 * 3)
+        stopifnot(before["simd_elements"] == warmups * 4096 * 3)
     result <- limited(run, 500000L)
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               identical(x, seq_len(4097L) / 7),
               identical(accelerate:::loop_stats(g)[[1L]], before),
-              identical(run(3L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+              identical(run(3L), expected))
+    after <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(after["runs"] == warmups + 1L, after["kernels"] == 1, after["retries"] == 0)
 })

@@ -5,7 +5,9 @@ mod affine;
 mod effects;
 
 use super::simd::{Input, Output, Plan, Stream};
-use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value};
+use super::{
+    Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
+};
 use affine::{Location, Span};
 pub(super) use effects::Effects;
 
@@ -191,16 +193,20 @@ impl Emitter<'_, '_> {
             last,
             step: stride,
         };
+        // Until the first packed store, a failed proof can leave the whole
+        // loop to the checked scalar tail. Execution guards still bail to R.
+        let tail = self.b.create_block();
+        let zero = self.b.ins().iconst(I64, 0);
+        let processed = variable(self.b, zero);
         let spans: Vec<_> = addresses
             .iter()
             .map(|a| {
                 self.read(a.id);
-                a.location.span(self, index, a.id)
+                a.location.span(self, index, a.id, tail)
             })
             .collect();
         let safe = self.legal_pairs(&addresses, &spans, count);
-        let zero = self.b.ins().iconst(I64, 0);
-        let count = self.b.ins().select(safe, count, zero);
+        self.loop_test(safe, tail);
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
         let direction = if unit {
@@ -246,6 +252,10 @@ impl Emitter<'_, '_> {
                 plan.outputs.push((reg, id, Output::Buffer(stream)));
             }
         }
-        self.simd_prefix(plan, count, direction)
+        let elements = self.simd_prefix(plan, count, direction)?;
+        self.b.def_var(processed, elements);
+        self.b.ins().jump(tail, &[]);
+        self.b.switch_to_block(tail);
+        Some(self.b.use_var(processed))
     }
 }
