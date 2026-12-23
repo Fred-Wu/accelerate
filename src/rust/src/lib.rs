@@ -62,6 +62,7 @@ struct Cache {
     simd_elements: u64,
     update_panels: u64,
     register_columns: u64,
+    fixed_updates: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -126,8 +127,7 @@ impl Cache {
                     return Ok(false);
                 }
                 let start = Instant::now();
-                let one_shot = self.single_use.then_some(slots.as_slice());
-                let kernel = jit::compile(program, &key, helper.clone(), access, one_shot);
+                let kernel = jit::compile(program, slots, helper.clone(), access, self.single_use);
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
                     types: key,
@@ -157,6 +157,7 @@ impl Cache {
             self.simd_elements += counts.simd_elements;
             self.update_panels += counts.blocked_panels + counts.register_columns;
             self.register_columns += counts.register_columns;
+            self.fixed_updates += counts.fixed_updates;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -435,6 +436,7 @@ fn stats(ptr: Robj) -> Robj {
             cache.update_panels as f64,
             cache.register_columns as f64,
             kernels.filter(|kernel| kernel.compact_updates).count() as f64,
+            cache.fixed_updates as f64,
         ]);
     }
     counts.into()

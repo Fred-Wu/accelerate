@@ -61,7 +61,7 @@ impl Emitter<'_, '_> {
             let source = self.locals[id];
             let value = match access.get(id) {
                 Some(Access::Linear | Access::Recycle) => {
-                    let index = if let Some(cursor) = recycled[id] {
+                    let index = if let Some(&Some(cursor)) = recycled.get(id) {
                         self.recycle_index(cursor, source.buffer?.1, zero)
                     } else {
                         i

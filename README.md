@@ -24,59 +24,112 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-This ordinary least squares (OLS) example uses nested R loops and individual matrix elements to form and solve the normal equations. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
+This ordinary least squares (OLS) example uses nested R loops to compute `X'X` and `X'y` and solve the normal equations by LU decomposition with partial pivoting. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
 
-In this run, `accelerate()` made the same loops **228.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+`lu_factor()` uses explicit loops to swap rows, scale each pivot column and apply a BLAS-style rank-one update to the remaining submatrix. It stores both triangular factors in one matrix and returns the row permutation. We accelerate `lu_factor()` and `ols()` separately and pass the accelerated LU function to `ols_fast()`.
 
-### OLS benchmark — accelerate 0.0.3 (23 December 2026)
+In this run, `accelerate()` made the same loops **227.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+
+### OLS benchmark — accelerate 0.0.4 (23 December 2026)
 
 | Method                                                                                             | Elapsed time |
 | -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     73.983 s |
-| `accelerate(ols)` and first call                                                                   |      0.324 s |
+| Plain R loops                                                                                      |     73.652 s |
+| Accelerated OLS and LU, first call                                                                 |      0.324 s |
 | Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.076 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.909 s |
+| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.072 s |
+| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.891 s |
 
-Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The `accelerate()` timing includes JIT compilation. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The accelerated timing includes both calls to `accelerate()` and JIT compilation of both functions. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
 
-The example assumes a well-conditioned, full-rank design because it solves the normal equations without pivoting.
+The example assumes a well-conditioned design with full column rank. For ill-conditioned data, prefer a QR solver such as `lm.fit()`.
 
 ```r
-ols <- function(x, y) {
+lu_factor <- function(a) {
+    n <- nrow(a)
+    if (!is.matrix(a) || n < 1L || ncol(a) != n) stop("Expected a square matrix")
+    if (!is.numeric(a) || any(!is.finite(a))) stop("Expected finite numeric entries")
+    perm <- seq_len(n)
+    singular <- FALSE
+
+    for (k in seq_len(n)) {
+        # Pivot on the largest absolute entry and swap whole rows.
+        pivot <- k
+        for (r in k:n) {
+            if (abs(a[r, k]) > abs(a[pivot, k])) pivot <- r
+        }
+        if (a[pivot, k] == 0) {
+            singular <- TRUE
+            break
+        }
+        if (pivot != k) {
+            for (col in seq_len(n)) {
+                tmp <- a[k, col]
+                a[k, col] <- a[pivot, col]
+                a[pivot, col] <- tmp
+            }
+            old <- perm[k]
+            perm[k] <- perm[pivot]
+            perm[pivot] <- old
+        }
+
+        # Scale the column and apply a rank-one update, one column at a time.
+        if (k < n) {
+            for (i in (k + 1L):n) a[i, k] <- a[i, k] / a[k, k]
+            for (j in (k + 1L):n) {
+                u <- a[k, j]
+                for (row in (k + 1L):n) a[row, j] <- a[row, j] - a[row, k] * u
+            }
+        }
+    }
+    if (singular) stop("Singular matrix")
+    list(lu = a, perm = perm)
+}
+
+ols <- function(x, y, factorise) {
     n <- nrow(x)
     p <- ncol(x)
-    rhs <- p + 1L
-    a <- matrix(0, p, rhs)
+    if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
+    a <- matrix(0, p, p)
+    b <- numeric(p)
 
-    # Store the upper triangle of X'X and the last column X'y.
+    # Form the upper triangle of X'X and mirror it for LU.
     for (j in seq_len(p)) {
         for (k in seq_len(j)) {
             s <- 0
             for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
             a[k, j] <- s
         }
-        v <- 0
-        for (r in seq_len(n)) v <- v + x[r, j] * y[r]
-        a[j, rhs] <- v
     }
-
-    # Eliminate one column at a time using symmetry.
-    for (k in seq_len(p - 1L)) {
-        for (i in (k + 1L):p) {
-            mult <- a[k, i] / a[k, k]
-            for (j in i:rhs) a[i, j] <- a[i, j] - mult * a[k, j]
+    if (p > 1L) {
+        for (j in seq_len(p - 1L)) {
+            for (i in (j + 1L):p) a[i, j] <- a[j, i]
         }
     }
 
-    # Solve for the coefficients by back substitution.
-    b <- numeric(p)
-    for (i in p:1L) {
-        s <- a[i, rhs]
-        if (i < p) {
-            for (j in (i + 1L):p) s <- s - a[i, j] * b[j]
+    # Compute X'y in a separate pass over the columns.
+    for (j in seq_len(p)) {
+        s <- 0
+        for (i in seq_len(n)) s <- s + x[i, j] * y[i]
+        b[j] <- s
+    }
+
+    # Permute X'y and solve with the unit lower triangular factor L.
+    factors <- factorise(a)
+    a <- factors$lu
+    b <- b[factors$perm]
+    if (p > 1L) {
+        for (j in seq_len(p - 1L)) {
+            for (i in (j + 1L):p) b[i] <- b[i] - a[i, j] * b[j]
         }
-        b[i] <- s / a[i, i]
+    }
+
+    # Back substitute with the upper triangular factor U.
+    for (j in p:1L) {
+        b[j] <- b[j] / a[j, j]
+        if (j > 1L) {
+            for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
+        }
     }
     b
 }
@@ -87,8 +140,9 @@ p <- 50L
 x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
 y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
+lu_fast <- accelerate(lu_factor)
 ols_fast <- accelerate(ols)
-ols_fast(x, y)
+ols_fast(x, y, lu_fast)
 ```
 
 To repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) with the installed package, run `Rscript --vanilla accelerate/tools/benchmark-least-squares.R 1000000 50` from the parent directory of the `accelerate` checkout.
@@ -171,14 +225,14 @@ The `native` mapping applies only to `via_scalar()`. To reuse the scalar functio
 
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
 
-Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.027 ms shorter.
+Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.088 ms shorter.
 
-#### Rcpp benchmark with `native =` — accelerate 0.0.3 (23 December 2026)
+#### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
 
 | Method | Median time |
 | ------ | ----------: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.589 ms |
-| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.562 ms |
+| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.726 ms |
+| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.638 ms |
 
 Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 

@@ -46,6 +46,7 @@ pub struct Counts {
     pub simd_elements: u64,
     pub blocked_panels: u64,
     pub register_columns: u64,
+    pub fixed_updates: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -98,10 +99,10 @@ impl Drop for Kernel {
 
 pub fn compile(
     program: &Program,
-    types: &[i32],
+    slots: &[Slot],
     inlined: Option<Rc<Program>>,
     access: &[Access],
-    one_shot: Option<&[Slot]>,
+    single_use: bool,
 ) -> Option<Kernel> {
     let builder =
         JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?;
@@ -123,9 +124,9 @@ pub fn compile(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
-    let mut emitter = Emitter::new(&mut b, run, check, &program.roles, types, access);
+    let mut emitter = Emitter::new(&mut b, run, check, &program.roles, slots, access);
     emitter.inlined = inlined;
-    if let Some(slots) = one_shot {
+    if single_use {
         emitter.compact_updates = emitter.small_update(&program.body, slots);
     }
     if program.helper.is_some() {
@@ -238,6 +239,9 @@ struct Number(Value, i32);
 
 struct Emitter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
+    // Dimensions observed during compilation are hints only. Every
+    // specialization must validate its assumptions on each invocation.
+    initial_slots: &'a [Slot],
     base: Value,
     bail: Block,
     locals: Vec<Local>,
@@ -256,6 +260,7 @@ struct Emitter<'a, 'b> {
     compact_updates: bool,
     blocked_panels: Variable,
     register_columns: Variable,
+    fixed_updates: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -283,7 +288,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         run: Value,
         check: FuncRef,
         roles: &[u8],
-        kinds: &[i32],
+        slots: &'a [Slot],
         access: &[Access],
     ) -> Self {
         let base = b
@@ -297,19 +302,25 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let drawing = b.declare_var(I32);
         b.def_var(drawing, zero);
         let initial = b.ins().iconst(I64, 0);
-        let [simd_elements, blocked_panels, register_columns] = [(); 3].map(|_| {
+        let [
+            simd_elements,
+            blocked_panels,
+            register_columns,
+            fixed_updates,
+        ] = [(); 4].map(|_| {
             let counter = b.declare_var(I64);
             b.def_var(counter, initial);
             counter
         });
         let mut locals = Vec::new();
-        for (i, (&role, &kind)) in roles.iter().zip(kinds).enumerate() {
+        for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
+            let kind = slot.kind;
             let initial = b
                 .ins()
                 .load(F64, MEM, base, field(i, offset_of!(Slot, scalar)));
             let mut local = Local::new(b, role, Number(initial, kind), zero);
             let mapped = !access.is_empty()
-                && (i == kinds.len() - 1 || access.get(i).is_some_and(|a| *a != Access::Scalar));
+                && (i == slots.len() - 1 || access.get(i).is_some_and(|a| *a != Access::Scalar));
             if role & VECTOR != 0 || mapped {
                 let ptr = b
                     .ins()
@@ -323,6 +334,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         Self {
             b,
+            initial_slots: slots,
             base,
             bail,
             locals,
@@ -341,6 +353,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             compact_updates: false,
             blocked_panels,
             register_columns,
+            fixed_updates,
             nested: false,
             inlined: None,
         }
@@ -359,6 +372,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         for (count, offset) in [
             (self.simd_elements, offset_of!(Run, counts.simd_elements)),
             (self.blocked_panels, offset_of!(Run, counts.blocked_panels)),
+            (self.fixed_updates, offset_of!(Run, counts.fixed_updates)),
             (
                 self.register_columns,
                 offset_of!(Run, counts.register_columns),

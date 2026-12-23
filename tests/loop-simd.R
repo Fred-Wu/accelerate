@@ -189,8 +189,8 @@ local({
     y <- matrix(seq_len(85L) / 11, 17L)
     before <- counts(g)["update_panels"]
     stopifnot(equal(g(a, x, y), accumulate(a, x, y)),
-              counts(g)["register_columns"] == 0,
-              counts(g)["update_panels"] - before == if (packed) 2 else 0)
+              counts(g)["register_columns"] == if (packed) 5 else 0,
+              counts(g)["update_panels"] - before == if (packed) 5 else 0)
 
     # With y[k,j] both traversals use three panels. Check the register
     # path directly, including its boundary at a third row.
@@ -216,7 +216,7 @@ local({
     total <- 0
     # Rows, columns, passes, expected panels.
     sizes <- list(c(1L, 3L, 17L, 3L), c(2L, 2L, 9L, 2L), c(3L, 3L, 9L, 6L),
-                  c(1L, 8L, 17L, 6L), c(2L, 5L, 17L, 6L), c(3L, 7L, 9L, 8L),
+                  c(1L, 8L, 17L, 8L), c(2L, 5L, 17L, 5L), c(3L, 7L, 9L, 8L),
                   c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, 2L),
                   c(512L, 3L, 9L, 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
                   c(513L, 4L, 9L, 2L), c(9L, 7L, 2L, 4L))
@@ -227,12 +227,12 @@ local({
         a <- matrix(seq_len(n * p) / 5, n)
         x <- matrix(seq_len(n * r) / (n * r), n)
         y <- matrix(seq_len(p * r) / 7, p)
-        total <- total + paired(n) * p * r
+        total <- total + if (packed && n == 1L && p <= 16L) (p - p %% 4L) * r else paired(n) * p * r
         before <- counts(g)
         stopifnot(equal(g(a, x, y), scale_add(a, x, y)), counts(g)["simd_elements"] == total)
         delta <- counts(g) - before
         stopifnot(delta["update_panels"] == if (packed) dims[4L] else 0,
-                  delta["register_columns"] == if (packed && n <= 2L && p < 4L) p else 0)
+                  delta["register_columns"] == if (packed && n <= 2L && p <= 16L) p else 0)
     }
     stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == length(sizes))
 

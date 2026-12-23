@@ -1,4 +1,4 @@
-# accelerate 0.0.3
+# accelerate 0.0.4
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.3.tar.gz
+R CMD check accelerate_0.0.4.tar.gz
 ```
 
 ```r
@@ -149,7 +149,7 @@ The compiler traverses up to 1,024 input rows at a time across all complete 4 ×
 
 In an upper triangle, columns 4 through 7 share output rows 1 through 4, columns 8 through 11 share rows 1 through 8, and so on. The column loop resumes at the first uncovered result using the four-result and single-result paths. A fully covered column supplies the final accumulator from its last output cell and retains the final loop indices. Cells outside the requested region keep their original values.
 
-The outer loop may also compute an independent reduction for each `j`, such as the last column of the OLS example. The compiler checks the input and output bindings and the loop bounds before reordering work. When both reductions write to the same matrix, a runtime check requires the additional column to lie beyond the tiled loop's entire output range. Overlap keeps the original column order.
+The outer loop may also compute an independent reduction for each `j`. The compiler checks the input and output bindings and the loop bounds before reordering work. When both reductions write to the same matrix, a runtime check requires the additional column to lie beyond the tiled loop's entire output range. Overlap keeps the original column order.
 
 ### Matrix updates
 
@@ -161,7 +161,11 @@ A single pass uses blocks of up to 32,768 rows to reuse the row inputs across co
 
 For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. Only a nest without intervening statements and with invariant inner counts can use this traversal. Each cell receives its updates in increasing `k` order, with separate multiplication and addition.
 
-The cached kernel chooses the traversal on each call. With one or two rows and fewer than four columns, each output column fits in one SIMD register. The kernel loads the column once, applies all passes in order and stores the result after checking both lanes. For a single row both lanes address the same element. The pass loop polls for interrupts even when the entire calculation fits in one column.
+When the compiler sees this exact product or the `y[j, k]` variant, `jit/updates/fixed.rs` specialises the code for the initial rectangle if it has one to four rows and one to 16 columns. The compiler uses dimensions already available at loop entry. It checks the logical dimensions and any assumed storage strides on every call. The number of passes and the column stride of `y[k, j]` remain dynamic. A different shape reuses the general code in the same kernel. Shapes do not enter the cache key.
+
+A tile holds at most eight two-lane running sums. Its maximum width is 16 columns for one row, eight for two rows and four for three or four rows. Full tiles share one pass loop and a partial tile has its own. Each pass loads the relevant elements of `x[, k]` once per tile. A pair of rows occupies one vector in each column. In an odd final row, adjacent columns share a vector. Only an unpaired final cell needs a scalar accumulator. For this recurrence any NaN persists through all subsequent additions, so the kernel checks each sum before storing it in the private output. A failed check discards the whole call.
+
+The general path in `jit/updates/registers.rs` keeps one or two rows and up to 16 columns in registers in groups of four columns. It handles remaining columns individually. For a single row, both lanes of an individual column address the same valid element. This path also handles other supported expressions and padded storage. It checks every assignment. Both paths poll for interrupts in the pass loop.
 
 For larger rectangles the kernel applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
 
@@ -182,7 +186,9 @@ The compiler uses ordinary indexed loops up to the first matching assignment lim
 
 Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
 
-The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
+The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Each execution of a specialized rectangle adds one to `fixed_updates`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
+
+`tools/benchmark-update-width.R` compares the first observed shape with the general path for both input layouts. It measures cached execution and reports JIT compilation time separately. The general path is selected by warming a separate copy of the function on a 5 × 1 output outside the specialised range.
 
 ### Partial compilation
 
@@ -265,6 +271,10 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root. The default design has 100,000 rows and 10 columns including the intercept. Supply two integers to change the row and column counts.
 
-The benchmark times the same nested loops in R and with `accelerate()`. They form the normal equations, eliminate one column at a time and solve by back substitution. The comparison uses base R and Matrix for `crossprod()` and `solve()`, and `stats::lm.fit()` for a QR reference. Each method runs once. The accelerated timing includes compilation. Data preparation and conversion to Matrix objects take place before timing.
+The benchmark times the same nested loops in R and with `accelerate()`. The `ols()` function computes the upper triangle of `X'X`, mirrors it into the lower triangle and computes `X'y` in a separate pass so the compiler can group independent dot products across columns. It calls the supplied factorisation function on the full matrix.
 
-The results compare each method’s coefficients with the QR solution. The script checks that the two loop implementations agree exactly and that the residual is orthogonal to the design columns within tolerance. It reports the number of plans, compiled kernels, native runs and retries. When sourced, the returned data frame includes the per-plan counters and coefficient estimates in its `plans` and `estimates` attributes.
+`lu_factor()` uses partial pivoting. At each step it swaps whole rows, including previously computed multipliers, and records the row permutation. It divides the entries below the pivot by the pivot and applies a rank-one update to the trailing submatrix in column order. The returned matrix stores the strict lower triangle of unit lower triangular `L` and the upper triangle of `U`. The factors satisfy `A[perm, ] = L %*% U`. The solver permutes `X'y` and uses forward and back substitution to obtain the coefficients.
+
+The plain call passes `lu_factor` to `ols()`. The accelerated timing includes both calls to `accelerate()` and the first call to `ols_fast(x, y, lu_fast)`, including JIT compilation. The comparison uses base R and Matrix for `crossprod()` and `solve()`, and `stats::lm.fit()` for a QR reference. Each method runs once. Data preparation and conversion to Matrix objects take place before timing.
+
+The results compare each method’s coefficients with the QR solution. The script checks that the two loop implementations agree exactly and that the residual is orthogonal to the design columns within tolerance. It checks native execution separately for OLS and LU and reports the number of plans, compiled kernels, native runs and retries. A separate untimed case exercises two successive row swaps. When sourced, the returned data frame includes the per-plan counters and coefficient estimates in its `plans` and `estimates` attributes.
