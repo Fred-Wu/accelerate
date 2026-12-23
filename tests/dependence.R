@@ -150,6 +150,64 @@ local({
     stopifnot(identical(g(x), expected), identical(.Random.seed, seed),
               counts(g)["simd_elements"] == 0)
 
+    stable_call <- verify(function(x, at) {
+        for (i in 1L:8L) {
+            k <- at
+            p <- x[k]
+            j <- i + abs(p)
+            k <- 2L
+            x[j] <- x[i + min(x[at], 2)] * k
+        }
+        list(x, i, j, k, p)
+    })
+    for (at in c(1L, 3L, 1L)) {
+        s <- stable_call(if (at == 3L) 0L else 8L, rep(1, 21L), at)
+        stopifnot(s["kernels"] == 1)
+    }
+    stable_local <- verify(function(x, p) {
+        for (i in 1L:8L) {
+            j <- p
+            x[i + abs(j)] <- x[i + abs(j)] * 2
+            j <- j + 1L
+            x[i + abs(j) + 10L] <- x[i + abs(j) + 10L] * 3
+        }
+        list(x, i, j)
+    })
+    stable_local(8L, x, 1L)
+    fixed_alias <- verify(function(a, y, pos, first, last) {
+        for (i in first:last) {
+            a[1L, 1L] <- y[i]
+            y[i] <- a[pos] * 2
+        }
+        list(a, y, i)
+    })
+    for (pos in 1L:2L) for (start in c(1L, 8L))
+        fixed_alias(8L, matrix(x, 8L), x, pos, start, 9L - start)
+    fixed_update <- verify(function(a, y, pos) {
+        for (i in 1L:8L) {
+            a[1L, 1L] <- y[i]
+            a[pos] <- a[pos] * 2
+        }
+        list(a, y, i)
+    })
+    for (pos in 1L:2L) fixed_update(if (pos == 1L) 8L else 0L, matrix(x, 8L), x, pos)
+    prior_alias <- verify(function(a, y, pos) {
+        for (i in 1L:8L) {
+            y[i] <- a[pos] * 2
+            a[1L, 1L] <- y[i]
+        }
+        list(a, y, i)
+    })
+    for (pos in 1L:2L) prior_alias(if (pos == 1L) 0L else 8L, matrix(x, 8L), x, pos)
+    divisor <- verify(function(x, d) {
+        for (i in 1L:8L) x[i / d] <- x[i / d] * 2
+        list(x, i)
+    })
+    for (d in c(1, 0.5, 0.1, 0.25, 0.5)) {
+        s <- divisor(if (d == 0.1) 0L else 8L, rep(x, 2L), d)
+        stopifnot(s["kernels"] == 1)
+    }
+
     # Compare the compiler's distance test with an explicit enumeration
     # of every two-lane group. Include crossing, reversed and fixed reads.
     affine <- verify(function(x, a, u, b, v, n) {
@@ -306,6 +364,27 @@ local({
         stopifnot(s["kernels"] == 1)
     }
 
+    fixed_group <- verify(function(a, col) {
+        for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, k]
+            a[k, col] <- s
+        }
+        list(a, i, k, s)
+    })
+    for (col in c(5L, 2L, 1L, 4L, 5L))
+        fixed_group(if (col %in% 2L:4L) 8L else 12L, a, col)
+    selected_group <- verify(function(a, col) {
+        for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, k] * a[i, col + 1L]
+            a[k, 5L] <- s
+        }
+        list(a, i, k, s)
+    })
+    selected_group(12L, a, 1L)
+    selected_group(8L, a, 4L)
+
     # When the selector belongs to the destination, check the whole write
     # region, including the unpaired tail, on every cached invocation.
     selected_offset <- verify(function(x, at) {
@@ -359,6 +438,65 @@ local({
                         matrix(3, 4L, 5L), col)
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
     }
+
+    # A following reduction can read a future tile through either
+    # column selector. Tiling would otherwise publish its stores too soon.
+    after_tiles <- function(x, out, z, result, col) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            v <- 0
+            for (r in seq_len(2L)) v <- v + z[r, out[1L, col]]
+            result[j] <- v
+        }
+        list(result, out, s, v, i, j, k, r)
+    }
+    after_product <- function(x, out, z, result, col) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(2L)) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            v <- 0
+            for (r in seq_len(2L)) v <- v + x[r, j] * z[r, out[1L, col]]
+            result[j] <- v
+        }
+        list(result, out, s, v, i, j, k, r)
+    }
+    for (f in list(after_tiles, after_product)) {
+        check <- verify(f)
+        for (col in c(4L, 5L, 4L)) {
+            s <- check(40L, matrix(1, 2L, 4L), matrix(1, 4L, 5L),
+                       matrix(c(1, 1, 2, 2), 2L), numeric(4L), col)
+            stopifnot(s["kernels"] == 1,
+                      s["reduction_tiles"] == as.integer(packed && s["runs"] >= 2))
+        }
+    }
+    input_selector <- verify(function(a, out, at) {
+        for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, k] * a[i, out[at]]
+            out[k] <- s
+        }
+        list(out, i, k, s)
+    })
+    output_selector <- verify(function(a, out, at) {
+        for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + a[i, k]
+            out[k, out[at]] <- s
+        }
+        list(out, i, k, s)
+    })
+    for (check in list(input_selector, output_selector))
+        for (at in c(5L, 1L, 6L)) {
+            s <- check(if (at == 1L) 8L else 12L, matrix(1, 3L, 4L), matrix(1, 4L, 3L), at)
+            stopifnot(s["kernels"] == 1)
+        }
 
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
@@ -454,6 +592,16 @@ local({
         s <- tenths(if (scale == 0.1) 0L else 4L, x, scale)
         stopifnot(s["kernels"] == 1)
     }
+
+    signed_scale <- verify(function(x, scale) {
+        for (i in seq.int(2L, 20L, by = 2L)) {
+            j <- -scale
+            x[11L + j * i] <- i
+            x[21L + (-0.5) * i] <- x[11L + (-scale) * i]
+        }
+        list(x, i, j)
+    })
+    signed_scale(10L, x, 0.5)
 
     # A fixed element can also supply the factor in a counted loop.
     scaled_rows <- verify(function(a, factors) {

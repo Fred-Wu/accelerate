@@ -3,6 +3,7 @@
 //! source order and check dynamic distances once per loop invocation.
 mod affine;
 mod effects;
+mod fixed;
 
 use super::simd::{Alias, Input, Output, Plan, Stream};
 use super::{
@@ -11,12 +12,14 @@ use super::{
 };
 use affine::{Location, Span, Terms};
 pub(super) use effects::{Effects, Selectors};
+use fixed::Fixed;
 
 #[derive(Default)]
 struct Usage {
     input: bool,
     first_write: Option<usize>,
     last_write: usize,
+    first_read: Option<usize>,
     last_read: Option<usize>,
 }
 
@@ -27,6 +30,7 @@ impl Usage {
             self.last_write = pos;
         } else {
             self.input |= self.first_write.is_none();
+            self.first_read.get_or_insert(pos);
             self.last_read = Some(pos);
         }
     }
@@ -64,14 +68,16 @@ impl Emitter<'_, '_> {
             .map(|l| if l.index.is_some() { INTEGER } else { l.kind })
             .collect();
         kinds[counter] = counter_kind;
-        let mut terms = Terms::new(counter, effects, slots);
+        let fixed = Fixed::new(body, effects.with_counter(counter), slots);
+        let expressions = fixed.expressions();
+        let mut terms = Terms::new(counter, effects, slots, fixed);
         let mut addresses = Vec::<Access>::new();
         let mut pos = 0;
         let mut plan = Plan::build(
             slots,
             body,
             None,
-            Some(effects.with_counter(counter)),
+            Some(&expressions),
             |id, at, assignment| {
                 pos += 1;
                 let write = assignment.is_some();
@@ -149,6 +155,34 @@ impl Emitter<'_, '_> {
         self.b.ins().bor(misses, outside)
     }
 
+    // A read before the first syntactically identical store can still
+    // be supplied by a preceding store through another expression. Equal
+    // starts and strides establish this for every iteration of the loop.
+    fn forwarded_inputs(&mut self, addresses: &[Access], spans: &[Span]) -> Vec<Option<Value>> {
+        let mut supplied = vec![None; addresses.len()];
+        for (j, b) in addresses.iter().enumerate() {
+            let Some(read) = b.usage.first_read.filter(|_| b.usage.input) else {
+                continue;
+            };
+            for (i, a) in addresses.iter().enumerate() {
+                if a.id != b.id
+                    || !a.usage.first_write.is_some_and(|w| w < read)
+                    || a.location.distance(&b.location).is_some()
+                {
+                    continue;
+                }
+                let same_start = self.b.ins().icmp(I::Equal, spans[i].first, spans[j].first);
+                let same_step = self.b.ins().icmp(I::Equal, spans[i].step, spans[j].step);
+                let same = self.b.ins().band(same_start, same_step);
+                supplied[j] = Some(match supplied[j] {
+                    Some(any) => self.b.ins().bor(any, same),
+                    None => same,
+                });
+            }
+        }
+        supplied
+    }
+
     fn legal_pairs(
         &mut self,
         plan: &mut Plan,
@@ -158,6 +192,7 @@ impl Emitter<'_, '_> {
         direction: Value,
         lower: Value,
     ) -> Value {
+        let supplied = self.forwarded_inputs(addresses, spans);
         let pairs = self.b.ins().ushr_imm_s(count, 1);
         let mut safe = self.b.ins().icmp_imm_s(I::NotEqual, pairs, 0);
         for (i, a) in addresses.iter().enumerate() {
@@ -167,7 +202,12 @@ impl Emitter<'_, '_> {
             let x = spans[i];
             if a.usage.input {
                 let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
-                safe = self.b.ins().band(safe, distinct);
+                let clear = if let Some(defined) = supplied[i] {
+                    self.b.ins().bor(distinct, defined)
+                } else {
+                    distinct
+                };
+                safe = self.b.ins().band(safe, clear);
             }
             for (j, b) in addresses.iter().enumerate() {
                 if i == j || a.id != b.id {
@@ -177,12 +217,16 @@ impl Emitter<'_, '_> {
                 // The first lane cannot supply an input to the second.
                 // A blind write in the second lane is safe when it commits
                 // later than the first lane's last write to that cell.
-                let hazard = b.usage.input || b.usage.last_write < a.usage.last_write;
+                let waw = b.usage.first_write.is_some() && b.usage.last_write < a.usage.last_write;
+                let hazard = b.usage.input || waw;
                 if let Some(distance) = a.location.distance(&b.location) {
                     // Different literal shifts in one column cannot coincide
                     // in the same iteration, even when the direction varies.
                     if hazard {
-                        let clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
+                        let mut clear = self.b.ins().icmp_imm_s(I::NotEqual, y.step, distance);
+                        if !waw && let Some(defined) = supplied[j] {
+                            clear = self.b.ins().bor(clear, defined);
+                        }
                         safe = self.b.ins().band(safe, clear);
                     }
                     continue;
@@ -198,6 +242,21 @@ impl Emitter<'_, '_> {
                         let stride = self.b.ins().ishl_imm_s(step, 1);
                         self.disjoint(gap, stride, pairs)
                     };
+                    // If A is fixed, A(0) == B(1) implies A(1) == B(1).
+                    // A store before B's first read therefore supplies it
+                    // in both lanes, and the last store still wins.
+                    let mut clear = clear;
+                    if !b.usage.input || b.usage.first_read.is_some_and(|r| write < r) {
+                        let fixed = self.b.ins().icmp_imm_s(I::Equal, x.step, 0);
+                        clear = self.b.ins().bor(clear, fixed);
+                    }
+                    if let Some(mut defined) = supplied[j] {
+                        if waw {
+                            let fixed = self.b.ins().icmp_imm_s(I::Equal, x.step, 0);
+                            defined = self.b.ins().band(defined, fixed);
+                        }
+                        clear = self.b.ins().bor(clear, defined);
+                    }
                     safe = self.b.ins().band(safe, clear);
                 }
                 // Different expressions may address the same cell within
@@ -326,6 +385,10 @@ impl Emitter<'_, '_> {
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect::<Option<_>>()?;
+        plan.prepare_scalars(self, |e, expr| {
+            let id = terms.fixed.lookup(expr)?;
+            terms.fixed.evaluate(id, e, &mut terms.selectors)
+        })?;
         self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
@@ -397,7 +460,6 @@ impl Emitter<'_, '_> {
                 addresses[reg - slots].usage.last_write
             }
         });
-        plan.prepare_scalars(self)?;
         let elements = self.simd_prefix(plan, count, direction)?;
         self.b.def_var(processed, elements);
         self.b.ins().jump(tail, &[]);

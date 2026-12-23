@@ -14,9 +14,18 @@ use crate::{
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
-struct Input {
+struct Input<'a> {
     id: usize,
-    column: Option<usize>,
+    column: Option<&'a Expr>,
+}
+
+impl Input<'_> {
+    fn selector(self) -> Option<usize> {
+        match self.column {
+            Some(Expr::Scalar(j)) => Some(*j),
+            _ => None,
+        }
+    }
 }
 
 struct Group<'a> {
@@ -24,39 +33,41 @@ struct Group<'a> {
     row: usize,
     rows: &'a Sequence,
     seed: f64,
-    output: Input,
+    output: Input<'a>,
     selectors: Selectors<'a>,
 }
 
 pub(super) struct Reduction<'a> {
     acc: usize,
     product: bool,
-    x: Input,
-    y: Option<Input>,
+    x: Input<'a>,
+    y: Option<Input<'a>>,
     group: Option<Group<'a>>,
 }
 
 impl Emitter<'_, '_> {
-    // A column may vary with the group counter or be fixed by an enclosing
-    // loop. Each output is written exactly once and cannot feed a later sum.
-    fn reduction_input(
+    // Every row group can use a varying group column or a fixed
+    // column expression. Check the latter against all writes in the nest.
+    fn reduction_input<'a>(
         &self,
         id: usize,
-        at: &[Expr],
+        at: &'a [Expr],
         row: usize,
         group: Option<usize>,
-        outer: Option<usize>,
-    ) -> Option<Input> {
+        effects: Effects,
+        selectors: &mut Selectors<'a>,
+    ) -> Option<Input<'a>> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
         }
         let column = match at {
             [Expr::Scalar(i)] if *i == row => None,
-            [Expr::Scalar(i), Expr::Scalar(j)] if *i == row => {
-                if Some(*j) != group && Some(*j) != outer && self.locals[*j].index.is_none() {
-                    return None;
-                }
-                Some(*j)
+            [Expr::Scalar(i), col]
+                if *i == row
+                    && (matches!(col, Expr::Scalar(j) if Some(*j) == group)
+                        || selectors.collect(effects, col)) =>
+            {
+                Some(col)
             }
             _ => return None,
         };
@@ -74,6 +85,7 @@ impl Emitter<'_, '_> {
         if self.counts.is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
+        let effects = Effects::inspect(std::slice::from_ref(body)).with_counter(id);
         let (row, update, group) = match body {
             Stmt::Block(stmts) if stmts.len() == 3 => {
                 let [
@@ -86,11 +98,12 @@ impl Emitter<'_, '_> {
                 };
                 // Hoist the row count only if it is unchanged across columns.
                 let mut selectors = Selectors::default();
-                let fixed = selectors.collect(Effects::inspect(stmts).with_counter(id), limit);
+                let fixed = selectors.collect(effects, limit);
                 if !at.is_empty() || s != result || !fixed {
                     return None;
                 }
-                let output = self.reduction_input(*dst, indices, id, None, outer)?;
+                let output =
+                    self.reduction_input(*dst, indices, id, None, effects, &mut selectors)?;
                 let group = Group {
                     column: id,
                     row: *i,
@@ -116,7 +129,7 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let group = match group {
+        let mut group = match group {
             Some((s, g)) if s == *acc && matches!(self.locals[s].kind, DOUBLE | UNBOUND) => Some(g),
             None if self.locals[*acc].kind == DOUBLE
                 || (outer.is_some() && self.locals[*acc].kind == UNBOUND) =>
@@ -126,11 +139,16 @@ impl Emitter<'_, '_> {
             _ => return None,
         };
         let column = group.as_ref().map(|g| g.column);
-        let input = |expr: &Expr| {
+        let mut ungrouped = Selectors::default();
+        let selectors = group
+            .as_mut()
+            .map(|g| &mut g.selectors)
+            .unwrap_or(&mut ungrouped);
+        let mut input = |expr: &'a Expr| {
             let Expr::Element(src, at) = expr else {
                 return None;
             };
-            self.reduction_input(*src, at, row, column, outer)
+            self.reduction_input(*src, at, row, column, effects, selectors)
         };
         let (x, y) = match term.as_ref() {
             Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),
@@ -140,7 +158,11 @@ impl Emitter<'_, '_> {
             }
             x => (input(x)?, None),
         };
-        if column.is_some() && x.column != column && !y.is_some_and(|y| y.column == column) {
+        if !ungrouped.0.is_empty() {
+            return None;
+        }
+        if column.is_some() && x.selector() != column && !y.is_some_and(|y| y.selector() == column)
+        {
             return None;
         }
         Some(Reduction {
@@ -156,7 +178,7 @@ impl Emitter<'_, '_> {
     // are invocation data and may change on every use of the same kernel.
     fn reduction_base(
         &mut self,
-        input: Input,
+        input: Input<'_>,
         n: Value,
         group: Option<(usize, Value, Value)>,
     ) -> Option<(Value, Option<Value>)> {
@@ -174,17 +196,14 @@ impl Emitter<'_, '_> {
             return Some((self.locals[id].buffer?.0, None));
         };
         let (col, stride) = if let Some((k, first, count)) = group
-            && j == k
+            && input.selector() == Some(k)
         {
             let cols = self.dim(id, offset_of!(Slot, cols));
             let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, count, cols);
             self.guard(fits);
             (first, Some(self.b.ins().imul_imm_s(rows, 8)))
         } else {
-            (
-                self.subscript(&Expr::Scalar(j), id, offset_of!(Slot, cols))?,
-                None,
-            )
+            (self.subscript(j, id, offset_of!(Slot, cols))?, None)
         };
         let start = self.b.ins().imul(col, rows);
         Some((self.element_address(id, start), stride))
@@ -221,8 +240,8 @@ impl Emitter<'_, '_> {
         let elements = if let Some(group) = &plan.group {
             let rows = self.sequence_len(group.rows)?;
             let (out, _) = self.reduction_base(group.output, limit, None)?;
-            // A conflicting count must be re-evaluated by the original
-            // column loop. No group stores have executed at this point.
+            // A conflicting count or column selector must be re-evaluated
+            // by the original column loop. No group stores have executed at this point.
             for &(id, at) in &group.selectors.0 {
                 let address = self.address(id, at)?;
                 let bytes = self.b.ins().isub(address, out);

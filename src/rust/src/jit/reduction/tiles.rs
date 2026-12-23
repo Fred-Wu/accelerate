@@ -44,11 +44,11 @@ impl Emitter<'_, '_> {
         let dots = self.reduction(*k, inner, Some(j))?;
         let group = dots.group?;
         let dst = group.output.id;
-        if dots.product || group.output.column != Some(j) {
+        if dots.product || group.output.selector() != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);
-        let (left, right) = match (x.column, y.column) {
+        let (left, right) = match (x.selector(), y.selector()) {
             (Some(a), Some(b)) if a == *k && b == j => (x.id, y.id),
             (Some(a), Some(b)) if b == *k && a == j => (y.id, x.id),
             _ => return None,
@@ -62,7 +62,9 @@ impl Emitter<'_, '_> {
 
         // A following independent reduction may write a vector or a separate
         // output column. Its bounds and inputs must survive loop interchange.
-        let effects = Effects::inspect(stmts).with_counter(j);
+        let body_effects = Effects::inspect(stmts);
+        let effects = body_effects.with_counter(j);
+        let mut selectors = Selectors::default();
         let mut extra = None;
         if !rest.is_empty() {
             let [
@@ -77,13 +79,23 @@ impl Emitter<'_, '_> {
                 return None;
             }
             let last = self.reduction(*r, update, Some(j))?;
-            if last.group.is_some()
-                || last.acc != *v
-                || !effects.invariant(n)
-                || last.x.id == dst
-                || last.y.is_some_and(|y| y.id == dst)
-            {
+            if last.group.is_some() || last.acc != *v || !effects.invariant(n) {
                 return None;
+            }
+            // The next reduction still sees the current outer counter,
+            // but tiling may have already written future output columns.
+            // Check nested reads in both column selectors against that
+            // rectangle, even when the data itself is a separate input.
+            for input in [Some(last.x), last.y].into_iter().flatten() {
+                if input.id == dst {
+                    return None;
+                }
+                if let Some(col) = input.column
+                    && !body_effects.invariant(col)
+                    && !selectors.collect(effects, col)
+                {
+                    return None;
+                }
             }
             match indices.as_slice() {
                 [Expr::Scalar(a)] if *a == j && *out != dst => {}
@@ -99,7 +111,6 @@ impl Emitter<'_, '_> {
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        let mut selectors = Selectors::default();
         if !selectors.collect(effects, rows)
             || (!triangular && !selectors.collect(effects, count))
             || selectors.0.iter().any(|(id, _)| *id != dst)

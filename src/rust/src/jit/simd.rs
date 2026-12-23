@@ -2,7 +2,7 @@
 //! A register identifies a value within an iteration. Several distinct
 //! addresses in one R binding can therefore have separate registers.
 use super::{DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, Number, Stmt, Value, size_offset};
-use crate::jit::{dependence::Effects, lanes::Cells, range::LoopCost};
+use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
 #[derive(Clone, Copy)]
@@ -105,10 +105,11 @@ impl<'a> Operand<'a> {
     fn bind(
         expr: &'a Expr,
         cost: &mut usize,
-        indexed: Option<Effects>,
+        indexed: Option<&[&Expr]>,
         access: &mut impl FnMut(usize, &'a [Expr]) -> Option<(usize, i32)>,
     ) -> Option<(Self, i32)> {
         let register = |(id, kind)| (Self::Register(id), kind);
+        let fixed = || indexed.is_some_and(|list| list.iter().any(|x| std::ptr::eq(*x, expr)));
         let (value, kind) = match expr {
             Expr::Literal(x, DOUBLE) => return Some((Self::Constant(*x), DOUBLE)),
             Expr::Literal(x, INTEGER) if indexed.is_some() => {
@@ -119,7 +120,7 @@ impl<'a> Operand<'a> {
             }
             Expr::Scalar(id) => return access(*id, &[]).map(register),
             Expr::Element(id, at) => return access(*id, at).map(register),
-            Expr::Call(target, args) if indexed.is_some_and(|effects| effects.invariant(expr)) => {
+            Expr::Call(target, args) if fixed() => {
                 let mut kind = DOUBLE;
                 if target.preserve_integer {
                     kind = INTEGER;
@@ -142,10 +143,7 @@ impl<'a> Operand<'a> {
                 }
                 (Self::Negate(Box::new(arg)), kind)
             }
-            Expr::Binary(op, x, y)
-                if matches!(op.as_str(), "min" | "max")
-                    && indexed.is_some_and(|effects| effects.invariant(expr)) =>
-            {
+            Expr::Binary(op, x, y) if matches!(op.as_str(), "min" | "max") && fixed() => {
                 let left = Self::bind(x, cost, indexed, access)?.1;
                 let right = Self::bind(y, cost, indexed, access)?.1;
                 let kind = left.max(right);
@@ -170,20 +168,25 @@ impl<'a> Operand<'a> {
 
     // Fixed scalar operands are evaluated once after the dependence
     // guards. No external calls run inside a packed arithmetic expression.
-    fn prepare(&mut self, e: &mut Emitter, inputs: &mut Vec<Input>) -> Option<()> {
+    fn prepare(
+        &mut self,
+        e: &mut Emitter,
+        inputs: &mut Vec<Input>,
+        fixed: &mut impl FnMut(&mut Emitter, &Expr) -> Option<Number>,
+    ) -> Option<()> {
         match self {
             Self::Broadcast(expr, kind) => {
-                let value = e.expr(expr)?;
+                let value = fixed(e, expr)?;
                 if value.1 != *kind {
                     return None;
                 }
                 *self = Self::Register(inputs.len());
                 inputs.push(Input::Packed(e.splat_pair(value.0)));
             }
-            Self::Integer(a) | Self::Negate(a) | Self::Square(a) => a.prepare(e, inputs)?,
+            Self::Integer(a) | Self::Negate(a) | Self::Square(a) => a.prepare(e, inputs, fixed)?,
             Self::Binary(_, a, b) => {
-                a.prepare(e, inputs)?;
-                b.prepare(e, inputs)?;
+                a.prepare(e, inputs, fixed)?;
+                b.prepare(e, inputs, fixed)?;
             }
             _ => {}
         }
@@ -264,7 +267,7 @@ impl<'a> Plan<'a> {
         slots: usize,
         body: &'a [Stmt],
         output: Option<usize>,
-        indexed: Option<Effects>,
+        indexed: Option<&[&Expr]>,
         mut access: impl FnMut(usize, &'a [Expr], Option<(&'a Expr, i32)>) -> Option<(usize, i32)>,
     ) -> Option<Self> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -281,9 +284,13 @@ impl<'a> Plan<'a> {
         Some(plan)
     }
 
-    pub(super) fn prepare_scalars(&mut self, e: &mut Emitter) -> Option<()> {
+    pub(super) fn prepare_scalars(
+        &mut self,
+        e: &mut Emitter,
+        mut fixed: impl FnMut(&mut Emitter, &Expr) -> Option<Number>,
+    ) -> Option<()> {
         for (_, rhs) in &mut self.statements {
-            rhs.prepare(e, &mut self.inputs)?;
+            rhs.prepare(e, &mut self.inputs, &mut fixed)?;
         }
         Some(())
     }
@@ -312,7 +319,7 @@ impl<'a> Plan<'a> {
         &mut self,
         body: &'a [Stmt],
         output: Option<usize>,
-        indexed: Option<Effects>,
+        indexed: Option<&[&Expr]>,
         access: &mut impl FnMut(usize, &'a [Expr], Option<(&'a Expr, i32)>) -> Option<(usize, i32)>,
     ) -> Option<()> {
         for stmt in body {

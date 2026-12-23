@@ -1,7 +1,7 @@
 //! A subscript is affine when every product has at least one invariant
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
-use super::{Block, Effects, Emitter, Expr, F64, I, I64, InstBuilder, Slot, Value};
+use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Slot, Value};
 use crate::{
     DOUBLE, INTEGER,
     jit::{bounds, size_offset},
@@ -34,7 +34,7 @@ enum Axis {
 }
 
 pub(super) struct Terms<'a> {
-    invariants: Vec<&'a Expr>,
+    pub(super) fixed: Fixed<'a>,
     counter: usize,
     effects: Effects,
     definitions: Vec<Option<Term>>,
@@ -43,10 +43,10 @@ pub(super) struct Terms<'a> {
 }
 
 impl<'a> Terms<'a> {
-    pub(super) fn new(counter: usize, effects: Effects, slots: usize) -> Self {
+    pub(super) fn new(counter: usize, effects: Effects, slots: usize, fixed: Fixed<'a>) -> Self {
         Self {
             counter,
-            invariants: Vec::new(),
+            fixed,
             effects,
             definitions: vec![None; slots],
             nodes: Vec::new(),
@@ -130,25 +130,16 @@ impl<'a> Terms<'a> {
                 Axis::Size(*id, size_offset(op)?)
             }
             Expr::Literal(..) if let Some(n) = bounds::literal(x) => Axis::Constant(n),
+            // Invariant numeric calls, min/max and other stable
+            // subexpressions use the ordinary checked scalar evaluator.
+            Expr::Literal(..) | Expr::Unary(..) | Expr::Call(..) | Expr::Binary(..)
+                if let Some(id) = self.fixed.lookup(x) =>
+            {
+                Axis::Invariant(id)
+            }
             Expr::Unary(op, x) if op == "+" => return self.parse(e, x),
             Expr::Unary(op, x) if op == "-" => {
                 Axis::Sub(self.intern(Axis::Constant(0)), self.parse(e, x)?)
-            }
-            // Invariant numeric calls, min/max and other stable
-            // subexpressions use the ordinary checked scalar evaluator.
-            Expr::Literal(..) | Expr::Call(..) | Expr::Binary(..)
-                if self.effects.with_counter(self.counter).invariant(x) =>
-            {
-                let id = self.invariants.len();
-                self.invariants.push(x);
-                Axis::Invariant(id)
-            }
-            Expr::Call(target, args) => {
-                let base = self.parse(e, super::super::simd::square(target, args)?)?;
-                if !base.fixed {
-                    return None;
-                }
-                Axis::Mul(base, base)
             }
             Expr::Binary(op, x, y) => {
                 let (a, b) = (self.parse(e, x)?, self.parse(e, y)?);
@@ -185,7 +176,7 @@ impl<'a> Terms<'a> {
                 let address = e.element_address(id, offset);
                 Some(e.load_element(id, address).0)
             }
-            Axis::Invariant(i) => Some(e.expr(self.invariants[i])?.0),
+            Axis::Invariant(i) => Some(self.fixed.evaluate(i, e, &mut self.selectors)?.0),
             Axis::Scalar(id) => {
                 let local = e.locals[id];
                 if let Some(i) = local.index {
@@ -227,7 +218,8 @@ impl<'a> Terms<'a> {
                 Span::constant(e, n)
             }
             Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
-                let result = if matches!(axis, Axis::Mul(..)) && a.fixed != b.fixed {
+                let result = if matches!(axis, Axis::Mul(..) | Axis::Div(..)) && a.fixed != b.fixed
+                {
                     let (factor, varying) = if a.fixed { (a, b) } else { (b, a) };
                     let x = self.evaluate(varying, e, index, tail)?;
                     let source = self.nodes[factor.id].0;
@@ -238,10 +230,18 @@ impl<'a> Terms<'a> {
                     };
                     if fractional {
                         let scale = self.numeric(source, e, index, tail)?;
-                        x.scale_exact(e, scale, tail)
+                        if matches!(axis, Axis::Div(..)) {
+                            x.quotient(e, scale, tail)
+                        } else {
+                            x.scale_exact(e, scale, tail)
+                        }
                     } else {
                         let n = self.evaluate(factor, e, index, tail)?.first;
-                        x.scale(e, n)
+                        if matches!(axis, Axis::Div(..)) {
+                            x.divide(e, n, tail)
+                        } else {
+                            x.scale(e, n)
+                        }
                     }
                 } else {
                     let x = self.evaluate(a, e, index, tail)?;
@@ -372,6 +372,35 @@ impl Span {
             step: e.b.ins().sshr(self.step, shift),
         }
         .scale(e, coefficient)
+    }
+
+    // Propose integral quotients, then prove them by exact multiplication.
+    // Testing adjacent terms establishes the stride even when rounded
+    // endpoint quotients alone would conceal an inexact division.
+    fn quotient(self, e: &mut Emitter, divisor: Value, tail: Block) -> Self {
+        let next = e.b.ins().iadd(self.first, self.step);
+        let mut candidate = |n| {
+            let n = e.b.ins().fcvt_from_sint(F64, n);
+            let q = e.b.ins().fdiv(n, divisor);
+            let (value, valid) = e.whole_number(q);
+            e.loop_test(valid, tail);
+            value
+        };
+        let first = candidate(self.first);
+        let next = candidate(next);
+        let last = candidate(self.last);
+        let step = e.b.ins().isub(next, first);
+        let result = Self { first, last, step };
+        let recovered = result.scale_exact(e, divisor, tail);
+        for (a, b) in [
+            (self.first, recovered.first),
+            (self.step, recovered.step),
+            (self.last, recovered.last),
+        ] {
+            let exact = e.b.ins().icmp(I::Equal, a, b);
+            e.loop_test(exact, tail);
+        }
+        result
     }
 
     // Exact division of the first term and the difference proves every
