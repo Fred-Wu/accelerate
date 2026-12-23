@@ -21,7 +21,7 @@ R handles operations that **accelerate** does not compile, such as matrix multip
 | [Cargo and rustc](https://www.rust-lang.org/tools/install) | Both $\geq$ 1.97 | Building from source |
 | [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support | Compiling and linking the package and the Rcpp example |
 
-The package bundles its Rust dependencies. The JIT uses Cranelift and needs no LLVM installation.
+The package bundles its Rust dependencies.
 
 ### Install from GitHub
 

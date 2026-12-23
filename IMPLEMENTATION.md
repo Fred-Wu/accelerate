@@ -131,7 +131,7 @@ The strategy also chooses when to check for missing values. General expressions 
 
 ### Choosing an unroll factor
 
-For independent packed arithmetic and fixed matrix products, `LoopCost` in `jit/range.rs` chooses how many copies of the body to emit per loop iteration. This follows the idea behind [LLVM's vectorisation and unrolling cost model](https://llvm.org/docs/Vectorizers.html#partial-unrolling-during-vectorization) using a small estimate at JIT time. Cranelift still emits 128-bit vectors containing two doubles.
+For independent packed arithmetic and fixed matrix products, `LoopCost` in `jit/range.rs` estimates the cost of the loop body at JIT time and chooses how many copies to emit per iteration. Cranelift still emits 128-bit vectors containing two doubles.
 
 The compiler tries four copies, then two. The group must fit both budgets below. If neither factor fits, it emits the original loop.
 
