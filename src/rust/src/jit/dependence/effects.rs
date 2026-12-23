@@ -1,6 +1,49 @@
 //! The parser assigns at most 64 slots per kernel. Track every binding a
 //! loop can change, including nested counters and conditional assignments.
-use super::{Expr, Stmt};
+use super::{Emitter, Expr, I, InstBuilder, Slot, Stmt, Value};
+use std::mem::offset_of;
+
+// Fixed elements in a writable binding need an invocation-specific
+// check against the region that the proposed schedule would write.
+#[derive(Default)]
+pub(in crate::jit) struct Selectors<'a>(pub(in crate::jit) Vec<(usize, &'a [Expr])>);
+
+impl<'a> Selectors<'a> {
+    pub(in crate::jit) fn collect(&mut self, effects: Effects, expr: &'a Expr) -> bool {
+        effects.stable(expr, &mut |id, at| {
+            self.0.push((id, at));
+            true
+        })
+    }
+
+    // Map both linear and matrix selectors into the destination rectangle.
+    pub(in crate::jit) fn outside(
+        &self,
+        e: &mut Emitter,
+        rows: Value,
+        begin: Value,
+        end: Value,
+    ) -> Option<Option<Value>> {
+        let mut safe = None;
+        for &(id, at) in &self.0 {
+            let pos = e.element_index(id, at)?;
+            let pitch = e.dim(id, offset_of!(Slot, rows));
+            e.guard(pitch);
+            let row = e.b.ins().urem(pos, pitch);
+            let col = e.b.ins().udiv(pos, pitch);
+            let below = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, row, rows);
+            let left = e.b.ins().icmp(I::UnsignedLessThan, col, begin);
+            let right = e.b.ins().icmp(I::UnsignedGreaterThanOrEqual, col, end);
+            let sides = e.b.ins().bor(left, right);
+            let clear = e.b.ins().bor(below, sides);
+            safe = Some(match safe {
+                None => clear,
+                Some(prior) => e.b.ins().band(prior, clear),
+            });
+        }
+        Some(safe)
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::jit) struct Effects {
@@ -58,12 +101,27 @@ impl Effects {
     // Indexed writes preserve the dimensions of a native buffer. An
     // element's value also requires unchanged contents and subscripts.
     pub(in crate::jit) fn invariant(&self, expr: &Expr) -> bool {
+        self.stable(expr, &mut |_, _| false)
+    }
+
+    // A schedule that knows its physical stores can prove a particular
+    // element unchanged even when it writes elsewhere in that binding.
+    fn stable<'a>(
+        &self,
+        expr: &'a Expr,
+        check: &mut impl FnMut(usize, &'a [Expr]) -> bool,
+    ) -> bool {
         match expr {
             Expr::Literal(..) | Expr::Size(..) => true,
             Expr::Scalar(id) => !self.writes(*id),
-            Expr::Element(id, at) => !self.writes(*id) && at.iter().all(|i| self.invariant(i)),
-            Expr::Binary(_, a, b) => self.invariant(a) && self.invariant(b),
-            Expr::Unary(_, arg) => self.invariant(arg),
+            Expr::Element(id, at) => {
+                at.iter().all(|i| self.stable(i, check)) && (!self.writes(*id) || check(*id, at))
+            }
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "&&" | "||") => {
+                self.stable(a, check) && self.invariant(b)
+            }
+            Expr::Binary(_, a, b) => self.stable(a, check) && self.stable(b, check),
+            Expr::Unary(_, arg) => self.stable(arg, check),
             _ => false,
         }
     }

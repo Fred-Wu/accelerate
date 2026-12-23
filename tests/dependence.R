@@ -192,6 +192,67 @@ local({
     s <- dots(9L * (4L * 7L + 6L), a, c(7L, 6L))
     stopifnot(s["kernels"] == 1, s["reduction_tiles"] == if (packed) 6L else 0L)
 
+    # Select a column from an untouched row of the same matrix.
+    by_column <- verify(function(a, k) {
+        for (i in seq_len(nrow(a))) a[i, 2L] <- a[i, a[1L, k]] + 1
+        a
+    })
+    for (k in c(1L, 2L, 1L)) by_column(if (k == 2L) 0L else 8L, matrix(1, 8L, 2L), k)
+
+    # When the selector belongs to the destination, check the whole write
+    # region, including the unpaired tail, on every cached invocation.
+    selected_offset <- verify(function(x, at) {
+        for (i in 1L:12L) x[i + x[at]] <- x[i + x[at]] + 1
+        x
+    })
+    for (at in c(1L, 3L, 15L)) {
+        s <- selected_offset(if (at == 3L) 0L else 12L, rep(1, 16L), at)
+        stopifnot(s["kernels"] == 1)
+    }
+    writable_limit <- verify(function(x, at) {
+        i <- 1L
+        while (i <= x[at]) {
+            x[i + 1L] <- x[i + 1L] + 1
+            i <- i + 1L
+        }
+        list(x, i)
+    })
+    for (at in c(1L, 3L, 16L))
+        writable_limit(if (at == 3L) 0L else 12L, rep(12, 16L), at)
+    panel_limit <- verify(function(a, at, x) {
+        for (j in seq_len(4L))
+            for (i in seq_len(a[at])) a[i, j] <- a[i, j] + x[i]
+        list(a, i, j)
+    })
+    s <- panel_limit(32L, matrix(8, 8L, 5L), 33L, rep(1, 8L))
+    stopifnot(s["update_panels"] == as.integer(packed))
+    s <- panel_limit(14L, matrix(3, 8L, 5L), 1L, rep(1, 8L))
+    stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    group_limit <- verify(function(a, out, at) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(out[at])) s <- s + a[i, j]
+            out[j] <- s
+        }
+        list(out, s, i, j)
+    })
+    group_limit(12L, matrix(2, 8L, 4L), rep(3, 5L), 5L)
+    group_limit(20L, matrix(2, 8L, 4L), rep(3, 5L), 1L)
+    tile_limit <- verify(function(a, out, col) {
+        for (j in seq_len(4L))
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, col])) s <- s + a[i, k] * a[i, j]
+                out[k, j] <- s
+            }
+        list(out, i, j, k, s)
+    })
+    for (col in c(5L, 1L)) {
+        s <- tile_limit(48L - if (col == 1L) 4L else 0L, matrix(1, 8L, 4L),
+                        matrix(3, 4L, 5L), col)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+    }
+
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
         for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2

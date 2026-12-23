@@ -5,7 +5,10 @@ mod registers;
 
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
-use crate::jit::{dependence::Effects, lanes::Cells};
+use crate::jit::{
+    dependence::{Effects, Selectors},
+    lanes::Cells,
+};
 use crate::syntax::Sequence;
 use std::mem::offset_of;
 
@@ -46,6 +49,7 @@ pub(super) struct Update<'a> {
     j: usize,
     dst: usize,
     rows: &'a Sequence,
+    selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
     store: &'a Stmt,
@@ -237,8 +241,11 @@ impl Emitter<'_, '_> {
 
         let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
         let pass = repeat.map(|(k, _)| k);
-        if !effects.invariant(limit)
-            || matches!(repeat, Some((_, Sequence::Count(p))) if !effects.invariant(p))
+        let mut selectors = Selectors::default();
+        if !selectors.collect(effects, limit)
+            || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
+            // An extra prefix store is outside the rectangular write set.
+            || (!selectors.0.is_empty() && prefix.len() > 1)
         {
             return None;
         }
@@ -290,6 +297,7 @@ impl Emitter<'_, '_> {
             j,
             dst,
             rows,
+            selectors,
             repeat,
             prefix,
             store: stmt,
@@ -304,6 +312,7 @@ impl Emitter<'_, '_> {
         mut plan: Update,
         start: Value,
         len: Value,
+        fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
         let (start, len, pass) = if let Some((k, columns)) = plan.repeat {
@@ -320,6 +329,19 @@ impl Emitter<'_, '_> {
             (start, len, None)
         };
         let rows = self.sequence_len(plan.rows)?;
+        let join = if let Some(clear) = plan.selectors.outside(self, rows, start, len)? {
+            let fast = self.b.create_block();
+            let join = self.b.create_block();
+            let overlap = self.b.create_block();
+            self.b.ins().brif(clear, fast, &[], overlap, &[]);
+            self.b.switch_to_block(overlap);
+            fallback(self)?;
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(fast);
+            Some(join)
+        } else {
+            None
+        };
         self.matrix_span(plan.dst, rows, len);
         for (id, source) in plan.sources.iter().enumerate() {
             match source {
@@ -391,7 +413,12 @@ impl Emitter<'_, '_> {
         self.add_count(self.simd_elements, elements);
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
-        self.assign_integer(plan.j, len)
+        self.assign_integer(plan.j, len)?;
+        if let Some(join) = join {
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(join);
+        }
+        Some(())
     }
 
     // The access patterns belong to the kernel. The extents can change on

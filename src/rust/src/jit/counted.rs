@@ -1,6 +1,6 @@
 //! Recognise an integer induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
-use super::dependence::Effects;
+use super::dependence::{Effects, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
@@ -50,6 +50,7 @@ struct Counted<'a> {
     after: bool,
     stop: &'a Expr,
     enter: I,
+    selectors: Selectors<'a>,
 }
 
 impl<'a> Counted<'a> {
@@ -95,12 +96,14 @@ impl<'a> Counted<'a> {
                 _ => return None,
             };
             let effects = Effects::inspect(payload);
+            let bounds = effects.with_counter(id);
+            let mut selectors = Selectors::default();
             if effects.nested
                 || (effects.transfer
                     && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
                 || effects.writes(id)
-                || !effects.with_counter(id).invariant(stop)
-                || !effects.with_counter(id).invariant(delta.0)
+                || !selectors.collect(bounds, stop)
+                || !selectors.collect(bounds, delta.0)
             {
                 return None;
             }
@@ -112,6 +115,7 @@ impl<'a> Counted<'a> {
                 after,
                 stop,
                 enter,
+                selectors,
             })
         };
         candidate(left, right, cmp).or_else(|| {
@@ -141,12 +145,21 @@ impl Emitter<'_, '_> {
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
-        let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
-        // Effects has proved the complete expression invariant. Let the
-        // scalar emitter evaluate it with R's ordinary type and value checks.
-        let (limit, stop_ok) = self.counter_value(stop)?;
+        let mut pairs = self.independent(id, plan.payload);
+        let guarded = !plan.selectors.0.is_empty();
+        if guarded && pairs.is_none() {
+            return Some(false);
+        }
         let end = self.b.create_block();
         let general = self.b.create_block();
+        // A post-test or trailing step may read a cell first written by
+        // the payload. Failed speculative reads resume the original loop.
+        let bail = self.bail;
+        if guarded {
+            self.bail = general;
+        }
+        let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
+        let (limit, stop_ok) = self.counter_value(stop)?;
         for valid in [start_ok, stop_ok].into_iter().flatten() {
             self.loop_test(valid, general);
         }
@@ -160,6 +173,12 @@ impl Emitter<'_, '_> {
         if let Some(ok) = exact {
             self.loop_test(ok, general);
         }
+        if let Some(pairs) = &mut pairs {
+            for &(slot, at) in &plan.selectors.0 {
+                pairs.observe(slot, self.element_index(slot, at)?);
+            }
+        }
+        self.bail = bail;
         let stride = if subtract {
             self.b.ins().ineg(stride)
         } else {
@@ -205,33 +224,40 @@ impl Emitter<'_, '_> {
                     .icmp_imm_s(I::UnsignedLessThanOrEqual, magnitude, i32::MAX as i64);
             self.loop_test(fits, general);
         }
-        let limits = if plan.leading {
-            Limits::Range(self.b.ins().iadd(first, stride), final_value)
+        let (initial, terminal) = if plan.leading {
+            (self.b.ins().iadd(first, stride), final_value)
         } else {
-            Limits::Range(first, last)
+            (first, last)
         };
-        self.bounded_loop(id, plan.payload, None, limits, |this| {
-            if let Some(pairs) = this.independent(id, plan.payload) {
-                let unit = super::bounds::literal(amount).is_some_and(|n| n.abs() == 1);
-                let count = this.b.ins().iadd_imm_s(steps, 1);
-                let initial = if plan.leading {
-                    this.b.ins().iadd(first, stride)
-                } else {
-                    first
-                };
-                let processed = this.indexed_prefix(pairs, initial, stride, count, unit)?;
-                let scalar = this.b.create_block();
-                this.loop_test(processed, scalar);
-                let delta = this.b.ins().imul(processed, stride);
-                let tail = this.b.ins().iadd(first, delta);
-                this.advance_counter(id, tail)?;
-                let more = this.b.ins().icmp(I::UnsignedLessThan, processed, count);
-                this.b.ins().brif(more, scalar, &[], end, &[]);
-                this.b.switch_to_block(scalar);
-            }
-            this.emit_counted(&plan, last, stride)
-        })?;
-        self.b.ins().jump(end, &[]);
+        let scalar = if guarded {
+            general
+        } else {
+            self.b.create_block()
+        };
+        if let Some(pairs) = pairs {
+            let unit = super::bounds::literal(amount).is_some_and(|n| n.abs() == 1);
+            let count = self.b.ins().iadd_imm_s(steps, 1);
+            let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
+            self.loop_test(processed, scalar);
+            let delta = self.b.ins().imul(processed, stride);
+            let tail = self.b.ins().iadd(first, delta);
+            self.advance_counter(id, tail)?;
+            let more = self.b.ins().icmp(I::UnsignedLessThan, processed, count);
+            self.b.ins().brif(more, scalar, &[], end, &[]);
+        } else {
+            self.b.ins().jump(scalar, &[]);
+        }
+        if !guarded {
+            self.b.switch_to_block(scalar);
+            self.bounded_loop(
+                id,
+                plan.payload,
+                None,
+                Limits::Range(initial, terminal),
+                |this| this.emit_counted(&plan, last, stride),
+            )?;
+            self.b.ins().jump(end, &[]);
+        }
         // A fractional bound or an unproved exit can still be handled by
         // the ordinary native test, including early exits before overflow.
         self.b.switch_to_block(general);

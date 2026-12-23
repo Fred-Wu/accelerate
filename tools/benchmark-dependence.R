@@ -48,6 +48,11 @@ cases <- list(
             for (i in seq_len(n)) y[i, 2L] <- y[i, 1L] * 0.5 + x[i, 2L]
         list(y, k, i)
     },
+    selector = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) y[i, 2L] <- y[i, y[1L, 1L]] + 1
+        list(y, k, i)
+    },
     rows = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (j in seq_len(n)) y[2L, j] <- y[1L, j] * 0.5 + x[2L, j]
@@ -120,8 +125,9 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
     passes <- as.integer(2^20 / n)
     x <- seq_len(2L * n) / 11
     y <- seq_len(2L * n) / 7
-    if (name %in% c("columns", "rows")) {
-        rows <- if (name == "columns") n else 2L
+    if (name %in% c("columns", "rows", "selector")) {
+        rows <- if (name == "rows") 2L else n
+        if (name == "selector") y[1L] <- 1
         dim(x) <- dim(y) <- c(rows, length(x) %/% rows)
     }
     if (name %in% c("grouped", "tiles", "panels")) {

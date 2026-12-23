@@ -37,6 +37,7 @@ pub(super) struct Terms {
     definitions: Vec<Option<Term>>,
     nodes: Vec<(Axis, Option<Span>)>,
     assigned: Vec<Term>,
+    pub(super) selectors: Vec<(usize, Value)>,
 }
 
 impl Terms {
@@ -47,6 +48,7 @@ impl Terms {
             definitions: vec![None; slots],
             nodes: Vec::new(),
             assigned: Vec::new(),
+            selectors: Vec::new(),
         }
     }
 
@@ -132,9 +134,7 @@ impl Terms {
                 }
                 Axis::Scalar(*id)
             }
-            Expr::Element(id, at)
-                if !self.effects.writes(*id) && matches!(e.locals[*id].kind, INTEGER | DOUBLE) =>
-            {
+            Expr::Element(id, at) if matches!(e.locals[*id].kind, INTEGER | DOUBLE) => {
                 let location = self.location(e, at)?;
                 if !location.fixed() {
                     return None;
@@ -184,6 +184,9 @@ impl Terms {
             Axis::Element(id, location) => {
                 e.read(id);
                 let offset = self.span(location, e, index, id, tail).first;
+                if self.effects.writes(id) {
+                    self.selectors.push((id, offset));
+                }
                 let address = e.element_address(id, offset);
                 let x = e.load_element(id, address);
                 let (n, valid) = e.whole_number(x.0);

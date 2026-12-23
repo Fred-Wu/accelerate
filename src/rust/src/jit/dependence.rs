@@ -9,7 +9,7 @@ use super::{
     Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
 };
 use affine::{Location, Span, Terms};
-pub(super) use effects::Effects;
+pub(super) use effects::{Effects, Selectors};
 
 #[derive(Default)]
 struct Usage {
@@ -43,6 +43,12 @@ pub(super) struct Loop<'a> {
     terms: Terms,
     counter: usize,
     selectors: Vec<&'a Stmt>,
+}
+
+impl Loop<'_> {
+    pub(super) fn observe(&mut self, id: usize, position: Value) {
+        self.terms.selectors.push((id, position));
+    }
 }
 
 fn assignments<'a>(body: &'a [Stmt], statements: &mut Vec<&'a Stmt>) -> Option<()> {
@@ -284,6 +290,17 @@ impl Emitter<'_, '_> {
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect();
+        // A selector must survive the entire traversal, including the
+        // scalar tail. It can alias a write through either indexing form.
+        for (id, position) in terms.selectors {
+            for (a, span) in addresses.iter().zip(&spans) {
+                if a.id == id && a.usage.first_write.is_some() {
+                    let delta = self.b.ins().isub(span.first, position);
+                    let clear = self.disjoint(delta, span.step, count);
+                    self.loop_test(clear, tail);
+                }
+            }
+        }
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
         let direction = if unit {

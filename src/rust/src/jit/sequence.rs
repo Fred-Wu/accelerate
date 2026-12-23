@@ -77,10 +77,24 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
-        let counted = matches!(items, Items::Indices { last: None, .. });
-        if counted && let Some(plan) = self.update_plan(id, body) {
-            return self.emit_updates(plan, start, len);
+        let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
+        if matches!(items, Items::Indices { last: None, .. })
+            && let Some(plan) = self.update_plan(id, body)
+        {
+            return self.emit_updates(plan, start, len, ordinary);
         }
+        ordinary(self)
+    }
+
+    fn emit_iterations(
+        &mut self,
+        id: usize,
+        body: &Stmt,
+        start: Value,
+        len: Value,
+        items: Items,
+    ) -> Option<()> {
+        let counted = matches!(items, Items::Indices { last: None, .. });
         let counter = super::variable(self.b, start);
         let end = self.b.create_block();
         let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {

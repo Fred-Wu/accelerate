@@ -578,6 +578,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn address(&mut self, id: usize, indices: &[Expr]) -> Option<Value> {
+        let index = self.element_index(id, indices)?;
+        Some(self.element_address(id, index))
+    }
+
+    fn element_index(&mut self, id: usize, indices: &[Expr]) -> Option<Value> {
         self.read(id);
         let index = match indices {
             [i] => self.subscript(i, id, offset_of!(Slot, len))?,
@@ -590,7 +595,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             _ => return None,
         };
-        Some(self.element_address(id, index))
+        Some(index)
     }
 
     fn element_address(&mut self, id: usize, index: Value) -> Value {
