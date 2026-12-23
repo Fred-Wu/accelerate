@@ -23,6 +23,26 @@ fn step(stmt: &Stmt, id: usize) -> Option<(&Expr, bool)> {
     }
 }
 
+// Within a straight-line body there may be work on both sides of the
+// induction update. Retain the assignment in the pair plan so reads can
+// refer to either version of the counter, including in nested blocks.
+fn interior_step(body: &[Stmt], id: usize) -> Option<(&Expr, bool)> {
+    fn scan<'a>(body: &'a [Stmt], id: usize, found: &mut Option<(&'a Expr, bool)>) -> Option<()> {
+        for stmt in body {
+            match stmt {
+                Stmt::Block(stmts) => scan(stmts, id, found)?,
+                Stmt::Set(dest, ..) if *dest != id => {}
+                Stmt::Set(..) if found.is_none() => *found = Some(step(stmt, id)?),
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut found = None;
+    scan(body, id, &mut found)?;
+    found
+}
+
 fn single(stmt: &Stmt) -> &Stmt {
     match stmt {
         Stmt::Block(stmts) if stmts.len() == 1 => single(&stmts[0]),
@@ -46,6 +66,7 @@ struct Counted<'a> {
     terminal_reads: usize,
     enter: I,
     leading: bool,
+    interior: bool,
     after: bool,
     stop: &'a Expr,
 }
@@ -77,11 +98,14 @@ impl<'a> Counted<'a> {
                 return None;
             };
             let (first, tail) = stmts.split_first()?;
-            let (delta, leading, payload) = if let Some(delta) = step(first, id) {
-                (delta, true, tail)
+            let (delta, leading, interior, payload) = if let Some(delta) = step(first, id) {
+                (delta, true, false, tail)
+            } else if let Some((last, prefix)) = stmts.split_last()
+                && let Some(delta) = step(last, id)
+            {
+                (delta, false, false, prefix)
             } else {
-                let (last, prefix) = stmts.split_last()?;
-                (step(last, id)?, false, prefix)
+                (interior_step(stmts, id)?, false, true, stmts)
             };
             // A repeat guard describes when to exit, a while test when to enter.
             let enter = match (test.is_some(), cmp) {
@@ -99,7 +123,7 @@ impl<'a> Counted<'a> {
             if effects.nested
                 || (effects.transfer
                     && (after || (!leading && !matches!(amount, Expr::Literal(..)))))
-                || effects.writes(id)
+                || (!interior && effects.writes(id))
                 || !selectors.collect(bounds, stop)
             {
                 return None;
@@ -108,7 +132,11 @@ impl<'a> Counted<'a> {
             if !selectors.collect(bounds, amount) {
                 return None;
             }
-            let terminal_reads = if leading { tests } else { selectors.0.len() };
+            let terminal_reads = if leading || interior {
+                tests
+            } else {
+                selectors.0.len()
+            };
             Some(Self {
                 id,
                 payload,
@@ -117,6 +145,7 @@ impl<'a> Counted<'a> {
                 selectors,
                 terminal_reads,
                 leading,
+                interior,
                 after,
                 stop,
                 enter,
@@ -153,19 +182,31 @@ impl Emitter<'_, '_> {
         let guarded = if plan.selectors.0.is_empty() {
             None
         } else {
-            let Some(pairs) =
-                self.independent(id, Induction::numeric(self.locals[id].kind), plan.payload)
-            else {
+            let Some(pairs) = self.independent(
+                id,
+                Induction::numeric(self.locals[id].kind),
+                plan.payload,
+                plan.interior,
+            ) else {
                 return Some(false);
             };
             Some(pairs)
         };
-        let paired = if self.locals[id].kind == DOUBLE {
-            self.independent(id, Induction::Double, plan.payload)
+        let double = self.locals[id].kind == DOUBLE;
+        let paired = if double || plan.interior {
+            self.independent(
+                id,
+                Induction::numeric(self.locals[id].kind),
+                plan.payload,
+                plan.interior,
+            )
         } else {
             None
         };
-        let scaled = paired.is_some();
+        if plan.interior && paired.is_none() {
+            return Some(false);
+        }
+        let scaled = double && paired.is_some();
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id), scaled, None)?;
         // Effects has proved the complete expression invariant. Let the
         // scalar emitter evaluate it with R's ordinary type and value checks.
@@ -263,24 +304,30 @@ impl Emitter<'_, '_> {
             )?;
         }
         if let Some(pairs) = paired {
-            // Keep double counters in exact fixed-point units in the
-            // packed prefix. Resume R's original floating-point test for
-            // an odd tail or when any address proof failed.
-            let origin = (!plan.leading).then(|| self.b.use_var(self.locals[id].scalar));
-            let processed = self.indexed_prefix(pairs, initial, stride, count, false, origin)?;
+            // A failed proof and any odd tail resume the original loop,
+            // including the induction update at its source position.
+            let origin = (scaled && !plan.leading).then(|| self.b.use_var(self.locals[id].scalar));
+            let processed = self.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
             self.loop_test(processed, general);
             let delta = self.b.ins().imul(processed, stride);
             let tail = self.b.ins().iadd(first, delta);
-            let value = self.tick_value(tail);
-            self.assign(id, &[], super::Number(value, DOUBLE))?;
+            if scaled {
+                let value = self.tick_value(tail);
+                self.assign(id, &[], super::Number(value, DOUBLE))?;
+            } else {
+                self.advance_counter(id, tail)?;
+            }
             let more = self.b.ins().icmp(I::UnsignedLessThan, processed, count);
             self.b.ins().brif(more, general, &[], end, &[]);
         } else {
             let limits = Limits::Range(initial, terminal);
             self.bounded_loop(id, plan.payload, None, limits, |this| {
-                if let Some(pairs) =
-                    this.independent(id, Induction::numeric(this.locals[id].kind), plan.payload)
-                {
+                if let Some(pairs) = this.independent(
+                    id,
+                    Induction::numeric(this.locals[id].kind),
+                    plan.payload,
+                    false,
+                ) {
                     let processed =
                         this.indexed_prefix(pairs, initial, stride, count, unit, None)?;
                     let scalar = this.b.create_block();

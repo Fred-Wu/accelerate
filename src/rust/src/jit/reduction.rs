@@ -18,12 +18,15 @@ use std::mem::offset_of;
 struct Input<'a> {
     id: usize,
     column: Option<Column<'a>>,
+    pitch: Option<(usize, &'a Expr)>,
     flat: bool,
 }
 
 impl Input<'_> {
     fn selector(self) -> Option<usize> {
-        self.column.and_then(Column::counter)
+        self.pitch
+            .map(|(j, _)| j)
+            .or_else(|| self.column.and_then(Column::counter))
     }
 }
 
@@ -59,13 +62,19 @@ impl Emitter<'_, '_> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
         }
+        let mut pitch = None;
         let column = if matches!(at, [i] if coordinates::axis(i, row)) {
             None
         } else {
             let col = coordinates::column(id, at, row, |j| {
                 Some(j) == group || Some(j) == outer || self.locals[j].index.is_some()
             })?;
-            if !(group.is_some() && col.counter() == group)
+            pitch = [group, outer].into_iter().flatten().find_map(|j| {
+                let p = col.stride(j)?;
+                effects.with_counter(j).invariant(p).then_some((j, p))
+            });
+            let counter = pitch.map(|(j, _)| j).or_else(|| col.counter());
+            if !(group.is_some() && counter == group)
                 && !selectors.collect(effects, col.expression())
             {
                 return None;
@@ -75,6 +84,7 @@ impl Emitter<'_, '_> {
         Some(Input {
             id,
             column,
+            pitch,
             flat: at.len() == 1,
         })
     }
@@ -193,7 +203,9 @@ impl Emitter<'_, '_> {
         n: Value,
         group: Option<(usize, Value, Value)>,
     ) -> Option<(Value, Option<Value>)> {
-        let Input { id, column, flat } = input;
+        let Input {
+            id, column, flat, ..
+        } = input;
         self.read(id);
         let dim = if column.is_some() {
             offset_of!(Slot, rows)
@@ -267,6 +279,14 @@ impl Emitter<'_, '_> {
         let width = if plan.group.is_some() { 4 } else { 2 };
         let (packed, mut limit) = self.full_groups(start, count, width);
         let elements = if let Some(group) = &plan.group {
+            for input in [Some(plan.x), plan.y].into_iter().flatten() {
+                if let Some((j, pitch)) = input.pitch
+                    && j == group.column
+                {
+                    let fits = self.matching_pitch(input.id, pitch)?;
+                    limit = self.b.ins().select(fits, limit, start);
+                }
+            }
             let rows = self.sequence_len(group.rows)?;
             let (out, _) = self.reduction_base(group.output, limit, None)?;
             // The last packed store follows the last selector evaluation.

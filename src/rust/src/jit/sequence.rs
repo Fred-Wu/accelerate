@@ -124,6 +124,7 @@ impl Emitter<'_, '_> {
                 Items::Elements(src) => Induction::Elements(src),
             },
             std::slice::from_ref(body),
+            false,
         ) {
             let mut checked = None;
             let (first, stride, unit, origin) = match items {

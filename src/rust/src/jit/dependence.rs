@@ -70,6 +70,7 @@ pub(super) struct Loop<'a> {
     addresses: Vec<Access>,
     terms: Terms<'a>,
     counter: usize,
+    step_at: usize,
 }
 
 impl Emitter<'_, '_> {
@@ -78,6 +79,7 @@ impl Emitter<'_, '_> {
         counter: usize,
         induction: Induction,
         body: &'a [Stmt],
+        interior: bool,
     ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
             return None;
@@ -118,17 +120,22 @@ impl Emitter<'_, '_> {
                 if at.is_empty() {
                     let usage = &mut scalars[id];
                     usage.record(pos, write);
-                    if local.buffer.is_some() || (usage.input && effects.writes(id)) {
+                    let induction_step = interior && id == counter;
+                    if local.buffer.is_some()
+                        || (usage.input && effects.writes(id) && !induction_step)
+                    {
                         return None;
                     }
                     if let Some((rhs, kind)) = assignment {
-                        if id == counter
+                        if (id == counter && !interior)
                             || local.index.is_some()
                             || (kinds[id] != UNBOUND && kinds[id] != kind)
                         {
                             return None;
                         }
-                        terms.define(self, id, rhs, kind);
+                        if !terms.define(self, id, rhs, kind) && induction_step {
+                            return None;
+                        }
                         kinds[id] = kind;
                     }
                     return matches!(kinds[id], DOUBLE | INTEGER | LOGICAL)
@@ -142,6 +149,9 @@ impl Emitter<'_, '_> {
                             && !effects.writes(id)))
                 {
                     return None;
+                }
+                if let Some((rhs, _)) = assignment {
+                    terms.store(id, location, rhs);
                 }
                 let register = addresses
                     .iter()
@@ -176,6 +186,7 @@ impl Emitter<'_, '_> {
             addresses,
             terms,
             counter,
+            step_at: scalars[counter].first_write.unwrap_or(0) / 2,
         })
     }
 
@@ -340,7 +351,7 @@ impl Emitter<'_, '_> {
             let last = if index < terminal_reads {
                 usize::MAX
             } else {
-                0
+                pairs.step_at
             };
             pairs
                 .terms
@@ -364,6 +375,7 @@ impl Emitter<'_, '_> {
             addresses,
             mut terms,
             counter,
+            ..
         }: Loop,
         first: Value,
         stride: Value,

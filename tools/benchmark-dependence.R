@@ -265,6 +265,34 @@ cases <- list(
             for (j in seq_len(n)) y[2L, j] <- y[1L, j] * 0.5 + x[2L, j]
         list(y, k, j)
     },
+    interior_step = function(x, y, n, passes) {
+        for (k in seq_len(passes)) {
+            i <- 1L
+            while (i <= n) {
+                a <- x[i]
+                i <- i + 1L
+                y[i] <- x[i] + a
+            }
+        }
+        list(y, k, i, a)
+    },
+    assigned_selector = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq_len(n)) {
+                x[1L] <- 1
+                y[i] <- x[i + x[1L]]
+            }
+        list(x, y, k, i)
+    },
+    runtime_pitch = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (i in seq_len(nrow(x) - 1L)) s <- s + x[(j - 1L) * n + i]
+                y[j] <- s
+            }
+        list(y, k, i, j, s)
+    },
     counted = function(x, y, n, passes) {
         for (k in seq_len(passes)) {
             i <- 2L
@@ -341,13 +369,14 @@ measure <- function(name, n, trials = 9L, repeats = 5L) {
         y <- matrix(y[seq_len(n)], n %/% 8L, 8L)
         x <- x[seq_len(nrow(y) + 1L)]
     }
-    if (name %in% c("groups", "fixed_column", "tiles")) {
+    if (name %in% c("groups", "fixed_column", "runtime_pitch", "tiles")) {
         # An odd group height distinguishes complete groups from paired rows.
         rows <- if (name == "tiles") n %/% 64L + 1L else n %/% 8L
         x <- matrix(seq_len(rows * 8L) / 11, rows, 8L)
         y <- if (name == "tiles") matrix(0, 9L, 8L) else numeric(8L)
     }
-    parameter <- switch(name, dynamic_step = 2L, setup_row = , linear_setup = nrow(y), logical_offset = TRUE, n)
+    parameter <- switch(name, dynamic_step = 2L, setup_row = , linear_setup = nrow(y), logical_offset = TRUE,
+                        runtime_pitch = nrow(x), n)
     f <- cases[[name]]
     expected <- f(x, y, parameter, passes)
     start <- Sys.time()

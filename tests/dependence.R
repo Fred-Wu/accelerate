@@ -1242,6 +1242,144 @@ local({
             stopifnot(s["kernels"] == 1)
         }
 
+    # A fixed selector assigned before use can take its value from
+    # the reaching store, including through another layout.
+    assigned_read <- verify(function(x, y, k) {
+        for (i in 1L:8L) {
+            x[1L] <- k
+            y[i] <- x[i + x[1L]]
+        }
+        list(x, y, i)
+    })
+    assigned_write <- verify(function(x, y, k) {
+        for (i in 1L:8L) {
+            x[1L] <- k
+            y[i + x[1L]] <- x[i]
+        }
+        list(x, y, i)
+    })
+    assigned_alias <- verify(function(x, y, k) {
+        for (i in 1L:8L) {
+            x[1L, 1L] <- k
+            x[2L, 1L] <- 3
+            y[i + (x[1L] + 1)] <- x[i]
+        }
+        list(x, y, i)
+    })
+    for (check in list(assigned_read, assigned_write, assigned_alias)) {
+        for (k in c(1, 2, 0)) check(8L, matrix(seq_len(12L) / 7, 4L), numeric(12L), k)
+    }
+    varying_store <- verify(function(x, y) {
+        for (i in 1L:8L) {
+            x[1L] <- 2
+            x[1L] <- y[i]
+            y[8L + i] <- x[i + x[1L]]
+        }
+        list(x, y, i)
+    })
+    varying_store(0L, seq_len(12L) / 7, rep(c(1, 2), 8L))
+
+    # Each statement sees the current version of the induction variable.
+    # An odd tail must execute the step at the same point as in R.
+    middle_while <- verify(function(x, y) {
+        i <- 1L
+        while (i < length(x)) {
+            a <- x[i]
+            i <- i + 1L
+            y[i] <- x[i] + a
+        }
+        list(y, i, a)
+    })
+    middle_after <- verify(function(x, y) {
+        i <- 1L
+        repeat {
+            a <- x[i]
+            i <- i + 1L
+            y[i] <- x[i] + a
+            if (i >= length(x)) break
+        }
+        list(y, i, a)
+    })
+    middle_before <- verify(function(x, y) {
+        i <- 1
+        repeat {
+            if (i >= length(x)) break
+            a <- x[i]
+            i <- i + 1
+            y[i] <- x[i] + a
+        }
+        list(y, i, a)
+    })
+    middle_down <- verify(function(x, y) {
+        i <- length(x)
+        while (i > 1L) {
+            a <- x[i] + i
+            i <- i - 1L
+            y[i] <- x[i] + a + i
+        }
+        list(y, i, a)
+    })
+    middle_hazard <- verify(function(x, y) {
+        i <- 1L
+        while (i < length(x)) {
+            a <- x[i]
+            i <- i + 1L
+            x[i] <- y[i] + a
+        }
+        list(x, i, a)
+    })
+    for (n in 8L:10L) {
+        for (check in list(middle_while, middle_after, middle_before, middle_down))
+            check(n - 1L, seq_len(n) / 3, numeric(n))
+        middle_hazard(0L, seq_len(n) / 3, seq_len(n) / 7)
+    }
+    middle_fraction <- verify(function(x, step) {
+        i <- 0.5
+        while (i < 5) {
+            a <- x[2 * i] + i
+            i <- i + step
+            x[2 * i - 1] <- a + i
+        }
+        list(x, i, a)
+    })
+    middle_fraction(8L, seq_len(12L) / 3, 0.5)
+
+    # An invariant pitch must match this invocation's physical layout.
+    pitched_update <- verify(function(a, x, pitch) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a)))
+            a[i, j] <- a[(j - 1L) * pitch + i] + x[i]
+        list(a, i, j)
+    })
+    pitched_group <- verify(function(a, x, pitch) {
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (i in seq_len(nrow(a))) s <- s + a[(j - 1L) * pitch + i]
+            x[j] <- s
+        }
+        list(x, i, j, s)
+    })
+    pitched_tile <- verify(function(a, x, pitch) {
+        for (j in seq_len(4L)) for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(5L))
+                s <- s + a[(j - 1L) * pitch + i] * a[i + pitch * (k - 1L)]
+            x[k, j] <- s
+        }
+        list(x, i, j, k, s)
+    })
+    used <- 0L
+    for (pitch in c(5L, 4L, 5L)) {
+        pitched_data <- matrix(seq_len(20L) / 7, 5L)
+        matches <- pitch == 5L
+        used <- used + as.integer(packed && matches)
+        s <- pitched_update(if (matches) 16L else 12L, pitched_data, rep(1, 5L), pitch)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == used)
+        s <- pitched_group(if (matches) 20L else 16L, pitched_data, numeric(4L), pitch)
+        stopifnot(s["kernels"] == 1)
+        s <- pitched_tile(if (matches) 80L else 64L, pitched_data, matrix(1, 5L, 4L), pitch)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == used)
+    }
+
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
         for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2

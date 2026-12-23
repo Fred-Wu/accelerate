@@ -37,6 +37,14 @@ enum Axis {
     Floor(Arithmetic, Term, Term),
 }
 
+#[derive(Clone, Copy)]
+struct Store {
+    statement: usize,
+    id: usize,
+    location: Location,
+    value: Option<usize>,
+}
+
 pub(super) struct Terms<'a> {
     pub(super) fixed: Fixed<'a>,
     counter: usize,
@@ -44,6 +52,7 @@ pub(super) struct Terms<'a> {
     scaled: bool,
     effects: Effects,
     definitions: Vec<Option<(Term, i32)>>,
+    stores: Vec<Store>,
     prepared: Vec<(&'a Expr, Term)>,
     nodes: Vec<(Axis, Option<Span>)>,
     pub(super) selectors: Vec<(usize, Value, usize)>,
@@ -65,6 +74,7 @@ impl<'a> Terms<'a> {
             fixed,
             effects,
             definitions: vec![None; slots],
+            stores: Vec::new(),
             prepared: Vec::new(),
             nodes: Vec::new(),
             selectors: Vec::new(),
@@ -124,9 +134,19 @@ impl<'a> Terms<'a> {
         }
     }
 
-    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr, kind: i32) {
+    pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr, kind: i32) -> bool {
         // A non-affine assignment kills the previous definition.
         self.definitions[id] = self.parse(e, rhs).map(|term| (term, kind));
+        self.definitions[id].is_some()
+    }
+
+    pub(super) fn store(&mut self, id: usize, location: Location, rhs: &Expr) {
+        self.stores.push(Store {
+            statement: self.statement,
+            id,
+            location,
+            value: self.fixed.lookup(rhs),
+        });
     }
 
     // A quotient used as data (including an index local) must use the
@@ -177,10 +197,12 @@ impl<'a> Terms<'a> {
 
     fn parse(&mut self, e: &Emitter, x: &'a Expr) -> Option<Term> {
         let axis = match x {
-            Expr::Scalar(id) if *id == self.counter => match self.induction {
-                Induction::Elements(_) => return None,
-                _ => Axis::Counter,
-            },
+            Expr::Scalar(id) if *id == self.counter && self.definitions[*id].is_none() => {
+                match self.induction {
+                    Induction::Elements(_) => return None,
+                    _ => Axis::Counter,
+                }
+            }
             Expr::Scalar(id) if self.effects.writes(*id) => {
                 return self.definitions[*id].map(|d| d.0);
             }
@@ -207,7 +229,10 @@ impl<'a> Terms<'a> {
             // Invariant numeric calls, min/max and other stable
             // subexpressions use the ordinary checked scalar evaluator.
             Expr::Literal(..) | Expr::Unary(..) | Expr::Call(..) | Expr::Binary(..)
-                if let Some(id) = self.fixed.lookup(x) =>
+                if let Some(id) = self.fixed.lookup(x)
+                    && !self
+                        .fixed
+                        .reads_prior_store(id, |slot| self.stores.iter().any(|s| s.id == slot)) =>
             {
                 Axis::Invariant(id)
             }
@@ -282,11 +307,44 @@ impl<'a> Terms<'a> {
             Axis::Element(id, location, statement) => {
                 e.read(id);
                 let offset = self.span(location, e, index, id, tail)?.first;
-                if self.effects.writes(id) {
-                    self.selectors.push((id, offset, statement));
-                }
                 let address = e.element_address(id, offset);
-                Some(e.load_element(id, address).0)
+                let initial = e.load_element(id, address).0;
+                if !self.effects.writes(id) {
+                    return Some(initial);
+                }
+                // Forward stable stores in statement order. Compare
+                // physical cells so linear and matrix spellings agree.
+                // A varying intervening write invalidates earlier versions.
+                let mut value = initial;
+                let mut observed = offset;
+                for i in 0..self.stores.len() {
+                    let store = self.stores[i];
+                    if store.statement >= statement {
+                        break;
+                    }
+                    if store.id != id {
+                        continue;
+                    }
+                    if !store.location.fixed() {
+                        value = initial;
+                        observed = offset;
+                        continue;
+                    }
+                    let pos = self.span(store.location, e, index, id, tail)?.first;
+                    let same = e.b.ins().icmp(I::Equal, pos, offset);
+                    let (next, source) = if let Some(v) = store.value {
+                        let n = self.fixed.evaluate(v, e, &mut self.selectors)?;
+                        // A forwarded selector has no dependency on the
+                        // incoming buffer. -1 is outside all legal spans.
+                        (n.0, e.b.ins().iconst(I64, -1))
+                    } else {
+                        (initial, offset)
+                    };
+                    value = e.b.ins().select(same, next, value);
+                    observed = e.b.ins().select(same, source, observed);
+                }
+                self.selectors.push((id, observed, statement));
+                Some(value)
             }
             Axis::Invariant(i) => Some(self.fixed.evaluate(i, e, &mut self.selectors)?.0),
             Axis::Scalar(id) => {

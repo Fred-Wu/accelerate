@@ -33,12 +33,16 @@ impl Update<'_> {
             return None;
         };
         let pass = self.repeat?.0;
-        if add != "+" || mul != "*" || *dst != self.dst || !super::cell(*x, left, self.i, pass) {
+        // The enclosing update plan already guarded each dynamic pitch.
+        let cell = |id, at: &[Expr], row, col| {
+            super::cell(id, at, row, col) || super::pitched_cell(at, row, col).is_some()
+        };
+        if add != "+" || mul != "*" || *dst != self.dst || !cell(*x, left, self.i, pass) {
             return None;
         }
-        let by_column = if super::cell(*y, right, self.j, pass) {
+        let by_column = if cell(*y, right, self.j, pass) {
             false
-        } else if super::cell(*y, right, pass, self.j) {
+        } else if cell(*y, right, pass, self.j) {
             true
         } else {
             return None;

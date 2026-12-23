@@ -8,7 +8,7 @@ use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, U
 use crate::jit::{
     dependence::{
         Effects, Region, Selectors,
-        coordinates::{axis, cell, panel_row},
+        coordinates::{axis, cell, panel_row, pitched_cell},
     },
     lanes::Cells,
 };
@@ -55,17 +55,23 @@ struct Passes {
     end: Value,
 }
 
+#[derive(Default)]
+struct Setup<'a> {
+    selectors: Selectors<'a>,
+    linear_rows: Vec<&'a Expr>,
+    pitches: Vec<(usize, &'a Expr)>,
+}
+
 pub(super) struct Update<'a> {
     i: usize,
     j: usize,
     dst: usize,
     rows: &'a Sequence,
     selectors: Selectors<'a>,
-    setup_selectors: Selectors<'a>,
+    setup: Setup<'a>,
     pass_selectors: Selectors<'a>,
     repeat: Option<(usize, &'a Sequence)>,
     prefix: &'a [Stmt],
-    linear_rows: Vec<&'a Expr>,
     store: &'a Stmt,
     sources: Vec<Access>,
     pairs: simd::Plan<'a>,
@@ -184,8 +190,7 @@ impl Emitter<'_, '_> {
         effects: Effects,
         j: usize,
         dst: usize,
-        linear_rows: &mut Vec<&'a Expr>,
-        selectors: &mut Selectors<'a>,
+        setup: &mut Setup<'a>,
     ) -> Option<(Option<usize>, bool)> {
         if prefix.is_empty() {
             return Some((None, true));
@@ -204,14 +209,20 @@ impl Emitter<'_, '_> {
                 [] => !effects.writes(id),
                 [c] if id != dst && axis(c, j) => true,
                 _ => {
-                    let Some(row) = panel_row(id, at, j) else {
+                    let Some((row, pitch)) = panel_row(id, at, j) else {
                         return false;
                     };
-                    if !selectors.collect(effects, row) {
+                    if let Some(pitch) = pitch {
+                        if !effects.invariant(pitch) {
+                            return false;
+                        }
+                        setup.pitches.push((id, pitch));
+                    }
+                    if !setup.selectors.collect(effects, row) {
                         return false;
                     }
                     if id == dst && at.len() == 1 {
-                        linear_rows.push(row);
+                        setup.linear_rows.push(row);
                     }
                     true
                 }
@@ -235,7 +246,7 @@ impl Emitter<'_, '_> {
         // A selector nested in a read of a separate input can also
         // observe the destination. Splitting would repeat that lookup
         // after the last column has already changed its selected cell.
-        Some((Some(*t), block_rows && selectors.0.is_empty()))
+        Some((Some(*t), block_rows && setup.selectors.0.is_empty()))
     }
 
     pub(super) fn update_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Update<'a>> {
@@ -261,20 +272,24 @@ impl Emitter<'_, '_> {
             return None;
         };
         let (i, dst) = (*i, *dst);
-        if !cell(dst, at, i, j) || self.locals[dst].kind != DOUBLE {
+        let mut setup = Setup::default();
+        let (temp, block_rows) = self.column_setup(prefix, effects, j, dst, &mut setup)?;
+        let mut matches_cell = |id, at: &'a [Expr], row, col| {
+            if cell(id, at, row, col) {
+                return true;
+            }
+            let Some(pitch) = pitched_cell(at, row, col) else {
+                return false;
+            };
+            if !effects.invariant(pitch) {
+                return false;
+            }
+            setup.pitches.push((id, pitch));
+            true
+        };
+        if !matches_cell(dst, at, i, j) || self.locals[dst].kind != DOUBLE {
             return None;
         }
-
-        let mut linear_rows = Vec::new();
-        let mut setup_selectors = Selectors::default();
-        let (temp, block_rows) = self.column_setup(
-            prefix,
-            effects,
-            j,
-            dst,
-            &mut linear_rows,
-            &mut setup_selectors,
-        )?;
         let mut selectors = Selectors::default();
         let pass = repeat.map(|(k, _)| k);
         let mut pass_selectors = Selectors::default();
@@ -303,11 +318,11 @@ impl Emitter<'_, '_> {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
                     [r] if id != dst && axis(r, i) => Source::Row,
                     [c] if id != dst && axis(c, j) => Source::Column,
-                    _ if cell(id, at, i, j) => Source::Cell,
+                    _ if matches_cell(id, at, i, j) => Source::Cell,
                     _ if id != dst => match pass {
-                        Some(k) if cell(id, at, i, k) => Source::RowByPass,
-                        Some(k) if cell(id, at, j, k) => Source::ColumnByPass,
-                        Some(k) if cell(id, at, k, j) => Source::PassByColumn,
+                        Some(k) if matches_cell(id, at, i, k) => Source::RowByPass,
+                        Some(k) if matches_cell(id, at, j, k) => Source::ColumnByPass,
+                        Some(k) if matches_cell(id, at, k, j) => Source::PassByColumn,
                         _ => return None,
                     },
                     _ => return None,
@@ -354,11 +369,10 @@ impl Emitter<'_, '_> {
             dst,
             rows,
             selectors,
-            setup_selectors,
+            setup,
             pass_selectors,
             repeat,
             prefix,
-            linear_rows,
             store: stmt,
             sources,
             pairs,
@@ -388,10 +402,10 @@ impl Emitter<'_, '_> {
             (start, len, None)
         };
         let rows = self.sequence_len(plan.rows)?;
-        let prefix = if !(plan.selectors.0.is_empty() && plan.setup_selectors.0.is_empty())
+        let prefix = if !(plan.selectors.0.is_empty() && plan.setup.selectors.0.is_empty())
             && let [_, Stmt::Set(_, at, _)] = plan.prefix
         {
-            let row = panel_row(plan.dst, at, plan.j)?;
+            let (row, _) = panel_row(plan.dst, at, plan.j)?;
             if at.len() == 1 {
                 // The linear row is checked with a native fallback below.
                 let value = self.expr(row)?;
@@ -427,7 +441,7 @@ impl Emitter<'_, '_> {
         };
         let regions = writes(false);
         let mut safe = plan.selectors.outside(self, &regions)?;
-        if let Some(clear) = plan.setup_selectors.outside(self, &writes(true))? {
+        if let Some(clear) = plan.setup.selectors.outside(self, &writes(true))? {
             safe = Some(match safe {
                 Some(prior) => self.b.ins().band(prior, clear),
                 None => clear,
@@ -440,9 +454,16 @@ impl Emitter<'_, '_> {
                 None => pass_safe,
             });
         }
+        for &(id, pitch) in &plan.setup.pitches {
+            let clear = self.matching_pitch(id, pitch)?;
+            safe = Some(match safe {
+                Some(prior) => self.b.ins().band(prior, clear),
+                None => clear,
+            });
+        }
         // A valid linear address can cross a column boundary. Prove
         // that each setup read or write stays in its own column.
-        for &row in &plan.linear_rows {
+        for &row in &plan.setup.linear_rows {
             let value = self.expr(row)?;
             let (n, exact) = self.whole_number(value.0);
             let index = self.b.ins().iadd_imm_s(n, -1);

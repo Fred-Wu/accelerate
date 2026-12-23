@@ -97,16 +97,60 @@ fn parts(at: &[Expr]) -> Option<[(&Expr, &Expr); 2]> {
     (op == "+").then_some([(a, b), (b, a)])
 }
 
-pub(in crate::jit) fn panel_row(id: usize, at: &[Expr], column: usize) -> Option<&Expr> {
+// A stable expression can supply the physical stride. Its value must
+// match this binding's pitch on the invocation that uses the schedule.
+fn stride(base: &Expr, col: usize) -> Option<&Expr> {
+    let Expr::Binary(op, x, y) = base else {
+        return None;
+    };
+    if op != "*" {
+        return None;
+    }
+    [(x.as_ref(), y.as_ref()), (y.as_ref(), x.as_ref())]
+        .into_iter()
+        .find_map(|(index, pitch)| {
+            (form(index, col, None) == Some([-1, 1, 0, 0, 0])).then_some(pitch)
+        })
+}
+
+pub(in crate::jit) fn pitched_cell(at: &[Expr], row: usize, col: usize) -> Option<&Expr> {
+    parts(at)?.into_iter().find_map(|(r, base)| {
+        if axis(r, row) {
+            stride(base, col)
+        } else {
+            None
+        }
+    })
+}
+
+pub(in crate::jit) fn panel_row(
+    id: usize,
+    at: &[Expr],
+    column: usize,
+) -> Option<(&Expr, Option<&Expr>)> {
     if let [row, col] = at
         && axis(col, column)
     {
-        return Some(row);
+        return Some((row, None));
     }
     parts(at)?.into_iter().find_map(|(row, base)| {
-        let offset = form(base, usize::MAX, Some((id, column)))?;
-        (offset == [0, 0, 0, -1, 1]).then_some(row)
+        if form(base, usize::MAX, Some((id, column))) == Some([0, 0, 0, -1, 1]) {
+            Some((row, None))
+        } else {
+            Some((row, Some(stride(base, column)?)))
+        }
     })
+}
+
+impl Emitter<'_, '_> {
+    pub(in crate::jit) fn matching_pitch(&mut self, id: usize, expr: &Expr) -> Option<Value> {
+        let value = self.expr(expr)?;
+        let rows = self.dim(id, offset_of!(Slot, rows));
+        let matrix = self.b.ins().icmp_imm_s(I::NotEqual, rows, 0);
+        let actual = self.b.ins().fcvt_from_sint(super::F64, rows);
+        let same = self.b.ins().fcmp(crate::jit::F::Equal, value.0, actual);
+        Some(self.b.ins().band(matrix, same))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +178,13 @@ impl<'a> Column<'a> {
                 axis(x, *id).then_some(*id)
             }
         }
+    }
+
+    pub(in crate::jit) fn stride(self, counter: usize) -> Option<&'a Expr> {
+        let Self::Offset(base) = self else {
+            return None;
+        };
+        stride(base, counter)
     }
 
     pub(in crate::jit) fn start(self, e: &mut Emitter, id: usize) -> Option<Value> {

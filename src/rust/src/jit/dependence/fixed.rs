@@ -122,6 +122,14 @@ impl<'a> Fixed<'a> {
             .position(|node| std::ptr::eq(node.expr, expr))
     }
 
+    pub(super) fn reads_prior_store(&self, id: usize, written: impl Fn(usize) -> bool) -> bool {
+        self.nodes[id]
+            .inputs
+            .elements
+            .iter()
+            .any(|(slot, ..)| written(*slot))
+    }
+
     pub(super) fn evaluate(
         &mut self,
         id: usize,

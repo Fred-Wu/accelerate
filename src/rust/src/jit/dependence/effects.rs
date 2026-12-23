@@ -39,7 +39,10 @@ impl Region {
             return e.b.ins().icmp(I::UnsignedLessThan, offset, len);
         }
         let pitch = e.dim(id, offset_of!(Slot, rows));
-        e.guard(pitch);
+        // A mismatched runtime pitch rejects the schedule. Keep the
+        // preliminary overlap tests defined for flat vectors as well.
+        let one = e.b.ins().iconst(super::I64, 1);
+        let pitch = e.b.ins().umax(pitch, one);
         let row = e.b.ins().urem(pos, pitch);
         let col = e.b.ins().udiv(pos, pitch);
         match *self {

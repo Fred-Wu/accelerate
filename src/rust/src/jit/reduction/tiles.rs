@@ -21,6 +21,7 @@ pub(in crate::jit) struct Plan<'a> {
     reads: Vec<Option<Column<'a>>>,
     current_flat: bool,
     flat_count: Option<&'a Sequence>,
+    pitches: Vec<(usize, &'a Expr)>,
     following: Selectors<'a>,
     bounds: Selectors<'a>,
     widths: Selectors<'a>,
@@ -71,6 +72,15 @@ impl Emitter<'_, '_> {
         // output column. Its bounds and inputs must survive loop interchange.
         let body_effects = Effects::inspect(stmts);
         let effects = body_effects.with_counter(j);
+        let mut pitches = Vec::new();
+        for input in [left, right, group.output] {
+            if let Some((_, pitch)) = input.pitch {
+                if !effects.invariant(pitch) {
+                    return None;
+                }
+                pitches.push((input.id, pitch));
+            }
+        }
         let mut selectors = Selectors::default();
         let mut extra = None;
         let mut reads = Vec::new();
@@ -99,6 +109,14 @@ impl Emitter<'_, '_> {
             // Check nested reads in both column selectors against that
             // rectangle, even when the data itself is a separate input.
             for input in [Some(last.x), last.y].into_iter().flatten() {
+                if input.id == dst
+                    && let Some((_, pitch)) = input.pitch
+                {
+                    if !effects.invariant(pitch) {
+                        return None;
+                    }
+                    pitches.push((input.id, pitch));
+                }
                 if input.id == dst && input.flat {
                     if !selectors.collect(effects, n) {
                         return None;
@@ -140,6 +158,7 @@ impl Emitter<'_, '_> {
             extra = Some(Input {
                 id: *out,
                 column,
+                pitch: None,
                 flat: indices.len() == 1,
             });
         }
@@ -181,6 +200,7 @@ impl Emitter<'_, '_> {
             reads,
             current_flat,
             flat_count,
+            pitches,
             following,
             bounds,
             widths,
@@ -201,10 +221,6 @@ impl Emitter<'_, '_> {
             self.sequence_len(plan.columns)?
         };
         let out = plan.group.output.id;
-        self.matrix_input_span(plan.left.id, rows, width, plan.left.flat);
-        self.matrix_input_span(plan.right.id, rows, len, plan.right.flat);
-        self.matrix_input_span(out, width, len, plan.group.output.flat);
-
         // In an upper triangle, columns 4..7 share rows 1..4, columns
         // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
         let zero = self.b.ins().iconst(I64, 0);
@@ -222,7 +238,15 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, width, 4);
         let mut eligible = self.b.ins().band(initial, wide);
-        let pitch = self.dim(out, offset_of!(Slot, rows));
+        for &(id, expr) in &plan.pitches {
+            let same = self.matching_pitch(id, expr)?;
+            eligible = self.b.ins().band(eligible, same);
+        }
+        let rows_per_column = self.dim(out, offset_of!(Slot, rows));
+        let matrix = self.b.ins().icmp_imm_s(I::NotEqual, rows_per_column, 0);
+        eligible = self.b.ins().band(eligible, matrix);
+        let one = self.b.ins().iconst(I64, 1);
+        let pitch = self.b.ins().umax(rows_per_column, one);
         if plan.group.output.flat {
             let disjoint = self.b.ins().icmp(I::UnsignedLessThanOrEqual, width, pitch);
             eligible = self.b.ins().band(eligible, disjoint);
@@ -250,10 +274,10 @@ impl Emitter<'_, '_> {
         let clear_slice = |e: &mut Self, base, count, writes| {
             let stop = e.b.ins().iadd(base, count);
             let first = e.b.ins().umax(base, first_moved);
+            let hit = moved.contains(e, out, first);
             let column = e.b.ins().udiv(first, pitch);
             let next = e.b.ins().iadd_imm_s(column, 1);
             let boundary = e.b.ins().imul(next, pitch);
-            let hit = moved.contains(e, out, first);
             let pos = e.b.ins().select(hit, first, boundary);
             let before = e.b.ins().icmp(I::UnsignedLessThanOrEqual, stop, pos);
             let after =
@@ -364,6 +388,10 @@ impl Emitter<'_, '_> {
         let done = self.b.create_block();
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);
         self.loop_test(run, done);
+
+        self.matrix_input_span(tiles.plan.left.id, rows, width, tiles.plan.left.flat);
+        self.matrix_input_span(tiles.plan.right.id, rows, len, tiles.plan.right.flat);
+        self.matrix_input_span(out, width, len, tiles.plan.group.output.flat);
 
         let block = self.b.ins().iconst(I64, BLOCK_ROWS);
         self.block_range(zero, rows, block, |this, (begin, end)| {
