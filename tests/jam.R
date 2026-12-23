@@ -416,6 +416,66 @@ local({
         list(a, k, i, j)
     }, a, x, grouped = FALSE)
 
+    # A stepped range can stop short of its specified endpoint. Only
+    # columns with the same last visited row have an aligned suffix.
+    shifted <- function(a, x, step) {
+        for (j in 1L:ncol(a))
+            for (i in seq.int(j, nrow(a), by = step)) a[i, j] <- x[i] + a[i, j]
+        list(a, i, j)
+    }
+    g <- accelerate(shifted)
+    for (step in c(1L, 2L, 1L)) {
+        before <- stats(g)
+        stopifnot(exact(g(a, x, step), shifted(a, x, step)),
+                  (groups(stats(g) - before) > 0) == (step == 1L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
+    check(function(a, x) {
+        for (j in 1L:5L)
+            for (i in seq.int(2L * j, nrow(a), by = 2L))
+                a[i, j] <- x[i] + a[i, j]
+        list(a, i, j)
+    }, a, x)
+
+    # Recheck stable offsets, scales and padded blocks on every cache hit.
+    offset <- function(a, x, k) {
+        for (j in 1L:8L)
+            for (i in seq_along(x)) a[i, j + k] <- x[i] + a[i, j + k]
+        list(a, i, j)
+    }
+    g <- accelerate(offset)
+    for (k in c(1L, 0L, 1L)) {
+        before <- stats(g)
+        stopifnot(exact(g(a, x, k), offset(a, x, k)), groups(stats(g) - before) > 0)
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3)
+    blocks <- function(y, x, pitch) {
+        for (j in 1L:8L)
+            for (i in seq.int(1L, length(x), by = 1L))
+                y[(j - 1L) * pitch + i] <- x[i] + y[(j - 1L) * pitch + i]
+        list(y, j, i)
+    }
+    g <- accelerate(blocks)
+    y <- as.numeric(a)
+    for (pitch in c(11L, 12L, 10L, 0L, 11L)) {
+        before <- stats(g)
+        stopifnot(exact(g(y, x, pitch), blocks(y, x, pitch)),
+                  (groups(stats(g) - before) > 0) == (pitch >= length(x)))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5, stats(g)["retries"] == 0)
+    scaled <- function(a, x, k) {
+        for (j in 1L:4L)
+            for (i in seq_along(x)) a[i, k * j + 1L] <- x[i] + a[i, k * j + 1L]
+        list(a, i, j)
+    }
+    g <- accelerate(scaled)
+    for (k in c(2L, 0L, 1L)) {
+        before <- stats(g)
+        stopifnot(exact(g(a, x, k), scaled(a, x, k)),
+                  (groups(stats(g) - before) > 0) == (k != 0L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3)
+
     # The standalone path updates the caller's bindings.
     probe <- function() NULL
     body(probe) <- accelerate:::prepare_loop(quote(for (j in 1L:8L)

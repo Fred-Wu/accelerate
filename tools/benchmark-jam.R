@@ -37,6 +37,24 @@ outputs <- function(a, x, passes) {
             }
     list(a, b, i, j)
 }
+four_sums <- function(a, x, passes) {
+    out <- numeric(ncol(a))
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            t <- 0
+            u <- 0
+            v <- 0
+            for (i in seq_along(x)) {
+                s <- s + a[i, j] * x[i]
+                t <- t + a[i, j] * x[i] * x[i]
+                u <- u + a[i, j] * (x[i] + 1)
+                v <- v + a[i, j] * (x[i] - 1)
+            }
+            out[j] <- s + t + u + v
+        }
+    list(out, s, t, u, v)
+}
 multi_dots <- function(a, x, passes) {
     left <- right <- numeric(ncol(a))
     for (k in seq_len(passes))
@@ -111,7 +129,7 @@ measure <- function(name, f, p = 16L, n = 8193L) {
 results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
-                 measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
+                 measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
                  measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 args <- commandArgs(trailingOnly = TRUE)

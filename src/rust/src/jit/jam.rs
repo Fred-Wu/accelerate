@@ -22,7 +22,7 @@ enum Phase<'a> {
 pub(super) struct Plan<'a> {
     counters: Vec<usize>,
     phases: Vec<Phase<'a>>,
-    pitches: Vec<Extent>,
+    partitions: Vec<Partition>,
     slots: usize,
 }
 
@@ -31,11 +31,13 @@ enum Partition {
     Axis {
         rank: usize,
         axis: usize,
-        scale: i64,
+        scale: Extent,
+        offset: Option<(Extent, bool)>,
         shift: i64,
     },
     Block {
         extent: Extent,
+        pitch: Extent,
         shift: i64,
     },
 }
@@ -79,7 +81,7 @@ struct Builder<'a> {
     copies: u64,
     effects: Effects,
     // Every access to a writable binding must select the same partition
-    // (linear index, row or column, including the same literal shift).
+    // (linear index, row or column, including the same stable offset).
     partitions: [Option<Partition>; 64],
     block: Option<(usize, Extent)>,
     defined: u64,
@@ -121,50 +123,73 @@ impl<'a> Builder<'a> {
         Some(())
     }
 
+    fn stable_extent(&self, x: &Expr) -> Option<Extent> {
+        match extent(x)? {
+            Extent::Count(id) if self.effects.writes(id) || self.defined & (1 << id) != 0 => None,
+            n => Some(n),
+        }
+    }
+
     fn partition(&self, at: &[Expr]) -> Option<Partition> {
+        let counter = |e: &Expr| matches!(e, Expr::Scalar(k) if self.copies & (1 << k) != 0);
         for (axis, x) in at.iter().enumerate() {
-            let (base, mut shift) = bounds::split_shift(x);
-            let counter = |e: &Expr| matches!(e, Expr::Scalar(k) if self.copies & (1 << k) != 0);
-            let scale = if counter(base) {
-                1
-            } else if let Expr::Binary(op, n, k) = base
-                && op == "-"
-                && counter(k)
-                && let Some(offset) = bounds::literal(n)
-            {
-                shift += offset;
-                -1
-            } else if let Some(terms) = operands(base, "*")
-                && let Some((_, factor)) = terms.into_iter().find(|(k, _)| counter(k))
-                && let Some(n) = bounds::literal(factor)
-                && n != 0
-            {
-                n
-            } else {
-                continue;
-            };
+            let (base, shift) = bounds::split_shift(x);
+            let mut scale = Extent::Literal(1);
+            let mut offset = None;
+            if !counter(base) {
+                let Expr::Binary(op, a, b) = base else {
+                    continue;
+                };
+                let (term, reversed) = if counter(a) {
+                    (b, false)
+                } else if counter(b) {
+                    (a, true)
+                } else {
+                    continue;
+                };
+                let Some(n) = self.stable_extent(term) else {
+                    continue;
+                };
+                match op.as_str() {
+                    "*" => scale = n,
+                    "+" => offset = Some((n, false)),
+                    "-" => {
+                        if reversed {
+                            scale = Extent::Literal(-1);
+                        }
+                        offset = Some((n, !reversed));
+                    }
+                    _ => continue,
+                }
+            }
             return Some(Partition::Axis {
                 rank: at.len(),
                 axis,
                 scale,
+                offset,
                 shift,
             });
         }
-        // Linear storage of consecutive blocks. The row runs from one
-        // through exactly the same stable extent used as the pitch.
+        // In linear storage, the distance between adjacent blocks must
+        // cover every row visited, including any padding in the pitch.
         let [x] = at else { return None };
         let (row, size) = self.block?;
         let (_, offset) = operands(x, "+")?
             .into_iter()
             .find(|(i, _)| matches!(i, Expr::Scalar(k) if *k == row))?;
-        let (_, col) = operands(offset, "*")?
-            .into_iter()
-            .find(|(n, _)| extent(n) == Some(size))?;
-        let (id, shift) = bounds::shifted(col)?;
-        (self.copies & (1 << id) != 0).then_some(Partition::Block {
-            extent: size,
-            shift,
-        })
+        for (n, col) in operands(offset, "*")? {
+            if let Some(pitch) = self.stable_extent(n)
+                && let Some((id, shift)) = bounds::shifted(col)
+                && self.copies & (1 << id) != 0
+            {
+                return Some(Partition::Block {
+                    extent: size,
+                    pitch,
+                    shift,
+                });
+            }
+        }
+        None
     }
 
     fn access(&mut self, id: usize, at: &[Expr], write: bool) -> Option<()> {
@@ -453,6 +478,7 @@ impl<'a> Builder<'a> {
         let slots = self.slots;
         self.private(self.outer)?;
         let mut phases = Vec::new();
+        let mut can_resume = true;
         for stmt in body {
             // A setup copy names the same partition until any path can
             // overwrite it, including a write later in the inner loop.
@@ -484,20 +510,16 @@ impl<'a> Builder<'a> {
                         self.reuse |= matches!(seq, Sequence::Elements(_));
                         self.block = match seq {
                             Sequence::Count(n) => extent(n),
-                            Sequence::Range(a, b)
-                            | Sequence::Seq {
-                                from: a,
-                                to: b,
-                                by: None,
-                                ..
-                            } if bounds::literal(a) == Some(1) => extent(b),
-                            Sequence::Range(a, b)
-                            | Sequence::Seq {
-                                from: a,
-                                to: b,
-                                by: None,
-                                ..
-                            } if bounds::literal(b) == Some(1) => extent(a),
+                            Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. }
+                                if bounds::literal(a) == Some(1) =>
+                            {
+                                extent(b)
+                            }
+                            Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. }
+                                if bounds::literal(b) == Some(1) =>
+                            {
+                                extent(a)
+                            }
                             _ => None,
                         }
                         .map(|size| (*id, size));
@@ -515,6 +537,9 @@ impl<'a> Builder<'a> {
                                 by: Some(step),
                                 ..
                             } if fixed(from) && fixed(step) => false,
+                            Sequence::Seq {
+                                to, by: Some(step), ..
+                            } if can_resume && fixed(to) && fixed(step) => true,
                             Sequence::Range(a, b)
                             | Sequence::Seq {
                                 from: a,
@@ -553,6 +578,9 @@ impl<'a> Builder<'a> {
                 }
                 _ => Phase::Statements(self.assignments(std::slice::from_ref(stmt), None)?),
             });
+            // Only private scalar setup may be repeated when a dynamic
+            // suffix proof transfers control to the ordinary outer loop.
+            can_resume &= matches!(stmt, Stmt::Set(_, at, _) if at.is_empty());
             self.copies |= copy;
             // Concurrent stores to multiple double arrays cost more
             // than the shared loads save in the sweep benchmarks.
@@ -573,14 +601,7 @@ impl<'a> Builder<'a> {
         Some(Plan {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             phases,
-            pitches: self
-                .partitions
-                .into_iter()
-                .filter_map(|p| match p {
-                    Some(Partition::Block { extent, .. }) => Some(extent),
-                    _ => None,
-                })
-                .collect(),
+            partitions: self.partitions.into_iter().flatten().collect(),
             slots: self.slots,
         })
     }
@@ -646,6 +667,25 @@ impl Emitter<'_, '_> {
         None
     }
 
+    // Inspect the prepared value without marking a promise as read.
+    // A failed proof leaves the ordinary loop to evaluate its subscript.
+    fn extent_value(&mut self, n: Extent, resume: super::Block) -> Value {
+        match n {
+            Extent::Size(id, dim) => self.dim(id, dim),
+            Extent::Literal(n) => self.b.ins().iconst(I64, n),
+            Extent::Count(id) => {
+                let local = self.locals[id];
+                if let Some(index) = local.index {
+                    return index.one_based;
+                }
+                let v = self.scalar_value(local);
+                let (whole, valid) = self.whole_number(v);
+                self.loop_test(valid, resume);
+                whole
+            }
+        }
+    }
+
     pub(super) fn jam_prefix(
         &mut self,
         plan: Plan,
@@ -669,24 +709,25 @@ impl Emitter<'_, '_> {
         let k = self.b.use_var(position);
         let more = self.b.ins().icmp(I::UnsignedLessThan, k, end);
         self.loop_test(more, done);
-        // A colon with a zero or negative endpoint still visits cells.
-        // In that case the extent cannot separate contiguous blocks.
-        for pitch in plan.pitches {
-            let n = match pitch {
-                Extent::Size(id, dim) => self.dim(id, dim),
-                Extent::Literal(n) => self.b.ins().iconst(I64, n),
-                Extent::Count(id) => {
-                    let local = self.locals[id];
-                    if let Some(index) = local.index {
-                        index.one_based
-                    } else {
-                        let v = self.scalar_value(local);
-                        self.b.ins().fcvt_to_sint_sat(I64, v)
+        for partition in plan.partitions {
+            match partition {
+                Partition::Axis { scale, offset, .. } => {
+                    if let Some((n, _)) = offset {
+                        self.extent_value(n, done);
                     }
+                    let stride = self.extent_value(scale, done);
+                    self.loop_test(stride, done);
                 }
-            };
-            let valid = self.b.ins().icmp_imm_s(I::SignedGreaterThan, n, 0);
-            self.loop_test(valid, done);
+                Partition::Block { extent, pitch, .. } => {
+                    // A colon with a zero or negative endpoint still visits cells.
+                    let n = self.extent_value(extent, done);
+                    let step = self.extent_value(pitch, done);
+                    let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, n, 0);
+                    let apart = self.b.ins().icmp(I::SignedGreaterThanOrEqual, step, n);
+                    let ok = self.b.ins().band(positive, apart);
+                    self.loop_test(ok, done);
+                }
+            }
         }
         let mut seen = Vec::new();
         for (lane, &id) in plan.counters.iter().enumerate() {
@@ -731,7 +772,7 @@ impl Emitter<'_, '_> {
                     common,
                     edges,
                 } => {
-                    self.varying_rows(row, suffix, &common, edges)?;
+                    self.varying_rows(row, suffix, &common, edges, done)?;
                 }
             }
             // Each packed row of the combined body represents every
@@ -762,13 +803,32 @@ impl Emitter<'_, '_> {
         suffix: bool,
         common: &Stmt,
         edges: Vec<(usize, Sequence, Stmt)>,
+        resume: super::Block,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
         let one = self.b.ins().iconst(I64, 1);
         let mut rows = Vec::new();
         let mut span = None;
+        let mut endpoint = None;
         for (id, seq, body) in edges {
             let (n, items) = self.sequence(&seq)?;
+            if suffix && matches!(seq, Sequence::Seq { by: Some(_), .. }) {
+                // Equal requested limits do not imply that stepped ranges
+                // visit the same last element. Floating steps can also round
+                // differently when calculated from different origins.
+                if let Items::Indices {
+                    last: Some(last), ..
+                } = items
+                {
+                    if let Some(previous) = endpoint {
+                        let aligned = self.b.ins().icmp(I::Equal, previous, last);
+                        self.loop_test(aligned, resume);
+                    }
+                    endpoint = Some(last);
+                } else {
+                    self.loop_test(zero, resume);
+                }
+            }
             let (count, stride) = match items {
                 Items::Indices { stride, .. } => (n, stride),
                 // The endpoint can clip a double step or supply signed
