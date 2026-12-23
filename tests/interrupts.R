@@ -73,6 +73,21 @@ local({
               identical(run(2L), expected))
     after <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(after["runs"] == 2, after["kernels"] == 1, after["retries"] == 0)
+
+    # The register path can spend the entire time limit in one column.
+    # Its pass loop must also poll, and discard all work on interruption.
+    a <- matrix(1, 2L, 3L)
+    x <- c(1, 2)
+    y <- c(2, 3, 4)
+    result <- limited(run, 300000000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], after),
+              identical(run(3L), update(a, x, y, 3L)))
+    # The successful retry uses the register path with pass-invariant inputs.
+    recovered <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(after["register_columns"] == 0, recovered["register_columns"] == 3)
 })
 
 # The outer Rmath handler must propagate the timeout without retrying in R.

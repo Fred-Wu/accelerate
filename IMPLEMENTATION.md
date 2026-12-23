@@ -161,7 +161,28 @@ A single pass uses blocks of up to 32,768 rows to reuse the row inputs across co
 
 For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. Only a nest without intervening statements and with invariant inner counts can use this traversal. Each cell receives its updates in increasing `k` order, with separate multiplication and addition.
 
-The cached kernel chooses the traversal on each call. By default it applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
+The cached kernel chooses the traversal on each call. With one or two rows and fewer than four columns, each output column fits in one SIMD register. The kernel loads the column once, applies all passes in order and stores the result after checking both lanes. For a single row both lanes address the same element. The pass loop polls for interrupts even when the entire calculation fits in one column.
+
+For larger rectangles the kernel applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
+
+For a standalone update that runs once, the compiler multiplies the logical row and column counts by the number of passes, using one pass for a two-loop sweep. It reads literals, scalars and dimensions already available at loop entry. Computed bounds leave the estimate unknown. The product saturates at the largest unsigned 64-bit value.
+
+The compiler uses ordinary indexed loops up to the first matching assignment limit below. These estimates balance compilation time against the work saved per pass. Register reuse pays off at smaller sizes, while a tall update with fewer than four columns gets less benefit from sharing inputs across columns. The limits reflect the first-call timings measured by `tools/benchmark-update-threshold.R` on Apple Silicon and Intel.
+
+| Standalone update | ARM64 | x86-64 |
+| --- | ---: | ---: |
+| Two-loop sweep | 1,048,576 | 1,048,576 |
+| Repeated, one row and one column | 786,432 | 786,432 |
+| Repeated, two rows and one column | 1,048,576 | 1,048,576 |
+| Repeated, one or two rows and two columns | 1,310,720 | 1,179,648 |
+| Repeated, one or two rows and three columns | 1,835,008 | 1,179,648 |
+| Other repeated updates with up to four rows | 2,097,152 | 1,572,864 |
+| Repeated, more than four rows and fewer than four columns | 4,194,304 | 2,621,440 |
+| Remaining repeated updates | 3,145,728 | 1,835,008 |
+
+Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
+
+The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
 
 ### Partial compilation
 

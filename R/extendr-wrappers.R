@@ -11,7 +11,7 @@ user_target <- function(ptr, arity) .Call(wrap__user_target, ptr, arity)
 
 native_matches <- function(frame, parameters, functions) .Call(wrap__native_matches, frame, parameters, functions)
 
-plan <- function(expr, registry = .session$registry) .Call(wrap__plan, expr, registry)
+plan <- function(expr, registry = .session$registry, single_use = FALSE) .Call(wrap__plan, expr, registry, single_use)
 
 needs_r <- function(ptr, frame, first) .Call(wrap__needs_r, ptr, frame, first)
 

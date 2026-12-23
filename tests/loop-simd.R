@@ -80,13 +80,17 @@ local({
     }
     g <- accelerate(update)
     total <- 0
-    for (dims in list(c(1L, 4L), c(2L, 3L), c(5L, 6L), c(32769L, 9L))) {
+    # Rows, columns, expected panels. Without a pivot the last case uses
+    # three panels in each of two row blocks.
+    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, 6L))) {
         n <- dims[1L]
         p <- dims[2L]
         x <- rep(c(-0, 1.25, 0, -2.5), length.out = n)
         y <- seq_len(p) / 3
         a <- matrix(rep(c(0, -0, -1), length.out = (n + 1L) * (p + 1L)), n + 1L)
-        stopifnot(equal(g(a, x, y, n, p), update(a, x, y, n, p)))
+        before <- counts(g)["update_panels"]
+        stopifnot(equal(g(a, x, y, n, p), update(a, x, y, n, p)),
+                  counts(g)["update_panels"] - before == if (packed) dims[3L] else 0)
         total <- total + p * paired(n)
         stopifnot(counts(g)["simd_elements"] == total)
     }
@@ -124,11 +128,15 @@ local({
         list(a, i, j, u)
     }
     g <- accelerate(saved)
-    for (k in c(1L, 9L)) stopifnot(equal(g(a, x, k), saved(a, x, k)))
+    for (k in c(1L, 9L)) {
+        before <- counts(g)["update_panels"]
+        stopifnot(equal(g(a, x, k), saved(a, x, k)),
+                  counts(g)["update_panels"] - before == if (packed) 4 else 0)
+    }
     stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
 
-    # A second block must keep the pivot captured before the first row
-    # changed. Cover both a read alone and a read followed by a pivot store.
+    # Reading the pivot, with or without a subsequent store, requires one
+    # full-height row block. Five columns use one group and one remainder.
     capture <- function(a, x, k) {
         for (j in seq_len(ncol(a))) {
             u <- a[k, j]
@@ -138,10 +146,15 @@ local({
     }
     a <- matrix(rep(as.double(1:5), each = 32769L), 32769L)
     x <- rep(2, nrow(a))
-    for (f in list(saved, capture)) {
+    for (f in list(capture, saved)) {
         g <- accelerate(f)
-        stopifnot(equal(g(a, x, 1L), f(a, x, 1L)), counts(g)["runs"] == 1,
-                  counts(g)["simd_elements"] == 5 * paired(nrow(a)))
+        # A read of the final row can give the right result even if repeated.
+        for (k in c(nrow(a), 1L)) {
+            before <- counts(g)["update_panels"]
+            stopifnot(equal(g(a, x, k), f(a, x, k)),
+                      counts(g)["update_panels"] - before == if (packed) 2 else 0)
+        }
+        stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 10 * paired(nrow(a)))
     }
 
     # A repeated update preserves the order of each cell's contributions.
@@ -170,8 +183,29 @@ local({
     stopifnot(equal(g(a, x, y), accumulate(a, x, y)), counts(g)["retries"] == 1,
               counts(g)["simd_elements"] == total, all(a == 1))
 
-    # Reuse one kernel across short pass batches, full panels and tall
-    # inputs with too few columns for a group. Include partial final batches.
+    # At the same short height, y[k,j] can consume all passes together.
+    a <- matrix(0, 2L, 5L)
+    x <- matrix(seq_len(34L) / 7, 2L)
+    y <- matrix(seq_len(85L) / 11, 17L)
+    before <- counts(g)["update_panels"]
+    stopifnot(equal(g(a, x, y), accumulate(a, x, y)),
+              counts(g)["register_columns"] == 0,
+              counts(g)["update_panels"] - before == if (packed) 2 else 0)
+
+    # With y[k,j] both traversals use three panels. Check the register
+    # path directly, including its boundary at a third row.
+    for (n in 1:3) {
+        a <- matrix(0, n, 3L)
+        x <- matrix(seq_len(n * 17L) / 7, n)
+        before <- counts(g)
+        stopifnot(equal(g(a, x, y), accumulate(a, x, y)))
+        delta <- counts(g) - before
+        stopifnot(delta["update_panels"] == if (packed) 3 else 0,
+                  delta["register_columns"] == if (packed && n <= 2L) 3 else 0)
+    }
+
+    # A panel is one column group (or one remaining column) for a row
+    # block and a batch of passes. Reuse one kernel across all traversals.
     scale_add <- function(a, x, y) {
         for (k in seq_len(ncol(x)))
             for (j in seq_len(ncol(a)))
@@ -180,9 +214,12 @@ local({
     }
     g <- accelerate(scale_add)
     total <- 0
-    sizes <- list(c(1L, 8L, 17L), c(3L, 7L, 9L), c(128L, 5L, 16L),
-                  c(129L, 5L, 17L), c(513L, 1L, 3L), c(513L, 3L, 9L),
-                  c(513L, 4L, 9L), c(9L, 7L, 2L))
+    # Rows, columns, passes, expected panels.
+    sizes <- list(c(1L, 3L, 17L, 3L), c(2L, 2L, 9L, 2L), c(3L, 3L, 9L, 6L),
+                  c(1L, 8L, 17L, 6L), c(2L, 5L, 17L, 6L), c(3L, 7L, 9L, 8L),
+                  c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, 2L),
+                  c(512L, 3L, 9L, 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
+                  c(513L, 4L, 9L, 2L), c(9L, 7L, 2L, 4L))
     for (dims in sizes) {
         n <- dims[1L]
         p <- dims[2L]
@@ -191,10 +228,49 @@ local({
         x <- matrix(seq_len(n * r) / (n * r), n)
         y <- matrix(seq_len(p * r) / 7, p)
         total <- total + paired(n) * p * r
-        stopifnot(equal(g(a, x, y), scale_add(a, x, y)),
-                  counts(g)["simd_elements"] == total)
+        before <- counts(g)
+        stopifnot(equal(g(a, x, y), scale_add(a, x, y)), counts(g)["simd_elements"] == total)
+        delta <- counts(g) - before
+        stopifnot(delta["update_panels"] == if (packed) dims[4L] else 0,
+                  delta["register_columns"] == if (packed && n <= 2L && p < 4L) p else 0)
     }
     stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == length(sizes))
+
+    # Keep both rows live across interrupt polls. The last three passes
+    # make the result sensitive to the order of the arithmetic.
+    a <- matrix(0, 2L, 3L)
+    x <- matrix(1, 2L, 65538L)
+    y <- matrix(1, 3L, 65538L)
+    y[, 65536L] <- 1e16
+    y[, 65537L] <- -1e16
+    before <- counts(g)["update_panels"]
+    stopifnot(equal(g(a, x, y), scale_add(a, x, y)),
+              counts(g)["update_panels"] - before == if (packed) 3 else 0)
+
+    # A register can span a full column or just its leading rows. Check
+    # independent strides, aliased inputs, final indices and a late retry.
+    narrow <- function(a, b, x, y, u, v, n, s) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(3L))
+                for (i in seq_len(n))
+                    a[i, j] <- a[i, j] + x[i, k] * y[k, j] - b[i, j] * u[i] + s * v[j]
+        list(a, b, i, j, k)
+    }
+    g <- accelerate(narrow)
+    a <- matrix(seq_len(12L) / 3, 3L)
+    x <- matrix(seq_len(36L) / 7, 4L)
+    y <- matrix(seq_len(30L) / 9, 10L)
+    u <- c(-0, 2)
+    v <- c(1, -1, 0)
+    for (n in 1:2)
+        stopifnot(equal(g(a, a, x, y, u, v, n, 2), narrow(a, a, x, y, u, v, n, 2)),
+                  counts(g)["register_columns"] == if (packed) 3 * n else 0)
+    before <- counts(g)
+    y[9L, 3L] <- NA_real_
+    stopifnot(equal(g(a, a, x, y, u, v, 2L, 2), narrow(a, a, x, y, u, v, 2L, 2)),
+              equal(a, matrix(seq_len(12L) / 3, 3L)), before["runs"] == 2,
+              counts(g)["retries"] == 1, counts(g)["update_panels"] == before["update_panels"],
+              counts(g)["register_columns"] == before["register_columns"])
 
     # A cached kernel must recheck each matrix dimension independently.
     # Transposing any operand preserves its storage type and length.

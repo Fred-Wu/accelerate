@@ -13,6 +13,7 @@ use std::mem::offset_of;
 const PANEL_ROWS: i64 = 512;
 const BLOCK_ROWS: i64 = 32_768;
 const COLUMNS: i64 = 4;
+const REGISTER_ROWS: i64 = 2;
 // A short panel covers at most 4 KiB of output. Limit the number of
 // simultaneous input columns when successive passes read y[j, k].
 const SHORT_ROWS: i64 = 128;
@@ -60,7 +61,98 @@ fn cell(at: &[Expr], i: usize, j: usize) -> bool {
     matches!(at, [Expr::Scalar(r), Expr::Scalar(c)] if *r == i && *c == j)
 }
 
+struct UpdateShape {
+    rows: u64,
+    columns: u64,
+    passes: Option<u64>,
+}
+
+impl UpdateShape {
+    fn assignments(&self) -> u64 {
+        self.rows
+            .saturating_mul(self.columns)
+            .saturating_mul(self.passes.unwrap_or(1))
+    }
+
+    // First-call crossover estimates from tools/benchmark-update-threshold.R.
+    // A two-loop sweep has less code to compile. For repeated updates,
+    // register reuse pays off early, especially with few cells per pass.
+    // Taller panels without a full column group take longer to break even.
+    fn compact_limit(&self) -> u64 {
+        const UNIT: u64 = 1 << 20;
+        // The x86-64 benchmark recovers the cost of compilation earlier.
+        let by_arch = |arm64, x86_64| {
+            if cfg!(target_arch = "x86_64") {
+                x86_64
+            } else {
+                arm64
+            }
+        };
+        let narrow = self.columns < COLUMNS as u64;
+        if self.passes.is_none() {
+            UNIT
+        } else if self.rows <= REGISTER_ROWS as u64 && narrow {
+            match self.columns {
+                1 => (2 + self.rows) * (UNIT / 4),
+                2 => by_arch(5 * UNIT / 4, 9 * UNIT / 8),
+                _ => by_arch(7 * UNIT / 4, 9 * UNIT / 8),
+            }
+        } else if self.rows <= 2 * REGISTER_ROWS as u64 {
+            by_arch(2 * UNIT, 3 * UNIT / 2)
+        } else if narrow {
+            by_arch(4 * UNIT, 5 * UNIT / 2)
+        } else {
+            by_arch(3 * UNIT, 7 * UNIT / 4)
+        }
+    }
+}
+
+// Estimate from prepared values only. Evaluating a computed bound here
+// would duplicate work and could change R's evaluation order.
+fn update_shape(
+    outer: &Sequence,
+    columns: Option<&Sequence>,
+    rows: &Sequence,
+    slots: &[Slot],
+) -> Option<UpdateShape> {
+    let count = |seq: &Sequence| match seq {
+        Sequence::Count(Expr::Literal(n, _)) => Some(*n as u64),
+        Sequence::Count(Expr::Scalar(id)) => Some(slots[*id].scalar as u64),
+        Sequence::Count(Expr::Size(op, id)) => match op.as_str() {
+            "length" => Some(slots[*id].len as u64),
+            "nrow" => Some(slots[*id].rows as u64),
+            "ncol" => Some(slots[*id].cols as u64),
+            _ => None,
+        },
+        _ => None,
+    };
+    let outer = count(outer)?;
+    let (columns, passes) = match columns {
+        Some(width) => (count(width)?, Some(outer)),
+        None => (outer, None),
+    };
+    Some(UpdateShape {
+        rows: count(rows)?,
+        columns,
+        passes,
+    })
+}
+
 impl Emitter<'_, '_> {
+    // Only estimate a complete top-level update. Nested updates may run
+    // many times. The ordinary sequence and subscript checks still apply.
+    pub(super) fn small_update(&self, stmt: &Stmt, slots: &[Slot]) -> bool {
+        let Stmt::For(id, outer @ Sequence::Count(_), body) = stmt else {
+            return false;
+        };
+        let Some(plan) = self.update_plan(*id, body) else {
+            return false;
+        };
+        let columns = plan.repeat.map(|(_, seq)| seq);
+        update_shape(outer, columns, plan.rows, slots)
+            .is_some_and(|shape| shape.assignments() <= shape.compact_limit())
+    }
+
     // A column-local binding may capture a value before an in-place
     // store to a fixed row. In that case keep the whole column group
     // together so a later row block cannot reread a modified value.
@@ -114,7 +206,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn update_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Update<'a>> {
-        if self.checked_path || self.counts.is_some() {
+        if self.compact_updates || self.checked_path || self.counts.is_some() {
             return None;
         }
         // Interchange a third, outer loop only for a perfect rectangle.
@@ -251,11 +343,25 @@ impl Emitter<'_, '_> {
         let split = self.b.ins().iadd(start, full);
         let columns = (start, split, len);
         if let Some(pass) = pass {
+            let short = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThanOrEqual, rows, REGISTER_ROWS);
+            let narrow = self.b.ins().icmp_imm_s(I::Equal, full, 0);
+            let fits = self.b.ins().band(short, narrow);
+            let blocked = self.b.create_block();
+            let done = self.b.create_block();
+            self.loop_test(fits, blocked);
+            self.register_columns(&mut plan, rows, len, pass)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(blocked);
             let (height, step) = self.panel_shape(&plan, rows, full, pass.end);
             self.block_range(pass.start, pass.end, step, |this, (start, end)| {
                 let batch = Passes { start, end, ..pass };
                 this.update_blocks(&mut plan, rows, columns, height, Some(batch))
             })?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
         } else {
             let height = if plan.block_rows {
                 self.b.ins().iconst(I64, BLOCK_ROWS)
@@ -364,21 +470,14 @@ impl Emitter<'_, '_> {
         let column = self.b.use_var(pos);
         let more = self.b.ins().icmp(I::UnsignedLessThan, column, stop);
         self.loop_test(more, done);
+        let panels = self.b.use_var(self.blocked_panels);
+        let next = self.b.ins().iadd_imm_s(panels, 1);
+        self.b.def_var(self.blocked_panels, next);
 
         if let Some(pass) = pass {
-            let counter = self.counter(pass.start);
-            let header = self.loop_header();
-            let k = self.b.use_var(counter);
-            let next = self.b.ins().iadd_imm_s(k, 1);
-            self.locals[pass.id].index = Some(LoopIndex {
-                one_based: next,
-                bound: None,
-            });
-            self.update_panel(plan, first, end, column, width, Some(k))?;
-            self.locals[pass.id].index = None;
-            self.b.def_var(counter, next);
-            let finished = self.b.ins().icmp(I::Equal, next, pass.end);
-            self.loop_test(finished, header);
+            self.each_pass(pass, |this, k| {
+                this.update_panel(plan, first, end, column, width, Some(k))
+            })?;
         } else {
             self.update_panel(plan, first, end, column, width, None)?;
         }
@@ -387,6 +486,134 @@ impl Emitter<'_, '_> {
         self.b.ins().jump(top, &[]);
         self.b.switch_to_block(done);
         Some(())
+    }
+
+    fn each_pass(
+        &mut self,
+        pass: Passes,
+        emit: impl FnOnce(&mut Self, Value) -> Option<()>,
+    ) -> Option<()> {
+        let counter = self.counter(pass.start);
+        let header = self.loop_header();
+        let k = self.b.use_var(counter);
+        let next = self.b.ins().iadd_imm_s(k, 1);
+        self.locals[pass.id].index = Some(LoopIndex {
+            one_based: next,
+            bound: None,
+        });
+        emit(self, k)?;
+        self.locals[pass.id].index = None;
+        self.b.def_var(counter, next);
+        let finished = self.b.ins().icmp(I::Equal, next, pass.end);
+        self.loop_test(finished, header);
+        Some(())
+    }
+
+    // One or two rows fit in a register. For a single row both lanes
+    // read the same valid element, including at the end of a buffer.
+    fn load_pair(&mut self, base: Value, last: Value) -> Value {
+        let high = self.b.ins().iadd(base, last);
+        let lo = self.b.ins().load(F64, MEM, base, 0);
+        let hi = self.b.ins().load(F64, MEM, high, 0);
+        let pair = self.b.ins().splat(F64X2, lo);
+        self.b.ins().insertlane(pair, hi, 1)
+    }
+
+    // With no full column group and at most one pair of rows, keep the
+    // destination in a register through all passes. Check every update.
+    fn register_columns(
+        &mut self,
+        plan: &mut Update,
+        rows: Value,
+        len: Value,
+        pass: Passes,
+    ) -> Option<()> {
+        let previous = self.b.use_var(self.register_columns);
+        let total = self.b.ins().iadd(previous, len);
+        self.b.def_var(self.register_columns, total);
+        let zero = self.b.ins().iconst(I64, 0);
+        let last = self.b.ins().iadd_imm_s(rows, -1);
+        let bytes = self.b.ins().imul_imm_s(last, 8);
+        let pos = self.counter(zero);
+        let top = self.loop_header();
+        let j = self.b.use_var(pos);
+        let dst = self.column_base(plan.dst, j);
+        let initial = self.load_pair(dst, bytes);
+        let value = self.b.declare_var(F64X2);
+        self.b.def_var(value, initial);
+
+        // Capture inputs that stay fixed for this column before entering
+        // the pass loop. Only the destination feeds the next iteration.
+        for (id, source) in plan.sources.iter().copied().enumerate() {
+            let input = match source {
+                Some(Source::Cell) if id != plan.dst => {
+                    let base = self.column_base(id, j);
+                    self.load_pair(base, bytes)
+                }
+                Some(Source::Row) => {
+                    let base = self.element_address(id, zero);
+                    self.load_pair(base, bytes)
+                }
+                Some(s @ (Source::Column | Source::Scalar)) => self.column_value(s, id, j, None)?,
+                _ => continue,
+            };
+            plan.pairs.inputs[id] = Input::Packed(input);
+        }
+        self.begin_pairs();
+        self.each_pass(pass, |this, k| {
+            plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(value));
+            for (id, source) in plan.sources.iter().copied().enumerate() {
+                let input = match source {
+                    Some(Source::RowByPass) => {
+                        let base = this.column_base(id, k);
+                        this.load_pair(base, bytes)
+                    }
+                    Some(s @ (Source::ColumnByPass | Source::PassByColumn)) => {
+                        this.column_value(s, id, j, Some(k))?
+                    }
+                    _ => continue,
+                };
+                plan.pairs.inputs[id] = Input::Packed(input);
+            }
+            let values = this.packed_values(&plan.pairs, zero)?;
+            let result = this.scalar_value(values[plan.dst]);
+            this.b.def_var(value, result);
+            Some(())
+        })?;
+        self.finish_pairs()?;
+        let result = self.b.use_var(value);
+        let lo = self.b.ins().extractlane(result, 0);
+        let hi = self.b.ins().extractlane(result, 1);
+        let high = self.b.ins().iadd(dst, bytes);
+        self.b.ins().store(MEM, lo, dst, 0);
+        self.b.ins().store(MEM, hi, high, 0);
+        let next = self.b.ins().iadd_imm_s(j, 1);
+        self.b.def_var(pos, next);
+        let done = self.b.ins().icmp(I::Equal, next, len);
+        self.loop_test(done, top);
+        Some(())
+    }
+
+    fn column_value(
+        &mut self,
+        source: Source,
+        id: usize,
+        j: Value,
+        pass: Option<Value>,
+    ) -> Option<Value> {
+        let value = if source == Source::Scalar {
+            self.read(id);
+            self.scalar_value(self.locals[id])
+        } else {
+            let addr = match source {
+                Source::ColumnByPass => self.matrix_address(id, j, pass?),
+                Source::PassByColumn => self.matrix_address(id, pass?, j),
+                Source::Column => self.element_address(id, j),
+                _ => return None,
+            };
+            self.b.ins().load(F64, MEM, addr, 0)
+        };
+        Some(self.b.ins().splat(F64X2, value))
     }
 
     // Column broadcasts stay live across the panel. Each adjacent row
@@ -413,23 +640,10 @@ impl Emitter<'_, '_> {
             self.block(plan.prefix, None)?;
             let mut inputs = Vec::new();
             for (id, source) in plan.sources.iter().enumerate() {
-                let input = match source {
+                let input = match *source {
                     Some(Source::Cell) => Input::Buffer(self.column_base(id, j)),
-                    Some(Source::Column | Source::ColumnByPass | Source::PassByColumn) => {
-                        let addr = match source {
-                            Some(Source::ColumnByPass) => self.matrix_address(id, j, pass?),
-                            Some(Source::PassByColumn) => self.matrix_address(id, pass?, j),
-                            _ => self.element_address(id, j),
-                        };
-                        let value = self.b.ins().load(F64, MEM, addr, 0);
-                        Input::Packed(self.b.ins().splat(F64X2, value))
-                    }
-                    Some(Source::Scalar) => {
-                        self.read(id);
-                        let value = self.scalar_value(self.locals[id]);
-                        Input::Packed(self.b.ins().splat(F64X2, value))
-                    }
-                    _ => continue,
+                    None | Some(Source::Row | Source::RowByPass) => continue,
+                    Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
                 };
                 inputs.push((id, input));
             }
@@ -493,5 +707,35 @@ impl Emitter<'_, '_> {
         let rows = self.dim(id, offset_of!(Slot, rows));
         let index = self.b.ins().imul(rows, col);
         self.element_address(id, index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_outer_bound_is_columns_for_a_sweep_and_passes_for_a_repeat() {
+        let literal = |n| Sequence::Count(Expr::Literal(n, crate::INTEGER));
+        let outer = literal(16.0);
+        let rows = literal(256.0);
+        let sweep = update_shape(&outer, None, &rows, &[]).unwrap();
+        assert_eq!((sweep.columns, sweep.passes), (16, None));
+        assert_eq!(sweep.assignments(), 4096);
+
+        let repeat = update_shape(&outer, Some(&literal(2.0)), &rows, &[]).unwrap();
+        assert_eq!((repeat.columns, repeat.passes), (2, Some(16)));
+        assert_eq!(repeat.assignments(), 8192);
+        assert!(repeat.compact_limit() > sweep.compact_limit());
+    }
+
+    #[test]
+    fn oversized_update_cannot_wrap_into_the_compact_range() {
+        // Each bound fits an R integer. Their product is exactly 2^64.
+        let large = Sequence::Count(Expr::Literal((1_u32 << 30) as f64, crate::INTEGER));
+        let rows = Sequence::Count(Expr::Literal(16.0, crate::INTEGER));
+        let shape = update_shape(&large, Some(&large), &rows, &[]).unwrap();
+        assert_eq!(shape.assignments(), u64::MAX);
+        assert!(shape.assignments() > shape.compact_limit());
     }
 }

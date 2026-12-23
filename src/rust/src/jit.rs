@@ -44,6 +44,8 @@ pub struct Counts {
     pub iterations: u64,
     pub calls: u64,
     pub simd_elements: u64,
+    pub blocked_panels: u64,
+    pub register_columns: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -53,6 +55,7 @@ pub struct Kernel {
     unwind: unwind::Table,
     entry: Entry,
     pub output_kind: Option<i32>,
+    pub compact_updates: bool,
 }
 
 impl Kernel {
@@ -98,6 +101,7 @@ pub fn compile(
     types: &[i32],
     inlined: Option<Rc<Program>>,
     access: &[Access],
+    one_shot: Option<&[Slot]>,
 ) -> Option<Kernel> {
     let builder =
         JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?;
@@ -121,6 +125,9 @@ pub fn compile(
     let run = b.block_params(entry)[0];
     let mut emitter = Emitter::new(&mut b, run, check, &program.roles, types, access);
     emitter.inlined = inlined;
+    if let Some(slots) = one_shot {
+        emitter.compact_updates = emitter.small_update(&program.body, slots);
+    }
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| {
@@ -136,6 +143,7 @@ pub fn compile(
         Some(emitter.map(&program.body, access)?)
     };
     let has_loops = emitter.has_loops;
+    let compact_updates = emitter.compact_updates;
     emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
@@ -168,6 +176,7 @@ pub fn compile(
         #[cfg(all(windows, target_arch = "x86_64"))]
         unwind: _unwind,
         output_kind,
+        compact_updates,
         entry,
     })
 }
@@ -244,6 +253,9 @@ struct Emitter<'a, 'b> {
     counts: Option<[Variable; 2]>,
     lane_mask: Option<Variable>,
     simd_elements: Variable,
+    compact_updates: bool,
+    blocked_panels: Variable,
+    register_columns: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -284,9 +296,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
         b.def_var(poll_count, zero);
         let drawing = b.declare_var(I32);
         b.def_var(drawing, zero);
-        let simd_elements = b.declare_var(I64);
         let initial = b.ins().iconst(I64, 0);
-        b.def_var(simd_elements, initial);
+        let [simd_elements, blocked_panels, register_columns] = [(); 3].map(|_| {
+            let counter = b.declare_var(I64);
+            b.def_var(counter, initial);
+            counter
+        });
         let mut locals = Vec::new();
         for (i, (&role, &kind)) in roles.iter().zip(kinds).enumerate() {
             let initial = b
@@ -323,6 +338,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             counts: None,
             lane_mask: None,
             simd_elements,
+            compact_updates: false,
+            blocked_panels,
+            register_columns,
             nested: false,
             inlined: None,
         }
@@ -338,13 +356,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn finish(mut self) {
         let run = self.run;
-        let packed = self.b.use_var(self.simd_elements);
-        self.b.ins().store(
-            MEM,
-            packed,
-            run,
-            offset_of!(Run, counts.simd_elements) as i32,
-        );
+        for (count, offset) in [
+            (self.simd_elements, offset_of!(Run, counts.simd_elements)),
+            (self.blocked_panels, offset_of!(Run, counts.blocked_panels)),
+            (
+                self.register_columns,
+                offset_of!(Run, counts.register_columns),
+            ),
+        ] {
+            let value = self.b.use_var(count);
+            self.b.ins().store(MEM, value, run, offset as i32);
+        }
         if let Some(counts) = self.counts {
             let offsets = [
                 offset_of!(Run, counts.iterations),

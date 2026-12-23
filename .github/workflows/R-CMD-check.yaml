@@ -40,6 +40,13 @@ jobs:
           artifact-name: check-${{ matrix.os }}-${{ matrix.r }}
       - name: Require a clean compiled-code check
         run: Rscript tools/ci/check-compiled.R
+      - name: Report standalone matrix update timings
+        if: >-
+          matrix.r == 'release' &&
+          (matrix.os == 'macos-15-intel' || matrix.os == 'macos-15' || matrix.os == 'windows-latest')
+        env:
+          R_LIBS: check/accelerate.Rcheck
+        run: Rscript --vanilla tools/benchmark-update-threshold.R
       - name: Check Rust formatting, lints and tests
         if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
         run: Rscript tools/build-rust.R --test
