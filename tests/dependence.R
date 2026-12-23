@@ -1380,6 +1380,142 @@ local({
         stopifnot(s["kernels"] == 1, s["reduction_tiles"] == used)
     }
 
+    intervening <- verify(function(x, y, offset) {
+        for (i in seq_len(8L)) {
+            x[1L] <- 1
+            x[i + offset] <- i + 3
+            y[i] <- x[i + x[1L]]
+        }
+        list(x, y, i)
+    })
+    for (offset in c(16L, 0L, 16L))
+        intervening(if (offset == 0L) 0L else 8L, seq_len(32L) / 7, numeric(8L), offset)
+    chained_store <- verify(function(x, y) {
+        for (i in seq_len(8L)) {
+            x[1L] <- 1
+            x[2L] <- x[1L]
+            y[i] <- x[i + x[2L]]
+        }
+        list(x, y)
+    })
+    chained_store(8L, seq_len(32L) / 3, numeric(8L))
+
+    # A counted step or post-test may use a stable value assigned
+    # within the loop. A pre-test must still see the incoming binding.
+    copied_step <- verify(function(x, step) {
+        i <- 1L
+        while (i <= 8L) {
+            a <- step
+            x[i] <- x[i] + 3
+            i <- i + a
+        }
+        list(x, i, a)
+    })
+    copied_limit <- verify(function(x, n) {
+        i <- 1L
+        repeat {
+            m <- n
+            x[i] <- x[i] + 3
+            i <- i + 1L
+            if (i > m + 1L) break
+        }
+        list(x, i, m)
+    })
+    assigned_step <- verify(function(x, step, at) {
+        i <- 1
+        while (i <= 8) {
+            x[at] <- step
+            x[i] <- x[i] + 3
+            i <- i + x[at]
+        }
+        list(x, i)
+    })
+    for (step in 1L:2L) {
+        copied_step(8L / step, seq_len(16L) / 3, step)
+        assigned_step(8L / step, seq_len(16L) / 3, as.double(step), 12L)
+        assigned_step(0L, seq_len(16L) / 3, as.double(step), 1L)
+    }
+    copied_limit(8L, seq_len(16L) / 3, 7L)
+    # A selector dependency survives several scalar definitions. It can
+    # change after the last read, including in the final iteration.
+    captured_step <- verify(function(x, at) {
+        i <- 1
+        y <- numeric(8L)
+        while (i <= 8) {
+            t <- x[at]
+            h <- t + 0
+            x[i] <- 2
+            y[i] <- i
+            i <- i + h
+        }
+        list(i, y, x, h, t)
+    })
+    captured_test <- verify(function(x, at) {
+        i <- 1
+        y <- numeric(8L)
+        repeat {
+            t <- x[at]
+            h <- t + 0
+            x[i] <- 2
+            y[i] <- i
+            i <- i + 1
+            if (i > h) break
+        }
+        list(i, y, x, h, t)
+    })
+    for (at in c(2L, 9L, 8L, 2L)) {
+        elements <- if (at == 2L) 0L else 8L
+        s <- captured_step(elements, rep(1, 9L), at)
+        stopifnot(s["kernels"] == 1)
+        s <- captured_test(elements, rep(8, 9L), at)
+        stopifnot(s["kernels"] == 1)
+    }
+    incoming_limit <- verify(function(x, m) {
+        i <- 1L
+        while (i <= m) {
+            m <- 8L
+            x[i] <- x[i] + 3
+            i <- i + 1L
+        }
+        list(x, i, m)
+    })
+    incoming_limit(0L, seq_len(16L) / 3, 0L)
+
+    # A stride held in the destination must survive until its last use.
+    # A conflicting write changes the next column's actual displacement.
+    writable_group <- verify(function(x, y, at) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L)) s <- s + x[(j - 1L) * y[at] + i]
+            y[j] <- s
+        }
+        list(y, i, j, s)
+    })
+    writable_tile <- verify(function(x, y, col) {
+        for (j in seq_len(4L)) for (k in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(3L))
+                s <- s + x[(j - 1L) * y[1L, col] + i] * x[i, k]
+            y[k, j] <- s
+        }
+        list(y, i, j, k, s)
+    })
+    writable_panel <- verify(function(x, y, col) {
+        for (j in seq_len(4L)) for (i in seq_len(nrow(y) - 1L))
+            y[(j - 1L) * y[1L, col] + i] <- y[i, j] + x[i]
+        list(y, i, j)
+    })
+    for (at in c(5L, 1L)) {
+        writable_group(if (at == 5L) 12L else 8L, matrix(2, 3L, 14L), rep(3, 5L), at)
+        s <- writable_tile(if (at == 5L) 48L else 44L, matrix(2, 3L, 14L),
+                           matrix(3, 4L, 5L), at)
+        stopifnot(s["kernels"] == 1, s["reduction_tiles"] == as.integer(packed))
+        # Changing the stride in column one also creates a distance-one
+        # dependence in column two. The last two columns still pair.
+        s <- writable_panel(if (at == 5L) 8L else 4L, rep(1, 3L), matrix(3, 3L, 5L), at)
+        stopifnot(s["kernels"] == 1, s["update_panels"] == as.integer(packed))
+    }
+
     # Non-unit induction, bounds that are skipped and final counter types.
     skipped <- verify(function(x) {
         for (i in seq.int(1L, length(x), by = 2L)) x[i] <- x[i] * 2

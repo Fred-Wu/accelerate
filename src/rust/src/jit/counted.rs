@@ -1,6 +1,6 @@
 //! Recognise an exact induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
-use super::dependence::{Effects, Induction, Selectors};
+use super::dependence::{Capture, Effects, Induction, Reaching, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
 use crate::{DOUBLE, INTEGER};
 
@@ -57,10 +57,86 @@ fn exit_test(stmt: &Stmt) -> Option<&Expr> {
     }
 }
 
+fn assignments<'a>(body: &'a [Stmt], out: &mut Vec<&'a Stmt>) -> Option<()> {
+    for stmt in body {
+        match stmt {
+            Stmt::Block(stmts) => assignments(stmts, out)?,
+            Stmt::Set(..) => out.push(stmt),
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+struct Bound<'a> {
+    expr: &'a Expr,
+    capture: Option<Capture<'a>>,
+}
+
+impl<'a> Bound<'a> {
+    fn resolve(
+        mut expr: &'a Expr,
+        mut prior: &[&'a Stmt],
+        effects: Effects,
+        selectors: &mut Selectors<'a>,
+        reaching: &mut Vec<Reaching>,
+    ) -> Option<Self> {
+        // Follow unconditional copies backwards, preserving the statement
+        // where an element was observed. Intervening stores require a
+        // runtime disjointness check against the whole induction range.
+        let original = prior.len();
+        while !prior.is_empty() {
+            let (id, at): (_, &[Expr]) = match expr {
+                Expr::Scalar(id) => (*id, &[]),
+                Expr::Element(id, at) if at.iter().all(|x| effects.invariant(x)) => (*id, at),
+                _ => break,
+            };
+            let same = |a: &Expr, b: &Expr| match (a, b) {
+                (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
+                (Expr::Size(a, i), Expr::Size(b, j)) => a == b && i == j,
+                _ => {
+                    super::bounds::literal(a).is_some_and(|v| super::bounds::literal(b) == Some(v))
+                }
+            };
+            let Some((index, rhs)) = prior.iter().enumerate().rev().find_map(|(index, stmt)| {
+                let Stmt::Set(dest, indices, rhs) = stmt else {
+                    return None;
+                };
+                (*dest == id
+                    && indices.len() == at.len()
+                    && indices.iter().zip(at).all(|(a, b)| same(a, b)))
+                .then_some((index, rhs))
+            }) else {
+                break;
+            };
+            if !at.is_empty() {
+                reaching.push(Reaching {
+                    id,
+                    store: index + 1,
+                    read: prior.len() + 1,
+                });
+            }
+            prior = &prior[..index];
+            expr = rhs;
+        }
+        let before = selectors.0.len();
+        let capture = if selectors.collect(effects, expr)
+            && (prior.len() == original || selectors.0.len() == before)
+        {
+            None
+        } else {
+            selectors.0.truncate(before);
+            Some(Capture::new(prior, effects, expr)?)
+        };
+        Some(Self { expr, capture })
+    }
+}
+
 struct Counted<'a> {
     id: usize,
     payload: &'a [Stmt],
-    amount: &'a Expr,
+    amount: Bound<'a>,
+    reaching: Vec<Reaching>,
     subtract: bool,
     selectors: Selectors<'a>,
     terminal_reads: usize,
@@ -68,7 +144,7 @@ struct Counted<'a> {
     leading: bool,
     interior: bool,
     after: bool,
-    stop: &'a Expr,
+    stop: Bound<'a>,
 }
 
 impl<'a> Counted<'a> {
@@ -124,14 +200,31 @@ impl<'a> Counted<'a> {
                 || (effects.transfer
                     && (after || (!leading && !matches!(amount, Expr::Literal(..)))))
                 || (!interior && effects.writes(id))
-                || !selectors.collect(bounds, stop)
             {
                 return None;
             }
-            let tests = selectors.0.len();
-            if !selectors.collect(bounds, amount) {
-                return None;
+            let mut prior = Vec::new();
+            if (after || !leading) && assignments(payload, &mut prior).is_none() {
+                prior.clear();
             }
+            let mut reaching = Vec::new();
+            let stop = Bound::resolve(
+                stop,
+                if after { &prior } else { &[] },
+                bounds,
+                &mut selectors,
+                &mut reaching,
+            )?;
+            let tests = selectors.0.len();
+            let end = if leading {
+                0
+            } else if interior {
+                prior.iter().position(|stmt| step(stmt, id).is_some())?
+            } else {
+                prior.len()
+            };
+            let amount =
+                Bound::resolve(amount, &prior[..end], bounds, &mut selectors, &mut reaching)?;
             let terminal_reads = if leading || interior {
                 tests
             } else {
@@ -141,6 +234,7 @@ impl<'a> Counted<'a> {
                 id,
                 payload,
                 amount,
+                reaching,
                 subtract,
                 selectors,
                 terminal_reads,
@@ -166,20 +260,18 @@ impl<'a> Counted<'a> {
 
 impl Emitter<'_, '_> {
     pub(super) fn counted_loop(&mut self, test: Option<&Expr>, body: &Stmt) -> Option<bool> {
-        let Some(plan) = Counted::parse(test, body) else {
+        let Some(mut plan) = Counted::parse(test, body) else {
             return Some(false);
         };
-        let Counted {
-            id,
-            stop,
-            amount,
-            enter,
-            ..
-        } = plan;
+        let (id, enter) = (plan.id, plan.enter);
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
-        let guarded = if plan.selectors.0.is_empty() {
+        let guarded = if plan.selectors.0.is_empty()
+            && plan.reaching.is_empty()
+            && plan.amount.capture.is_none()
+            && plan.stop.capture.is_none()
+        {
             None
         } else {
             let Some(pairs) = self.independent(
@@ -207,10 +299,15 @@ impl Emitter<'_, '_> {
             return Some(false);
         }
         let scaled = double && paired.is_some();
-        let (first, start_ok) = self.counter_value(&Expr::Scalar(id), scaled, None)?;
+        let (first, start_ok) = self.counter_value(&Expr::Scalar(id), None, scaled, None)?;
         // Effects has proved the complete expression invariant. Let the
         // scalar emitter evaluate it with R's ordinary type and value checks.
-        let (limit, stop_ok) = self.counter_value(stop, scaled, Some(enter))?;
+        let (limit, stop_ok) = self.counter_value(
+            plan.stop.expr,
+            plan.stop.capture.as_mut(),
+            scaled,
+            Some(enter),
+        )?;
         let end = self.b.create_block();
         let general = self.b.create_block();
         for valid in [start_ok, stop_ok].into_iter().flatten() {
@@ -221,7 +318,8 @@ impl Emitter<'_, '_> {
             let run = self.b.ins().icmp(enter, first, limit);
             self.loop_test(run, end);
         }
-        let (stride, valid) = self.counter_value(amount, scaled, None)?;
+        let (stride, valid) =
+            self.counter_value(plan.amount.expr, plan.amount.capture.as_mut(), scaled, None)?;
         if let Some(valid) = valid {
             self.loop_test(valid, general);
         }
@@ -230,7 +328,8 @@ impl Emitter<'_, '_> {
         } else {
             stride
         };
-        let literal = super::bounds::literal(amount).map(|x| if plan.subtract { -x } else { x });
+        let literal =
+            super::bounds::literal(plan.amount.expr).map(|x| if plan.subtract { -x } else { x });
         let unit = !scaled && matches!(literal, Some(1 | -1));
         let up = self.b.ins().icmp_imm_s(I::SignedGreaterThan, stride, 0);
         let progress = match enter {
@@ -293,13 +392,19 @@ impl Emitter<'_, '_> {
         if scaled {
             self.exact_progression(first, final_value, stride, general);
         }
-        if let Some(pairs) = guarded {
+        if let Some(mut pairs) = guarded {
+            for capture in [plan.amount.capture.take(), plan.stop.capture.take()]
+                .into_iter()
+                .flatten()
+            {
+                pairs.guard_capture(capture);
+            }
             self.check_counted_selectors(
                 &plan.selectors,
                 plan.terminal_reads,
+                &plan.reaching,
                 pairs,
-                (initial, terminal, stride),
-                count,
+                (initial, terminal, stride, count),
                 general,
             )?;
         }
@@ -355,13 +460,17 @@ impl Emitter<'_, '_> {
     fn counter_value(
         &mut self,
         expr: &Expr,
+        capture: Option<&mut Capture>,
         scaled: bool,
         test: Option<I>,
     ) -> Option<(Value, Option<Value>)> {
-        if !scaled && self.integer_expr(expr) {
+        if capture.is_none() && !scaled && self.integer_expr(expr) {
             return Some((self.integer_value(expr)?, None));
         }
-        let value = self.expr(expr)?;
+        let value = match capture {
+            Some(capture) => capture.evaluate(self)?,
+            None => self.expr(expr)?,
+        };
         if !scaled && value.1 == INTEGER {
             return Some((self.b.ins().fcvt_to_sint_sat(super::I64, value.0), None));
         }

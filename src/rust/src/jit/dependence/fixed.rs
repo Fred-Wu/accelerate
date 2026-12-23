@@ -22,6 +22,35 @@ pub(super) struct Fixed<'a> {
     statement: usize,
 }
 
+// A counted step or post-test may read scalar temporaries assigned
+// earlier in the body. Keep every selector read during replay,
+// including ones reached through other captured local definitions.
+pub(in crate::jit) struct Capture<'a> {
+    fixed: Fixed<'a>,
+    value: usize,
+    pub(super) selectors: Vec<(usize, Value, usize)>,
+}
+
+impl<'a> Capture<'a> {
+    pub(in crate::jit) fn new(body: &[&'a Stmt], effects: Effects, expr: &'a Expr) -> Option<Self> {
+        let mut fixed = Fixed::new(&[], effects, 64);
+        for &stmt in body {
+            fixed.scan(std::slice::from_ref(stmt));
+        }
+        fixed.statement += 1;
+        let value = fixed.visit(expr)?;
+        Some(Self {
+            fixed,
+            value,
+            selectors: Vec::new(),
+        })
+    }
+
+    pub(in crate::jit) fn evaluate(&mut self, e: &mut Emitter) -> Option<Number> {
+        self.fixed.evaluate(self.value, e, &mut self.selectors)
+    }
+}
+
 impl<'a> Fixed<'a> {
     pub(super) fn new(body: &'a [Stmt], effects: Effects, slots: usize) -> Self {
         let mut fixed = Self {

@@ -8,6 +8,13 @@ use std::mem::offset_of;
 #[derive(Default)]
 pub(in crate::jit) struct Selectors<'a>(pub(in crate::jit) Vec<(usize, &'a [Expr])>);
 
+#[derive(Clone, Copy)]
+pub(in crate::jit) enum ColumnUse {
+    Setup,
+    RowBound,
+    Cell,
+}
+
 // Each schedule describes all of its stores, including scalar setup and
 // results written between columns. Positions are zero based.
 pub(in crate::jit) enum Region {
@@ -16,7 +23,7 @@ pub(in crate::jit) enum Region {
         start: Value,
         end: Value,
         prefix: Option<Value>,
-        before_setup: bool,
+        last_use: ColumnUse,
         single: Value,
     },
     Tiles {
@@ -51,7 +58,7 @@ impl Region {
                 start,
                 end,
                 prefix,
-                before_setup,
+                last_use,
                 single,
             } => {
                 let last = e.b.ins().iadd_imm_s(end, -1);
@@ -59,12 +66,18 @@ impl Region {
                 let finished = e.b.ins().band(single, final_column);
                 let live = e.b.ins().icmp_imm_s(I::Equal, finished, 0);
                 let in_rows = e.b.ins().icmp(I::UnsignedLessThan, row, rows);
-                let mut inside = e.b.ins().band(in_rows, live);
+                let mut inside = if matches!(last_use, ColumnUse::Cell) {
+                    let last_row = e.b.ins().iadd_imm_s(rows, -1);
+                    let earlier = e.b.ins().icmp(I::UnsignedLessThan, row, last_row);
+                    e.b.ins().select(finished, earlier, in_rows)
+                } else {
+                    e.b.ins().band(in_rows, live)
+                };
                 if let Some(extra) = prefix {
                     let same = e.b.ins().icmp(I::Equal, row, extra);
                     // Setup reads precede the column-local store. The
                     // inner loop bound is evaluated after that store.
-                    let active = if before_setup {
+                    let active = if matches!(last_use, ColumnUse::Setup) {
                         e.b.ins().band(same, live)
                     } else {
                         same

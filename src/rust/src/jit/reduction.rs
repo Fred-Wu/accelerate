@@ -71,7 +71,9 @@ impl Emitter<'_, '_> {
             })?;
             pitch = [group, outer].into_iter().flatten().find_map(|j| {
                 let p = col.stride(j)?;
-                effects.with_counter(j).invariant(p).then_some((j, p))
+                selectors
+                    .collect(effects.with_counter(j), p)
+                    .then_some((j, p))
             });
             let counter = pitch.map(|(j, _)| j).or_else(|| col.counter());
             if !(group.is_some() && counter == group)

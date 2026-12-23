@@ -7,7 +7,7 @@ use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
 use crate::jit::{
     dependence::{
-        Effects, Region, Selectors,
+        ColumnUse, Effects, Region, Selectors,
         coordinates::{axis, cell, panel_row, pitched_cell},
     },
     lanes::Cells,
@@ -60,6 +60,7 @@ struct Setup<'a> {
     selectors: Selectors<'a>,
     linear_rows: Vec<&'a Expr>,
     pitches: Vec<(usize, &'a Expr)>,
+    pitch_selectors: Selectors<'a>,
 }
 
 pub(super) struct Update<'a> {
@@ -213,7 +214,7 @@ impl Emitter<'_, '_> {
                         return false;
                     };
                     if let Some(pitch) = pitch {
-                        if !effects.invariant(pitch) {
+                        if !setup.selectors.collect(effects, pitch) {
                             return false;
                         }
                         setup.pitches.push((id, pitch));
@@ -281,7 +282,7 @@ impl Emitter<'_, '_> {
             let Some(pitch) = pitched_cell(at, row, col) else {
                 return false;
             };
-            if !effects.invariant(pitch) {
+            if !setup.pitch_selectors.collect(effects, pitch) {
                 return false;
             }
             setup.pitches.push((id, pitch));
@@ -402,7 +403,9 @@ impl Emitter<'_, '_> {
             (start, len, None)
         };
         let rows = self.sequence_len(plan.rows)?;
-        let prefix = if !(plan.selectors.0.is_empty() && plan.setup.selectors.0.is_empty())
+        let prefix = if !(plan.selectors.0.is_empty()
+            && plan.setup.selectors.0.is_empty()
+            && plan.setup.pitch_selectors.0.is_empty())
             && let [_, Stmt::Set(_, at, _)] = plan.prefix
         {
             let (row, _) = panel_row(plan.dst, at, plan.j)?;
@@ -426,7 +429,7 @@ impl Emitter<'_, '_> {
         } else {
             self.b.ins().icmp(I::Equal, zero, zero)
         };
-        let writes = |before_setup| {
+        let writes = |last_use| {
             [(
                 plan.dst,
                 Region::Columns {
@@ -434,18 +437,23 @@ impl Emitter<'_, '_> {
                     start,
                     end: len,
                     prefix,
-                    before_setup,
+                    last_use,
                     single,
                 },
             )]
         };
-        let regions = writes(false);
+        let regions = writes(ColumnUse::RowBound);
         let mut safe = plan.selectors.outside(self, &regions)?;
-        if let Some(clear) = plan.setup.selectors.outside(self, &writes(true))? {
-            safe = Some(match safe {
-                Some(prior) => self.b.ins().band(prior, clear),
-                None => clear,
-            });
+        for (selectors, last_use) in [
+            (&plan.setup.selectors, ColumnUse::Setup),
+            (&plan.setup.pitch_selectors, ColumnUse::Cell),
+        ] {
+            if let Some(clear) = selectors.outside(self, &writes(last_use))? {
+                safe = Some(match safe {
+                    Some(prior) => self.b.ins().band(prior, clear),
+                    None => clear,
+                });
+            }
         }
         if let Some(clear) = plan.pass_selectors.outside(self, &regions)? {
             let pass_safe = self.b.ins().bor(single, clear);

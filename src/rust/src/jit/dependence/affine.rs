@@ -38,11 +38,17 @@ enum Axis {
 }
 
 #[derive(Clone, Copy)]
-struct Store {
-    statement: usize,
-    id: usize,
-    location: Location,
-    value: Option<usize>,
+enum Stored {
+    Stable(usize),
+    Forwarded(Term),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Store {
+    pub(super) statement: usize,
+    pub(super) id: usize,
+    pub(super) location: Location,
+    value: Option<Stored>,
 }
 
 pub(super) struct Terms<'a> {
@@ -52,9 +58,10 @@ pub(super) struct Terms<'a> {
     scaled: bool,
     effects: Effects,
     definitions: Vec<Option<(Term, i32)>>,
-    stores: Vec<Store>,
+    pub(super) stores: Vec<Store>,
     prepared: Vec<(&'a Expr, Term)>,
     nodes: Vec<(Axis, Option<Span>)>,
+    positions: Vec<Option<Span>>,
     pub(super) selectors: Vec<(usize, Value, usize)>,
     pub(super) statement: usize,
 }
@@ -77,6 +84,7 @@ impl<'a> Terms<'a> {
             stores: Vec::new(),
             prepared: Vec::new(),
             nodes: Vec::new(),
+            positions: Vec::new(),
             selectors: Vec::new(),
             statement: 0,
         }
@@ -102,6 +110,7 @@ impl<'a> Terms<'a> {
             .position(|(x, _)| *x == axis)
             .unwrap_or_else(|| {
                 self.nodes.push((axis, None));
+                self.positions.push(None);
                 self.nodes.len() - 1
             });
         let (fixed, unit, shift) = match axis {
@@ -140,12 +149,26 @@ impl<'a> Terms<'a> {
         self.definitions[id].is_some()
     }
 
-    pub(super) fn store(&mut self, id: usize, location: Location, rhs: &Expr) {
+    fn reads_prior_store(&self, id: usize) -> bool {
+        self.fixed
+            .reads_prior_store(id, |slot| self.stores.iter().any(|s| s.id == slot))
+    }
+
+    pub(super) fn store(&mut self, e: &Emitter, id: usize, location: Location, rhs: &'a Expr) {
+        let value = self.fixed.lookup(rhs).and_then(|i| {
+            if self.reads_prior_store(i) {
+                self.parse(e, rhs)
+                    .filter(|t| t.fixed)
+                    .map(Stored::Forwarded)
+            } else {
+                Some(Stored::Stable(i))
+            }
+        });
         self.stores.push(Store {
             statement: self.statement,
             id,
             location,
-            value: self.fixed.lookup(rhs),
+            value,
         });
     }
 
@@ -230,9 +253,7 @@ impl<'a> Terms<'a> {
             // subexpressions use the ordinary checked scalar evaluator.
             Expr::Literal(..) | Expr::Unary(..) | Expr::Call(..) | Expr::Binary(..)
                 if let Some(id) = self.fixed.lookup(x)
-                    && !self
-                        .fixed
-                        .reads_prior_store(id, |slot| self.stores.iter().any(|s| s.id == slot)) =>
+                    && !self.reads_prior_store(id) =>
             {
                 Axis::Invariant(id)
             }
@@ -314,7 +335,8 @@ impl<'a> Terms<'a> {
                 }
                 // Forward stable stores in statement order. Compare
                 // physical cells so linear and matrix spellings agree.
-                // A varying intervening write invalidates earlier versions.
+                // A moving store can obscure an earlier version only
+                // if it actually visits this cell in the packed range.
                 let mut value = initial;
                 let mut observed = offset;
                 for i in 0..self.stores.len() {
@@ -325,18 +347,40 @@ impl<'a> Terms<'a> {
                     if store.id != id {
                         continue;
                     }
-                    if !store.location.fixed() {
-                        value = initial;
-                        observed = offset;
-                        continue;
-                    }
-                    let pos = self.span(store.location, e, index, id, tail)?.first;
-                    let same = e.b.ins().icmp(I::Equal, pos, offset);
+                    let span = self.span(store.location, e, index, id, tail)?;
+                    let stationary = e.b.ins().icmp_imm_s(I::Equal, span.step, 0);
+                    let same = if store.location.fixed() {
+                        e.b.ins().icmp(I::Equal, span.first, offset)
+                    } else {
+                        let lo = e.b.ins().smin(span.first, span.last);
+                        let hi = e.b.ins().smax(span.first, span.last);
+                        let delta = e.b.ins().isub(offset, lo);
+                        let range = e.b.ins().isub(hi, lo);
+                        let inside = e.b.ins().icmp(I::UnsignedLessThanOrEqual, delta, range);
+                        let stride = e.b.ins().iabs(span.step);
+                        let one = e.b.ins().iconst(I64, 1);
+                        let divisor = e.b.ins().umax(one, stride);
+                        let rest = e.b.ins().urem(delta, divisor);
+                        let aligned = e.b.ins().icmp_imm_s(I::Equal, rest, 0);
+                        e.b.ins().band(inside, aligned)
+                    };
                     let (next, source) = if let Some(v) = store.value {
-                        let n = self.fixed.evaluate(v, e, &mut self.selectors)?;
+                        let n = match v {
+                            Stored::Stable(i) => self.fixed.evaluate(i, e, &mut self.selectors)?.0,
+                            Stored::Forwarded(t) => {
+                                let n = self.evaluate(t, e, index, tail)?.first;
+                                if self.scaled {
+                                    e.tick_value(n)
+                                } else {
+                                    e.b.ins().fcvt_from_sint(F64, n)
+                                }
+                            }
+                        };
                         // A forwarded selector has no dependency on the
                         // incoming buffer. -1 is outside all legal spans.
-                        (n.0, e.b.ins().iconst(I64, -1))
+                        let absent = e.b.ins().iconst(I64, -1);
+                        let src = e.b.ins().select(stationary, absent, offset);
+                        (n, src)
                     } else {
                         (initial, offset)
                     };
@@ -452,6 +496,21 @@ impl<'a> Terms<'a> {
     // spacing cannot decrease and all ties still round to that integer
     // plus the step. Intermediate expressions retain their own proofs.
     fn positions(&mut self, term: Term, e: &mut Emitter, index: Span, tail: Block) -> Option<Span> {
+        if let Some(span) = self.positions[term.id] {
+            return Some(span);
+        }
+        let span = self.compute_positions(term, e, index, tail)?;
+        self.positions[term.id] = Some(span);
+        Some(span)
+    }
+
+    fn compute_positions(
+        &mut self,
+        term: Term,
+        e: &mut Emitter,
+        index: Span,
+        tail: Block,
+    ) -> Option<Span> {
         if !self.scaled {
             return self.evaluate(term, e, index, tail);
         }

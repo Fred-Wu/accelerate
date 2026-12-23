@@ -15,7 +15,8 @@ use super::{
 };
 use crate::LOGICAL;
 use affine::{Location, Span, Terms};
-pub(super) use effects::{Effects, Region, Selectors};
+pub(super) use effects::{ColumnUse, Effects, Region, Selectors};
+pub(super) use fixed::Capture;
 use fixed::Fixed;
 
 #[derive(Default)]
@@ -71,6 +72,18 @@ pub(super) struct Loop<'a> {
     terms: Terms<'a>,
     counter: usize,
     step_at: usize,
+}
+
+pub(super) struct Reaching {
+    pub id: usize,
+    pub store: usize,
+    pub read: usize,
+}
+
+impl Loop<'_> {
+    pub(super) fn guard_capture(&mut self, capture: Capture) {
+        self.terms.selectors.extend(capture.selectors);
+    }
 }
 
 impl Emitter<'_, '_> {
@@ -151,7 +164,7 @@ impl Emitter<'_, '_> {
                     return None;
                 }
                 if let Some((rhs, _)) = assignment {
-                    terms.store(id, location, rhs);
+                    terms.store(self, id, location, rhs);
                 }
                 let register = addresses
                     .iter()
@@ -327,18 +340,18 @@ impl Emitter<'_, '_> {
         }
     }
 
-    // A bound read from a writable buffer can be used for the trip count
-    // only if it and every selector used by the writes remain untouched.
+    // Check both the stored definitions reaching a step or post-test
+    // and the incoming selectors used to prove the iteration count.
     pub(super) fn check_counted_selectors(
         &mut self,
         selectors: &Selectors,
         terminal_reads: usize,
+        reaching: &[Reaching],
         mut pairs: Loop,
-        range: (Value, Value, Value),
-        count: Value,
+        range: (Value, Value, Value, Value),
         general: Block,
     ) -> Option<()> {
-        let (first, last, step) = range;
+        let (first, last, step, count) = range;
         let index = Span { first, last, step };
         let real_pair = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, count, 1);
         self.loop_test(real_pair, general);
@@ -347,6 +360,31 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|a| pairs.terms.span(a.location, self, index, a.id, general))
             .collect::<Option<_>>()?;
+        for source in reaching {
+            let store = pairs
+                .terms
+                .stores
+                .iter()
+                .find(|s| s.statement == source.store)?;
+            let position = |loc| {
+                pairs
+                    .addresses
+                    .iter()
+                    .position(|a| a.id == source.id && a.location == loc)
+            };
+            let value = spans[position(store.location)?].first;
+            for other in &pairs.terms.stores {
+                if other.id == source.id
+                    && other.statement > source.store
+                    && other.statement < source.read
+                {
+                    let span = spans[position(other.location)?];
+                    let delta = self.b.ins().isub(span.first, value);
+                    let clear = self.disjoint(delta, span.step, count);
+                    self.loop_test(clear, general);
+                }
+            }
+        }
         for (index, &(id, at)) in selectors.0.iter().enumerate() {
             let last = if index < terminal_reads {
                 usize::MAX

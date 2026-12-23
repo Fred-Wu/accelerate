@@ -73,9 +73,10 @@ impl Emitter<'_, '_> {
         let body_effects = Effects::inspect(stmts);
         let effects = body_effects.with_counter(j);
         let mut pitches = Vec::new();
+        let mut bounds = Selectors::default();
         for input in [left, right, group.output] {
             if let Some((_, pitch)) = input.pitch {
-                if !effects.invariant(pitch) {
+                if !bounds.collect(effects, pitch) {
                     return None;
                 }
                 pitches.push((input.id, pitch));
@@ -112,7 +113,7 @@ impl Emitter<'_, '_> {
                 if input.id == dst
                     && let Some((_, pitch)) = input.pitch
                 {
-                    if !effects.invariant(pitch) {
+                    if !selectors.collect(effects, pitch) {
                         return None;
                     }
                     pitches.push((input.id, pitch));
@@ -174,7 +175,6 @@ impl Emitter<'_, '_> {
         let Sequence::Count(rows) = group.rows else {
             return None;
         };
-        let mut bounds = Selectors::default();
         let mut widths = Selectors::default();
         if !bounds.collect(effects, rows)
             || (!triangular && !widths.collect(effects, count))
