@@ -1,5 +1,8 @@
 //! Rectangular matrix updates. A row input is shared across columns,
 //! a column input across rows, and a matrix input belongs to one cell.
+mod fixed;
+mod registers;
+
 use super::simd::{self, Input};
 use super::{
     DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, LoopIndex, MEM, Slot, Stmt, UNBOUND, Value,
@@ -14,6 +17,9 @@ const PANEL_ROWS: i64 = 512;
 const BLOCK_ROWS: i64 = 32_768;
 const COLUMNS: i64 = 4;
 const REGISTER_ROWS: i64 = 2;
+// Bound the size of the straight-line code. Wider y[j,k] also benefits
+// from revisiting neighboring columns before striding through every k.
+const REGISTER_COLUMNS: i64 = 16;
 // A short panel covers at most 4 KiB of output. Limit the number of
 // simultaneous input columns when successive passes read y[j, k].
 const SHORT_ROWS: i64 = 128;
@@ -109,13 +115,8 @@ impl UpdateShape {
 
 // Estimate from prepared values only. Evaluating a computed bound here
 // would duplicate work and could change R's evaluation order.
-fn update_shape(
-    outer: &Sequence,
-    columns: Option<&Sequence>,
-    rows: &Sequence,
-    slots: &[Slot],
-) -> Option<UpdateShape> {
-    let count = |seq: &Sequence| match seq {
+fn prepared_count(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
+    match seq {
         Sequence::Count(Expr::Literal(n, _)) => Some(*n as u64),
         Sequence::Count(Expr::Scalar(id)) => Some(slots[*id].scalar as u64),
         Sequence::Count(Expr::Size(op, id)) => match op.as_str() {
@@ -125,7 +126,16 @@ fn update_shape(
             _ => None,
         },
         _ => None,
-    };
+    }
+}
+
+fn update_shape(
+    outer: &Sequence,
+    columns: Option<&Sequence>,
+    rows: &Sequence,
+    slots: &[Slot],
+) -> Option<UpdateShape> {
+    let count = |seq| prepared_count(seq, slots);
     let outer = count(outer)?;
     let (columns, passes) = match columns {
         Some(width) => (count(width)?, Some(outer)),
@@ -343,16 +353,21 @@ impl Emitter<'_, '_> {
         let split = self.b.ins().iadd(start, full);
         let columns = (start, split, len);
         if let Some(pass) = pass {
+            let done = self.b.create_block();
+            self.fixed_update(&plan, rows, len, pass, done)?;
             let short = self
                 .b
                 .ins()
                 .icmp_imm_s(I::UnsignedLessThanOrEqual, rows, REGISTER_ROWS);
-            let narrow = self.b.ins().icmp_imm_s(I::Equal, full, 0);
+            let narrow = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThanOrEqual, len, REGISTER_COLUMNS);
             let fits = self.b.ins().band(short, narrow);
             let blocked = self.b.create_block();
-            let done = self.b.create_block();
             self.loop_test(fits, blocked);
-            self.register_columns(&mut plan, rows, len, pass)?;
+            self.count_register_columns(len);
+            self.register_columns(&mut plan, rows, full, len, pass)?;
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(blocked);
             let (height, step) = self.panel_shape(&plan, rows, full, pass.end);
@@ -384,6 +399,12 @@ impl Emitter<'_, '_> {
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
         self.assign_integer(plan.j, len)
+    }
+
+    fn count_register_columns(&mut self, columns: Value) {
+        let previous = self.b.use_var(self.register_columns);
+        let total = self.b.ins().iadd(previous, columns);
+        self.b.def_var(self.register_columns, total);
     }
 
     // The access patterns belong to the kernel. The extents can change on
@@ -506,91 +527,6 @@ impl Emitter<'_, '_> {
         self.b.def_var(counter, next);
         let finished = self.b.ins().icmp(I::Equal, next, pass.end);
         self.loop_test(finished, header);
-        Some(())
-    }
-
-    // One or two rows fit in a register. For a single row both lanes
-    // read the same valid element, including at the end of a buffer.
-    fn load_pair(&mut self, base: Value, last: Value) -> Value {
-        let high = self.b.ins().iadd(base, last);
-        let lo = self.b.ins().load(F64, MEM, base, 0);
-        let hi = self.b.ins().load(F64, MEM, high, 0);
-        let pair = self.b.ins().splat(F64X2, lo);
-        self.b.ins().insertlane(pair, hi, 1)
-    }
-
-    // With no full column group and at most one pair of rows, keep the
-    // destination in a register through all passes. Check every update.
-    fn register_columns(
-        &mut self,
-        plan: &mut Update,
-        rows: Value,
-        len: Value,
-        pass: Passes,
-    ) -> Option<()> {
-        let previous = self.b.use_var(self.register_columns);
-        let total = self.b.ins().iadd(previous, len);
-        self.b.def_var(self.register_columns, total);
-        let zero = self.b.ins().iconst(I64, 0);
-        let last = self.b.ins().iadd_imm_s(rows, -1);
-        let bytes = self.b.ins().imul_imm_s(last, 8);
-        let pos = self.counter(zero);
-        let top = self.loop_header();
-        let j = self.b.use_var(pos);
-        let dst = self.column_base(plan.dst, j);
-        let initial = self.load_pair(dst, bytes);
-        let value = self.b.declare_var(F64X2);
-        self.b.def_var(value, initial);
-
-        // Capture inputs that stay fixed for this column before entering
-        // the pass loop. Only the destination feeds the next iteration.
-        for (id, source) in plan.sources.iter().copied().enumerate() {
-            let input = match source {
-                Some(Source::Cell) if id != plan.dst => {
-                    let base = self.column_base(id, j);
-                    self.load_pair(base, bytes)
-                }
-                Some(Source::Row) => {
-                    let base = self.element_address(id, zero);
-                    self.load_pair(base, bytes)
-                }
-                Some(s @ (Source::Column | Source::Scalar)) => self.column_value(s, id, j, None)?,
-                _ => continue,
-            };
-            plan.pairs.inputs[id] = Input::Packed(input);
-        }
-        self.begin_pairs();
-        self.each_pass(pass, |this, k| {
-            plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(value));
-            for (id, source) in plan.sources.iter().copied().enumerate() {
-                let input = match source {
-                    Some(Source::RowByPass) => {
-                        let base = this.column_base(id, k);
-                        this.load_pair(base, bytes)
-                    }
-                    Some(s @ (Source::ColumnByPass | Source::PassByColumn)) => {
-                        this.column_value(s, id, j, Some(k))?
-                    }
-                    _ => continue,
-                };
-                plan.pairs.inputs[id] = Input::Packed(input);
-            }
-            let values = this.packed_values(&plan.pairs, zero)?;
-            let result = this.scalar_value(values[plan.dst]);
-            this.b.def_var(value, result);
-            Some(())
-        })?;
-        self.finish_pairs()?;
-        let result = self.b.use_var(value);
-        let lo = self.b.ins().extractlane(result, 0);
-        let hi = self.b.ins().extractlane(result, 1);
-        let high = self.b.ins().iadd(dst, bytes);
-        self.b.ins().store(MEM, lo, dst, 0);
-        self.b.ins().store(MEM, hi, high, 0);
-        let next = self.b.ins().iadd_imm_s(j, 1);
-        self.b.def_var(pos, next);
-        let done = self.b.ins().icmp(I::Equal, next, len);
-        self.loop_test(done, top);
         Some(())
     }
 

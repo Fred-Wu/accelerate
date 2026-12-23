@@ -96,3 +96,32 @@ check(function(n) {
     for (i in seq_len(n)) s <- s + runif(1)
     s
 }, 100000000L)
+
+# Interrupt repeated invocations of a specialized five-column update.
+# Even completed inner rectangles must not contribute to the failed call.
+local({
+    a <- matrix(1, 1L, 5L)
+    x <- matrix(1, 1L, 65538L)
+    y <- matrix(1, 5L, ncol(x))
+    g <- accelerate(function(a, x, y, n) {
+        for (batch in seq_len(n))
+            for (k in seq_len(ncol(x)))
+                for (j in seq_len(ncol(a)))
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[j, k]
+        a
+    })
+    run <- function(n) {
+        force(n)
+        g(a, x, y, n)
+    }
+    expected <- a + ncol(x)
+    stopifnot(identical(run(1L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["fixed_updates"] == 1)
+    result <- limited(run, 100000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+})

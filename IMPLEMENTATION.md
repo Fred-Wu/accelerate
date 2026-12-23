@@ -1,4 +1,4 @@
-# accelerate 0.0.3
+# accelerate 0.0.4
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.3.tar.gz
+R CMD check accelerate_0.0.4.tar.gz
 ```
 
 ```r
@@ -161,7 +161,11 @@ A single pass uses blocks of up to 32,768 rows to reuse the row inputs across co
 
 For a rectangular outer loop over `k`, an update such as `a[i, j] <- a[i, j] + x[i, k] * y[k, j]` can reuse the output as well. Only a nest without intervening statements and with invariant inner counts can use this traversal. Each cell receives its updates in increasing `k` order, with separate multiplication and addition.
 
-The cached kernel chooses the traversal on each call. With one or two rows and fewer than four columns, each output column fits in one SIMD register. The kernel loads the column once, applies all passes in order and stores the result after checking both lanes. For a single row both lanes address the same element. The pass loop polls for interrupts even when the entire calculation fits in one column.
+When the compiler sees this exact product or the `y[j, k]` variant, `jit/updates/fixed.rs` specialises the code for the initial rectangle if it has one to four rows and one to 16 columns. The compiler uses dimensions already available at loop entry. It checks the logical dimensions and any assumed storage strides on every call. The number of passes and the column stride of `y[k, j]` remain dynamic. A different shape reuses the general code in the same kernel. Shapes do not enter the cache key.
+
+A tile holds at most eight two-lane running sums. Its maximum width is 16 columns for one row, eight for two rows and four for three or four rows. Full tiles share one pass loop and a partial tile has its own. Each pass loads the relevant elements of `x[, k]` once per tile. A pair of rows occupies one vector in each column. In an odd final row, adjacent columns share a vector. Only an unpaired final cell needs a scalar accumulator. For this recurrence any NaN persists through all subsequent additions, so the kernel checks each sum before storing it in the private output. A failed check discards the whole call.
+
+The general path in `jit/updates/registers.rs` keeps one or two rows and up to 16 columns in registers in groups of four columns. It handles remaining columns individually. For a single row, both lanes of an individual column address the same valid element. This path also handles other supported expressions and padded storage. It checks every assignment. Both paths poll for interrupts in the pass loop.
 
 For larger rectangles the kernel applies all passes to a panel of up to 512 rows and four columns before advancing. With at most 128 rows and an input indexed as `y[j, k]`, it runs up to eight passes at a time so adjacent columns reuse nearby values of `y`. An input indexed as `y[k, j]` is already contiguous across passes. With more than 512 rows, fewer than four output columns and an input indexed as `x[i, k]`, the kernel completes one full-height pass at a time to read each input column contiguously.
 
@@ -182,7 +186,9 @@ The compiler uses ordinary indexed loops up to the first matching assignment lim
 
 Larger updates and those with unknown counts use the adaptive kernel. Both paths check bounds during execution. Functions and inner plans that an enclosing R loop can run repeatedly use the adaptive kernel.
 
-The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
+The internal `update_panels` counter records each column group or individual remaining column processed for one row block and one batch of passes. Each column held in a register across all passes contributes one to both `update_panels` and `register_columns`. Each execution of a specialized rectangle adds one to `fixed_updates`. Only successful native calls contribute to these totals. The `compact_kernels` counter reports how many cached kernels were compiled with the small standalone update policy, even if a runtime check later required R fallback.
+
+`tools/benchmark-update-width.R` compares the first observed shape with the general path for both input layouts. It measures cached execution and reports JIT compilation time separately. The general path is selected by warming a separate copy of the function on a 5 × 1 output outside the specialised range.
 
 ### Partial compilation
 

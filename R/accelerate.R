@@ -244,7 +244,8 @@ dispatch_loop <- function(ptr, original, plain) {
 # Internal counters distinguish native execution from a correct R fallback.
 loop_stats <- function(f) {
     counters <- c("kernels", "runs", "retries", "compile_seconds")
-    native <- c(counters, "simd_elements", "update_panels", "register_columns", "compact_kernels")
+    native <- c(counters, "simd_elements", "update_panels", "register_columns", "compact_kernels",
+                "fixed_updates")
     helper <- c(counters, "iterations", "direct", "inlined")
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
