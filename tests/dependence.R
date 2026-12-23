@@ -516,9 +516,57 @@ local({
         for (i in seq(0.5, 5, by = 0.5)) x[2 * i] <- x[2 * i] / 3
         list(x, i)
     })
-    fractional(0L, x)
+    fractional(10L, x)
 
-    # A divisor must divide both the initial value and the difference.
+    # Fractional counters can have an exact integral address progression.
+    # Verify signed steps, computed limits, odd tails and data uses.
+    dyadic <- verify(function(x, from, to, by) {
+        for (i in seq.int(from, to, by = by)) {
+            j <- 4 * i
+            x[j] <- x[j] + i
+        }
+        list(x, i, j)
+    })
+    dyadic(19L, x, 0.25, 4.75, 0.25)
+    dyadic(18L, x, 4.75, 0.5, -0.25)
+    dyadic(10L, x, 5, 0.25, -0.5)
+    precise_repeat <- verify(function(x, step) {
+        i <- 5
+        repeat {
+            x[4 * i] <- x[4 * i] + i
+            i <- i - step
+            if (i <= 0) break
+        }
+        list(x, i)
+    })
+    precise_repeat(20L, x, 0.25)
+    precise_repeat(10L, x, 0.5)
+    precise_while <- verify(function(x, step) {
+        i <- 0
+        while (i < 5) {
+            i <- i + step
+            j <- 4 * i
+            x[j] <- i
+        }
+        list(x, i, j)
+    })
+    precise_while(20L, x, 0.25)
+    precise_while(10L, x, 0.5)
+    # An inexact decimal counter must keep R's repeated additions.
+    rounded <- verify(function(x, step) {
+        i <- 0
+        while (i < 1) {
+            x[1L] <- i
+            i <- i + step
+        }
+        list(x, i)
+    })
+    for (step in c(0.25, 0.1, 0.125)) {
+        s <- rounded(if (step == 0.1) 0L else 1 / step, x, step)
+        stopifnot(s["kernels"] == 1)
+    }
+
+    # Fractional intermediates are valid when the final address is integral.
     divided <- verify(function(x, d) {
         for (i in seq.int(2L, 20L, by = 2L)) {
             j <- i / d + length(x) / 2
@@ -535,7 +583,50 @@ local({
         list(x, i, j)
     })
     fractional_term(10L, x, 2)
-    fractional_term(0L, x, 4)
+    fractional_term(10L, x, 4)
+
+    # A fixed remainder makes both floor division and modulo affine.
+    # With a different divisor this same loop has changing remainders.
+    quotient <- verify(function(x, y, d) {
+        for (i in seq.int(2L, 20L, by = 2L)) {
+            j <- i %/% d + 1L
+            r <- (i - 1L) %% d
+            y[j] <- x[i] + r
+        }
+        list(y, i, j, r)
+    })
+    for (d in c(2L, 3L, 1L, 2L)) {
+        s <- quotient(if (d == 3L) 0L else 10L, x, x, d)
+        stopifnot(s["kernels"] == 1)
+    }
+    quotient(10L, x, x, 2)
+    signed_division <- verify(function(x, d) {
+        for (i in 10L:1L) {
+            k <- -4L * i + 1L
+            j <- k %/% d
+            x[21L + j] <- x[21L + k %/% d] + k %% d
+        }
+        list(x, i, j)
+    })
+    for (d in c(-2L, 2L, -4L, 4L)) signed_division(10L, x, d)
+    direct_division <- verify(function(x, d) {
+        for (i in seq.int(19L, 1L, by = -2L))
+            x[1L + i %/% d] <- x[1L + i %/% d] + i
+        x
+    })
+    direct_division(10L, x, 2L)
+    direct_division(0L, x, 3L)
+
+    fraction_division <- verify(function(x, d) {
+        for (i in seq(0.25, 5, by = 0.5)) {
+            j <- i %/% d + 1L
+            r <- i %% d
+            x[j] <- x[j] + r
+        }
+        list(x, i, j, r)
+    })
+    fraction_division(10L, x, 0.5)
+    fraction_division(0L, x, 1)
 
     increments <- verify(function(x, by) {
         i <- 1L
@@ -566,7 +657,7 @@ local({
         list(x, i)
     })
     for (delta in c(1, 0.5, 2)) {
-        s <- variable_step(if (delta == 0.5) 0L else 10L / delta, x, delta)
+        s <- variable_step(if (delta == 0.5) 19L else 10L / delta, x, delta)
         stopifnot(s["kernels"] == 1)
     }
 
@@ -711,7 +802,7 @@ local({
     overwritten(0L, x, c(2L, 2L, 1L, 3L))
 
     # Invariant bounds include dimension arithmetic and fixed selectors.
-    # A fractional limit uses the original test on the same cached kernel.
+    # A fractional comparison still defines an exact set of counter values.
     computed <- verify(function(x) {
         i <- 1L
         while (i <= length(x) - 1L) {
@@ -731,9 +822,34 @@ local({
         list(a, i, j)
     })
     for (skip in c(5, 5.5, 4)) {
-        s <- bound(if (skip == 5.5) 0L else 4L, a, c(skip, 1))
+        s <- bound(ceiling(nrow(a) - skip), a, c(skip, 1))
         stopifnot(s["kernels"] == 1)
     }
+    endpoint <- verify(function(x, to, step) {
+        for (i in seq(1, to, by = step)) x[i] <- i
+        list(x, i)
+    })
+    for (to in c(10, 10.5, 10.1)) {
+        endpoint(10L, x, to, 1)
+        endpoint(5L, x, to, 2)
+    }
+    # R clips an overshoot within the sequence length tolerance.
+    clipped <- verify(function(x, to, step) {
+        for (i in seq(1, to, by = step)) x[1L] <- i
+        list(x, i)
+    })
+    clipped(0L, x, 10 - 1e-11, 1)
+    clipped(0L, x, -8 + 1e-11, -1)
+    clipped(10L, x, -8.1, -1)
+    decimal_limit <- verify(function(x, to) {
+        i <- 0
+        while (i < to) {
+            x[4 * i + 1] <- i
+            i <- i + 0.25
+        }
+        list(x, i)
+    })
+    for (to in c(2.1, 2.5, 2.6, 3)) decimal_limit(ceiling(4 * to), x, to)
     prior <- verify(function(x) {
         i <- length(x)
         repeat {

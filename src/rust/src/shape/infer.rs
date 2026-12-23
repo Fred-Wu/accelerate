@@ -85,7 +85,7 @@ impl Inference<'_> {
     }
 
     fn call(&mut self, target: &Target, args: &[Expr]) -> Option<Shape> {
-        if target.arithmetic {
+        if target.arithmetic.is_some() {
             let [a, b] = args else { return None };
             return self.expr(a)?.combine(self.expr(b)?);
         }

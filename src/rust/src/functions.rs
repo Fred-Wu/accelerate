@@ -9,14 +9,20 @@ pub enum Adjustment {
     BesselScale,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    Power,
+    Quotient,
+    Remainder,
+}
+
 pub struct Target {
     pub native: Native,
     pub source_order: Vec<usize>,
     pub draw_kind: Option<i32>,
     pub adjustment: Option<Adjustment>,
     pub preserve_integer: bool,
-    pub arithmetic: bool,
-    pub power: bool,
+    pub arithmetic: Option<Arithmetic>,
     pub pure_numeric: bool,
     pub callable: Option<usize>,
 }
@@ -171,7 +177,7 @@ impl Function {
     // duplicate names, missing required arguments and dots stay with R.
     pub fn arguments(&mut self, call: &Robj) -> Option<Vec<Argument>> {
         let params: Vec<_> = self.params.iter().map(|(name, _)| name.as_str()).collect();
-        let values = match_arguments(call, &params, self.target.arithmetic)?;
+        let values = match_arguments(call, &params, self.target.arithmetic.is_some())?;
         // Eager primitives evaluate supplied expressions in source order.
         // Closures (including stats wrappers) force promises in their bodies.
         if self.primitive && !values.iter().flatten().map(|v| v.0).is_sorted() {
@@ -369,9 +375,12 @@ pub fn resolve(record: Record) -> Option<Function> {
             adjustment: None,
             callable: None,
             pure_numeric: false,
-            power: matches!(binding, Binding::Base) && name.as_str() == "^",
-            arithmetic: matches!(binding, Binding::Base)
-                && matches!(name.as_str(), "^" | "%%" | "%/%"),
+            arithmetic: match (&binding, name.as_str()) {
+                (Binding::Base, "^") => Some(Arithmetic::Power),
+                (Binding::Base, "%/%") => Some(Arithmetic::Quotient),
+                (Binding::Base, "%%") => Some(Arithmetic::Remainder),
+                _ => None,
+            },
             preserve_integer: matches!(binding, Binding::Base)
                 && matches!(name.as_str(), "abs" | "%%" | "%/%"),
         },

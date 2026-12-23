@@ -103,7 +103,7 @@ fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
                 initial_reads(b, inputs);
             }
         }
-        Expr::Call(target, args) if target.arithmetic || args.len() == 1 => {
+        Expr::Call(target, args) if target.arithmetic.is_some() || args.len() == 1 => {
             for arg in args {
                 if !initial_reads(arg, inputs) {
                     break;

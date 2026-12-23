@@ -3,7 +3,10 @@
 //! addresses in one R binding can therefore have separate registers.
 use super::{DOUBLE, Emitter, Expr, F, F64, I, I64, InstBuilder, Number, Stmt, Value, size_offset};
 use crate::jit::{lanes::Cells, range::LoopCost};
-use crate::{INTEGER, functions::Target};
+use crate::{
+    INTEGER,
+    functions::{Arithmetic, Target},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Input {
@@ -12,7 +15,8 @@ pub(super) enum Input {
     Counter {
         first: Value,
         step: Value,
-        origin: Option<(Value, bool)>,
+        origin: Option<Value>,
+        ticks: bool,
     },
     Buffer(Stream),
     Shared(usize),
@@ -83,7 +87,11 @@ pub(super) struct Plan<'a> {
 
 pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> {
     match args {
-        [base, Expr::Literal(2., DOUBLE | INTEGER)] if target.power => Some(base),
+        [base, Expr::Literal(2., DOUBLE | INTEGER)]
+            if target.arithmetic == Some(Arithmetic::Power) =>
+        {
+            Some(base)
+        }
         _ => None,
     }
 }
@@ -92,7 +100,7 @@ pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> 
 // NaN through to the assignment can use the shared validity mask.
 enum Operand<'a> {
     Constant(f64),
-    Broadcast(&'a Expr, i32),
+    Prepared(&'a Expr, i32),
     Register(usize),
     Size(usize, usize),
     Integer(Box<Self>),
@@ -120,7 +128,14 @@ impl<'a> Operand<'a> {
             }
             Expr::Scalar(id) => return access(*id, &[]).map(register),
             Expr::Element(id, at) => return access(*id, at).map(register),
-            Expr::Call(target, args) if fixed() => {
+            Expr::Call(target, args)
+                if fixed()
+                    || (indexed.is_some()
+                        && matches!(
+                            target.arithmetic,
+                            Some(Arithmetic::Quotient | Arithmetic::Remainder)
+                        )) =>
+            {
                 let mut kind = DOUBLE;
                 if target.preserve_integer {
                     kind = INTEGER;
@@ -128,7 +143,7 @@ impl<'a> Operand<'a> {
                         kind = kind.max(Self::bind(arg, cost, indexed, access)?.1);
                     }
                 }
-                return Some((Self::Broadcast(expr, kind), kind));
+                return Some((Self::Prepared(expr, kind), kind));
             }
             Expr::Call(target, args) => {
                 *cost += 1;
@@ -147,7 +162,7 @@ impl<'a> Operand<'a> {
                 let left = Self::bind(x, cost, indexed, access)?.1;
                 let right = Self::bind(y, cost, indexed, access)?.1;
                 let kind = left.max(right);
-                return Some((Self::Broadcast(expr, kind), kind));
+                return Some((Self::Prepared(expr, kind), kind));
             }
             Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
                 *cost += if op == "/" { 4 } else { 1 };
@@ -166,27 +181,26 @@ impl<'a> Operand<'a> {
         }
     }
 
-    // Fixed scalar operands are evaluated once after the dependence
-    // guards. No external calls run inside a packed arithmetic expression.
+    // Prepare stable broadcasts and proved quotient progressions before
+    // the first store. No scalar calls run inside packed arithmetic.
     fn prepare(
         &mut self,
         e: &mut Emitter,
         inputs: &mut Vec<Input>,
-        fixed: &mut impl FnMut(&mut Emitter, &Expr) -> Option<Number>,
+        prepare: &mut impl FnMut(&mut Emitter, &Expr, i32) -> Option<Input>,
     ) -> Option<()> {
         match self {
-            Self::Broadcast(expr, kind) => {
-                let value = fixed(e, expr)?;
-                if value.1 != *kind {
-                    return None;
-                }
+            Self::Prepared(expr, kind) => {
+                let input = prepare(e, expr, *kind)?;
                 *self = Self::Register(inputs.len());
-                inputs.push(Input::Packed(e.splat_pair(value.0)));
+                inputs.push(input);
             }
-            Self::Integer(a) | Self::Negate(a) | Self::Square(a) => a.prepare(e, inputs, fixed)?,
+            Self::Integer(a) | Self::Negate(a) | Self::Square(a) => {
+                a.prepare(e, inputs, prepare)?
+            }
             Self::Binary(_, a, b) => {
-                a.prepare(e, inputs, fixed)?;
-                b.prepare(e, inputs, fixed)?;
+                a.prepare(e, inputs, prepare)?;
+                b.prepare(e, inputs, prepare)?;
             }
             _ => {}
         }
@@ -199,7 +213,7 @@ impl<'a> Operand<'a> {
                 let x = e.b.ins().f64const(*x);
                 e.splat_pair(x)
             }
-            Self::Broadcast(..) => return None,
+            Self::Prepared(..) => return None,
             Self::Register(id) => values[*id],
             Self::Size(id, dim) => {
                 e.read(*id);
@@ -287,10 +301,10 @@ impl<'a> Plan<'a> {
     pub(super) fn prepare_scalars(
         &mut self,
         e: &mut Emitter,
-        mut fixed: impl FnMut(&mut Emitter, &Expr) -> Option<Number>,
+        mut prepare: impl FnMut(&mut Emitter, &Expr, i32) -> Option<Input>,
     ) -> Option<()> {
         for (_, rhs) in &mut self.statements {
-            rhs.prepare(e, &mut self.inputs, &mut fixed)?;
+            rhs.prepare(e, &mut self.inputs, &mut prepare)?;
         }
         Some(())
     }
@@ -359,18 +373,22 @@ impl Emitter<'_, '_> {
                     first,
                     step,
                     origin,
+                    ticks,
                 } => {
                     let offset = self.b.ins().imul(delta, step);
                     let lo = self.b.ins().iadd(first, offset);
                     let hi = self.b.ins().iadd(lo, step);
-                    let mut a = self.b.ins().fcvt_from_sint(F64, lo);
-                    let mut b = self.b.ins().fcvt_from_sint(F64, hi);
-                    // Only the initial double counter can carry -0. A
-                    // descending unit traversal puts it in the high lane.
-                    if let Some((value, high)) = origin {
+                    let [mut a, b] = [lo, hi].map(|v| {
+                        if ticks {
+                            self.tick_value(v)
+                        } else {
+                            self.b.ins().fcvt_from_sint(F64, v)
+                        }
+                    });
+                    // Double counters use logical order in both directions.
+                    if let Some(value) = origin {
                         let initial = self.b.ins().icmp_imm_s(I::Equal, delta, 0);
-                        let lane = if high { &mut b } else { &mut a };
-                        *lane = self.b.ins().select(initial, value, *lane);
+                        a = self.b.ins().select(initial, value, a);
                     }
                     self.pair(a, b)
                 }

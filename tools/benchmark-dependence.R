@@ -67,6 +67,22 @@ cases <- list(
             }
         list(y, k, i, j)
     },
+    floor_quotient = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq.int(2L, 2L * n, by = 2L)) {
+                j <- i %/% 2L
+                y[j] <- x[i] + y[j] * 0.5
+            }
+        list(y, k, i, j)
+    },
+    fractional_counter = function(x, y, n, passes) {
+        for (k in seq_len(passes))
+            for (i in seq(0.5, n / 2, by = 0.5)) {
+                j <- 2 * i
+                y[j] <- x[j] + i
+            }
+        list(y, k, i, j)
+    },
     exact_factor = function(x, y, n, passes) {
         for (k in seq_len(passes))
             for (i in seq.int(2L, 2L * n, by = 2L)) {

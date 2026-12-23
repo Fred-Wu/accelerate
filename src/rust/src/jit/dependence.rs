@@ -2,6 +2,7 @@
 //! have private buffers. Within a binding, track each distinct address in
 //! source order and check dynamic distances once per loop invocation.
 mod affine;
+mod dyadic;
 mod effects;
 mod fixed;
 
@@ -70,7 +71,7 @@ impl Emitter<'_, '_> {
         kinds[counter] = counter_kind;
         let fixed = Fixed::new(body, effects.with_counter(counter), slots);
         let expressions = fixed.expressions();
-        let mut terms = Terms::new(counter, effects, slots, fixed);
+        let mut terms = Terms::new(counter, effects, slots, fixed, counter_kind == DOUBLE);
         let mut addresses = Vec::<Access>::new();
         let mut pos = 0;
         let mut plan = Plan::build(
@@ -81,6 +82,9 @@ impl Emitter<'_, '_> {
             |id, at, assignment| {
                 pos += 1;
                 let write = assignment.is_some();
+                if let Some((rhs, _)) = assignment {
+                    terms.capture(self, rhs)?;
+                }
                 let local = self.locals[id];
                 if at.is_empty() {
                     let usage = &mut scalars[id];
@@ -345,7 +349,7 @@ impl Emitter<'_, '_> {
         stride: Value,
         count: Value,
         unit: bool,
-        origin: Option<(Value, bool)>,
+        origin: Option<Value>,
     ) -> Option<Value> {
         for (id, input) in plan.inputs.iter_mut().enumerate() {
             if matches!(input, Input::Scalar) && id != counter {
@@ -385,11 +389,6 @@ impl Emitter<'_, '_> {
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect::<Option<_>>()?;
-        plan.prepare_scalars(self, |e, expr| {
-            let id = terms.fixed.lookup(expr)?;
-            terms.fixed.evaluate(id, e, &mut terms.selectors)
-        })?;
-        self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         // For descending unit strides, use the lower physical address and
         // reverse both lanes together, even in a mixed-layout expression.
         let direction = if unit {
@@ -398,6 +397,27 @@ impl Emitter<'_, '_> {
             self.b.ins().iconst(I64, 1)
         };
         let lower = self.b.ins().smin(direction, zero);
+        plan.prepare_scalars(self, |e, expr, kind| {
+            if let Some(id) = terms.fixed.lookup(expr) {
+                let value = terms.fixed.evaluate(id, e, &mut terms.selectors)?;
+                if value.1 != kind {
+                    return None;
+                }
+                Some(Input::Packed(e.splat_pair(value.0)))
+            } else {
+                let (span, ticks) = terms.prepared(e, expr, index, tail)?;
+                let step = e.b.ins().imul(span.step, direction);
+                let adjustment = e.b.ins().imul(step, lower);
+                let first = e.b.ins().iadd(span.first, adjustment);
+                Some(Input::Counter {
+                    first,
+                    step,
+                    origin: None,
+                    ticks,
+                })
+            }
+        })?;
+        self.check_selectors(&terms.selectors, &addresses, &spans, count, tail);
         let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower);
         self.loop_test(safe, tail);
         if matches!(plan.inputs[counter], Input::Scalar) {
@@ -408,6 +428,7 @@ impl Emitter<'_, '_> {
                 first,
                 step,
                 origin,
+                ticks: terms.double_counter,
             };
         }
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {

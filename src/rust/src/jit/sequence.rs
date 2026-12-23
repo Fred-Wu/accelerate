@@ -108,6 +108,7 @@ impl Emitter<'_, '_> {
                 std::slice::from_ref(body),
             )
         {
+            let mut checked = None;
             let (first, stride, unit, origin) = match items {
                 Items::Indices {
                     first,
@@ -115,28 +116,51 @@ impl Emitter<'_, '_> {
                     unit,
                     ..
                 } => (first, stride, unit, None),
-                Items::Steps { from, by, .. } => {
-                    // The fast branch of bounded_loop proves integral inputs.
-                    let a = self.b.ins().fcvt_to_sint_sat(I64, from);
-                    let step = self.b.ins().fcvt_to_sint_sat(I64, by);
+                Items::Steps { from, to, by, .. } => {
+                    // Verify the complete progression, including the last
+                    // endpoint that seq may otherwise round or clip.
+                    let scalar = self.b.create_block();
+                    let zero = self.b.ins().iconst(I64, 0);
+                    checked = Some((scalar, super::variable(self.b, zero)));
+                    let (a, ok) = self.ticks(from);
+                    self.loop_test(ok, scalar);
+                    let (step, ok) = self.ticks(by);
+                    self.loop_test(ok, scalar);
+                    self.loop_test(step, scalar);
+                    let k = self.b.ins().iadd_imm_s(len, -1);
+                    let (total, overflow) = self.b.ins().smul_overflow(k, step);
+                    let fits = self.b.ins().icmp_imm_s(I::Equal, overflow, 0);
+                    self.loop_test(fits, scalar);
+                    self.exact_progression(zero, total, step, scalar);
+                    let last = self.b.ins().iadd(a, total);
+                    self.exact_progression(a, last, step, scalar);
+                    let value = self.tick_value(last);
+                    let unclipped = self.within_endpoint(value, to, step);
+                    self.loop_test(unclipped, scalar);
                     let position = self.b.ins().fcvt_from_sint(F64, start);
                     let offset = self.b.ins().fmul(position, by);
                     let origin = self.b.ins().fadd(from, offset);
-                    (a, step, false, Some((origin, false)))
+                    (a, step, false, Some(origin))
                 }
                 Items::Elements(_) => unreachable!(),
             };
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
             let processed = self.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
-            if matches!(items, Items::Steps { .. }) {
+            let processed = if let Some((scalar, pos)) = checked {
                 // A scalar tail will overwrite this value, including for a
                 // singleton where the sign of zero may be significant.
                 let k = self.b.ins().iadd_imm_s(len, -1);
                 let last = self.index_at(first, stride, k);
-                let value = self.b.ins().fcvt_from_sint(F64, last);
+                let value = self.tick_value(last);
                 self.assign(id, &[], Number(value, DOUBLE))?;
-            }
+                self.b.def_var(pos, processed);
+                self.b.ins().jump(scalar, &[]);
+                self.b.switch_to_block(scalar);
+                self.b.use_var(pos)
+            } else {
+                processed
+            };
             Some(self.b.ins().iadd(start, processed))
         } else {
             None

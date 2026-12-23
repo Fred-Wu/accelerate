@@ -1,4 +1,4 @@
-//! Recognise an integer induction variable with one unconditional step.
+//! Recognise an exact induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
 use super::dependence::{Effects, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
@@ -152,10 +152,16 @@ impl Emitter<'_, '_> {
             };
             Some(pairs)
         };
-        let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
+        let paired = if self.locals[id].kind == DOUBLE {
+            self.independent(id, DOUBLE, plan.payload)
+        } else {
+            None
+        };
+        let scaled = paired.is_some();
+        let (first, start_ok) = self.counter_value(&Expr::Scalar(id), scaled, None)?;
         // Effects has proved the complete expression invariant. Let the
         // scalar emitter evaluate it with R's ordinary type and value checks.
-        let (limit, stop_ok) = self.counter_value(stop)?;
+        let (limit, stop_ok) = self.counter_value(stop, scaled, Some(enter))?;
         let end = self.b.create_block();
         let general = self.b.create_block();
         for valid in [start_ok, stop_ok].into_iter().flatten() {
@@ -166,7 +172,7 @@ impl Emitter<'_, '_> {
             let run = self.b.ins().icmp(enter, first, limit);
             self.loop_test(run, end);
         }
-        let (stride, valid) = self.counter_value(amount)?;
+        let (stride, valid) = self.counter_value(amount, scaled, None)?;
         if let Some(valid) = valid {
             self.loop_test(valid, general);
         }
@@ -176,7 +182,7 @@ impl Emitter<'_, '_> {
             stride
         };
         let literal = super::bounds::literal(amount).map(|x| if plan.subtract { -x } else { x });
-        let unit = matches!(literal, Some(1 | -1));
+        let unit = !scaled && matches!(literal, Some(1 | -1));
         let up = self.b.ins().icmp_imm_s(I::SignedGreaterThan, stride, 0);
         let progress = match enter {
             I::SignedLessThan | I::SignedLessThanOrEqual => up,
@@ -235,6 +241,9 @@ impl Emitter<'_, '_> {
         } else {
             (first, last)
         };
+        if scaled {
+            self.exact_progression(first, final_value, stride, general);
+        }
         if let Some(pairs) = guarded {
             self.check_counted_selectors(
                 &plan.selectors,
@@ -244,27 +253,38 @@ impl Emitter<'_, '_> {
                 general,
             )?;
         }
-        let limits = Limits::Range(initial, terminal);
-        self.bounded_loop(id, plan.payload, None, limits, |this| {
-            if let Some(pairs) = this.independent(id, this.locals[id].kind, plan.payload) {
-                let origin = if this.locals[id].kind == DOUBLE && !plan.leading {
-                    Some((this.b.use_var(this.locals[id].scalar), literal == Some(-1)))
-                } else {
-                    None
-                };
-                let processed = this.indexed_prefix(pairs, initial, stride, count, unit, origin)?;
-                let scalar = this.b.create_block();
-                this.loop_test(processed, scalar);
-                let delta = this.b.ins().imul(processed, stride);
-                let tail = this.b.ins().iadd(first, delta);
-                this.advance_counter(id, tail)?;
-                let more = this.b.ins().icmp(I::UnsignedLessThan, processed, count);
-                this.b.ins().brif(more, scalar, &[], end, &[]);
-                this.b.switch_to_block(scalar);
-            }
-            this.emit_counted(&plan, last, stride)
-        })?;
-        self.b.ins().jump(end, &[]);
+        if let Some(pairs) = paired {
+            // Keep double counters in exact fixed-point units in the
+            // packed prefix. Resume R's original floating-point test for
+            // an odd tail or when any address proof failed.
+            let origin = (!plan.leading).then(|| self.b.use_var(self.locals[id].scalar));
+            let processed = self.indexed_prefix(pairs, initial, stride, count, false, origin)?;
+            self.loop_test(processed, general);
+            let delta = self.b.ins().imul(processed, stride);
+            let tail = self.b.ins().iadd(first, delta);
+            let value = self.tick_value(tail);
+            self.assign(id, &[], super::Number(value, DOUBLE))?;
+            let more = self.b.ins().icmp(I::UnsignedLessThan, processed, count);
+            self.b.ins().brif(more, general, &[], end, &[]);
+        } else {
+            let limits = Limits::Range(initial, terminal);
+            self.bounded_loop(id, plan.payload, None, limits, |this| {
+                if let Some(pairs) = this.independent(id, this.locals[id].kind, plan.payload) {
+                    let processed =
+                        this.indexed_prefix(pairs, initial, stride, count, unit, None)?;
+                    let scalar = this.b.create_block();
+                    this.loop_test(processed, scalar);
+                    let delta = this.b.ins().imul(processed, stride);
+                    let tail = this.b.ins().iadd(first, delta);
+                    this.advance_counter(id, tail)?;
+                    let more = this.b.ins().icmp(I::UnsignedLessThan, processed, count);
+                    this.b.ins().brif(more, scalar, &[], end, &[]);
+                    this.b.switch_to_block(scalar);
+                }
+                this.emit_counted(&plan, last, stride)
+            })?;
+            self.b.ins().jump(end, &[]);
+        }
         // A fractional bound or an unproved exit can still be handled by
         // the ordinary native test, including early exits before overflow.
         self.b.switch_to_block(general);
@@ -274,16 +294,36 @@ impl Emitter<'_, '_> {
         Some(true)
     }
 
-    fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
-        if self.integer_expr(expr) {
-            Some((self.integer_value(expr)?, None))
+    fn counter_value(
+        &mut self,
+        expr: &Expr,
+        scaled: bool,
+        test: Option<I>,
+    ) -> Option<(Value, Option<Value>)> {
+        if !scaled && self.integer_expr(expr) {
+            return Some((self.integer_value(expr)?, None));
+        }
+        let value = self.expr(expr)?;
+        if !scaled && value.1 == INTEGER {
+            return Some((self.b.ins().fcvt_to_sint_sat(super::I64, value.0), None));
+        }
+        let (n, valid) = if scaled {
+            self.counter_ticks(value.0, test)
         } else {
-            let n = self.expr(expr)?;
-            if n.1 == INTEGER {
-                return Some((self.b.ins().fcvt_to_sint_sat(super::I64, n.0), None));
-            }
-            let (value, exact) = self.whole_number(n.0);
-            Some((value, Some(exact)))
+            let bound = self.round_limit(value.0, test);
+            self.whole_number(bound)
+        };
+        Some((n, Some(valid)))
+    }
+
+    // For an integral counter, i < b is equivalent to i < ceiling(b).
+    // Round only the comparison threshold. Equality, starts and increments
+    // require exact values in the chosen counter units.
+    pub(super) fn round_limit(&mut self, value: Value, test: Option<I>) -> Value {
+        match test {
+            Some(I::SignedLessThan | I::SignedGreaterThanOrEqual) => self.b.ins().ceil(value),
+            Some(I::SignedGreaterThan | I::SignedLessThanOrEqual) => self.b.ins().floor(value),
+            _ => value,
         }
     }
 

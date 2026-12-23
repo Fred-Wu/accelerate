@@ -20,8 +20,8 @@ pub(super) struct Access {
 pub(super) enum Limits {
     Count(Value),
     Range(Value, Value),
-    // Double sequences retain their R storage type. Only integral steps
-    // with exactly representable endpoints can use integer addresses.
+    // A double sequence may skip its specified endpoint. Check the
+    // positions it actually visits before using integer addresses.
     Steps {
         from: Value,
         to: Value,
@@ -124,6 +124,13 @@ impl Emitter<'_, '_> {
         (n, self.b.ins().band(exact, small))
     }
 
+    pub(super) fn within_endpoint(&mut self, last: Value, to: Value, step: Value) -> Value {
+        let up = self.b.ins().icmp_imm_s(I::SignedGreaterThan, step, 0);
+        let below = self.b.ins().fcmp(F::LessThanOrEqual, last, to);
+        let above = self.b.ins().fcmp(F::GreaterThanOrEqual, last, to);
+        self.b.ins().select(up, below, above)
+    }
+
     pub(super) fn bounded_loop(
         &mut self,
         counter: usize,
@@ -146,12 +153,7 @@ impl Emitter<'_, '_> {
             scan.statement(stmt);
         }
         let optional = scan.optional;
-        // Affine expressions can use the induction step even if there
-        // are no simple shifted accesses to precheck.
-        if self.prechecked.len() == mark
-            && (!matches!(limits, Limits::Steps { .. })
-                || self.independent(counter, DOUBLE, body).is_none())
-        {
+        if self.prechecked.len() == mark {
             return emit(self);
         }
         let (low, high, mut fits) = match limits {
@@ -159,15 +161,22 @@ impl Emitter<'_, '_> {
             Limits::Range(a, b) => (self.b.ins().smin(a, b), self.b.ins().smax(a, b), None),
             Limits::Steps { from, to, by, len } => {
                 let (a, ok1) = self.whole_number(from);
-                let (_, ok2) = self.whole_number(to);
                 let (step, ok3) = self.whole_number(by);
                 // A stride may skip the specified endpoint. With whole
                 // inputs in R's integer range the visited values are exact.
                 let k = self.b.ins().iadd_imm_s(len, -1);
                 let delta = self.b.ins().imul(k, step);
                 let b = self.b.ins().iadd(a, delta);
-                let ok = self.b.ins().band(ok1, ok2);
-                let exact = self.b.ins().band(ok, ok3);
+                let last = self.b.ins().fcvt_from_sint(F64, b);
+                let unclipped = self.within_endpoint(last, to, step);
+                let abs = self.b.ins().iabs(b);
+                let fits =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
+                let whole = self.b.ins().band(ok1, ok3);
+                let ok = self.b.ins().band(fits, unclipped);
+                let exact = self.b.ins().band(ok, whole);
                 (
                     self.b.ins().smin(a, b),
                     self.b.ins().smax(a, b),

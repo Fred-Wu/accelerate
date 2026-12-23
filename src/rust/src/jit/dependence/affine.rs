@@ -1,9 +1,11 @@
 //! A subscript is affine when every product has at least one invariant
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
+use super::dyadic::SHIFT;
 use super::{Block, Effects, Emitter, Expr, F64, Fixed, I, I64, InstBuilder, Slot, Value};
 use crate::{
     DOUBLE, INTEGER,
+    functions::Arithmetic,
     jit::{bounds, size_offset},
 };
 use std::mem::offset_of;
@@ -31,24 +33,37 @@ enum Axis {
     Sub(Term, Term),
     Mul(Term, Term),
     Div(Term, Term),
+    Floor(Arithmetic, Term, Term),
 }
 
 pub(super) struct Terms<'a> {
     pub(super) fixed: Fixed<'a>,
     counter: usize,
+    pub(super) double_counter: bool,
+    scaled: bool,
     effects: Effects,
     definitions: Vec<Option<Term>>,
+    prepared: Vec<(&'a Expr, Term)>,
     nodes: Vec<(Axis, Option<Span>)>,
     pub(super) selectors: Vec<(usize, Value)>,
 }
 
 impl<'a> Terms<'a> {
-    pub(super) fn new(counter: usize, effects: Effects, slots: usize, fixed: Fixed<'a>) -> Self {
+    pub(super) fn new(
+        counter: usize,
+        effects: Effects,
+        slots: usize,
+        fixed: Fixed<'a>,
+        double_counter: bool,
+    ) -> Self {
         Self {
             counter,
+            double_counter,
+            scaled: double_counter,
             fixed,
             effects,
             definitions: vec![None; slots],
+            prepared: Vec::new(),
             nodes: Vec::new(),
             selectors: Vec::new(),
         }
@@ -78,7 +93,11 @@ impl<'a> Terms<'a> {
             });
         let (fixed, unit, shift) = match axis {
             Axis::Counter => (false, true, Some(0)),
-            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
+            Axis::Add(a, b)
+            | Axis::Sub(a, b)
+            | Axis::Mul(a, b)
+            | Axis::Div(a, b)
+            | Axis::Floor(_, a, b) => {
                 let shift = match (self.nodes[a.id].0, self.nodes[b.id].0, axis) {
                     (Axis::Counter, Axis::Constant(n), Axis::Add(..))
                     | (Axis::Constant(n), Axis::Counter, Axis::Add(..)) => Some(n),
@@ -105,6 +124,52 @@ impl<'a> Terms<'a> {
     pub(super) fn define(&mut self, e: &Emitter, id: usize, rhs: &'a Expr) {
         // A non-affine assignment kills the previous definition.
         self.definitions[id] = self.parse(e, rhs);
+    }
+
+    // A quotient used as data (including an index local) must use the
+    // definition visible at that statement. Element subscripts are
+    // already captured separately by location().
+    pub(super) fn capture(&mut self, e: &Emitter, x: &'a Expr) -> Option<()> {
+        match x {
+            Expr::Call(target, args) => {
+                if self.fixed.lookup(x).is_some() {
+                    return Some(());
+                }
+                if matches!(
+                    target.arithmetic,
+                    Some(Arithmetic::Quotient | Arithmetic::Remainder)
+                ) {
+                    let term = self.parse(e, x)?;
+                    self.prepared.push((x, term));
+                } else {
+                    for arg in args {
+                        self.capture(e, arg)?;
+                    }
+                }
+            }
+            Expr::Unary(_, x) => self.capture(e, x)?,
+            Expr::Binary(_, a, b) => {
+                self.capture(e, a)?;
+                self.capture(e, b)?;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    pub(super) fn prepared(
+        &mut self,
+        e: &mut Emitter,
+        x: &Expr,
+        index: Span,
+        tail: Block,
+    ) -> Option<(Span, bool)> {
+        let term = self
+            .prepared
+            .iter()
+            .find(|(expr, _)| std::ptr::eq(*expr, x))?
+            .1;
+        Some((self.evaluate(term, e, index, tail)?, self.scaled))
     }
 
     fn parse(&mut self, e: &Emitter, x: &'a Expr) -> Option<Term> {
@@ -137,6 +202,18 @@ impl<'a> Terms<'a> {
             {
                 Axis::Invariant(id)
             }
+            Expr::Call(target, args)
+                if let [x, y] = args.as_slice()
+                    && let Some(op @ (Arithmetic::Quotient | Arithmetic::Remainder)) =
+                        target.arithmetic =>
+            {
+                let a = self.parse(e, x)?;
+                let b = self.parse(e, y)?;
+                if !b.fixed {
+                    return None;
+                }
+                Axis::Floor(op, a, b)
+            }
             Expr::Unary(op, x) if op == "+" => return self.parse(e, x),
             Expr::Unary(op, x) if op == "-" => {
                 Axis::Sub(self.intern(Axis::Constant(0)), self.parse(e, x)?)
@@ -152,6 +229,13 @@ impl<'a> Terms<'a> {
                 }
             }
             _ => return None,
+        };
+        self.scaled |= match axis {
+            Axis::Div(..) | Axis::Invariant(_) => true,
+            Axis::Scalar(i) | Axis::Element(i, _) => {
+                e.locals[i].kind == DOUBLE && e.locals[i].index.is_none()
+            }
+            _ => false,
         };
         Some(self.intern(axis))
     }
@@ -198,15 +282,26 @@ impl<'a> Terms<'a> {
         }
         let axis = self.nodes[term.id].0;
         let span = match axis {
+            Axis::Counter if self.scaled && !self.double_counter => Span {
+                first: e.b.ins().ishl_imm_s(index.first, SHIFT),
+                last: e.b.ins().ishl_imm_s(index.last, SHIFT),
+                step: e.b.ins().ishl_imm_s(index.step, SHIFT),
+            },
             Axis::Counter => index,
             Axis::Element(..) | Axis::Invariant(_) | Axis::Scalar(_) => {
                 let x = self.numeric(axis, e, index, tail)?;
-                let (n, valid) = e.whole_number(x);
+                let (n, valid) = if self.scaled {
+                    e.ticks(x)
+                } else {
+                    e.whole_number(x)
+                };
                 e.loop_test(valid, tail);
                 Span::constant(e, n)
             }
             Axis::Constant(n) => {
-                let value = e.b.ins().iconst(I64, n);
+                let value =
+                    e.b.ins()
+                        .iconst(I64, if self.scaled { n << SHIFT } else { n });
                 Span::constant(e, value)
             }
             Axis::Size(id, dim) => {
@@ -215,54 +310,48 @@ impl<'a> Terms<'a> {
                 if dim != offset_of!(Slot, len) {
                     e.loop_test(n, tail);
                 }
+                let n = if self.scaled {
+                    e.b.ins().ishl_imm_s(n, SHIFT)
+                } else {
+                    n
+                };
                 Span::constant(e, n)
             }
-            Axis::Add(a, b) | Axis::Sub(a, b) | Axis::Mul(a, b) | Axis::Div(a, b) => {
-                let result = if matches!(axis, Axis::Mul(..) | Axis::Div(..)) && a.fixed != b.fixed
-                {
-                    let (factor, varying) = if a.fixed { (a, b) } else { (b, a) };
-                    let x = self.evaluate(varying, e, index, tail)?;
-                    let source = self.nodes[factor.id].0;
-                    let fractional = match source {
-                        Axis::Scalar(id) | Axis::Element(id, _) => e.locals[id].kind == DOUBLE,
-                        Axis::Invariant(_) => true,
-                        _ => false,
-                    };
-                    if fractional {
-                        let scale = self.numeric(source, e, index, tail)?;
-                        if matches!(axis, Axis::Div(..)) {
-                            x.quotient(e, scale, tail)
+            Axis::Add(a, b)
+            | Axis::Sub(a, b)
+            | Axis::Mul(a, b)
+            | Axis::Div(a, b)
+            | Axis::Floor(_, a, b) => {
+                let x = self.evaluate(a, e, index, tail)?;
+                let y = self.evaluate(b, e, index, tail)?;
+                let result = match axis {
+                    Axis::Add(..) => x.add(e, y),
+                    Axis::Sub(..) => Span {
+                        first: e.b.ins().isub(x.first, y.first),
+                        last: e.b.ins().isub(x.last, y.last),
+                        step: e.b.ins().isub(x.step, y.step),
+                    },
+                    Axis::Floor(op, ..) => x.floor(e, y.first, op, self.scaled, tail),
+                    Axis::Div(..) => x.scaled_by(e, y.first, true, tail)?,
+                    _ => {
+                        let (span, n) = if a.fixed { (y, x.first) } else { (x, y.first) };
+                        if self.scaled {
+                            span.scaled_by(e, n, false, tail)?
                         } else {
-                            x.scale_exact(e, scale, tail)
+                            span.scale(e, n)
                         }
-                    } else {
-                        let n = self.evaluate(factor, e, index, tail)?.first;
-                        if matches!(axis, Axis::Div(..)) {
-                            x.divide(e, n, tail)
-                        } else {
-                            x.scale(e, n)
-                        }
-                    }
-                } else {
-                    let x = self.evaluate(a, e, index, tail)?;
-                    let y = self.evaluate(b, e, index, tail)?;
-                    match axis {
-                        Axis::Add(..) => x.add(e, y),
-                        Axis::Sub(..) => Span {
-                            first: e.b.ins().isub(x.first, y.first),
-                            last: e.b.ins().isub(x.last, y.last),
-                            step: e.b.ins().isub(x.step, y.step),
-                        },
-                        Axis::Div(..) => x.divide(e, y.first, tail),
-                        _ => x.scale(e, y.first),
                     }
                 };
-                for v in [result.first, result.last] {
-                    let abs = e.b.ins().iabs(v);
-                    let fits =
-                        e.b.ins()
-                            .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
-                    e.loop_test(fits, tail);
+                if self.scaled {
+                    e.exact_progression(result.first, result.last, result.step, tail);
+                } else {
+                    for v in [result.first, result.last] {
+                        let abs = e.b.ins().iabs(v);
+                        let fits =
+                            e.b.ins()
+                                .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
+                        e.loop_test(fits, tail);
+                    }
                 }
                 result
             }
@@ -281,6 +370,9 @@ impl<'a> Terms<'a> {
     ) -> Option<Span> {
         let mut offset = |axis, dim| {
             let mut x = self.evaluate(axis, e, index, tail)?;
+            if self.scaled {
+                x = x.positions(e, tail);
+            }
             x.first = e.b.ins().iadd_imm_s(x.first, -1);
             x.last = e.b.ins().iadd_imm_s(x.last, -1);
             // A counter copied through a local may have no direct bounds
@@ -344,80 +436,78 @@ impl Span {
         }
     }
 
+    // A stride divisible by the divisor gives a constant remainder.
+    // Remove a common binary scale so division and its correction are
+    // exact with R's arithmetic even for fractional inputs.
+    fn floor(
+        self,
+        e: &mut Emitter,
+        divisor: Value,
+        op: Arithmetic,
+        scaled: bool,
+        tail: Block,
+    ) -> Self {
+        e.loop_test(divisor, tail);
+        let mut x = self;
+        let mut d = divisor;
+        let mut shift = None;
+        if scaled {
+            let bits = e.b.ins().bor(x.first, x.step);
+            let bits = e.b.ins().bor(bits, d);
+            let common = e.b.ins().ctz(bits);
+            shift = Some(common);
+            d = e.b.ins().sshr(d, common);
+            x.first = e.b.ins().sshr(x.first, common);
+            x.last = e.b.ins().sshr(x.last, common);
+            x.step = e.b.ins().sshr(x.step, common);
+            for v in [x.first, x.last, d] {
+                let abs = e.b.ins().iabs(v);
+                let fits =
+                    e.b.ins()
+                        .icmp_imm_s(I::UnsignedLessThanOrEqual, abs, i32::MAX as i64);
+                e.loop_test(fits, tail);
+            }
+        }
+        let residue = e.b.ins().srem(x.step, d);
+        let stable = e.b.ins().icmp_imm_s(I::Equal, residue, 0);
+        e.loop_test(stable, tail);
+        // Signed machine division truncates toward zero. R rounds down.
+        let rem = e.b.ins().srem(x.first, d);
+        let nonzero = e.b.ins().icmp_imm_s(I::NotEqual, rem, 0);
+        let signs = e.b.ins().bxor(rem, d);
+        let opposite = e.b.ins().icmp_imm_s(I::SignedLessThan, signs, 0);
+        let adjust = e.b.ins().band(nonzero, opposite);
+        let corrected = e.b.ins().iadd(rem, d);
+        let rem = e.b.ins().select(adjust, corrected, rem);
+        if op == Arithmetic::Remainder {
+            let value = match shift {
+                Some(bits) => e.b.ins().ishl(rem, bits),
+                None => rem,
+            };
+            return Span::constant(e, value);
+        }
+        let mut quotient = |v| {
+            let n = e.b.ins().isub(v, rem);
+            e.b.ins().sdiv(n, d)
+        };
+        let span = Span {
+            first: quotient(x.first),
+            last: quotient(x.last),
+            step: e.b.ins().sdiv(x.step, d),
+        };
+        if scaled {
+            let unit = e.b.ins().iconst(I64, 1 << SHIFT);
+            span.scale(e, unit)
+        } else {
+            span
+        }
+    }
+
     fn scale(self, e: &mut Emitter, n: Value) -> Self {
         Self {
             first: e.b.ins().imul(self.first, n),
             last: e.b.ins().imul(self.last, n),
             step: e.b.ins().imul(self.step, n),
-        }
-    }
-
-    // A binary64 factor is a dyadic rational. Remove the largest
-    // common power of two from the start and stride, and multiply
-    // the factor by that power exactly. A whole coefficient then
-    // proves every product integral without trusting rounded endpoints.
-    fn scale_exact(self, e: &mut Emitter, factor: Value, tail: Block) -> Self {
-        let bits = e.b.ins().bor(self.first, self.step);
-        let one = e.b.ins().iconst(I64, 1);
-        let bits = e.b.ins().select(bits, bits, one);
-        let shift = e.b.ins().ctz(bits);
-        let power = e.b.ins().ishl(one, shift);
-        let power = e.b.ins().fcvt_from_sint(F64, power);
-        let scaled = e.b.ins().fmul(factor, power);
-        let (coefficient, valid) = e.whole_number(scaled);
-        e.loop_test(valid, tail);
-        Self {
-            first: e.b.ins().sshr(self.first, shift),
-            last: e.b.ins().sshr(self.last, shift),
-            step: e.b.ins().sshr(self.step, shift),
-        }
-        .scale(e, coefficient)
-    }
-
-    // Propose integral quotients, then prove them by exact multiplication.
-    // Testing adjacent terms establishes the stride even when rounded
-    // endpoint quotients alone would conceal an inexact division.
-    fn quotient(self, e: &mut Emitter, divisor: Value, tail: Block) -> Self {
-        let next = e.b.ins().iadd(self.first, self.step);
-        let mut candidate = |n| {
-            let n = e.b.ins().fcvt_from_sint(F64, n);
-            let q = e.b.ins().fdiv(n, divisor);
-            let (value, valid) = e.whole_number(q);
-            e.loop_test(valid, tail);
-            value
-        };
-        let first = candidate(self.first);
-        let next = candidate(next);
-        let last = candidate(self.last);
-        let step = e.b.ins().isub(next, first);
-        let result = Self { first, last, step };
-        let recovered = result.scale_exact(e, divisor, tail);
-        for (a, b) in [
-            (self.first, recovered.first),
-            (self.step, recovered.step),
-            (self.last, recovered.last),
-        ] {
-            let exact = e.b.ins().icmp(I::Equal, a, b);
-            e.loop_test(exact, tail);
-        }
-        result
-    }
-
-    // Exact division of the first term and the difference proves every
-    // quotient integral. The numerator already fits R's integer range.
-    fn divide(self, e: &mut Emitter, divisor: Value, tail: Block) -> Self {
-        e.loop_test(divisor, tail);
-        let mut exact = |value| {
-            let q = e.b.ins().sdiv(value, divisor);
-            let product = e.b.ins().imul(q, divisor);
-            let ok = e.b.ins().icmp(I::Equal, value, product);
-            e.loop_test(ok, tail);
-            q
-        };
-        Self {
-            first: exact(self.first),
-            step: exact(self.step),
-            last: e.b.ins().sdiv(self.last, divisor),
         }
     }
 
