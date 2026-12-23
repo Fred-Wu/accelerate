@@ -247,7 +247,9 @@ The compiler checks each input shape on every invocation. Row, column and linear
 
 ## Validation
 
-`.github/workflows/R-CMD-check.yaml` runs only on pull requests. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs. The workflow has read-only repository access.
+`.github/workflows/R-CMD-check.yaml` skips pull requests limited to Markdown, `docs/**`, `man/*.Rd` and `.github/workflows/**`. For updates to other pull requests, a read-only job compares the head commits before and after the push. A push limited to those paths leaves any existing checks running and starts no package checks. If the previous head is unavailable, the full matrix runs.
+
+`.github/workflows/check-matrix.yaml` runs the package checks with read-only repository access. A new matrix run cancels the previous run for the same pull request. Manual reruns use separate concurrency groups. Each configuration builds the package, runs `R CMD check` with `--as-cran --no-manual`, fails on warnings or errors and retains the check logs.
 
 | Group | Platforms | Toolchains |
 | --- | --- | --- |
