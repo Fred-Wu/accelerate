@@ -636,20 +636,14 @@ impl Emitter<'_, '_> {
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, min);
         let wide = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, width, 1);
         let mut use_tiles = self.b.ins().band(tall, wide);
-        let mut size = self.b.ins().iconst(I64, plan.height);
-        let panels = if !plan.swap && plan.pass.is_none() {
-            if plan.stream_inputs != 0 {
-                let split = self.split_columns(plan.stream_inputs, height, stride);
-                use_tiles = self.b.ins().band(use_tiles, split);
-            }
-            // A single full-height strip is the original column order.
-            // Share its loop body with the tiled traversal.
-            size = self.b.ins().select(use_tiles, size, height);
-            self.b.ins().uextend(I64, use_tiles)
-        } else {
-            self.loop_test(use_tiles, fallback);
-            self.b.ins().iconst(I64, 1)
-        };
+        if !plan.swap && plan.pass.is_none() && plan.stream_inputs != 0 {
+            let split = self.split_columns(plan.stream_inputs, height, stride);
+            use_tiles = self.b.ins().band(use_tiles, split);
+        }
+        // Unsplit columns keep the ordinary loop's simple row bounds
+        // and can share inputs across groups of columns.
+        self.loop_test(use_tiles, fallback);
+        let size = self.b.ins().iconst(I64, plan.height);
         let passes = if let Some((k, seq)) = plan.pass {
             Some((k, self.sequence(seq)?))
         } else {
@@ -657,7 +651,7 @@ impl Emitter<'_, '_> {
         };
         self.block_range(a, b, size, |this, (first, end)| {
             let sweep = |this: &mut Self| {
-                this.add_count(this.blocked_panels, panels);
+                this.count_one(this.blocked_panels);
                 this.nonempty_range(c, d, 1, |this, k| {
                     this.bind_item(j, cols, k)?;
                     this.emit_iterations(i, &plan.body, first, end, rows)?;

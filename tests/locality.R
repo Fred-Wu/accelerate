@@ -42,15 +42,48 @@ local({
         transpose(if (n < 64L) 0 else ceiling(n / 32), a, values(256L, n))
         transpose(0, a, values(257L, n))
     }
+    # Unsplit columns can share x[i]. Switch between grouping and tiling
+    # on the same kernel, including an odd final column and row.
+    for (f in list(
+        function(a, b, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+            list(a, i, j)
+        },
+        function(a, b, x) {
+            j <- 1L
+            while (j <= ncol(a)) {
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+                j <- j + 1L
+            }
+            list(a, i, j)
+        },
+        function(a, b, x) {
+            j <- 1L
+            repeat {
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+                j <- j + 1L
+                if (j > ncol(a)) break
+            }
+            list(a, i, j)
+        }
+    )) {
+        shared <- check(f)
+        for (n in c(2L, 65L, 3L, 1025L, 1L)) {
+            panels <- if (n < 64L) 0 else ceiling(n / 32)
+            s <- shared(panels, values(n, 9L), values(256L, n), seq_len(n) / 7)
+            stopifnot((sum(s[c("jammed_by_2", "jammed_by_4")]) > 0) == (panels == 0))
+        }
+    }
     # Change both the shape and the physical stride on one kernel.
-    # One full-height strip keeps the source order and counts no panels.
+    # Unsplit columns keep the ordinary loop and count no panels.
     f <- function(a, b) {
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
         list(a, i, j)
     }
     g <- accelerate(f)
-    for (shape in list(c(257L, 4097L, 0L), c(256L, 256L, 8L),
+    for (shape in list(c(2L, 257L, 0L), c(257L, 4097L, 0L), c(256L, 256L, 8L),
                        c(1024L, 17L, 0L), c(1025L, 17L, 33L),
                        c(2047L, 1025L, 64L), c(65L, 65L, 0L))) {
         a <- values(shape[1L], shape[2L])
@@ -69,8 +102,7 @@ local({
     })
     for (n in c(63L, 64L, 257L, 2047L))
         accumulate(if (n < 64L) 0 else ceiling(n / 32), numeric(n), values(257L, n))
-    # Both strip sizes use the same counted loop. The general native
-    # condition remains available when the exit cannot be precomputed.
+    # The original native test handles exits that cannot be precomputed.
     counted_columns <- check(function(a, b, limit) {
         j <- 1
         while (j <= limit) {

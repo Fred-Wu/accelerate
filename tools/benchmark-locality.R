@@ -66,6 +66,11 @@ transpose <- function(a, b) {
         for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
     a
 }
+shared <- function(a, b, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+    a
+}
 transpose_sum <- function(a, b) {
     for (j in seq_len(nrow(b)))
         for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
@@ -153,10 +158,12 @@ print(rbind(
     measure("counted", counted, square, square[, 1L]),
     measure("diagonal", diagonal, square),
     measure("transpose", transpose, square, square),
+    measure("transpose", transpose, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
     measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
     measure("transpose", transpose, matrix(0, 4095L, 2049L), transposed),
     measure("transpose sum", transpose_sum, numeric(4095L), transposed),
     measure("transpose", transpose, tall, t(tall)),
+    measure("shared input", shared, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L), c(1, 2)),
     measure("triangle", triangle, square, square[, 1L]),
     measure("passes", passes, as.vector(square), runif(16L)),
     measure("project", project, tall, tall[, 1L]),
