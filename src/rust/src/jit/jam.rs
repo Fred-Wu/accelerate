@@ -36,10 +36,58 @@ enum Partition {
         shift: i64,
     },
     Block {
-        extent: Extent,
+        rows: Rows,
         pitch: Extent,
         shift: i64,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Rows {
+    first: Extent,
+    limit: Extent,
+    induction: Option<Induction>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Induction {
+    enter: I,
+    amount: Extent,
+    subtract: bool,
+    // A leading step shifts the entire interval by one step. Include
+    // that shift in comparisons between traversals of the same output.
+    leading: bool,
+}
+
+impl Rows {
+    fn sequence(seq: &Sequence) -> Option<Self> {
+        let (first, limit) = match seq {
+            Sequence::Count(n) => (Extent::Literal(1), extent(n)?),
+            Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. } => {
+                (extent(a)?, extent(b)?)
+            }
+            Sequence::Elements(_) => return None,
+        };
+        Some(Self {
+            first,
+            limit,
+            induction: None,
+        })
+    }
+
+    fn counted(start: &Expr, plan: &counted::Inner) -> Option<Self> {
+        plan.fixed.then_some(())?;
+        Some(Self {
+            first: extent(start)?,
+            limit: extent(plan.limit)?,
+            induction: Some(Induction {
+                enter: plan.enter,
+                amount: extent(plan.amount.0)?,
+                subtract: plan.amount.1,
+                leading: plan.leading,
+            }),
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,8 +130,8 @@ struct Builder<'a> {
     effects: Effects,
     // Every access to a writable binding must select the same partition
     // (linear index, row or column, including the same stable offset).
-    partitions: [Option<Partition>; 64],
-    block: Option<(usize, Extent)>,
+    partitions: [Vec<Partition>; 64],
+    block: Option<(usize, Rows)>,
     defined: u64,
     uniform: u64,
     names: Vec<[usize; 64]>,
@@ -142,7 +190,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn partition(&self, at: &[Expr]) -> Option<Partition> {
+    fn partitions(&self, at: &[Expr]) -> Vec<Partition> {
+        let mut keys = Vec::new();
         let counter = |e: &Expr| matches!(self.selector(e), Expr::Scalar(k) if *k == self.outer);
         for (axis, x) in at.iter().enumerate() {
             let (base, shift) = bounds::split_shift(self.selector(x));
@@ -174,7 +223,7 @@ impl<'a> Builder<'a> {
                     _ => continue,
                 }
             }
-            return Some(Partition::Axis {
+            keys.push(Partition::Axis {
                 rank: at.len(),
                 axis,
                 scale,
@@ -182,10 +231,18 @@ impl<'a> Builder<'a> {
                 shift,
             });
         }
+        if keys.is_empty()
+            && let [x] = at
+        {
+            keys.extend(self.block_partition(x));
+        }
+        keys
+    }
+
+    fn block_partition(&self, x: &Expr) -> Option<Partition> {
         // In linear storage, the distance between adjacent blocks must
         // cover every row visited, including any padding in the pitch.
-        let [x] = at else { return None };
-        let (row, size) = self.block?;
+        let (row, rows) = self.block?;
         let (_, offset) = operands(x, "+")?
             .into_iter()
             .find(|(i, _)| matches!(i, Expr::Scalar(k) if *k == row))?;
@@ -194,11 +251,7 @@ impl<'a> Builder<'a> {
                 && let Some((id, shift)) = bounds::shifted(self.selector(col))
                 && id == self.outer
             {
-                return Some(Partition::Block {
-                    extent: size,
-                    pitch,
-                    shift,
-                });
+                return Some(Partition::Block { rows, pitch, shift });
             }
         }
         None
@@ -213,8 +266,16 @@ impl<'a> Builder<'a> {
             self.reads |= 1 << id;
         }
         if self.effects.writes(id) {
-            let key = self.partition(at)?;
-            if *self.partitions[id].get_or_insert(key) != key {
+            // A diagonal element belongs to both a row and a column.
+            // Keep every partition consistent with all accesses so far.
+            let keys = self.partitions(at);
+            let prior = &mut self.partitions[id];
+            if prior.is_empty() {
+                *prior = keys;
+            } else {
+                prior.retain(|key| keys.contains(key));
+            }
+            if prior.is_empty() {
                 return None;
             }
         }
@@ -505,6 +566,7 @@ impl<'a> Builder<'a> {
         let mut phases = Vec::new();
         let mut can_resume = true;
         for stmt in body {
+            let setup = self.selectors;
             // A selector may depend only on the column and stable inputs.
             // Invalidate it before a loop that can change it on any row.
             if matches!(
@@ -528,23 +590,8 @@ impl<'a> Builder<'a> {
                     if fixed_sequence(seq, self.effects) {
                         self.defined |= 1 << id;
                         self.reuse |= matches!(seq, Sequence::Elements(_));
-                        self.block = match seq {
-                            Sequence::Count(n) => extent(n),
-                            Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. }
-                                if bounds::literal(a) == Some(1) =>
-                            {
-                                extent(b)
-                            }
-                            Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. }
-                                if bounds::literal(b) == Some(1) =>
-                            {
-                                extent(a)
-                            }
-                            _ => None,
-                        }
-                        .map(|size| (*id, size));
+                        self.block = Rows::sequence(seq).map(|rows| (*id, rows));
                         let rows = self.assignments(list(inner), Some(*id))?;
-                        self.block = None;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
                         // A shared endpoint aligns unit ranges. With different
@@ -594,10 +641,14 @@ impl<'a> Builder<'a> {
                 }
                 Stmt::While(test, inner) => {
                     let plan = counted::inner(test.as_ref(), inner, self.effects)?;
+                    self.block = setup[plan.id]
+                        .and_then(|x| Rows::counted(x, &plan))
+                        .map(|rows| (plan.id, rows));
                     self.counted(plan, test.is_none())?
                 }
                 _ => Phase::Statements(self.assignments(std::slice::from_ref(stmt), None)?),
             });
+            self.block = None;
             // Only private scalar setup may be repeated when a dynamic
             // suffix proof transfers control to the ordinary outer loop.
             can_resume &= matches!(stmt, Stmt::Set(_, at, _) if at.is_empty());
@@ -630,7 +681,11 @@ impl<'a> Builder<'a> {
         Some(Plan {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             phases,
-            partitions: self.partitions.into_iter().flatten().collect(),
+            partitions: self
+                .partitions
+                .into_iter()
+                .filter_map(|keys| keys.into_iter().next())
+                .collect(),
             slots: self.slots,
         })
     }
@@ -673,7 +728,7 @@ impl Emitter<'_, '_> {
                 effects: effects.with_counter(id),
                 defined: 0,
                 uniform: 0,
-                partitions: [None; 64],
+                partitions: std::array::from_fn(|_| Vec::new()),
                 block: None,
                 names: vec![std::array::from_fn(|i| i); width],
                 slots: self.locals.len(),
@@ -715,6 +770,25 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // The pitch must exceed the maximum distance between any two rows.
+    // The endpoint can be exclusive, and a post-tested loop always visits
+    // its first row. Moving the step before the body preserves this span.
+    fn row_distance(&mut self, rows: Rows, resume: super::Block) -> Value {
+        let first = self.extent_value(rows.first, resume);
+        let limit = self.extent_value(rows.limit, resume);
+        let distance = if let Some(step) = rows.induction {
+            let mut delta = self.extent_value(step.amount, resume);
+            if step.subtract {
+                delta = self.b.ins().ineg(delta);
+            }
+            let count = self.counted_steps(step.enter, first, limit, delta, resume);
+            self.b.ins().imul(count, delta)
+        } else {
+            self.b.ins().isub(limit, first)
+        };
+        self.b.ins().iabs(distance)
+    }
+
     pub(super) fn jam_prefix(
         &mut self,
         plan: Plan,
@@ -747,14 +821,11 @@ impl Emitter<'_, '_> {
                     let stride = self.extent_value(scale, done);
                     self.loop_test(stride, done);
                 }
-                Partition::Block { extent, pitch, .. } => {
-                    // A colon with a zero or negative endpoint still visits cells.
-                    let n = self.extent_value(extent, done);
+                Partition::Block { rows, pitch, .. } => {
+                    let distance = self.row_distance(rows, done);
                     let step = self.extent_value(pitch, done);
-                    let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, n, 0);
-                    let apart = self.b.ins().icmp(I::SignedGreaterThanOrEqual, step, n);
-                    let ok = self.b.ins().band(positive, apart);
-                    self.loop_test(ok, done);
+                    let apart = self.b.ins().icmp(I::SignedGreaterThan, step, distance);
+                    self.loop_test(apart, done);
                 }
             }
         }

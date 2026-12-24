@@ -27,6 +27,28 @@ blocks <- function(a, x, passes) {
                 a[(j - 1L) * length(x) + i] <- a[(j - 1L) * length(x) + i] + x[i]
     list(a, i, j)
 }
+counted_blocks <- function(a, x, passes) {
+    p <- ncol(a)
+    n <- length(x)
+    a <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(p)) {
+            i <- 1L
+            while (i <= n) {
+                a[(j - 1L) * n + i] <- a[(j - 1L) * n + i] + sqrt(x[i])
+                i <- i + 1L
+            }
+        }
+    list(a, i, j)
+}
+diagonal <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            t <- a[j, j]
+            for (i in seq_along(x)) a[i, j] <- a[i, j] + t * sqrt(x[i])
+        }
+    list(a, t, i, j)
+}
 outputs <- function(a, x, passes) {
     b <- a
     for (k in seq_len(passes))
@@ -138,6 +160,7 @@ measure <- function(name, f, p = 16L, n = 8193L) {
 results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
+                 measure("counted", counted_blocks), measure("diagonal", diagonal),
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)

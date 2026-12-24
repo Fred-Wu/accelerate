@@ -527,6 +527,71 @@ local({
                   (groups(stats(g) - before) > 0) == (pitch >= length(x)))
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5, stats(g)["retries"] == 0)
+    # Only the distance between visited rows matters for flat storage.
+    # Leading and trailing steps must agree with the loop exit condition.
+    check(function(y, x, pitch) {
+        for (j in 1L:8L)
+            for (i in 2L:length(x))
+                y[(j - 1L) * pitch + i] <- x[i] + y[(j - 1L) * pitch + i]
+        list(y, j, i)
+    }, y, x, 10L)
+    for (f in list(
+        function(y, x, p, n) {
+            for (j in 1L:8L) {
+                i <- 1L
+                while (i <= n) {
+                    y[(j - 1L) * p + i] <- x[i] + y[(j - 1L) * p + i]
+                    i <- i + 1L
+                }
+            }
+            list(y, i, j)
+        },
+        function(y, x, p, n) {
+            for (j in 1L:8L) {
+                i <- 0L
+                repeat {
+                    i <- i + 1L
+                    y[(j - 1L) * p + i] <- x[i] + y[(j - 1L) * p + i]
+                    if (i >= n) break
+                }
+            }
+            list(y, i, j)
+        }
+    )) {
+        g <- accelerate(f)
+        for (pitch in c(11L, 10L, 12L)) {
+            before <- stats(g)
+            stopifnot(exact(g(y, x, pitch, 11L), f(y, x, pitch, 11L)),
+                      (groups(stats(g) - before) > 0) == (pitch >= 11L))
+        }
+        stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
+    }
+
+    # The diagonal belongs to both axes. A read before the sweep and
+    # a final write must agree with the axis used by every other access.
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            t <- a[j, j]
+            for (i in seq_along(x)) a[i, j] <- a[i, j] + t * x[i]
+            a[j, j] <- a[j, j] - t
+        }
+        list(a, t, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            t <- a[j, j]
+            for (i in 1L:ncol(a)) a[j, i] <- a[j, i] + t * x[i]
+        }
+        list(a, t, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            t <- a[j, j]
+            for (i in 1L:ncol(a)) a[i, j] <- a[j, i] + t * x[i]
+        }
+        list(a, t, i, j)
+    }, a, x, grouped = FALSE)
+
     scaled <- function(a, x, k) {
         for (j in 1L:4L)
             for (i in seq_along(x)) a[i, k * j + 1L] <- x[i] + a[i, k * j + 1L]

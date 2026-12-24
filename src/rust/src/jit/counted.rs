@@ -144,6 +144,9 @@ pub(super) struct Inner<'a> {
     pub fixed: bool,
     pub step: &'a Stmt,
     pub leading: bool,
+    pub limit: &'a Expr,
+    pub enter: I,
+    pub amount: (&'a Expr, bool),
 }
 
 pub(super) fn inner<'a>(
@@ -182,6 +185,9 @@ pub(super) fn inner<'a>(
         fixed: effects.invariant(plan.stop),
         step,
         leading: plan.leading,
+        limit: plan.stop,
+        enter: plan.enter,
+        amount: plan.step,
     })
 }
 
@@ -230,8 +236,8 @@ impl Emitter<'_, '_> {
         for valid in [start_ok, stop_ok].into_iter().flatten() {
             self.loop_test(valid, general);
         }
-        let enter = self.b.ins().icmp(plan.enter, first, limit);
         if !plan.after {
+            let enter = self.b.ins().icmp(plan.enter, first, limit);
             self.loop_test(enter, end);
         }
         // Check a cached invocation's actual step before dividing. The
@@ -251,35 +257,7 @@ impl Emitter<'_, '_> {
         } else {
             stride
         };
-        let direction = match plan.enter {
-            I::SignedLessThan | I::SignedLessThanOrEqual => I::SignedGreaterThan,
-            I::SignedGreaterThan | I::SignedGreaterThanOrEqual => I::SignedLessThan,
-            _ => I::NotEqual,
-        };
-        let valid = self.b.ins().icmp_imm_s(direction, stride, 0);
-        self.loop_test(valid, general);
-        let steps = if plan.enter == I::NotEqual {
-            let distance = self.b.ins().isub(limit, first);
-            let count = self.b.ins().sdiv(distance, stride);
-            let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, count, 0);
-            let delta = self.b.ins().imul(count, stride);
-            let exact = self.b.ins().icmp(I::Equal, delta, distance);
-            let reachable = self.b.ins().band(positive, exact);
-            self.loop_test(reachable, general);
-            self.b.ins().iadd_imm_s(count, -1)
-        } else {
-            let mut bound = match plan.enter {
-                I::SignedLessThan => self.b.ins().iadd_imm_s(limit, -1),
-                I::SignedGreaterThan => self.b.ins().iadd_imm_s(limit, 1),
-                _ => limit,
-            };
-            if plan.after {
-                // A post-tested repeat executes at least once.
-                bound = self.b.ins().select(enter, bound, first);
-            }
-            let distance = self.b.ins().isub(bound, first);
-            self.b.ins().sdiv(distance, stride)
-        };
+        let steps = self.counted_steps(plan.enter, first, limit, stride, general);
         let delta = self.b.ins().imul(steps, stride);
         let last = self.b.ins().iadd(first, delta);
         let final_value = self.b.ins().iadd(last, stride);
@@ -348,6 +326,47 @@ impl Emitter<'_, '_> {
         self.b.ins().jump(end, &[]);
         self.b.switch_to_block(end);
         Some(true)
+    }
+
+    // Number of steps between the first and last visits. Counted
+    // execution and flat block separation must agree on this distance.
+    pub(super) fn counted_steps(
+        &mut self,
+        test: I,
+        first: Value,
+        limit: Value,
+        stride: Value,
+        general: super::Block,
+    ) -> Value {
+        let direction = match test {
+            I::SignedLessThan | I::SignedLessThanOrEqual => I::SignedGreaterThan,
+            I::SignedGreaterThan | I::SignedGreaterThanOrEqual => I::SignedLessThan,
+            _ => I::NotEqual,
+        };
+        let valid = self.b.ins().icmp_imm_s(direction, stride, 0);
+        self.loop_test(valid, general);
+        if test == I::NotEqual {
+            let distance = self.b.ins().isub(limit, first);
+            let count = self.b.ins().sdiv(distance, stride);
+            let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, count, 0);
+            let delta = self.b.ins().imul(count, stride);
+            let exact = self.b.ins().icmp(I::Equal, delta, distance);
+            let reachable = self.b.ins().band(positive, exact);
+            self.loop_test(reachable, general);
+            self.b.ins().iadd_imm_s(count, -1)
+        } else {
+            let mut bound = match test {
+                I::SignedLessThan => self.b.ins().iadd_imm_s(limit, -1),
+                I::SignedGreaterThan => self.b.ins().iadd_imm_s(limit, 1),
+                _ => limit,
+            };
+            // A post-tested repeat executes at least once. The same
+            // bound also safely covers a while loop with no iterations.
+            let enter = self.b.ins().icmp(test, first, limit);
+            bound = self.b.ins().select(enter, bound, first);
+            let distance = self.b.ins().isub(bound, first);
+            self.b.ins().sdiv(distance, stride)
+        }
     }
 
     fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
