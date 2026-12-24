@@ -459,6 +459,18 @@ impl<'a> Builder<'a> {
         self.group = common.or(enclosing);
         let mut stable = common;
         let setup = self.selectors;
+        // Setup selectors that survived the loop's write check can
+        // supply a block offset to a row-local index. They can still
+        // differ between columns, so only the index proof uses them.
+        let mut index_inputs = self.effects.without_counter(self.outer);
+        if let Some((row, _)) = self.block {
+            index_inputs = index_inputs.without_counter(row);
+            for (id, source) in setup.iter().enumerate() {
+                if source.is_some() {
+                    index_inputs = index_inputs.without_counter(id);
+                }
+            }
+        }
         for stmt in body {
             if !matches!(stmt, Stmt::Set(..)) {
                 self.selectors = setup;
@@ -577,14 +589,12 @@ impl<'a> Builder<'a> {
             if at.is_empty() {
                 self.private(*id)?;
                 // A flat index saved in a local is valid only on this
-                // straight-line path through the current row.
-                if let Some((row, _)) = self.block {
-                    self.selectors[*id] = self
-                        .effects
-                        .without_counter(row)
-                        .without_counter(self.outer)
-                        .invariant(rhs)
-                        .then_some(rhs);
+                // straight-line path through the current row. A leading
+                // counted step advances the row itself.
+                if let Some((row, _)) = self.block
+                    && *id != row
+                {
+                    self.selectors[*id] = index_inputs.invariant(rhs).then_some(rhs);
                 }
                 stable = stable.map(|s| {
                     if common_value(s, rhs).is_some() {

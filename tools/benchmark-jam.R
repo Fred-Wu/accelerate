@@ -229,6 +229,30 @@ padded <- function(a, x, passes) {
         }
     list(y, i, j, d)
 }
+saved_index <- function(a, x, passes) {
+    y <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            start <- (j - 1L) * length(x)
+            for (i in seq_along(x)) {
+                idx <- start + i
+                y[idx] <- exp(x[i])
+            }
+        }
+    list(y, i, j, start, idx)
+}
+leading_step <- function(a, x, passes) {
+    y <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            i <- j - 1L
+            while (i < length(x)) {
+                i <- i + 1L
+                y[(j - 1L) * length(x) + i] <- exp(x[i])
+            }
+        }
+    list(y, i, j)
+}
 guarded <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in seq_len(ncol(a))) {
@@ -299,6 +323,7 @@ results <- if (sweeps) {
                  measure("varying_limit", varying_limit), measure("short_overlap", short_overlap),
                  measure("double_steps", double_steps), measure("equality_exit", equality_exit), measure("padded", padded),
                  measure("counted_window", counted_window), measure("flat_suffix", flat_suffix),
+                 measure("saved_index", saved_index), measure("leading_step", leading_step),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)

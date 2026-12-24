@@ -568,6 +568,27 @@ local({
         },
         function(y, x, pitch) {
             for (j in 1L:8L) {
+                i <- j - 1L
+                while (i < length(x)) {
+                    i <- i + 1L
+                    y[(j - 1L) * pitch + i] <- exp(x[i])
+                }
+            }
+            list(y, i, j)
+        },
+        function(y, x, pitch) {
+            for (j in 1L:8L) {
+                i <- 0L
+                repeat {
+                    i <- i + 1L
+                    y[(j - 1L) * pitch + i] <- exp(x[i])
+                    if (i >= j) break
+                }
+            }
+            list(y, i, j)
+        },
+        function(y, x, pitch) {
+            for (j in 1L:8L) {
                 i <- 1L
                 repeat {
                     y[(j - 1L) * pitch + i] <- y[(j - 1L) * pitch + i] + exp(x[i])
@@ -598,6 +619,29 @@ local({
         }
         list(a, i, j)
     }, a, x)
+
+    # A column offset can feed a saved row index only while unchanged.
+    check(function(y, x, n) {
+        for (j in 1L:8L) {
+            start <- (j - 1L) * n
+            for (i in seq_along(x)) {
+                idx <- start + i
+                y[idx] <- exp(x[i])
+            }
+        }
+        list(y, i, j, start, idx)
+    }, y, values, 16L)
+    check(function(y, x, n) {
+        for (j in 1L:8L) {
+            start <- (j - 1L) * n
+            for (i in seq_along(x)) {
+                idx <- start + i
+                y[idx] <- y[idx] + exp(x[i])
+                start <- 0L
+            }
+        }
+        list(y, i, j, start, idx)
+    }, y, values, 16L, grouped = FALSE)
 
     # Interleaved vector blocks require distinct residues within the group.
     check(function(a, x) {
