@@ -107,6 +107,33 @@ local({
         list(a, i, j)
     }, a, abs(x))
 
+    # A shared row can seed a deeper traversal in either direction.
+    for (f in list(
+        function(a, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    k <- i
+                    while (k <= nrow(a)) {
+                        a[k, j] <- a[k, j] + exp(x[k])
+                        k <- k + 1L
+                    }
+                }
+            list(a, i, j, k)
+        },
+        function(a, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    k <- i
+                    repeat {
+                        a[k, j] <- a[k, j] + exp(x[k])
+                        k <- k - 1L
+                        if (k <= 0L) break
+                    }
+                }
+            list(a, i, j, k)
+        }
+    )) check(f, a, seq_along(x) / 11)
+
     # Direct iteration can repeat a column. Stop grouping before the
     # conflicting group and resume the original native loop at that position.
     direct <- function(a, cols, values) {
@@ -392,6 +419,25 @@ local({
     observed <- g(a, positive, value)
     value <- FALSE
     stopifnot(!observed(), groups(stats(g)) > 0, stats(g)["runs"] == 1)
+    enclosing <- function(a, x, ok, scale) {
+        for (j in seq_len(ncol(a)))
+            if (ok)
+                for (i in seq_along(x))
+                    a[i, j] <- a[i, j] + scale * exp(x[i])
+        list(a, j, function() scale)
+    }
+    g <- accelerate(enclosing)
+    values <- seq_along(x) / 11
+    for (ok in c(TRUE, FALSE, TRUE)) {
+        scale <- 1
+        before <- stats(g)
+        expected <- enclosing(a, values, ok, scale)
+        actual <- g(a, values, ok, scale)
+        scale <- 2
+        stopifnot(exact(actual[1:2], expected[1:2]), identical(actual[[3L]](), expected[[3L]]()),
+                  groups(stats(g) - before) > 0)
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
 
     # Integer overflow in a private temporary must warn once in R.
     overflow <- function(a, x) {

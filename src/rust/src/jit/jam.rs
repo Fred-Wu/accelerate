@@ -407,7 +407,7 @@ impl<'a> Builder<'a> {
     fn fixed_rows(&mut self, id: usize, inner: &'a Stmt) -> Option<Vec<Stmt>> {
         self.defined |= 1 << id;
         let before = self.defined;
-        let rows = self.assignments(list(inner), Some(id))?;
+        let rows = self.assignments(list(inner), Some(self.effects.without_counter(id)))?;
         // A transfer can bypass every assignment after it. Only bindings
         // defined on entry are guaranteed to exist when the loop exits.
         if Effects::inspect(list(inner)).transfer {
@@ -416,15 +416,30 @@ impl<'a> Builder<'a> {
         Some(rows)
     }
 
-    fn assignments(&mut self, body: &'a [Stmt], common: Option<usize>) -> Option<Vec<Stmt>> {
+    fn assignments(&mut self, body: &'a [Stmt], common: Option<Effects>) -> Option<Vec<Stmt>> {
         let mut result = Vec::new();
-        let initial = common.map(|id| self.effects.without_counter(id));
-        let mut stable = initial;
+        let mut stable = common;
         for stmt in body {
+            if let Stmt::While(test, inner) = stmt {
+                // A row-local assignment can seed a deeper counted
+                // traversal. Its start and exit must agree in every copy.
+                let enclosing = common?;
+                let plan = counted::inner(test.as_ref(), inner, enclosing)?;
+                if !plan.fixed || stable?.writes(plan.id) || self.names[0][plan.id] == plan.id {
+                    return None;
+                }
+                let saved = std::mem::replace(&mut self.effects, enclosing);
+                let (rows, exits) = self.counted(plan, test.is_none())?;
+                self.effects = saved;
+                result.push(rows);
+                result.extend(exits);
+                stable = common;
+                continue;
+            }
             // A row-local value stays common along a straight-line path.
             // Branches and nested loops can overwrite it on just one path.
             if !matches!(stmt, Stmt::Set(..)) {
-                stable = initial;
+                stable = common;
             }
             if let Stmt::Block(block) = stmt {
                 result.extend(self.assignments(block, common)?);
@@ -601,7 +616,7 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn counted(&mut self, plan: counted::Inner<'a>, repeat: bool) -> Option<Phase<'a>> {
+    fn counted(&mut self, plan: counted::Inner<'a>, repeat: bool) -> Option<(Stmt, Vec<Stmt>)> {
         let id = plan.id;
         let counters: Vec<_> = self
             .names
@@ -609,7 +624,7 @@ impl<'a> Builder<'a> {
             .map(|names| std::mem::replace(&mut names[id], id))
             .collect();
         let before = self.defined;
-        let mut rows = self.assignments(plan.payload, Some(id))?;
+        let mut rows = self.assignments(plan.payload, Some(self.effects.without_counter(id)))?;
         let step = plan.step.clone();
         if plan.leading {
             rows.insert(0, step);
@@ -667,7 +682,7 @@ impl<'a> Builder<'a> {
             }
         }
         self.defined = before;
-        Some(Phase::Counted(common, loops))
+        Some((common, loops))
     }
 
     fn build(mut self, body: &'a [Stmt]) -> Option<(Plan<'a>, usize, bool)> {
@@ -730,7 +745,9 @@ impl<'a> Builder<'a> {
                             .map(|lane| self.sequence(seq, lane))
                             .collect::<Option<Vec<_>>>()?;
                         self.defined |= 1 << id;
-                        let common = Stmt::Block(self.assignments(list(inner), Some(*id))?);
+                        let common = Stmt::Block(
+                            self.assignments(list(inner), Some(self.effects.without_counter(*id)))?,
+                        );
                         self.private(*id)?;
                         let width = self.names.len();
                         let mut edges = Vec::new();
@@ -763,9 +780,18 @@ impl<'a> Builder<'a> {
                             .and_then(|x| Rows::counted(x, &plan))
                             .map(|rows| (plan.id, rows));
                     }
-                    self.counted(plan, test.is_none())?
+                    let (rows, exits) = self.counted(plan, test.is_none())?;
+                    Phase::Counted(rows, exits)
                 }
-                _ => Phase::Statements(self.assignments(std::slice::from_ref(stmt), None)?),
+                _ => {
+                    let stmts = std::slice::from_ref(stmt);
+                    // Keep an enclosing R test around the grouped body. In
+                    // particular, no sequence or promise inside a skipped
+                    // branch may be evaluated by the grouping checks.
+                    let effects = Effects::inspect(stmts);
+                    let guard = (effects.nested && !effects.transfer).then_some(self.effects);
+                    Phase::Statements(self.assignments(stmts, guard)?)
+                }
             };
             phases.push(phase);
             self.block = None;
@@ -835,14 +861,8 @@ impl Emitter<'_, '_> {
             [one] => list(one),
             _ => body,
         };
-        if !body
-            .iter()
-            .any(|s| matches!(s, Stmt::For(..) | Stmt::While(..)))
-        {
-            return None;
-        }
         let effects = Effects::inspect(body);
-        if effects.writes(id) {
+        if !effects.nested || effects.writes(id) {
             return None;
         }
         let build = |width| {
@@ -1008,7 +1028,6 @@ impl Emitter<'_, '_> {
             match phase {
                 Phase::Statements(stmts) => {
                     self.block(&stmts, None)?;
-                    continue;
                 }
                 Phase::Align {
                     target,
