@@ -59,7 +59,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn scalar_value(&mut self, local: Local) -> Value {
         let v = self.b.use_var(local.scalar);
-        if local.kind == INTEGER {
+        if local.kind == INTEGER && self.b.func.dfg.value_type(v) == I64 {
             self.b.ins().fcvt_from_sint(F64, v)
         } else {
             v

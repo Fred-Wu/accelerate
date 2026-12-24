@@ -2,7 +2,7 @@ library(accelerate)
 
 local({
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
-    groups <- function(s) unname(s["jammed_by_2"] + s["jammed_by_4"])
+    groups <- function(s) unname(s["jammed_by_2"] + s["jammed_by_4"] + s["jammed_by_8"])
     exact <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     check <- function(f, ..., grouped = TRUE) {
         args <- list(...)

@@ -4,10 +4,13 @@
 mod affine;
 mod effects;
 
+use super::reduction::Fold;
+use super::sequence::Items;
 use super::simd::{Alias, Input, Output, Plan, Stream};
 use super::{
     Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
 };
+use crate::{INTEGER, LOGICAL};
 use affine::{Location, Span, Terms};
 pub(super) use effects::{Effects, Selectors};
 
@@ -40,14 +43,18 @@ struct Access {
 pub(super) struct Loop<'a> {
     plan: Plan<'a>,
     addresses: Vec<Access>,
+    cells: Vec<(usize, Location)>,
     terms: Terms,
     counter: usize,
+    pub(super) values: Option<(Items, Value)>,
     selectors: Vec<&'a Stmt>,
 }
 
 impl Loop<'_> {
     pub(super) fn cheap_contiguous(&self) -> bool {
-        self.plan.operations <= 2 && self.addresses.iter().all(|a| a.location.unit())
+        self.plan.folds.is_empty()
+            && self.plan.operations <= 2
+            && self.addresses.iter().all(|a| a.location.unit())
     }
 
     pub(super) fn observe(&mut self, id: usize, position: Value) {
@@ -68,6 +75,15 @@ fn assignments<'a>(body: &'a [Stmt], statements: &mut Vec<&'a Stmt>) -> Option<(
 
 impl Emitter<'_, '_> {
     pub(super) fn independent<'a>(&self, counter: usize, body: &'a [Stmt]) -> Option<Loop<'a>> {
+        self.paired_body(counter, body, None)
+    }
+
+    pub(super) fn paired_body<'a>(
+        &self,
+        counter: usize,
+        body: &'a [Stmt],
+        values: Option<(Items, Value)>,
+    ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
             return None;
         }
@@ -79,24 +95,108 @@ impl Emitter<'_, '_> {
         let mut plan = Plan::new(slots)?;
         let mut statements = Vec::new();
         assignments(body, &mut statements)?;
-        let mut terms = Terms::new(counter, effects, slots);
+        // An element value is data, never an affine index.
+        let mut terms = Terms::new(
+            values.is_none().then_some(counter),
+            effects.with_counter(counter),
+            slots,
+        );
+        let mut cells = Vec::new();
+        // Keep one statement per independent chain. Other reads of
+        // the accumulator or a saved intermediate require scalar order.
+        let mut assigned = 0u64;
+        let mut folds = 0u64;
+        let mut saved = 0u64;
+        let mut updates = vec![None; statements.len()];
+        let mut consumed = vec![false; statements.len()];
+        for (i, &stmt) in statements.iter().enumerate() {
+            if consumed[i] {
+                continue;
+            }
+            let Stmt::Set(id, _, _) = stmt else {
+                return None;
+            };
+            let candidate = Fold::chain(&statements[i..]).filter(|f| {
+                f.id != counter
+                    && matches!(self.locals[f.id].kind, DOUBLE | INTEGER | LOGICAL)
+                    && if f.at.is_empty() {
+                        assigned & (1 << f.id) == 0
+                    } else {
+                        terms
+                            .location(self, f.at)
+                            .is_some_and(|location| location.fixed())
+                    }
+            });
+            let Some(mut fold) = candidate else {
+                assigned |= 1 << id;
+                updates[i] = Some((*id, stmt));
+                continue;
+            };
+            let mut private = 0u64;
+            for &(id, _) in &fold.saves {
+                let bit = 1 << id;
+                if id == counter
+                    || id == fold.id
+                    || (assigned | private) & bit != 0
+                    || self.locals[id].buffer.is_some()
+                    || self.locals[id].index.is_some()
+                {
+                    return None;
+                }
+                private |= bit;
+                plan.outputs.push((id, id, Output::Last));
+            }
+            if !fold.at.is_empty() {
+                // Distinct fixed cells use private registers. Guard their
+                // physical addresses before the first packed iteration.
+                cells.push((fold.id, terms.location(self, fold.at)?));
+                fold.id = slots + cells.len() - 1;
+                if fold.id >= 64 {
+                    return None;
+                }
+            }
+            for &offset in &fold.members {
+                if std::mem::replace(&mut consumed[i + offset], true) {
+                    return None;
+                }
+            }
+            let last = i + fold.members.last()?;
+            saved |= private;
+            folds |= 1 << fold.id;
+            assigned |= private | (1 << fold.id);
+            updates[last] = Some((fold.id, statements[last]));
+            plan.folds.push(fold);
+        }
+        let ordered = folds != 0;
+        if values.is_some() && !ordered {
+            return None;
+        }
         let mut setup = Vec::new();
         let mut index_only = 0u64;
         let mut replay = false;
-        for stmt in statements {
-            if let Stmt::Set(id, at, rhs) = stmt
-                && at.is_empty()
+        let registers = slots + cells.len();
+        for (id, stmt) in updates.into_iter().flatten() {
+            let Stmt::Set(_, indices, rhs) = stmt else {
+                return None;
+            };
+            let reduction = folds & (1 << id) != 0;
+            if saved & (1 << id) != 0
+                || (reduction && id < slots && scalars[id].first_write.is_some())
             {
+                return None;
+            }
+            if indices.is_empty() && !reduction {
                 // Track the definition reaching each subscript. A double
                 // temporary may also be used as ordinary packed data.
-                let packed = super::simd::arithmetic_cost(rhs, &mut |i, _| {
-                    i != counter
-                        && self.locals[i].index.is_none()
-                        && index_only & (1 << i) == 0
-                        && (self.locals[i].kind == DOUBLE || scalars[i].first_write.is_some())
-                })
-                .is_some();
-                if terms.define(self, *id, rhs, packed)? {
+                let packed = ordered
+                    || super::simd::arithmetic_cost(rhs, &mut |i, _| {
+                        i != counter
+                            && self.locals[i].index.is_none()
+                            && index_only & (1 << i) == 0
+                            && (self.locals[i].kind == DOUBLE || scalars[i].first_write.is_some())
+                    })
+                    .is_some();
+                if terms.define(self, id, rhs, packed)? {
                     setup.push(stmt);
                 }
                 if !packed {
@@ -105,10 +205,19 @@ impl Emitter<'_, '_> {
                     continue;
                 }
             }
-            plan.scan(std::slice::from_ref(stmt), None, &mut |id, at, write| {
+            plan.scan_value(id, indices, rhs, &mut |id, at, write| {
+                if id >= slots {
+                    return write.then_some(id);
+                }
                 pos += 1;
                 let local = self.locals[id];
-                if id == counter || local.index.is_some() || (!write && index_only & (1 << id) != 0)
+                if (id == counter || local.index.is_some()) && ordered && !write && at.is_empty() {
+                    scalars[id].input = true;
+                    return Some(id);
+                }
+                if id == counter
+                    || local.index.is_some()
+                    || (!write && (index_only | folds | saved) & (1 << id) != 0)
                 {
                     return None;
                 }
@@ -120,13 +229,18 @@ impl Emitter<'_, '_> {
                     usage.record(pos, write);
                     if local.buffer.is_some()
                         || (usage.input && effects.writes(id))
-                        || !(local.kind == DOUBLE || (local.kind == UNBOUND && !usage.input))
+                        || !(local.kind == DOUBLE
+                            || (local.kind == UNBOUND && !usage.input)
+                            || (ordered && matches!(local.kind, INTEGER | LOGICAL)))
                     {
                         return None;
                     }
                     return Some(id);
                 }
-                if local.kind != DOUBLE || local.buffer.is_none() {
+                if (local.kind != DOUBLE
+                    && !(ordered && !write && matches!(local.kind, INTEGER | LOGICAL)))
+                    || local.buffer.is_none()
+                {
                     return None;
                 }
                 let location = terms.location(self, at)?;
@@ -145,17 +259,21 @@ impl Emitter<'_, '_> {
                         addresses.len() - 1
                     });
                 addresses[register].usage.record(pos, write);
-                Some(slots + register)
+                Some(registers + register)
             })?;
         }
-        if !addresses.iter().any(|a| a.usage.first_write.is_some()) {
+        if !ordered && !addresses.iter().any(|a| a.usage.first_write.is_some()) {
             return None;
         }
-        plan.inputs.resize(slots + addresses.len(), Input::Fresh);
+        plan.inputs
+            .resize(registers + addresses.len(), Input::Fresh);
         for (id, usage) in scalars.iter().enumerate() {
             if usage.input {
                 plan.inputs[id] = Input::Scalar;
-            } else if usage.first_write.is_some() && index_only & (1 << id) == 0 {
+            } else if usage.first_write.is_some()
+                && index_only & (1 << id) == 0
+                && !plan.folds.iter().any(|f| f.id == id)
+            {
                 plan.outputs.push((id, id, Output::Last));
             }
         }
@@ -165,8 +283,10 @@ impl Emitter<'_, '_> {
         Some(Loop {
             plan,
             addresses,
+            cells,
             terms,
             counter,
+            values,
             selectors: setup,
         })
     }
@@ -259,8 +379,10 @@ impl Emitter<'_, '_> {
         Loop {
             mut plan,
             addresses,
+            cells,
             mut terms,
             counter,
+            values,
             selectors,
         }: Loop,
         first: Value,
@@ -268,9 +390,23 @@ impl Emitter<'_, '_> {
         count: Value,
         unit: bool,
     ) -> Option<Value> {
-        for (id, input) in plan.inputs.iter().enumerate() {
-            if matches!(input, Input::Scalar) {
+        for (id, input) in plan.inputs.iter().take(self.locals.len()).enumerate() {
+            let local = self.locals[id];
+            if plan.sizes & (1 << id) != 0 {
+                local.buffer?;
                 self.read(id);
+            }
+            if matches!(input, Input::Scalar) && id != counter && local.index.is_none() {
+                self.read(id);
+                if local.may_be_missing() {
+                    let value = self.scalar_value(local);
+                    self.require_value(super::Number(value, local.kind));
+                }
+            }
+        }
+        for fold in &plan.folds {
+            if fold.id < self.locals.len() {
+                self.read(fold.id);
             }
         }
         let k = self.b.ins().iadd_imm_s(count, -1);
@@ -294,9 +430,38 @@ impl Emitter<'_, '_> {
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect();
+        let real = self.locals.len();
+        let mut fixed = Vec::new();
+        for (id, location) in cells {
+            self.read(id);
+            let pos = terms.span(location, self, index, id, tail).first;
+            for &(other, prior, _) in &fixed {
+                if id == other {
+                    let distinct = self.b.ins().icmp(I::NotEqual, pos, prior);
+                    self.loop_test(distinct, tail);
+                }
+            }
+            // A running total may share its vector with the input,
+            // provided no row reads or writes the accumulator cell.
+            for (a, span) in addresses.iter().zip(&spans) {
+                if a.id == id {
+                    let delta = self.b.ins().isub(span.first, pos);
+                    let clear = self.disjoint(delta, span.step, count);
+                    self.loop_test(clear, tail);
+                }
+            }
+            let address = self.element_address(id, pos);
+            fixed.push((id, pos, address));
+        }
         // A selector must survive the entire traversal, including the
         // scalar tail. It can alias a write through either indexing form.
         for (id, position) in terms.selectors {
+            for &(other, pos, _) in &fixed {
+                if id == other {
+                    let distinct = self.b.ins().icmp(I::NotEqual, pos, position);
+                    self.loop_test(distinct, tail);
+                }
+            }
             for (a, span) in addresses.iter().zip(&spans) {
                 if a.id == id && a.usage.first_write.is_some() {
                     let delta = self.b.ins().isub(span.first, position);
@@ -313,11 +478,55 @@ impl Emitter<'_, '_> {
             self.b.ins().iconst(I64, 1)
         };
         let lower = self.b.ins().smin(direction, zero);
+        let clean = self.b.ins().iconst(super::I32, 0);
+        for &(id, _, address) in &fixed {
+            let seed = self.load_element(id, address);
+            self.require_value(seed);
+            self.locals.push(super::Local::new(self.b, 0, seed, clean));
+        }
         let safe = self.legal_pairs(&mut plan, &addresses, &spans, count, direction, lower);
         self.loop_test(safe, tail);
+        if matches!(plan.inputs[counter], Input::Scalar) {
+            plan.inputs[counter] = if let Some((Items::Elements(source), _)) = values {
+                let kind = self.locals[source].kind;
+                let base = self.element_address(source, first);
+                if kind == DOUBLE {
+                    Input::Buffer(Stream { base, pitch: None })
+                } else {
+                    Input::Narrow(
+                        Stream {
+                            base,
+                            pitch: Some(self.b.ins().iconst(I64, 4)),
+                        },
+                        kind,
+                    )
+                }
+            } else if let Some((steps, start)) = values {
+                Input::Steps(steps, start)
+            } else {
+                let step = self.b.ins().imul(stride, direction);
+                let adjustment = self.b.ins().imul(step, lower);
+                let first = self.b.ins().iadd(first, adjustment);
+                let kind = if self.locals[counter].kind == DOUBLE {
+                    DOUBLE
+                } else {
+                    INTEGER
+                };
+                Input::Row { first, step, kind }
+            };
+        }
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {
             let reg = self.locals.len() + r;
             let id = a.id;
+            if self.locals[id].kind != DOUBLE {
+                let step = self.b.ins().imul(span.step, direction);
+                let adjustment = self.b.ins().imul(step, lower);
+                let start = self.b.ins().iadd(span.first, adjustment);
+                let base = self.element_address(id, start);
+                let pitch = Some(self.b.ins().imul_imm_s(step, 4));
+                plan.inputs[reg] = Input::Narrow(Stream { base, pitch }, self.locals[id].kind);
+                continue;
+            }
             if a.location.fixed()
                 && !addresses
                     .iter()
@@ -381,6 +590,12 @@ impl Emitter<'_, '_> {
             self.locals[counter].index = None;
         }
         let elements = self.simd_prefix(plan, count, direction)?;
+        for (i, (id, _, address)) in fixed.into_iter().enumerate() {
+            let value = self.scalar_value(self.locals[real + i]);
+            self.store(address, self.locals[id].kind, value);
+            self.write(id);
+        }
+        self.locals.truncate(real);
         self.b.def_var(processed, elements);
         self.b.ins().jump(tail, &[]);
         self.b.switch_to_block(tail);

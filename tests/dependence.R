@@ -492,7 +492,7 @@ local({
         }
         list(x, v, s)
     })
-    direct(0L, x)
+    direct(2L * paired(length(x)), x)
     snapshot <- function(x) {
         s <- 0
         for (v in x) {

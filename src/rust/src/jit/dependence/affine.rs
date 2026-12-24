@@ -32,7 +32,7 @@ enum Axis {
 }
 
 pub(super) struct Terms {
-    counter: usize,
+    counter: Option<usize>,
     effects: Effects,
     definitions: Vec<Option<Term>>,
     nodes: Vec<(Axis, Option<Span>)>,
@@ -41,7 +41,7 @@ pub(super) struct Terms {
 }
 
 impl Terms {
-    pub(super) fn new(counter: usize, effects: Effects, slots: usize) -> Self {
+    pub(super) fn new(counter: Option<usize>, effects: Effects, slots: usize) -> Self {
         Self {
             counter,
             effects,
@@ -124,7 +124,7 @@ impl Terms {
 
     fn parse(&mut self, e: &Emitter, x: &Expr) -> Option<Term> {
         let axis = match x {
-            Expr::Scalar(id) if *id == self.counter => Axis::Counter,
+            Expr::Scalar(id) if Some(*id) == self.counter => Axis::Counter,
             Expr::Scalar(id) if self.effects.writes(*id) => return self.definitions[*id],
             Expr::Scalar(id) => {
                 let l = e.locals[*id];

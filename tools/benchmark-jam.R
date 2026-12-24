@@ -303,7 +303,7 @@ measure <- function(name, f, p = 16L, n = 8193L) {
     count <- function(key) if (key %in% names(initial)) initial[[key]] else 0
     data.frame(name, n, p, first, median = median(cached), min = min(cached), max = max(cached),
                groups2 = count("jammed_by_2"), groups4 = count("jammed_by_4"),
-               simd = count("simd_elements"), unroll4 = count("unrolled_by_4"))
+               groups8 = count("jammed_by_8"), simd = count("simd_elements"), unroll4 = count("unrolled_by_4"))
 }
 
 results <- if (sweeps) {

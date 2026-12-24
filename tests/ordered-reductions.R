@@ -1,0 +1,386 @@
+library(accelerate)
+
+local({
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    pairs <- function(n) if (packed) n - n %% 2L else 0L
+    same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
+    stats <- function(g) accelerate:::loop_stats(g)[[1L]]
+    check <- function(f) {
+        g <- accelerate(f)
+        total <- runs <- 0
+        function(n, ...) {
+            args <- list(...)
+            stopifnot(same(do.call(g, args), do.call(f, args)))
+            runs <<- runs + 1
+            total <<- total + pairs(n)
+            s <- stats(g)
+            stopifnot(s["runs"] == runs, s["retries"] == 0,
+                      s["kernels"] == 1, s["simd_elements"] == total)
+            invisible(s)
+        }
+    }
+
+    # The sum is sensitive to reassociation. Exercise both lane orders
+    # and all remainders on the same kernel, including a singleton.
+    x <- rep(c(1e16, 1, -1e16, 1, -0, 0.5, -0.25), 5L)
+    range <- check(function(x, a, b, s) {
+        for (i in a:b) s <- s + x[i]
+        list(s, i)
+    })
+    for (n in 1:31) {
+        range(n, x, 2L, n + 1L, -0)
+        range(n, x, n + 1L, 2L, 0.25)
+    }
+    chain <- check(function(x, k) {
+        s <- 0
+        for (i in k:length(x)) s <- s + x[i] - x[i - 1L]
+        list(s, i)
+    })
+    chain(length(x) - 1L, x, 2L)
+    # Adjacent updates and a local carrying an intermediate value have
+    # the same row order as a composed expression. The local stays visible.
+    adjacent <- check(function(x, k) {
+        s <- 0
+        for (i in k:length(x)) {
+            s <- s + x[i]
+            s <- s - x[1L]
+        }
+        list(s, i)
+    })
+    via_local <- check(function(x, k) {
+        s <- 1
+        for (i in k:length(x)) {
+            a <- s + x[i]
+            b <- a / length(x)
+            s <- b - x[1L]
+        }
+        list(a, b, s, i)
+    })
+    for (k in 1:4) {
+        adjacent(length(x) - k + 1L, x, k)
+        via_local(length(x) - k + 1L, x, k)
+    }
+    previous <- check(function(x) {
+        s <- 0
+        for (i in 1L:length(x)) {
+            prev <- s
+            s <- prev + x[i]
+        }
+        list(s, prev)
+    })
+    previous(12L, x[1:12])
+    previous(13L, x[1:13])
+    changed <- check(function(x) {
+        s <- 0
+        for (i in 1L:length(x)) {
+            s <- s + x[i]
+            x[i] <- x[i] * 3
+            s <- s - x[i]
+        }
+        list(x, s)
+    })
+    changed(0L, as.double(1:12))
+    clipped <- function(x, bound) {
+        s <- 0
+        for (i in 1L:length(x)) s <- s + min(x[i], bound) / length(x)
+        s
+    }
+    clipped_sum <- check(clipped)
+    clipped_sum(length(x), x, 2)
+    g <- accelerate(clipped)
+    missing <- x
+    missing[2L] <- NA_real_
+    stopifnot(same(g(missing, 1), clipped(missing, 1)), stats(g)["retries"] == 1,
+              same(g(x, 1), clipped(x, 1)), stats(g)["kernels"] == 1)
+    shifted <- check(function(x, m, a, b, step) {
+        s <- 1
+        z <- 0
+        for (i in seq.int(a, b, by = step)) {
+            v <- m[2L, i] - x[i + 1L]
+            s <- s - v * m[1L, i]
+            z <- x[i]^2 + z
+        }
+        list(s, z, v, i)
+    })
+    m <- matrix(sin(1:70), 2L)
+    for (by in c(1L, 2L, 3L, 5L)) {
+        n <- length(seq.int(2L, 33L, by = by))
+        shifted(n, x, m, 2L, 33L, by)
+        shifted(n, x, m, 33L, 2L, -by)
+    }
+    stepped <- check(function(x, step) {
+        s <- 1
+        for (i in seq(1, 15, by = step)) s <- s / (x[i] + 1)
+        list(s, i)
+    })
+    stepped(8L, abs(x), 2)
+    stepped(5L, abs(x), 3)
+
+    fractions <- check(function(a, b, by) {
+        s <- 0
+        for (i in seq(a, b, by = by)) s <- s + i * i
+        list(s, i)
+    })
+    fractions(11L, 0, 1, 0.1)
+    fractions(10L, 1, -1.25, -0.25)
+
+    # Counter values can be ordinary numeric data as well as addresses.
+    counter <- check(function(x, a, b) {
+        s <- 0
+        for (i in a:b) s <- s + i * x[i]
+        list(s, i)
+    })
+    counter(14L, x, 3L, 16L)
+    counter(15L, x, 17L, 3L)
+    for (v in list(x, seq_len(17L), rep(c(TRUE, FALSE), 7L))) {
+        each <- check(function(x) {
+            s <- 0
+            t <- -1
+            for (a in x) {
+                s <- s + a^2
+                t <- t * a
+            }
+            list(s, t, a)
+        })
+        each(length(v), v)
+        each(4L, v[1:4])
+    }
+
+    mixed <- check(function(x, y, z) {
+        a <- 0L
+        b <- 0
+        for (i in seq_along(x)) {
+            u <- x[i] + z[i]
+            a <- a + u
+            b <- b + (y[i] / 2L - u)^2
+        }
+        list(a, b, u, i)
+    })
+    mixed(15L, 1:15, x, rep(c(TRUE, FALSE, FALSE), 5L))
+    mixed(8L, 8:1, x, rep(TRUE, 8L))
+    count <- function(x) {
+        positive <- outside <- 0L
+        for (i in 1L:length(x)) {
+            hit <- x[i] > 0
+            positive <- positive + hit
+            outside <- outside + (!hit | x[i] >= 3)
+        }
+        list(positive, outside, hit)
+    }
+    check(count)(12L, as.double(-6:5))
+    check(count)(13L, -6:6)
+    g <- accelerate(count)
+    for (v in list(c(1, 2, NA_real_, 4), c(NaN, 3, 0, -Inf), c(0, -1, 1, Inf)))
+        stopifnot(same(g(v), count(v)))
+    stopifnot(stats(g)["retries"] == 2, stats(g)["runs"] == 1)
+    flags <- function(x) {
+        any_hit <- odd <- FALSE
+        all_hit <- TRUE
+        for (a in x) {
+            hit <- a > 0
+            any_hit <- any_hit | hit
+            all_hit <- all_hit & hit
+            odd <- xor(odd, hit)
+        }
+        list(any_hit, all_hit, odd, hit)
+    }
+    check(flags)(12L, as.double(-6:5))
+    check(flags)(9L, rep(TRUE, 9L))
+    g <- accelerate(flags)
+    for (v in list(c(1, NA_real_, -1, 0), c(1, 1, 1, 1)))
+        stopifnot(same(g(v), flags(v)))
+    stopifnot(stats(g)["retries"] == 1, stats(g)["runs"] == 1)
+    extrema <- check(function(x) {
+        a <- 0
+        b <- -0
+        for (i in seq_len(length(x))) {
+            a <- min(a, x[i])
+            b <- max(x[i], b)
+        }
+        list(a, b, i)
+    })
+    extrema(6L, c(0, -0, -0, 0, -0, -0))
+    extrema(length(x), x)
+
+    # Leading and trailing induction steps, pre- and post-tested exits.
+    leading <- check(function(x, i, by) {
+        s <- 0
+        while (i < length(x)) {
+            i <- i + by
+            s <- s + x[i] * x[i]
+        }
+        list(s, i)
+    })
+    leading(17L, x, 1L, 2L)
+    leading(34L, x, 1L, 1L)
+    leading(0L, x, length(x), 1L)
+    before <- check(function(x, i) {
+        s <- 0
+        repeat {
+            if (i < 2L) break
+            s <- s + x[i]
+            i <- i - 2L
+        }
+        list(s, i)
+    })
+    before(16L, x, 33L)
+    before(0L, x, 1L)
+    after <- check(function(x, n) {
+        i <- 1L
+        s <- 0
+        repeat {
+            s <- s + x[i]
+            i <- i + 1L
+            if (i > n) break
+        }
+        list(s, i)
+    })
+    for (n in 0:9) after(max(1L, n), x, n)
+
+    # Group independent outputs even without a common vector. Verify
+    # every live binding after whole groups and the two- and one-column tails.
+    columns <- function(m, k) {
+        y <- numeric(ncol(m))
+        for (j in 1L:ncol(m)) {
+            s <- 0.25
+            for (i in k:nrow(m)) s <- s + m[i, j]^2
+            y[j] <- s
+        }
+        list(y, s, i, j)
+    }
+    g <- accelerate(columns)
+    total <- 0
+    for (p in c(1:10, 15:17)) {
+        m <- matrix(rep(x, p), length(x), p)
+        k <- 2L + p %% 2L
+        stopifnot(same(g(m, k), columns(m, k)))
+        total <- total + p * pairs(nrow(m) - k + 1L)
+        stopifnot(stats(g)["simd_elements"] == total)
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["retries"] == 0,
+              stats(g)["jammed_by_2"] > 0, stats(g)["jammed_by_4"] > 0)
+    dots <- check(function(m, x) {
+        y <- numeric(ncol(m))
+        for (j in 1L:ncol(m)) {
+            s <- 0
+            for (i in 2L:nrow(m)) s <- s + x[i] * m[i, j]
+            y[j] <- s
+        }
+        y
+    })
+    s <- dots(16L * 34L, m[, 1:16], x)
+    wide <- R.version$arch %in% c("aarch64", "arm64")
+    stopifnot(s["jammed_by_8"] == if (wide) 2 else 0)
+
+    # An invariant output cell holds its own seed. Distinct selectors
+    # can be paired on one call and alias on the next.
+    indexed <- check(function(m, out) {
+        for (j in 1L:ncol(m))
+            for (i in 1L:nrow(m)) out[j] <- out[j] + m[i, j]
+        list(out, i, j)
+    })
+    s <- indexed(8L * 4L, matrix(as.double(1:32), 8L), rep(0.5, 4L))
+    if (packed) stopifnot(2 * s["jammed_by_2"] + 4 * s["jammed_by_4"] == 4)
+    # Grouping columns interleaves updates to independent sums.
+    # A temporary may hold an intermediate or a shared input.
+    grouped <- check(function(m, v) {
+        out <- numeric(ncol(m))
+        for (j in 1L:ncol(m)) {
+            s <- 0
+            for (i in 1L:nrow(m)) {
+                tmp <- s + m[i, j]^2
+                s <- tmp - v[i]
+            }
+            out[j] <- s
+        }
+        list(out, tmp, s)
+    })
+    grouped(96L, matrix(as.double(1:96), 12L), x[1:12])
+    repeated <- check(function(m) {
+        out <- numeric(ncol(m))
+        for (j in 1L:ncol(m))
+            for (i in 1L:nrow(m)) {
+                out[j] <- out[j] + m[i, j]
+                out[j] <- out[j] - 2
+            }
+        out
+    })
+    repeated(96L, matrix(as.double(1:96), 12L))
+    cells <- check(function(m, x, k) {
+        for (i in 2L:length(x)) {
+            m[1L, 1L] <- m[1L, 1L] + x[i]
+            m[1L, k] <- x[i] - m[1L, k]
+        }
+        m
+    })
+    for (k in c(2L, 1L, 2L))
+        cells(if (k == 1L) 0L else length(x) - 1L, matrix(1:4 / 3, 2L), x, k)
+    selected <- check(function(x, out, k) {
+        for (i in 1L:length(x))
+            out[+k[1L]] <- out[+k[1L]] + x[i]
+        out
+    })
+    for (k in 1:2) selected(12L, x[1:12], c(0, 1), k)
+    shared <- check(function(x, k) {
+        for (i in length(x):k) {
+            x[1L] <- x[1L] + x[i]^2
+            x[i] <- x[i] + 1
+        }
+        x
+    })
+    for (k in c(2L, 1L, 2L))
+        shared(if (k == 1L) 0L else 12L, as.double(1:13), k)
+    # A failed term in a later column must discard all earlier stores.
+    prior <- stats(g)
+    for (v in list(NA_real_, NaN, Inf)) {
+        bad <- m
+        bad[34L, 15L] <- v
+        stopifnot(same(g(bad, k), columns(bad, k)))
+    }
+    stopifnot(stats(g)["retries"] == 2, stats(g)["runs"] == prior["runs"] + 1,
+              same(g(m, k), columns(m, k)), stats(g)["kernels"] == 1)
+    integer_sum <- function(x) {
+        s <- 0L
+        for (i in 1L:length(x)) s <- s + x[i] * 2L
+        s
+    }
+    g <- accelerate(integer_sum)
+    for (v in list(c(1L, 2L), c(1L, NA_integer_), c(2L, 2147483647L),
+                   c(1073741823L, 1L, -1L), c(-2L, 9L))) {
+        stopifnot(same(suppressWarnings(g(v)), suppressWarnings(integer_sum(v))))
+    }
+    stopifnot(stats(g)["runs"] == 2, stats(g)["retries"] == 3)
+    # A dependent sum, an observable prefix and an early exit need the
+    # original scalar updates. Reusing the input as output can be legal
+    # when the next iteration cannot see the previous store.
+    dependent <- check(function(x) {
+        s <- 0
+        t <- 0
+        for (i in 1L:length(x)) {
+            s <- s + x[i]
+            t <- t + s
+            x[i] <- s
+        }
+        list(x, s, t)
+    })
+    dependent(0L, x)
+    early <- check(function(x) {
+        s <- 0
+        for (i in seq_along(x)) {
+            if (x[i] < 0) break
+            s <- s + x[i]
+        }
+        list(i, s)
+    })
+    early(0L, x)
+    alias <- check(function(x, lag) {
+        s <- 0
+        for (i in 3L:length(x)) {
+            s <- s + x[i - lag]
+            x[i] <- x[i] * 2
+        }
+        list(x, i, s)
+    })
+    alias(0L, x, 1L)
+    alias(length(x) - 2L, x, 2L)
+})
