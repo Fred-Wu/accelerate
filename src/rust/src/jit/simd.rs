@@ -386,20 +386,7 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         let limit = self.b.ins().band_imm_s(count, -2);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, direction, 0);
-        let factor = if plan.folds.is_empty() {
-            plan.cost().factor()
-        } else {
-            // Two pairs amortise the poll while keeping independent sums live.
-            let cost = plan.cost();
-            if cfg!(target_arch = "aarch64")
-                && cost.live + cost.loads * 2 <= 28
-                && cost.operations + cost.loads <= 24
-            {
-                2
-            } else {
-                cost.factor().min(2)
-            }
-        };
+        let factor = plan.cost().factor(!plan.folds.is_empty());
         let emit = |this: &mut Self, k| {
             let delta = this.b.ins().imul(k, direction);
             let packed = this.packed_body(&plan, delta, Some(descending))?;

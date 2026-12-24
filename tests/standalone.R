@@ -33,6 +33,148 @@ local({
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i, k] * y[k, j])
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    # A direct loop pays for all generated paths on this invocation.
+    # Keep the same arithmetic in a cached function eligible even at length two.
+    index <- quote(for (i in seq_along(x)) y[i] <- x[i] * 2 + 1)
+    for (n in c(2L, 32768L, 32770L)) {
+        x <- seq_len(n) / 7
+        y <- numeric(n)
+        s <- run(index)
+        stopifnot(identical(y, x * 2 + 1), i == n, s["runs"] == 1, s["retries"] == 0,
+                  s["simd_elements"] == if (packed && n > 32768L) n else 0)
+    }
+    # The outer repetition count contributes to the work of an inner loop.
+    x <- seq_len(16L) / 7
+    for (times in c(1L, 2048L, 2049L)) {
+        y <- numeric(16L)
+        s <- run(quote(for (j in seq_len(times))
+            for (i in seq_along(x)) y[i] <- x[i] * 2 + 1))
+        stopifnot(identical(y, x * 2 + 1), i == 16L, j == times, s["runs"] == 1,
+                  s["simd_elements"] == if (packed && times > 2048L) 16 * times else 0)
+    }
+    # Siblings with different lengths share the enclosing repetitions.
+    y <- numeric(16L)
+    u <- seq_len(32768L) / 7
+    z <- numeric(length(u))
+    s <- run(quote(for (j in 1L:2L) {
+        for (i in seq_along(x)) y[i] <- x[i] * 2 + 1
+        for (k in seq_along(u)) z[k] <- u[k] * 2 + 1
+    }))
+    stopifnot(identical(y, x * 2 + 1), identical(z, u * 2 + 1), s["runs"] == 1,
+              s["simd_elements"] == if (packed) 65536L else 0)
+    for (expr in list(quote(for (i in length(x):1L) total <- total + x[i]),
+                      quote(for (i in seq.int(1L, length(x), by = 2L)) total <- total + x[i]),
+                      quote(for (v in x) total <- total + v),
+                      quote(while (i <= length(x)) { total <- total + x[i]; i <- i + 1L }),
+                      quote(repeat { total <- total + x[i]; i <- i + 1L; if (i > length(x)) break }))) {
+        total <- 0
+        i <- 1L
+        s <- run(expr)
+        actual <- list(total, i)
+        total <- 0
+        i <- 1L
+        eval(expr)
+        stopifnot(identical(actual, list(total, i), num.eq = FALSE),
+                  s["runs"] == 1, s["retries"] == 0, s["simd_elements"] == 0)
+    }
+    for (loop in list(quote(for (v in seq(0, 1, by = 0.125)) total <- total + v),
+                      quote(for (v in seq.int(1, 0, by = -0.125)) total <- total + v))) {
+        total <- 0
+        s <- run(loop)
+        stopifnot(total == 4.5, s["runs"] == 1, s["retries"] == 0, s["simd_elements"] == 0)
+    }
+    step <- 2L
+    x <- rep(1, 32L)
+    for (loop in list(quote(for (i in seq.int(length(x), 1L, by = -step)) total <- total + x[i]),
+                      quote(for (i in seq.int(1L, +length(x), by = +step)) total <- total + x[i]))) {
+        total <- 0
+        s <- run(loop)
+        stopifnot(total == 16, s["runs"] == 1, s["retries"] == 0, s["simd_elements"] == 0)
+    }
+    for (n in c(65536L, 65538L)) {
+        # Iterating over values reads the same stream as indexing it.
+        for (value in list(1, 1L, TRUE)) {
+            x <- rep(value, n)
+            for (expr in list(quote(for (v in x) total <- total + v),
+                              quote(for (i in seq_along(x)) total <- total + x[i]))) {
+                total <- 0
+                s <- run(expr)
+                stopifnot(total == n, s["runs"] == 1, s["retries"] == 0,
+                          s["simd_elements"] == if (packed && n > 65536L) n else 0)
+            }
+            stopifnot(identical(v, value), i == n)
+        }
+        x <- rep(1, n)
+        for (expr in list(quote(while (i < length(x)) { i <- i + 1L; total <- total + x[i] }),
+                          quote(repeat { i <- i + 1L; total <- total + x[i]; if (i == length(x)) break }))) {
+            i <- 0L
+            total <- 0
+            s <- run(expr)
+            stopifnot(total == n, i == n, s["runs"] == 1, s["retries"] == 0,
+                      s["simd_elements"] == if (packed && n > 65536L) n else 0)
+        }
+    }
+    g <- accelerate(function(x, y) {
+        for (i in seq_along(x)) y[i] <- x[i] * 2 + 1
+        y
+    })
+    for (n in c(2L, 32770L, 2L)) {
+        x <- seq_len(n) / 7
+        y <- numeric(n)
+        stopifnot(identical(g(x, y), x * 2 + 1))
+    }
+    s <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(s["kernels"] == 1, s["simd_elements"] == if (packed) 32774L else 0)
+    # A constant counter reset belongs to each pass. A changing limit
+    # must still use the general loop.
+    x <- seq_len(11L) / 11
+    for (loop in list(quote(for (j in 1L:8L) {
+        i <- 1L
+        while (i <= length(x)) { a[i, j] <- a[i, j] + x[i]; i <- i + 1L }
+    }), quote(for (j in 1L:8L) {
+        i <- 0L
+        repeat { i <- i + 1L; a[i, j] <- a[i, j] + x[i]; if (i >= length(x)) break }
+    }))) {
+        a <- matrix(0, 11L, 8L)
+        s <- run(loop)
+        stopifnot(identical(a, matrix(x, 11L, 8L)), j == 8L, s["runs"] == 1,
+                  s["simd_elements"] == 0, s["jammed_by_4"] == 0)
+    }
+    # Braces and unrelated setup leave a known reset in place. A
+    # conditional write may change it, so keep the general traversal.
+    x <- rep(1, 8L)
+    flag <- TRUE
+    for (inner in list(quote(while (i <= length(x)) { total <- total + x[i]; i <- i + 1L }),
+                       quote(repeat { total <- total + x[i]; i <- i + 1L; if (i > length(x)) break }))) {
+        for (change in c(FALSE, TRUE)) {
+            reset <- if (change) quote(if (flag) i <- 3L) else quote({})
+            y <- numeric(4L)
+            loop <- substitute(for (j in 1L:4L) {
+                { i <- 1L }
+                total <- 0
+                RESET
+                if (flag) INNER
+                y[j] <- total
+            }, list(RESET = reset, INNER = inner))
+            s <- run(loop)
+            stopifnot(all(y == if (change) 6 else 8), i == 9L, j == 4L,
+                      s["runs"] == 1, s["retries"] == 0, s["jammed_by_4"] == 0,
+                      s["simd_elements"] == if (change && packed) 24L else 0)
+        }
+    }
+    # Unit ranges and counts have the same rectangular update cost.
+    for (n in c(128L, 40960L)) {
+        x <- matrix(1, 11L, n)
+        y <- matrix(1, 8L, n)
+        for (seq in list(quote(1L:n), quote(seq.int(1L, n)), quote(seq_len(n)))) {
+            a <- matrix(0, 11L, 8L)
+            s <- run(substitute(for (k in SEQ) for (j in 1L:8L) for (i in 1L:11L)
+                a[i, j] <- a[i, j] + x[i, k] * y[j, k], list(SEQ = seq)))
+            stopifnot(all(a == n), k == n, s["runs"] == 1, s["retries"] == 0,
+                      s["compact_kernels"] == as.integer(packed && n == 128L),
+                      (s["update_panels"] > 0) == (packed && n > 128L))
+        }
+    }
     # Rows, columns, last compact pass count on ARM64 and x86-64, then
     # panels one pass later. The tall case streams two columns per pass.
     x86 <- R.version$arch == "x86_64"

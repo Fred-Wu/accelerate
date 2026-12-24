@@ -49,6 +49,12 @@ impl Emitter<'_, '_> {
         else {
             return None;
         };
+        // The tile covers the dot products only. An independent reduction
+        // following the tile has its own extent and packing decision.
+        let visits = self.visits_for(&stmts[0]).or(self.single_span);
+        if !super::super::range::worth_packing(visits, 2, 2) {
+            return None;
+        }
         let dots = self.reduction(*k, inner, Some(j))?;
         let group = dots.group?;
         let dst = group.output.id;

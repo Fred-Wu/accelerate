@@ -2,7 +2,7 @@
 //! rows through the original sequence of columns or passes. All visits
 //! to a given row stay in source order, even for in-place recurrences.
 use super::{
-    Block, DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, Stmt, Value,
+    Block, DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, Slot, Stmt, Value,
     bounds::shifted,
     counted,
     dependence::Effects,
@@ -11,7 +11,7 @@ use super::{
     updates::{self, statements},
 };
 use crate::syntax::Sequence;
-use std::borrow::Cow;
+use std::{borrow::Cow, mem::offset_of};
 
 // A transposed read touches a different cache line for each row.
 const TRANSPOSE_ROWS: i64 = 32;
@@ -33,7 +33,7 @@ struct Rows {
     independent_cells: bool,
     ordered_rows: bool,
     same_direction: Option<bool>,
-    transpose: bool,
+    transpose: u64,
     strided: u64,
     repeated: bool,
     calls: bool,
@@ -53,9 +53,12 @@ impl Rows {
             }
             // A fixed input row, such as x[1, i], is shared across
             // columns. Only x[j, i] advances both axes.
-            self.transpose |= at.len() == 2
+            if at.len() == 2
                 && shifted(&at[0]).is_some_and(|(j, _)| j == self.column)
-                && shifted(&at[1]).is_some_and(|(i, _)| i == self.row);
+                && shifted(&at[1]).is_some_and(|(i, _)| i == self.row)
+            {
+                self.transpose |= 1 << id;
+            }
             return true;
         }
         let key = if let Some((i, offset)) = at.first().and_then(shifted) {
@@ -181,6 +184,7 @@ pub(super) struct Sweep<'a> {
     swap: bool,
     pass: Option<(usize, &'a Sequence)>,
     height: i64,
+    transpose: u64,
     pitches: Vec<Extent>,
     ordered_rows: bool,
     same_direction: Option<bool>,
@@ -217,7 +221,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn locality_plan<'a>(&self, outer: usize, stmts: &'a [Stmt]) -> Option<Sweep<'a>> {
         if self.checked_path
-            || self.compact_updates
+            || self.prefer_indexed()
             || self.counts.is_some()
             || self.locals.len() != self.initial_slots.len()
         {
@@ -334,7 +338,7 @@ impl Emitter<'_, '_> {
                 independent_cells: true,
                 ordered_rows: false,
                 same_direction: None,
-                transpose: false,
+                transpose: 0,
                 strided: 0,
                 repeated: false,
                 calls: false,
@@ -386,7 +390,7 @@ impl Emitter<'_, '_> {
             if varying.is_some() && !swap {
                 return None;
             }
-            let height = if proof.transpose {
+            let height = if proof.transpose != 0 {
                 TRANSPOSE_ROWS
             } else if proof.repeated || pass.is_some() {
                 updates::PANEL_ROWS
@@ -416,6 +420,7 @@ impl Emitter<'_, '_> {
                 body,
                 swap,
                 height,
+                transpose: proof.transpose,
             });
         }
         None
@@ -432,7 +437,7 @@ impl Emitter<'_, '_> {
             return None;
         };
         if self.checked_path
-            || self.compact_updates
+            || self.prefer_indexed()
             || self.counts.is_some()
             || row == *k
             || self.locals.len() != self.initial_slots.len()
@@ -543,6 +548,40 @@ impl Emitter<'_, '_> {
         Some((n, items, final_counter))
     }
 
+    // A transposed input with a multiple of 2 KiB between reads can
+    // concentrate them in a few cache sets. For other strides the shape
+    // sweep favours streaming unless a long column offers enough reuse.
+    fn split_columns(&mut self, mut inputs: u64, height: Value, stride: Value) -> Value {
+        let long = self
+            .b
+            .ins()
+            .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, 2048);
+        let quarter = self.b.ins().ushr_imm_s(height, 2);
+        let mut split = self.b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+        while inputs != 0 {
+            let id = inputs.trailing_zeros() as usize;
+            inputs &= inputs - 1;
+            let rows = self.dim(id, offset_of!(Slot, rows));
+            let pitch = self.b.ins().imul(rows, stride);
+            let elements = if self.locals[id].kind == DOUBLE {
+                256
+            } else {
+                512
+            };
+            let low = self.b.ins().band_imm_s(pitch, elements - 1);
+            let aligned = self.b.ins().icmp_imm_s(I::Equal, low, 0);
+            let pitch = self.b.ins().iabs(pitch);
+            let narrow = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, pitch, quarter);
+            let reuse = self.b.ins().band(narrow, long);
+            let tile = self.b.ins().bor(aligned, reuse);
+            split = self.b.ins().bor(split, tile);
+        }
+        split
+    }
+
     pub(super) fn emit_locality(
         &mut self,
         plan: Sweep,
@@ -603,9 +642,21 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, min);
         let wide = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, width, 1);
-        let use_tiles = self.b.ins().band(tall, wide);
-        self.loop_test(use_tiles, fallback);
-        let size = self.b.ins().iconst(I64, plan.height);
+        let mut use_tiles = self.b.ins().band(tall, wide);
+        let mut size = self.b.ins().iconst(I64, plan.height);
+        let panels = if !plan.swap && plan.pass.is_none() {
+            if plan.transpose != 0 {
+                let split = self.split_columns(plan.transpose, height, stride);
+                use_tiles = self.b.ins().band(use_tiles, split);
+            }
+            // A single full-height strip is the original column order.
+            // Share its loop body with the tiled traversal.
+            size = self.b.ins().select(use_tiles, size, height);
+            self.b.ins().uextend(I64, use_tiles)
+        } else {
+            self.loop_test(use_tiles, fallback);
+            self.b.ins().iconst(I64, 1)
+        };
         let passes = if let Some((k, seq)) = plan.pass {
             Some((k, self.sequence(seq)?))
         } else {
@@ -613,7 +664,7 @@ impl Emitter<'_, '_> {
         };
         self.block_range(a, b, size, |this, (first, end)| {
             let sweep = |this: &mut Self| {
-                this.count_one(this.blocked_panels);
+                this.add_count(this.blocked_panels, panels);
                 this.nonempty_range(c, d, 1, |this, k| {
                     this.bind_item(j, cols, k)?;
                     this.emit_iterations(i, &plan.body, first, end, rows)?;

@@ -45,7 +45,7 @@ pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<cranelift_cod
     b.ins().return_(&[]);
     b.seal_all_blocks();
     b.finalize(module.target_config());
-    module.define_function(id, &mut ctx).ok()?;
+    super::define(module, id, &mut ctx)?;
     Some(ctx)
 }
 

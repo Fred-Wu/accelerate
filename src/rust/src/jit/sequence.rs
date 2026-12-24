@@ -110,9 +110,12 @@ impl Emitter<'_, '_> {
             self.emit_iterations(k, &swapped, zero, n, passes)?;
         }
         self.b.ins().jump(done, &[]);
+        self.b.seal_block(fallback);
         self.b.switch_to_block(fallback);
-        ordinary(self)?;
-        self.b.ins().jump(done, &[]);
+        if !self.b.is_unreachable() {
+            ordinary(self)?;
+            self.b.ins().jump(done, &[]);
+        }
         self.b.switch_to_block(done);
         Some(())
     }

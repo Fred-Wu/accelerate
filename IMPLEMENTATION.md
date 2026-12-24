@@ -1,4 +1,4 @@
-# accelerate 0.0.8
+# accelerate 0.0.9
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.8.tar.gz
+R CMD check accelerate_0.0.9.tar.gz
 ```
 
 ```r
@@ -129,6 +129,14 @@ Maps, independent indexed loops, reductions and matrix updates share two parts o
 
 The strategy also chooses when to check for missing values. General expressions accumulate a validity mask across every assignment. A reduction may check the final accumulator only when every later operation propagates a NaN. Both checks use the kernel's existing fallback path.
 
+### Compilation cost
+
+The JIT verifies each function emitted by the package, including the interrupt helper. In debug builds Cranelift also verifies its intermediate optimisation passes. In production the package checks the completed input to Cranelift once. Both builds use the same speed optimisations, numerical guards, dependence checks and interrupt handling.
+
+A loop executed once in a standalone block must earn back the cost of compiling an additional packed body on that call. The compiler estimates the span from prepared scalar values, dimensions and literal bounds. It uses the sequence endpoint tolerance for fractional steps and checks the initial value, comparison and increment for a counted loop. An inner counted loop needs an invariant reset before each entry. Each loop uses its own extent multiplied by its enclosing repetitions. The estimate for a whole nest uses the longest path. It multiplies this span by the estimated arithmetic operations and memory streams per iteration, with a minimum of one. Up to 131,072 work units it emits the scalar traversal for an indexed loop. Up to 8,192 visits it also avoids compiling a second loop order. Unknown bounds and changing inner limits keep the general plan. The separate panel shape estimate below applies to two-axis updates over counts and three-axis updates over counts or one-based unit ranges. Two-axis range loops use the general estimate. A reusable function retains the packed path even when its first call has a short input. Every invocation uses its own dimensions, steps, full groups and remainder.
+
+`tools/benchmark-jit.R` measures standalone and reusable arithmetic and reductions across these boundaries. It reports compilation time separately from the first call and cached execution. The `simd_elements` counter records the number of elements processed in pairs.
+
 ### Choosing an unroll factor
 
 For independent packed arithmetic and fixed matrix products, `LoopCost` in `jit/range.rs` estimates the cost of the loop body at JIT time and chooses how many copies to emit per iteration. Cranelift still emits 128-bit vectors containing two doubles.
@@ -137,6 +145,8 @@ The compiler tries four copies, then two. The group must fit both budgets below.
 
 - **Work** is at most 32 estimated operations including loads. Packed expressions count arithmetic, output stores and two validity operations per assignment. Division counts as four operations. Fixed products count a multiply and an add per sum and allow for broadcasts or lane insertion.
 - **Register use** is at most 14 estimated live values, leaving room for temporaries on a target with 16 vector registers. The estimate adds the loaded operands of all copies to the persistent validity mask and scalar broadcasts, or to the live tile accumulators. A strided input can need more loads than a packed one.
+
+For ordered folds the compiler tries at most two copies. On AArch64 these can use up to 48 work units and 28 live values, including the persistent sums. Grouped outer iterations use the same register limits of 28 on AArch64 and 14 on other targets.
 
 These limits are heuristics. The compiler uses the layout and expression available during compilation. It does not specialise on the trip count. For an independent loop, four copies cover eight elements. For a fixed product, four copies cover four successive passes through the same sums. The pass offsets are constants, and each multiply and add still rounds separately in source order.
 
@@ -219,9 +229,11 @@ The outer loop may also compute an independent reduction for each `j`. The compi
 
 For a row-first rectangle with at least 16 rows and two columns, the inner traversal runs down a column. A strip covers up to 32,768 rows for streaming, 512 for repeated writes to a vector or one column, and 32 for transposed reads. For transposed reads the kernel requires a full 32-row strip before interchanging a rectangle and two full strips before splitting an existing column traversal. A column-first loop with repeated passes uses strips when the rows span multiple strips. The kernel checks the extents on each invocation. Counted `while` and `repeat` loops keep their entry tests, exact integer or double steps and exit values. The compiler retains grouped execution when it can keep row sums in registers or share a maths call across rows. A per-row setup can stay outside the inner loop by grouping adjacent rows and keeping their setup values in private bindings. Each strip uses the ordinary interruptible row loop, including its checked scalar tail.
 
+When columns are already outermost, one full-height strip executes the original order. The JIT shares that body with the tiled loop. For a transposed read, the kernel checks the distance between successive input loads using the current physical leading dimension and row step. A multiple of 2 KiB can concentrate reads in a few cache sets. Other strides favour a single pass unless at least 2,048 rows are visited and the span covers at least four times the pitch in elements. The kernel counts only split strips in `update_panels`. Counted sweeps share the original native loop for a rejected traversal and any remaining iterations.
+
 A triangular or banded loop can use fixed endpoints or endpoints that rise or fall by one per row, such as `i` and `n - i + 1L`. With unit row steps, checking the first and last ranges establishes whether the column direction is consistent. The kernel clips each column to the rows present in its strip and restores both final R counters from the original last iteration. A direction change or an unproved bound keeps the source traversal. A visible cell temporary requires the original last cell to execute last.
 
-Grouped sweeps use the distinct outer indices proved by `jit/jam.rs` to separate accesses in different rows or columns of a matrix. A subsequent packed update can revisit the recently read end of the panel first when every output is a separate contiguous stream. It visits full 8,192-row blocks in reverse order, streams forward within each block and leaves the final block and odd tail in place. Ordered folds and overlapping streams retain their traversal.
+Grouped sweeps use the distinct outer indices proved by `jit/jam.rs` to separate accesses in different rows or columns of a matrix. On Apple silicon a subsequent packed update can revisit the recently read end of the panel first when every output is a separate contiguous stream. It visits full 8,192-row blocks in reverse order, streams forward within each block and leaves the final block and odd tail in place. Other processors stream the update in order to keep forward prefetching. Ordered folds and overlapping streams retain their traversal.
 
 `jit/updates.rs` checks rectangular loops over columns `j` and rows `i` with a single double store such as `a[i, j] <- a[i, j] - x[i] * y[j]`. Each input uses one access pattern. A row input varies with `i`, a column input with `j`, and a matrix input with both. The destination can supply its own current cell. A shifted read of the destination, a changing row limit or a dependency between columns keeps the original loop order.
 
@@ -352,4 +364,4 @@ Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root wi
 
 `accelerate(ols, native = list(factorise = qr_arma))` sets the default factorisation to an Rcpp export that calls `arma::qr_econ()`. This returns a thin Q and a triangular R. The R loops in `ols()` compute `Qᵀy` as column dot products. Both paths solve the triangular system with the same back substitution loop.
 
-For each QR implementation the benchmark runs `ols()` first in R, then with `accelerate()`. First-call timings include the calls to `accelerate()` and JIT compilation. The Rcpp export is built before timing. Each cached median covers five more complete fits. The script compares accelerated coefficients bit for bit with the corresponding R loops and each cached fit with its first result. It also compares all methods, including `qr.solve()`, with `stats::lm.fit()`.
+The `--jit` option times the accelerated R implementation alone and reports total compilation time across QR and OLS. By default, for each QR implementation the benchmark runs `ols()` first in R, then with `accelerate()`. First-call timings include the calls to `accelerate()` and JIT compilation. The Rcpp export is built before timing. Each cached median covers five more complete fits. The script compares accelerated coefficients bit for bit with the corresponding R loops and each cached fit with its first result. It also compares all methods, including `qr.solve()`, with `stats::lm.fit()`.

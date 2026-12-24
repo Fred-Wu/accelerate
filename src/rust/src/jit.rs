@@ -113,6 +113,17 @@ impl Drop for Kernel {
     }
 }
 
+fn define(
+    module: &mut JITModule,
+    id: cranelift_module::FuncId,
+    ctx: &mut cranelift_codegen::Context,
+) -> Option<()> {
+    if !module.isa().flags().enable_verifier() {
+        ctx.verify(module.isa()).ok()?;
+    }
+    module.define_function(id, ctx).ok()
+}
+
 pub fn compile(
     program: &Program,
     slots: &[Slot],
@@ -120,8 +131,18 @@ pub fn compile(
     access: &[Access],
     single_use: bool,
 ) -> Option<Kernel> {
-    let builder =
-        JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?;
+    // Check the IR we emit once in production. In debug builds also
+    // verify Cranelift's internal transformations after each pass.
+    let verify_passes = if cfg!(debug_assertions) {
+        "true"
+    } else {
+        "false"
+    };
+    let builder = JITBuilder::with_flags(
+        &[("opt_level", "speed"), ("enable_verifier", verify_passes)],
+        default_libcall_names(),
+    )
+    .ok()?;
     let mut module = JITModule::new(builder);
     if module.target_config().pointer_type() != I64 {
         return None;
@@ -144,6 +165,7 @@ pub fn compile(
     emitter.inlined = inlined;
     if single_use {
         emitter.compact_updates = emitter.small_update(&program.body, slots);
+        emitter.estimate_visits(&program.body, 1, None, &mut Vec::new());
     }
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
@@ -162,7 +184,7 @@ pub fn compile(
     b.seal_all_blocks();
     b.finalize(module.target_config());
     let mut finalize = || {
-        module.define_function(id, &mut ctx).ok()?;
+        define(&mut module, id, &mut ctx)?;
         let poll_ctx = if has_loops {
             Some(interrupt::define(&mut module, poll)?)
         } else {
@@ -284,6 +306,10 @@ struct Emitter<'a, 'b> {
     packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,
+    // Boxed loop bodies keep their identity when grouped statements move.
+    // These addresses are comparison keys only, never dereferenced.
+    visits: Vec<(*const Stmt, u64)>,
+    single_span: Option<u64>,
     blocked_panels: Variable,
     register_columns: Variable,
     fixed_updates: Variable,
@@ -382,6 +408,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             packed_reads: Vec::new(),
             simd_elements,
             compact_updates: false,
+            visits: Vec::new(),
+            single_span: None,
             blocked_panels,
             register_columns,
             fixed_updates,
@@ -995,8 +1023,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(true)
     }
 
+    fn visits_for(&self, stmt: &Stmt) -> Option<u64> {
+        let (Stmt::For(.., body) | Stmt::While(_, body)) = stmt else {
+            return None;
+        };
+        self.visits
+            .iter()
+            .find_map(|&(site, n)| std::ptr::eq(site, &**body).then_some(n))
+    }
+
     // Return whether execution can fall through to the next statement.
     fn statement(&mut self, stmt: &Stmt, targets: Option<(Block, Block)>) -> Option<bool> {
+        let parent = self.single_span;
+        if !self.visits.is_empty() && matches!(stmt, Stmt::For(..) | Stmt::While(..)) {
+            // A generated copy inherits the cost assigned by its caller.
+            self.single_span = self.visits_for(stmt).or(parent);
+        }
         match stmt {
             Stmt::Output(expr) => {
                 let result = self.expr(expr)?;
@@ -1058,6 +1100,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Stmt::While(test, body) if self.counted_loop(test.as_ref(), body)? => {}
             Stmt::While(condition, body) => self.general_while(condition.as_ref(), body)?,
         }
+        self.single_span = parent;
         Some(true)
     }
 

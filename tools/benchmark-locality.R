@@ -147,6 +147,8 @@ print(rbind(
     measure("counted", counted, square, square[, 1L]),
     measure("diagonal", diagonal, square),
     measure("transpose", transpose, square, square),
+    measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
+    measure("transpose", transpose, tall, t(tall)),
     measure("triangle", triangle, square, square[, 1L]),
     measure("passes", passes, as.vector(square), runif(16L)),
     measure("project", project, tall, tall[, 1L]),
