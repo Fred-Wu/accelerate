@@ -57,6 +57,7 @@ enum Partition {
     Block {
         rows: Option<Rows>,
         pitch: Extent,
+        before_scale: i64,
         shift: i64,
         interleaved: bool,
     },
@@ -321,23 +322,28 @@ impl<'a> Builder<'a> {
 
     fn block_partition(&self, x: &Expr) -> Option<Partition> {
         let (row, rows) = self.block?;
+        // Keep the block number's shift separate from a translation of
+        // the whole address. Every access must agree on both.
+        let (x, shift) = bounds::split_shift(x);
         for (index, offset) in operands(x, "+")? {
-            let Expr::Scalar(base) = self.selector(index) else {
+            let Some((base, row_shift)) = bounds::shifted(self.selector(index)) else {
                 continue;
             };
-            let Some(product) = operands(self.selector(offset), "*") else {
+            let (offset, padding) = bounds::split_shift(self.selector(offset));
+            let Some(product) = operands(offset, "*") else {
                 continue;
             };
             for (n, col) in product {
                 if let Some(pitch) = self.stable_extent(n)
-                    && let Some((id, shift)) = bounds::shifted(self.selector(col))
-                    && ((*base == row && id == self.outer) || (*base == self.outer && id == row))
+                    && let Some((id, before_scale)) = bounds::shifted(self.selector(col))
+                    && ((base == row && id == self.outer) || (base == self.outer && id == row))
                     && (id != row || rows.is_none_or(|r| r.by.is_some()))
                 {
                     return Some(Partition::Block {
                         rows,
                         pitch,
-                        shift,
+                        before_scale,
+                        shift: shift + row_shift + padding,
                         interleaved: id == row,
                     });
                 }
@@ -473,15 +479,19 @@ impl<'a> Builder<'a> {
             }
         }
         for stmt in body {
+            // A guard and its arms see the incoming row locals. At the
+            // join, invalidate every binding that either arm can change.
+            let incoming = stable;
             if !matches!(stmt, Stmt::Set(..)) {
                 self.selectors = setup;
+                stable = stable.map(|s| s.after(stmt));
             }
             if let Stmt::While(test, inner) = stmt {
                 // A row-local assignment can seed a deeper counted
                 // traversal. Its start and exit must agree in every copy.
-                let enclosing = common?;
+                let enclosing = stable?;
                 let plan = counted::inner(test.as_ref(), inner, enclosing)?;
-                if !plan.fixed || stable?.writes(plan.id) || self.names[0][plan.id] == plan.id {
+                if !plan.fixed || incoming?.writes(plan.id) || self.names[0][plan.id] == plan.id {
                     return None;
                 }
                 let saved = std::mem::replace(&mut self.effects, enclosing);
@@ -489,16 +499,10 @@ impl<'a> Builder<'a> {
                 self.effects = saved;
                 result.push(rows);
                 result.extend(exits);
-                stable = common;
                 continue;
             }
-            // A row-local value stays common along a straight-line path.
-            // Branches and nested loops can overwrite it on just one path.
-            if !matches!(stmt, Stmt::Set(..)) {
-                stable = common;
-            }
             if let Stmt::Block(block) = stmt {
-                result.extend(self.assignments(block, common)?);
+                result.extend(self.assignments(block, incoming)?);
                 continue;
             }
             if matches!(stmt, Stmt::Next | Stmt::Break) {
@@ -520,17 +524,17 @@ impl<'a> Builder<'a> {
                 continue;
             }
             if let Stmt::If(test, yes, no) = stmt
-                && let Some(call) = stable.and_then(|s| common_value(s, test))
+                && let Some(call) = incoming.and_then(|s| common_value(s, test))
             {
                 self.reuse |= !matches!(test, Expr::Literal(..));
                 self.shared_call |= call;
                 // The same rows execute in every copy. Keep any shared
                 // expressions inside the branch that actually uses them.
                 let before = self.defined;
-                let yes = self.assignments(list(yes), common)?;
+                let yes = self.assignments(list(yes), incoming)?;
                 let after_yes = std::mem::replace(&mut self.defined, before);
                 let no = match no {
-                    Some(no) => Some(Box::new(Stmt::Block(self.assignments(list(no), common)?))),
+                    Some(no) => Some(Box::new(Stmt::Block(self.assignments(list(no), incoming)?))),
                     None => None,
                 };
                 self.defined &= after_yes;
@@ -746,7 +750,11 @@ impl<'a> Builder<'a> {
                 loops.push(Stmt::While(Some(enter), Box::new(Stmt::Block(body))));
             }
         }
-        self.defined = before;
+        // A post-tested repeat completes its first body before testing
+        // the limit unless a break or next bypasses an assignment.
+        if !plan.after || Effects::inspect(plan.payload).transfer {
+            self.defined = before;
+        }
         Some((common, loops))
     }
 

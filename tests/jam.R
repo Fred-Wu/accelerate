@@ -159,6 +159,95 @@ local({
         a
     }, a, b, x, grouped = FALSE)
 
+    # Keep a common local through a guard, including the fallthrough
+    # after next. A write on either arm invalidates it at the join.
+    for (f in list(
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq_along(x)) {
+                    u <- x[i]
+                    if (u > 0) a[i, j] <- exp(u)
+                }
+            list(a, i, j, u)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in seq_along(x)) {
+                    u <- x[i]
+                    if (u <= 0) next
+                    a[i, j] <- exp(u)
+                }
+            list(a, i, j, u)
+        }
+    )) check(f, a, x - 0.5)
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                u <- x[i]
+                if (u > 0) u <- a[i, j]
+                a[i, j] <- exp(u)
+            }
+        a
+    }, a, x - 0.5, grouped = FALSE)
+
+    # The post-test guarantees a first assignment unless a transfer
+    # bypasses it. The final store reads each column's own last value.
+    check(function(a, x) {
+        for (j in seq_len(ncol(a))) {
+            i <- 1L
+            repeat {
+                u <- exp(x[i]) + a[i, j]
+                a[i, j] <- u
+                i <- i + 1L
+                if (i > length(x)) break
+            }
+            a[1L, j] <- u
+        }
+        list(a, i, j, u)
+    }, a, x)
+    check(function(a, x) {
+        u <- 0
+        for (j in seq_len(ncol(a))) {
+            i <- 1L
+            repeat {
+                if (x[i] < 0) break
+                u <- exp(x[i]) + a[i, j]
+                i <- i + 1L
+                if (i > length(x)) break
+            }
+            a[1L, j] <- u
+        }
+        list(a, i, j, u)
+    }, a, x - 0.5, grouped = FALSE)
+
+    # Translate all blocks by the same amount, before or after adding
+    # the row. Differently shifted reads and writes can cross blocks.
+    for (f in list(
+        function(y, x) {
+            for (j in 1L:8L)
+                for (i in seq_along(x)) y[(j - 1L) * length(x) + i + 1L] <- exp(x[i])
+            y
+        },
+        function(y, x) {
+            for (j in 1L:8L) {
+                base <- (j - 1L) * length(x) + 1L
+                for (i in seq_along(x)) y[base + i] <- exp(x[i])
+            }
+            y
+        },
+        function(y, x) {
+            for (j in 1L:8L)
+                for (i in seq_along(x)) y[(i - 1L) * 8L + (j + 1L)] <- exp(x[i])
+            y
+        }
+    )) check(f, numeric(89L), x)
+    check(function(y, x) {
+        for (j in 1L:8L)
+            for (i in seq_along(x))
+                y[(j - 1L) * length(x) + i + 1L] <- y[(j - 1L) * length(x) + i] + x[i]
+        y
+    }, numeric(89L), x, grouped = FALSE)
+
     # A failed store in a later group publishes neither data nor work counts.
     bad <- a
     bad[9L, 3L] <- NA_real_

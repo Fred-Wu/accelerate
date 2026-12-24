@@ -82,6 +82,11 @@ impl Effects {
         self
     }
 
+    pub(in crate::jit) fn after(mut self, stmt: &Stmt) -> Self {
+        self.visit(stmt);
+        self
+    }
+
     fn visit(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Set(id, ..) => self.written |= 1 << id,
