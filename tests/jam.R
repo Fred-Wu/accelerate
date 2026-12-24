@@ -747,9 +747,58 @@ local({
         actual <- g(a, values, ok, scale)
         scale <- 2
         stopifnot(exact(actual[1:2], expected[1:2]), identical(actual[[3L]](), expected[[3L]]()),
-                  groups(stats(g) - before) > 0)
+                  (groups(stats(g) - before) > 0) == ok)
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
+
+    # Extra braces and a stable enclosing test retain the same traversal
+    # analysis. A skipped arm must leave its sequence argument unforced.
+    for (f in list(
+        function(a, x, ok, n) {
+            for (j in 1L:8L) {
+                if (ok) {
+                    for (i in seq_len(n)) a[(j - 1L) * n + i] <- exp(x[i])
+                }
+            }
+            list(a, j, function() n)
+        },
+        function(a, x, ok, n) {
+            for (j in 1L:8L)
+                if (!ok) a[1L, j] <- -1 else
+                    for (i in j:n) a[i, j] <- exp(x[i])
+            list(a, j, function() n)
+        },
+        function(a, x, ok, n) {
+            for (j in 1L:8L) {
+                i <- 1L
+                if (ok) while (i <= n) {
+                    a[i, j] <- exp(x[i])
+                    i <- i + 1L
+                }
+            }
+            list(a, c(i, j), function() n)
+        }
+    )) {
+        kernel <- accelerate(f)
+        for (ok in c(FALSE, TRUE, FALSE)) {
+            n <- length(values)
+            before <- stats(kernel)
+            expected <- f(a, values, ok, n)
+            actual <- kernel(a, values, ok, n)
+            n <- 0L
+            stopifnot(exact(actual[1:2], expected[1:2]), identical(actual[[3L]](), expected[[3L]]()),
+                      (groups(stats(kernel) - before) > 0) == ok)
+        }
+        stopifnot(stats(kernel)["kernels"] == 1, stats(kernel)["runs"] == 3, stats(kernel)["retries"] == 0)
+    }
+    check(function(y, x) {
+        for (j in 1L:8L) {
+            {
+                for (i in seq_along(x)) y[(j - 1L) * length(x) + i] <- exp(x[i])
+            }
+        }
+        list(y, i, j)
+    }, as.numeric(a), values)
 
     # Integer overflow in a private temporary must warn once in R.
     overflow <- function(a, x) {

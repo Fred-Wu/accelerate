@@ -35,6 +35,7 @@ enum Phase<'a> {
 
 pub(super) struct Plan<'a> {
     counters: Vec<usize>,
+    guards: Vec<(&'a Expr, bool)>,
     phases: Vec<Phase<'a>>,
     partitions: Vec<Partition>,
     sweep: Option<(usize, Rows, &'a [Stmt])>,
@@ -757,15 +758,35 @@ impl<'a> Builder<'a> {
         let mut shares_math = false;
         let mut sweep = None;
         let mut varying_limits = Vec::new();
-        for stmt in body {
+        let mut pending: Vec<_> = body.iter().rev().collect();
+        let mut guards = Vec::new();
+        while let Some(stmt) = pending.pop() {
+            // Braces introduce no scope in R. A stable guard enclosing
+            // a traversal can use the same phases and setup bindings as
+            // the unconditional loop. Leave the other path to R's native
+            // loop order, before inspecting any guarded bounds.
+            if let Stmt::Block(block) = stmt {
+                pending.extend(block.iter().rev());
+                continue;
+            }
+            if can_resume
+                && let Stmt::If(test, yes, no) = stmt
+                && self.effects.invariant(test)
+            {
+                let yes = list(yes);
+                let no = no.as_deref().map_or(&[][..], list);
+                let take = Effects::inspect(yes).nested;
+                if take != Effects::inspect(no).nested {
+                    guards.push((test, take));
+                    pending.extend(if take { yes } else { no }.iter().rev());
+                    continue;
+                }
+            }
             let setup = self.selectors;
             let outer = self.effects;
             // A selector may depend only on the column and stable inputs.
             // Invalidate it before a loop that can change it on any row.
-            if matches!(
-                stmt,
-                Stmt::For(..) | Stmt::While(..) | Stmt::If(..) | Stmt::Block(..)
-            ) {
+            if matches!(stmt, Stmt::For(..) | Stmt::While(..) | Stmt::If(..)) {
                 let changes = Effects::inspect(std::slice::from_ref(stmt));
                 for (id, selector) in self.selectors.iter_mut().enumerate().take(slots) {
                     if changes.writes(id) {
@@ -933,6 +954,7 @@ impl<'a> Builder<'a> {
         }
         let plan = Plan {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
+            guards,
             phases,
             sweep,
             varying_limits,
@@ -1088,6 +1110,15 @@ impl Emitter<'_, '_> {
         let k = self.b.use_var(position);
         let more = self.b.ins().icmp(I::UnsignedLessThan, k, end);
         self.loop_test(more, done);
+        for (test, take) in plan.guards {
+            let condition = self.condition(test)?;
+            let selected = if take {
+                condition
+            } else {
+                self.b.ins().icmp_imm_s(I::Equal, condition, 0)
+            };
+            self.loop_test(selected, done);
+        }
         let mut pitches = Vec::new();
         let mut varying_blocks = None;
         for partition in plan.partitions {
