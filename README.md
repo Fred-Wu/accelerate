@@ -16,7 +16,7 @@ R handles operations that **accelerate** does not compile, such as matrix multip
 
 | Component | Version | Required for |
 | --- | --- | --- |
-| [R](https://cloud.r-project.org/) | $\geq$ 4.6.0, 64-bit | Running **accelerate**. The `compiler` package ships with R. |
+| [R](https://cloud.r-project.org/) | $\geq$ 4.6.0, 64-bit | **accelerate** uses the [binding API](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Working-with-variable-bindings) introduced in R 4.6.0 to inspect function arguments without evaluating them prematurely. The `compiler` package ships with R. |
 | R package [`Rcpp`](https://cran.r-project.org/package=Rcpp) | $\geq$ 1.1.1-1.1 | Headers for the source build and the Rcpp example below |
 | [Cargo and rustc](https://www.rust-lang.org/tools/install) | Both $\geq$ 1.97 | Building from source |
 | [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support | Compiling and linking the package and the Rcpp example |
@@ -37,128 +37,162 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-This ordinary least squares (OLS) example uses nested R loops to compute `X'X` and `X'y` and solve the normal equations by LU decomposition with partial pivoting. The design matrix has 1,000,000 rows and 50 columns, including the intercept.
+### OLS benchmark — accelerate 0.0.6 (24 December 2026)
 
-`lu_factor()` uses explicit loops to swap rows, scale each pivot column and apply a BLAS-style rank-one update to the remaining submatrix. It stores both triangular factors in one matrix and returns the row permutation. We accelerate `lu_factor()` and `ols()` separately and pass the accelerated LU function to `ols_fast()`.
+We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
 
-In this run, `accelerate()` made the same loops **227.3× faster** and returned identical coefficients. The last three rows show timings for standard R and [Matrix](https://cran.r-project.org/package=Matrix) routines on the same data.
+Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 columns, including the intercept. `ols()` calls a separate QR function, computes Qᵀy and solves the triangular system by back substitution. We compare QR written in R with [RcppArmadillo](https://cran.r-project.org/package=RcppArmadillo)'s `arma::qr_econ()`, supplied through `native=`.
 
-### OLS benchmark — accelerate 0.0.4 (23 December 2026)
+| Method                                              | First fit | Cached median |
+| --------------------------------------------------- | --------: | ------------: |
+| `ols()` with `qr_factor()`                          | 163.122 s |            — |
+| Accelerated `ols()` with `qr_factor()`              |   2.155 s |       2.029 s |
+| `ols()` with RcppArmadillo QR                       |   3.162 s |            — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` |   0.675 s |       0.665 s |
+| Base R `qr.solve()`                               |   0.860 s |            — |
+| `stats::lm.fit()`                                 |   0.863 s |            — |
 
-| Method                                                                                             | Elapsed time |
-| -------------------------------------------------------------------------------------------------- | -----------: |
-| Plain R loops                                                                                      |     73.652 s |
-| Accelerated OLS and LU, first call                                                                 |      0.324 s |
-| Base R `crossprod()` and `solve()`                                                                 |      0.087 s |
-| [Matrix](https://cran.r-project.org/package=Matrix) `crossprod()` and `solve()`                    |      0.072 s |
-| [`stats::lm.fit()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/lmfit.html) using QR  |      0.891 s |
+First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Each fit recomputes QR. Timings exclude data generation and compilation of the Rcpp export.
 
-Each method ran once without warm-up on an Apple M1 Max with macOS, R 4.6.1 and Apple Accelerate BLAS. The benchmark used a release build of **accelerate**. The accelerated timing includes both calls to `accelerate()` and JIT compilation of both functions. Timings exclude data generation and conversion to dense [Matrix](https://cran.r-project.org/package=Matrix) objects. The largest absolute difference from the `lm.fit()` coefficients was less than `2e-14`.
+For each QR implementation, the accelerated and original R loops returned bitwise identical coefficients. The largest absolute difference from `lm.fit()` was about `4.42e-14`.
 
-The example assumes a well-conditioned design with full column rank. For ill-conditioned data, prefer a QR solver such as `lm.fit()`.
+<details open>
+<summary>R code for both QR implementations and the OLS fits</summary>
 
 ```r
-lu_factor <- function(a) {
-    n <- nrow(a)
-    if (!is.matrix(a) || n < 1L || ncol(a) != n) stop("Expected a square matrix")
-    if (!is.numeric(a) || any(!is.finite(a))) stop("Expected finite numeric entries")
-    perm <- seq_len(n)
+# install.packages("RcppArmadillo")
+library(accelerate)
+
+# Unpivoted Householder QR for well-scaled, full-rank double matrices.
+qr_factor <- function(x) {
+    n <- nrow(x)
+    p <- ncol(x)
+    if (p < 1L || n < p) stop("Expected at least as many rows as columns")
+    v <- numeric(n)
+    tau <- numeric(p)
     singular <- FALSE
 
-    for (k in seq_len(n)) {
-        # Pivot on the largest absolute entry and swap whole rows.
-        pivot <- k
-        for (r in k:n) {
-            if (abs(a[r, k]) > abs(a[pivot, k])) pivot <- r
+    for (k in seq_len(p)) {
+        norm2 <- 0
+        for (i in k:n) norm2 <- norm2 + x[i, k] * x[i, k]
+        upper2 <- 0
+        if (k > 1L) {
+            for (h in seq_len(k - 1L)) upper2 <- upper2 + x[h, k] * x[h, k]
         }
-        if (a[pivot, k] == 0) {
+        if (norm2 <= 1e-14 * upper2) {
             singular <- TRUE
             break
         }
-        if (pivot != k) {
-            for (col in seq_len(n)) {
-                tmp <- a[k, col]
-                a[k, col] <- a[pivot, col]
-                a[pivot, col] <- tmp
+
+        # Choose the opposite sign to avoid cancellation in the reflector.
+        diagonal <- sqrt(norm2)
+        if (x[k, k] >= 0) diagonal <- -diagonal
+        leading <- x[k, k] - diagonal
+        tau[k] <- -leading / diagonal
+        x[k, k] <- diagonal
+        v[k] <- 1
+        if (k < n) {
+            for (r in (k + 1L):n) {
+                v[r] <- x[r, k] / leading
+                x[r, k] <- v[r]
             }
-            old <- perm[k]
-            perm[k] <- perm[pivot]
-            perm[pivot] <- old
         }
 
-        # Scale the column and apply a rank-one update, one column at a time.
-        if (k < n) {
-            for (i in (k + 1L):n) a[i, k] <- a[i, k] / a[k, k]
-            for (j in (k + 1L):n) {
-                u <- a[k, j]
-                for (row in (k + 1L):n) a[row, j] <- a[row, j] - a[row, k] * u
+        # Apply the reflector to the remaining columns of x.
+        if (k < p) {
+            for (j in (k + 1L):p) {
+                dot <- 0
+                for (t in k:n) dot <- dot + v[t] * x[t, j]
+                scale <- tau[k] * dot
+                for (row in k:n) x[row, j] <- x[row, j] - v[row] * scale
             }
         }
     }
-    if (singular) stop("Singular matrix")
-    list(lu = a, perm = perm)
+    if (singular) stop("Rank-deficient design")
+    # R occupies the upper triangle. Reflector tails are stored below it.
+    list(qr = x, tau = tau)
 }
 
-ols <- function(x, y, factorise) {
+# Return the thin Q and triangular R. Write Q into its R result buffer
+# to avoid a second copy of the largest matrix.
+Rcpp::sourceCpp(code = '
+// [[Rcpp::depends(RcppArmadillo)]]
+#include <RcppArmadillo.h>
+
+// [[Rcpp::export(rng = false)]]
+Rcpp::List qr_arma(const arma::mat& x) {
+    if (x.n_cols == 0 || x.n_rows < x.n_cols)
+        Rcpp::stop("Expected at least as many rows as columns");
+    Rcpp::NumericMatrix Q(Rcpp::no_init(x.n_rows, x.n_cols));
+    arma::mat q(Q.begin(), x.n_rows, x.n_cols, false, true);
+    arma::mat r;
+    if (!arma::qr_econ(q, r, x)) Rcpp::stop("QR factorisation failed");
+    return Rcpp::List::create(Rcpp::_["Q"] = Q, Rcpp::_["R"] = r);
+}
+')
+
+ols <- function(x, y, factorise = qr_factor) {
     n <- nrow(x)
     p <- ncol(x)
-    if (p < 1L || n < p || length(y) != n) stop("Incompatible dimensions")
-    a <- matrix(0, p, p)
-    b <- numeric(p)
-
-    # Form the upper triangle of X'X and mirror it for LU.
-    for (j in seq_len(p)) {
-        for (k in seq_len(j)) {
-            s <- 0
-            for (i in seq_len(n)) s <- s + x[i, k] * x[i, j]
-            a[k, j] <- s
+    if (length(y) != n) stop("Incompatible dimensions")
+    factors <- factorise(x)
+    if (is.null(factors$Q)) {
+        # qr_factor() stores Q as a sequence of reflectors.
+        a <- factors$qr
+        tau <- factors$tau
+        for (k in seq_len(p)) {
+            dot <- y[k]
+            if (k < n) {
+                for (i in (k + 1L):n) dot <- dot + a[i, k] * y[i]
+            }
+            scale <- tau[k] * dot
+            y[k] <- y[k] - scale
+            if (k < n) {
+                for (r in (k + 1L):n) y[r] <- y[r] - a[r, k] * scale
+            }
         }
-    }
-    if (p > 1L) {
-        for (j in seq_len(p - 1L)) {
-            for (i in (j + 1L):p) a[i, j] <- a[j, i]
-        }
-    }
-
-    # Compute X'y in a separate pass over the columns.
-    for (j in seq_len(p)) {
-        s <- 0
-        for (i in seq_len(n)) s <- s + x[i, j] * y[i]
-        b[j] <- s
-    }
-
-    # Permute X'y and solve with the unit lower triangular factor L.
-    factors <- factorise(a)
-    a <- factors$lu
-    b <- b[factors$perm]
-    if (p > 1L) {
-        for (j in seq_len(p - 1L)) {
-            for (i in (j + 1L):p) b[i] <- b[i] - a[i, j] * b[j]
+        beta <- y[seq_len(p)]
+    } else {
+        # RcppArmadillo returns Q explicitly. Compute Q' y in R loops.
+        q <- factors$Q
+        a <- factors$R
+        beta <- numeric(p)
+        for (k in seq_len(p)) {
+            dot <- 0
+            for (i in seq_len(n)) dot <- dot + q[i, k] * y[i]
+            beta[k] <- dot
         }
     }
 
-    # Back substitute with the upper triangular factor U.
+    # Solve R beta = (Q' y)[1:p] by back substitution.
     for (j in p:1L) {
-        b[j] <- b[j] / a[j, j]
+        beta[j] <- beta[j] / a[j, j]
         if (j > 1L) {
-            for (i in seq_len(j - 1L)) b[i] <- b[i] - a[i, j] * b[j]
+            for (i in seq_len(j - 1L)) beta[i] <- beta[i] - a[i, j] * beta[j]
         }
     }
-    b
+    beta
 }
 
-set.seed(123)
+set.seed(123L)
 n <- 1000000L
 p <- 50L
 x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
 y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
-lu_fast <- accelerate(lu_factor)
+# QR written in R
+qr_fast <- accelerate(qr_factor)
 ols_fast <- accelerate(ols)
-ols_fast(x, y, lu_fast)
+ols_fast(x, y, qr_fast)
+
+# RcppArmadillo QR
+ols_arma <- accelerate(ols, native = list(factorise = qr_arma))
+ols_arma(x, y)
 ```
 
-To repeat the [least-squares benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R) with the installed package, run `Rscript --vanilla accelerate/tools/benchmark-least-squares.R 1000000 50` from the parent directory of the `accelerate` checkout.
+</details>
+
+With **accelerate** and **RcppArmadillo** installed, run `Rscript --vanilla tools/benchmark-least-squares.R 1000000 50` from the repository root to reproduce the [benchmark](https://github.com/Fred-Wu/accelerate/blob/main/tools/benchmark-least-squares.R).
 
 ## Supported loops and operations
 
@@ -186,68 +220,7 @@ Write calls such as `sqrt(x[i])` and [`stats::pnorm(x[i])`](https://stat.ethz.ch
 
 The original loop can run in R when inputs have classes or names, values are missing, assignments change storage type, or a sequence requires R's rounding rules. R also handles direct iteration over a vector that the loop modifies.
 
-### Use an [Rcpp](https://www.rcpp.org/) function in a loop
-
-Each step computes `sqrt(total + value)` using the previous step's result. Both versions use the same C++ function, `step_cpp()`.
-
-- In `via_scalar()`, the compiled R loop calls `step_cpp()` directly. The provider `step_provider()` supplies its address through `accelerate::scalar()`.
-- `f_cpp()` implements the entire loop in C++. R passes the whole vector to it in one Rcpp call.
-
-```r
-library(accelerate)
-
-Rcpp::sourceCpp(code = '
-// [[Rcpp::depends(accelerate)]]
-#include <accelerate.h>
-#include <cmath>
-
-// [[Rcpp::export(rng = false)]]
-double step_cpp(double total, double value) {
-    return std::sqrt(total + value);
-}
-
-// [[Rcpp::export(rng = false)]]
-double f_cpp(const Rcpp::NumericVector& x) {
-    double total = 0.0;
-    for (double value : x) total = step_cpp(total, value);
-    return total;
-}
-
-// [[Rcpp::export]]
-Rcpp::List step_provider() {
-    return Rcpp::List::create(
-        Rcpp::_["step_cpp"] = accelerate::scalar(&step_cpp)
-    );
-}
-')
-
-f <- function(x) {
-    total <- 0
-    for (value in x) total <- step_cpp(total, value)
-    total
-}
-
-via_scalar <- accelerate(f, native = list(step_cpp = step_provider))
-
-x <- c(1, 3, 7)
-via_scalar(x)  # 3
-f_cpp(x)       # 3
-```
-
-The `native` mapping applies only to `via_scalar()`. To reuse the scalar function in subsequent calls to `accelerate()` in the same R session, call `native_register(step_provider)`.
-
 Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
-
-Both loops returned the same result for 100,000 values. In this run, the median time for the C++ loop was 0.088 ms shorter.
-
-#### Rcpp benchmark with `native =` — accelerate 0.0.4 (23 December 2026)
-
-| Method | Median time |
-| ------ | ----------: |
-| `via_scalar(x)` — accelerated R loop with the registered scalar | 0.726 ms |
-| `f_cpp(x)` — entire loop in C++ with one Rcpp call | 0.638 ms |
-
-Each version ran 15 times after one warm-up call on an Apple M1 Max with R 4.6.1 and [Rcpp](https://www.rcpp.org/) 1.1.2. Timings exclude compilation and registration.
 
 See [release notes](https://github.com/Fred-Wu/accelerate/blob/main/NEWS.md) for the version history and [implementation details](https://github.com/Fred-Wu/accelerate/blob/main/IMPLEMENTATION.md) for the compiler design.
 

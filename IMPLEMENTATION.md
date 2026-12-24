@@ -1,4 +1,4 @@
-# accelerate 0.0.5
+# accelerate 0.0.6
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.5.tar.gz
+R CMD check accelerate_0.0.6.tar.gz
 ```
 
 ```r
@@ -330,10 +330,12 @@ All jobs use stable Rust. Linux container system dependency setup has a five-min
 
 ### Least-squares benchmark
 
-Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root with a release build installed. The default design has 100,000 rows and 10 columns including the intercept. Supply `1000000 50` for the README case.
+Run `Rscript --vanilla tools/benchmark-least-squares.R` from the package root with a release build and RcppArmadillo installed. The default design has 100,000 rows and 10 columns including the intercept. Supply `1000000 50` for the README case.
 
 `qr_factor(x)` computes the unpivoted Householder QR factorisation of the design alone. The upper triangle of `qr` holds the triangular factor. Below the diagonal, column `k` stores the tail of the reflector vector whose first active entry is one. The corresponding weight is `tau[k]`. The example assumes well-scaled, full-rank inputs and rejects a remaining column norm at most `1e-7` times the norm of the leading entries.
 
-`ols(x, y, factorise)` calls `factorise(x)`, applies the stored reflectors in order to compute `Qᵀy` and solves the triangular system by back substitution. The response plays no part in the factorisation.
+`ols(x, y, factorise = qr_factor)` calls `factorise(x)` once per fit. With QR written in R, it applies the stored reflectors in order to compute `Qᵀy`. The accelerated version passes a separately accelerated `qr_factor` to the same function.
 
-The plain call passes `qr_factor` to `ols()`. The accelerated version compiles the two functions separately and passes `qr_fast` to `ols_fast()`. The first timing includes both calls to `accelerate()` and the first fit. Five more fits reuse compiled code and recompute the factors. The script checks native execution for both functions, bitwise agreement with the plain loops, agreement with `qr.solve()` and `stats::lm.fit()`, and residual orthogonality. An untimed case reconstructs the design from its factors and checks rejection of a dependent column.
+`accelerate(ols, native = list(factorise = qr_arma))` sets the default factorisation to an Rcpp export that calls `arma::qr_econ()`. This returns a thin Q and a triangular R. The R loops in `ols()` compute `Qᵀy` as column dot products. Both paths solve the triangular system with the same back substitution loop.
+
+For each QR implementation the benchmark runs `ols()` first in R, then with `accelerate()`. First-call timings include the calls to `accelerate()` and JIT compilation. The Rcpp export is built before timing. Each cached median covers five more complete fits. The script compares accelerated coefficients bit for bit with the corresponding R loops and each cached fit with its first result. It also compares all methods, including `qr.solve()`, with `stats::lm.fit()`.
