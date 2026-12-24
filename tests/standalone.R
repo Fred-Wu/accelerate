@@ -175,15 +175,15 @@ local({
                       (s["update_panels"] > 0) == (packed && n > 128L))
         }
     }
-    # The contiguous thresholds do not apply to an inner column or pass
-    # loop, or to a row loop reading x[k, i].
+    # Strided ranges have an earlier crossover. Counts keep their
+    # existing budget, including when the pass loop is innermost.
     for (limit in c(8L, 9L)) {
         x <- matrix(2, 512L, limit)
         y <- matrix(3, 128L, limit)
         for (expr in list(
             quote(for (i in 1L:nrow(a)) for (k in 1L:ncol(x)) for (j in 1L:ncol(a))
                 a[i, j] <- a[i, j] + x[i, k] * y[j, k]),
-            quote(for (k in seq_len(ncol(x))) for (i in seq_len(nrow(a))) for (j in seq_len(ncol(a)))
+            quote(for (k in seq.int(1L, ncol(x))) for (i in seq_len(nrow(a))) for (j in seq_len(ncol(a)))
                 a[i, j] <- a[i, j] + x[i, k] * y[j, k]),
             quote(for (i in 1L:nrow(a)) for (j in 1L:ncol(a)) for (k in 1L:ncol(x))
                 a[i, j] <- a[i, j] + x[i, k] * y[j, k]),
@@ -197,6 +197,11 @@ local({
                       s["compact_kernels"] == as.integer(packed && limit == 8L),
                       (s["update_panels"] > 0) == (packed && limit == 9L))
         }
+        a <- matrix(0, 512L, 128L)
+        s <- run(quote(for (i in seq_len(nrow(a))) for (j in seq_len(ncol(a)))
+            for (k in seq_len(ncol(x))) a[i, j] <- a[i, j] + x[i, k] * y[j, k]))
+        stopifnot(all(a == 6 * limit), s["runs"] == 1, s["retries"] == 0,
+                  s["compact_kernels"] == as.integer(packed))
     }
     # Rows, columns, last compact pass count on ARM64 and x86-64, then
     # panels one pass later. The tall case streams two columns per pass.

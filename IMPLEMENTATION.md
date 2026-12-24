@@ -258,7 +258,7 @@ The compiler uses ordinary indexed loops up to the first matching assignment lim
 | Standalone update | ARM64 | x86-64 |
 | --- | ---: | ---: |
 | Two-loop sweep | 1,048,576 | 1,048,576 |
-| Repeated, columns or passes innermost, or a strided row input | 524,288 | 524,288 |
+| Repeated with a unit outer range and either columns or passes innermost or a strided row input | 524,288 | 524,288 |
 | Repeated, one row and one column | 786,432 | 786,432 |
 | Repeated, two rows and one column | 1,048,576 | 1,048,576 |
 | Repeated, one or two rows and two columns | 1,310,720 | 1,179,648 |

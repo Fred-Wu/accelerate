@@ -47,18 +47,22 @@ impl Rows {
             return false;
         }
         if !self.effects.writes(id) {
-            if let [row, column] = at
-                && let Some((i, col_offset)) = shifted(column)
-            {
-                self.strided |= 1 << i;
-                // Both axes must advance. Different offsets into one
-                // matrix can compete for cache just like separate inputs.
-                if i == self.row
-                    && let Some((j, row_offset)) = shifted(row)
-                    && j == self.column
-                {
-                    let input = (id, row_offset, col_offset);
-                    self.multiple_inputs |= *self.transpose.get_or_insert(input) != input;
+            if let [row, column] = at {
+                let axis = shifted(column);
+                if let Some((i, _)) = axis {
+                    self.strided |= 1 << i;
+                }
+                // Only identical offsets prove reuse. Keep strips when a
+                // second row-dependent read has an unknown displacement.
+                match (shifted(row), axis) {
+                    (Some((j, r)), Some((i, c))) if j == self.column && i == self.row => {
+                        let input = (id, r, c);
+                        self.multiple_inputs |= *self.transpose.get_or_insert(input) != input;
+                    }
+                    _ if !self.effects.with_counter(self.row).invariant(column) => {
+                        self.multiple_inputs = true;
+                    }
+                    _ => {}
                 }
             }
             return true;

@@ -8,13 +8,16 @@ updates <- lapply(list("y[k,j]" = quote(y[k, j]), "y[j,k]" = quote(y[j, k])), fu
                 a[i, j] <- a[i, j] + x[i, k] * Y, list(Y = rhs))
 })
 
-# Warm up above the SIMD threshold and below the compact update limit.
-# Square inputs work with both layouts. Each kernel accepts new dimensions.
+# Only the forced indexed kernel needs a warm-up above the SIMD threshold
+# and below the compact limit. Adaptive code specialises on its first shape.
 measure <- function(expr, left, right, expected, mode) {
     automatic <- mode == "auto"
+    indexed <- mode == "indexed"
     if (!automatic) {
-        ptr <- accelerate:::plan(expr, single_use = mode == "indexed")
+        ptr <- accelerate:::plan(expr, single_use = indexed)
         code <- accelerate:::loop_call(ptr, expr)
+    }
+    if (indexed) {
         a <- matrix(0, 64L, 64L)
         x <- matrix(1, 64L, 64L)
         y <- matrix(2, 64L, 64L)
@@ -33,11 +36,11 @@ measure <- function(expr, left, right, expected, mode) {
     body(probe) <- code
     counts <- accelerate:::loop_stats(probe)[[1L]]
     stopifnot(identical(a, expected), counts["kernels"] == 1, counts["retries"] == 0,
-              counts["runs"] == if (automatic) 1 else 2)
+              counts["runs"] == 1L + indexed)
     compact <- counts["compact_kernels"] == 1
-    if (!automatic) {
-        stopifnot(compact == (mode == "indexed"))
-        if (compact && R.version$arch %in% c("x86_64", "aarch64", "arm64")) {
+    if (!automatic) stopifnot(compact == indexed)
+    if (indexed) {
+        if (R.version$arch %in% c("x86_64", "aarch64", "arm64")) {
             paired <- nrow(a) - nrow(a) %% 2L
             stopifnot(counts["simd_elements"] - warm == paired * ncol(a) * ncol(x))
         }
@@ -94,14 +97,20 @@ if (.Platform$OS.type == "windows") cat(Sys.getenv("PROCESSOR_IDENTIFIER"), "\n"
 cat("Median milliseconds\n")
 print(do.call(rbind, results), row.names = FALSE)
 
-# Measure the standalone decision when the inner loop crosses columns.
-across <- quote(for (i in 1L:nrow(a)) for (k in 1L:ncol(x)) for (j in 1L:ncol(a))
-    a[i, j] <- a[i, j] + x[i, k] * y[j, k])
+# Compare standalone column and pass loops with the row loops above.
+orders <- list(
+    columns = quote(for (i in 1L:nrow(a)) for (k in 1L:ncol(x)) for (j in 1L:ncol(a))
+        a[i, j] <- a[i, j] + x[i, k] * y[j, k]),
+    passes = quote(for (i in seq_len(nrow(a))) for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+        a[i, j] <- a[i, j] + x[i, k] * y[j, k])
+)
 for (passes in c(8L, 9L, 48L)) {
     x <- matrix(1, 512L, passes)
     y <- matrix(2, 128L, passes)
     expected <- matrix(2 * passes, 512L, 128L)
-    trials <- replicate(8L, measure(across, x, y, expected, "auto"), simplify = FALSE)
-    cat("Inner columns,", length(expected) * passes, "assignments,", trials[[1L]]$policy,
-        median(vapply(trials, `[[`, numeric(1), "ms")), "ms\n")
+    for (axis in names(orders)) {
+        trials <- replicate(8L, measure(orders[[axis]], x, y, expected, "auto"), simplify = FALSE)
+        cat("Inner", axis, length(expected) * passes, "assignments,", trials[[1L]]$policy,
+            median(vapply(trials, `[[`, numeric(1), "ms")), "ms\n")
+    }
 }

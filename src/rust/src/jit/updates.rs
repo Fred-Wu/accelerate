@@ -185,15 +185,16 @@ impl Emitter<'_, '_> {
         let Some(plan) = self.update_plan(*id, outer, body) else {
             return false;
         };
-        // The measured panel limits assume contiguous rows. A strided
-        // input or a different inner axis repays loop reordering sooner.
-        let strided = plan.repeat.is_some_and(|r| r.inner != plan.i)
-            || plan.sources.contains(&Some(Source::PassByRow));
+        // Keep the count-based calibration. Unit ranges can run in
+        // either direction, and repay reordering sooner on strided work.
+        let strided_range = !matches!(outer, Sequence::Count(_))
+            && (plan.repeat.is_some_and(|r| r.inner != plan.i)
+                || plan.sources.contains(&Some(Source::PassByRow)));
         let (outer, columns) = plan
             .repeat
             .map_or((outer, None), |r| (r.passes, Some(r.columns)));
         update_shape(outer, columns, plan.rows, slots).is_some_and(|shape| {
-            let limit = if strided {
+            let limit = if strided_range {
                 1 << 19
             } else {
                 shape.compact_limit()
