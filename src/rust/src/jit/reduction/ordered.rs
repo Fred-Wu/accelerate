@@ -22,6 +22,7 @@ pub(in crate::jit) struct Step<'a> {
     pub term: &'a Expr,
     op: &'a str,
     reversed: bool,
+    store: bool,
 }
 
 // Keep both occurrences of a fixed subscript structurally identical.
@@ -77,6 +78,7 @@ impl<'a> Fold<'a> {
             let prior = fold.steps.len();
             if closed {
                 if *id == fold.id && same_cell(dst, fold.at) {
+                    fold.mark_store();
                     if !fold.steps.iter().all(|s| unchanged(s.term, skipped))
                         || !fold.collect(value, *id, dst)
                     {
@@ -120,7 +122,18 @@ impl<'a> Fold<'a> {
             }
             skipped = skipped.after(stmt);
         }
+        fold.mark_store();
         (closed && !fold.steps.is_empty()).then_some(fold)
+    }
+
+    // A fixed cell stays in a register between statements. Only a
+    // completed replacement converts the result to the cell's type.
+    fn mark_store(&mut self) {
+        if !self.at.is_empty()
+            && let Some(last) = self.steps.last_mut()
+        {
+            last.store = true;
+        }
     }
 
     fn collect(&mut self, x: &'a Expr, id: usize, at: &[Expr]) -> bool {
@@ -148,7 +161,12 @@ impl<'a> Fold<'a> {
         } else {
             return false;
         };
-        self.steps.push(Step { op, term, reversed });
+        self.steps.push(Step {
+            op,
+            term,
+            reversed,
+            store: false,
+        });
         true
     }
 }
@@ -170,10 +188,10 @@ impl Emitter<'_, '_> {
             terms.push(([first, second], kind));
         }
         for lane in 0..2 {
+            if lane == 1 {
+                self.save_fold(fold, 0, acc);
+            }
             for (n, (step, &(values, kind))) in fold.steps.iter().zip(&terms).enumerate() {
-                if lane == 1 {
-                    self.save_fold(fold, n, acc);
-                }
                 let item = Number(values[lane], kind);
                 // Comparisons can hide an earlier NaN. Arithmetic alone
                 // propagates it to the check after the last complete pair.
@@ -187,12 +205,17 @@ impl Emitter<'_, '_> {
                     (acc, item)
                 };
                 acc = self.binary(step.op, a, b)?;
+                if lane == 1 {
+                    self.save_fold(fold, n + 1, acc);
+                }
+                if step.store {
+                    acc = acc.for_cell(seed.kind)?;
+                }
             }
             if acc.1 != seed.kind {
                 return None;
             }
         }
-        self.save_fold(fold, fold.steps.len(), acc);
         let result = match acc.1 {
             INTEGER => self.b.ins().fcvt_to_sint_sat(I64, acc.0),
             DOUBLE | LOGICAL => acc.0,

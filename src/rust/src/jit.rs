@@ -251,6 +251,14 @@ impl Local {
 #[derive(Clone, Copy)]
 struct Number(Value, i32);
 
+impl Number {
+    // Replacing an element preserves the buffer's storage type. All
+    // supported promotions are exact in the binary64 expression register.
+    fn for_cell(self, kind: i32) -> Option<Self> {
+        (self.1 <= kind).then_some(Self(self.0, kind))
+    }
+}
+
 struct Emitter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     // Dimensions observed during compilation are hints only. Every
@@ -924,11 +932,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             self.locals[id].kind = rhs.1;
             self.b.def_var(self.locals[id].scalar, rhs.0);
         } else {
-            if rhs.1 > kind {
-                return None;
-            }
+            let rhs = rhs.for_cell(kind)?;
             let addr = self.address(id, indices)?;
-            self.store(addr, kind, rhs.0);
+            self.store(addr, rhs.1, rhs.0);
         }
         self.write(id);
         Some(())

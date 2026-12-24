@@ -281,6 +281,64 @@ local({
     })
     s <- indexed(8L * 4L, matrix(as.double(1:32), 8L), rep(0.5, 4L))
     if (packed) stopifnot(2 * s["jammed_by_2"] + 4 * s["jammed_by_4"] == 4)
+
+    # Replacing a double cell converts FALSE to double zero. Multiplying
+    # it by -1L then gives -0. Inside one expression the product is 0L.
+    stored <- check(function(x) {
+        out <- 1
+        for (i in seq_along(x)) {
+            out[1L] <- out[1L] > x[i]
+            out[1L] <- 1 / (out[1L] * -1L)
+        }
+        out
+    })
+    inline <- check(function(x) {
+        out <- 1
+        for (i in seq_along(x)) out[1L] <- 1 / ((out[1L] > x[i]) * -1L)
+        out
+    })
+    saved <- check(function(x) {
+        out <- 1
+        for (i in seq_along(x)) {
+            hit <- out[1L] > x[i]
+            out[1L] <- hit
+            out[1L] <- 1 / (out[1L] * -1L)
+        }
+        list(out, hit)
+    })
+    for (n in c(2L, 3L, 8L)) {
+        stored(n, numeric(n))
+        inline(n, numeric(n))
+        saved(n, numeric(n))
+    }
+    # An incorrect zero sign here changes a finite result in each column.
+    finite <- check(function(x, out) {
+        for (j in seq_len(ncol(x)))
+            for (i in seq_len(nrow(x))) {
+                out[1L, j] <- out[1L, j] > x[i, j]
+                out[1L, j] <- 1 * (1 / (out[1L, j] * -1L) > 0)
+            }
+        out
+    })
+    s <- finite(16L, matrix(0, 2L, 8L), matrix(1, 1L, 8L))
+    if (packed) stopifnot(s["jammed_by_2"] + s["jammed_by_4"] > 0)
+    # A logical result fits each storage type. Short-circuit evaluation
+    # still needs the native scalar loop.
+    flag <- function(x, out) {
+        for (i in seq_along(x)) out[1L] <- out[1L] | (x[i] > 0)
+        out
+    }
+    for (out in list(0, 0L, FALSE)) {
+        check_flag <- check(flag)
+        check_flag(2L, c(0, 0), out)
+        check_flag(5L, c(-1, 0, 1, 0, -1), out)
+    }
+    short <- check(function(x, out) {
+        for (i in seq_along(x)) out[1L] <- out[1L] || (x[i] > 0)
+        out
+    })
+    short(0L, c(1, NA_real_), 0)
+
     # Grouping columns interleaves updates to independent sums.
     # A temporary may hold an intermediate or a shared input.
     grouped <- check(function(m, v) {
