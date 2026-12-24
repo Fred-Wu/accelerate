@@ -71,6 +71,19 @@ shared <- function(a, b, x) {
         for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
     a
 }
+counted_columns <- function(a, b) {
+    j <- 1L
+    while (j <= ncol(a)) {
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
+        j <- j + 1L
+    }
+    a
+}
+product <- function(a, b, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
+    a
+}
 transpose_sum <- function(a, b) {
     for (j in seq_len(nrow(b)))
         for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
@@ -159,6 +172,9 @@ print(rbind(
     measure("diagonal", diagonal, square),
     measure("transpose", transpose, square, square),
     measure("transpose", transpose, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
+    measure("transpose", transpose, matrix(0, 512L, 384L), matrix(1, 384L, 512L)),
+    measure("counted columns", counted_columns, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
+    measure("two inputs", product, matrix(0, 768L, 129L), matrix(1, 129L, 768L), matrix(2, 129L, 768L)),
     measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
     measure("transpose", transpose, matrix(0, 4095L, 2049L), transposed),
     measure("transpose sum", transpose_sum, numeric(4095L), transposed),

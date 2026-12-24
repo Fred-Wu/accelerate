@@ -184,7 +184,7 @@ pub(super) struct Sweep<'a> {
     swap: bool,
     pass: Option<(usize, &'a Sequence)>,
     height: i64,
-    stream_inputs: u64,
+    stream_input: Option<usize>,
     pitches: Vec<Extent>,
     ordered_rows: bool,
     same_direction: Option<bool>,
@@ -420,9 +420,13 @@ impl Emitter<'_, '_> {
                 body,
                 swap,
                 height,
-                // Repeated writes profit from keeping the output strip hot
-                // even when the transposed input could stream in one pass.
-                stream_inputs: if proof.repeated { 0 } else { proof.transpose },
+                // Keep strips for repeated writes and competing transposed
+                // inputs. Only one independent stream can skip splitting.
+                stream_input: (!swap
+                    && pass.is_none()
+                    && !proof.repeated
+                    && proof.transpose.is_power_of_two())
+                .then_some(proof.transpose.trailing_zeros() as usize),
             });
         }
         None
@@ -552,27 +556,22 @@ impl Emitter<'_, '_> {
 
     // Each row can bring in a different cache line. Limit a single pass
     // to short columns, regardless of how far apart those lines are.
-    // A multiple of 2 KiB can concentrate even short reads in a few sets.
-    fn split_columns(&mut self, mut inputs: u64, height: Value, stride: Value) -> Value {
-        let mut split = self
+    // Pitches divisible by 512 bytes concentrate reads in fewer cache sets.
+    fn split_columns(&mut self, id: usize, height: Value, stride: Value) -> Value {
+        let long = self
             .b
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThan, height, 1024);
-        while inputs != 0 {
-            let id = inputs.trailing_zeros() as usize;
-            inputs &= inputs - 1;
-            let rows = self.dim(id, offset_of!(Slot, rows));
-            let pitch = self.b.ins().imul(rows, stride);
-            let elements = if self.locals[id].kind == DOUBLE {
-                256
-            } else {
-                512
-            };
-            let low = self.b.ins().band_imm_s(pitch, elements - 1);
-            let aligned = self.b.ins().icmp_imm_s(I::Equal, low, 0);
-            split = self.b.ins().bor(split, aligned);
-        }
-        split
+        let rows = self.dim(id, offset_of!(Slot, rows));
+        let pitch = self.b.ins().imul(rows, stride);
+        let elements = if self.locals[id].kind == DOUBLE {
+            64
+        } else {
+            128
+        };
+        let low = self.b.ins().band_imm_s(pitch, elements - 1);
+        let aligned = self.b.ins().icmp_imm_s(I::Equal, low, 0);
+        self.b.ins().bor(long, aligned)
     }
 
     pub(super) fn emit_locality(
@@ -636,8 +635,8 @@ impl Emitter<'_, '_> {
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, min);
         let wide = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, width, 1);
         let mut use_tiles = self.b.ins().band(tall, wide);
-        if !plan.swap && plan.pass.is_none() && plan.stream_inputs != 0 {
-            let split = self.split_columns(plan.stream_inputs, height, stride);
+        if let Some(input) = plan.stream_input {
+            let split = self.split_columns(input, height, stride);
             use_tiles = self.b.ins().band(use_tiles, split);
         }
         // Unsplit columns keep the ordinary loop's simple row bounds

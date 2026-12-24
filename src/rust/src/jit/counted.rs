@@ -328,10 +328,7 @@ impl Emitter<'_, '_> {
         } else {
             (first, last)
         };
-        // A rejected sweep already has a native loop for the original
-        // condition. Share it with the suffix instead of compiling the
-        // entire nest again with a precomputed end.
-        let scalar = if guarded || sweep.is_some() {
+        let scalar = if guarded {
             general
         } else {
             self.b.create_block()
@@ -354,32 +351,29 @@ impl Emitter<'_, '_> {
                 self.emit_locality(plan, traversal, zero, count, fallback)?;
                 self.advance_counter(id, final_value)?;
                 self.b.ins().jump(end, &[]);
-                self.b.seal_block(fallback);
                 self.b.switch_to_block(fallback);
             }
-            if !self.b.is_unreachable() {
-                let processed = if let Some(jam) = jam {
-                    // A rejected group may already have bound its last lane
-                    // to the visible counter. Restore it from the number of
-                    // completed iterations even when that number is zero.
-                    self.jam_prefix(jam, items, zero, count)?
-                } else if let Some(pairs) = pairs {
-                    let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
-                    self.loop_test(processed, scalar);
-                    processed
-                } else {
-                    zero
-                };
-                let delta = self.b.ins().imul(processed, stride);
-                let tail = self.b.ins().iadd(first, delta);
-                self.advance_counter(id, tail)?;
-                let more = self.b.ins().icmp(I::UnsignedLessThan, processed, count);
-                self.b.ins().brif(more, scalar, &[], end, &[]);
-            }
+            let processed = if let Some(jam) = jam {
+                // A rejected group may already have bound its last lane
+                // to the visible counter. Restore it from the number of
+                // completed iterations even when that number is zero.
+                self.jam_prefix(jam, items, zero, count)?
+            } else if let Some(pairs) = pairs {
+                let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
+                self.loop_test(processed, scalar);
+                processed
+            } else {
+                zero
+            };
+            let delta = self.b.ins().imul(processed, stride);
+            let tail = self.b.ins().iadd(first, delta);
+            self.advance_counter(id, tail)?;
+            let more = self.b.ins().icmp(I::UnsignedLessThan, processed, count);
+            self.b.ins().brif(more, scalar, &[], end, &[]);
         } else {
             self.b.ins().jump(scalar, &[]);
         }
-        if scalar != general {
+        if !guarded {
             self.b.switch_to_block(scalar);
             self.bounded_loop(
                 id,

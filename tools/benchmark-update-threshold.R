@@ -8,19 +8,18 @@ updates <- lapply(list("y[k,j]" = quote(y[k, j]), "y[j,k]" = quote(y[j, k])), fu
                 a[i, j] <- a[i, j] + x[i, k] * Y, list(Y = rhs))
 })
 
-# For the paired estimates, compile the same expression on a small input.
-# A single-use plan picks indexed code and a reusable plan picks adaptive
-# code. Both kernels accept new dimensions. Check reuse before adding the
-# recorded compile time to execution on the target inputs.
+# Warm up above the SIMD threshold and below the compact update limit.
+# Square inputs work with both layouts. Each kernel accepts new dimensions.
 measure <- function(expr, left, right, expected, mode) {
     automatic <- mode == "auto"
     if (!automatic) {
         ptr <- accelerate:::plan(expr, single_use = mode == "indexed")
         code <- accelerate:::loop_call(ptr, expr)
-        a <- matrix(0, 2L, 2L)
-        x <- matrix(1, 2L, 2L)
-        y <- matrix(2, 2L, 2L)
+        a <- matrix(0, 64L, 64L)
+        x <- matrix(1, 64L, 64L)
+        y <- matrix(2, 64L, 64L)
         eval(code)
+        warm <- length(a) * ncol(x)
     }
     a <- matrix(0, nrow(expected), ncol(expected))
     x <- left
@@ -38,6 +37,10 @@ measure <- function(expr, left, right, expected, mode) {
     compact <- counts["compact_kernels"] == 1
     if (!automatic) {
         stopifnot(compact == (mode == "indexed"))
+        if (compact && R.version$arch %in% c("x86_64", "aarch64", "arm64")) {
+            paired <- nrow(a) - nrow(a) %% 2L
+            stopifnot(counts["simd_elements"] - warm == paired * ncol(a) * ncol(x))
+        }
         ms <- ms + counts[["compile_seconds"]] * 1000
     }
     list(ms = ms, policy = if (compact) "indexed" else "adaptive")

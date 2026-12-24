@@ -42,6 +42,18 @@ local({
         transpose(if (n < 64L) 0 else ceiling(n / 32), a, values(256L, n))
         transpose(0, a, values(257L, n))
     }
+    # The physical pitch depends on the storage type. Competing inputs
+    # retain strips even when neither pitch is aligned.
+    transpose(3, values(65L, 9L), values(64L, 65L))
+    transpose(0, values(65L, 9L), matrix(seq_len(64L * 65L), 64L))
+    transpose(3, values(65L, 9L), matrix(seq_len(128L * 65L), 128L))
+    product <- check(function(a, b, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
+        a
+    })
+    for (n in c(63L, 64L, 768L))
+        product(if (n < 64L) 0 else ceiling(n / 32), values(n, 9L), values(129L, n), values(131L, n))
     # Unsplit columns can share x[i]. Switch between grouping and tiling
     # on the same kernel, including an odd final column and row.
     for (f in list(
@@ -113,6 +125,7 @@ local({
     })
     for (limit in c(3, 3.5, 3))
         counted_columns(if (limit == 3) 3 else 0, values(65L, 3L), values(256L, 65L), limit)
+    counted_columns(0, values(2L, 9L), values(9L, 2L), 9)
     across <- check(function(a, b) {
         for (i in seq_len(nrow(a)))
             for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] + b[j, i]
