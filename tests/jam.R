@@ -245,17 +245,18 @@ local({
     }, a, grouped = FALSE)
 
     # A shared exit or skip must happen at exactly the same row in each copy.
-    check(function(a, x) {
+    check(function(a, x, ok) {
         for (j in seq_len(ncol(a)))
-            for (i in seq_along(x)) {
-                if (x[i] < 0) next
-                if (x[i] == 0) break
-                a[i, j] <- sqrt(x[i])
-            }
+            if (ok)
+                for (i in seq_along(x)) {
+                    if (x[i] < 0) next
+                    if (x[i] == 0) break
+                    a[i, j] <- sqrt(x[i])
+                }
         list(a, i, j)
-    }, a, x)
-    check(function(a, x) {
-        for (j in 1L:ncol(a)) {
+    }, a, x, TRUE)
+    check(function(a, x, ok) {
+        for (j in 1L:ncol(a)) if (ok) {
             i <- 0L
             repeat {
                 i <- i + 1L
@@ -265,7 +266,15 @@ local({
             }
         }
         list(a, i, j)
-    }, a, x)
+    }, a, x, TRUE)
+    # A transfer owned by the outer loop still applies to individual columns.
+    check(function(a, x, stop) {
+        for (j in 1L:ncol(a)) {
+            if (j == stop) break
+            for (i in seq_along(x)) a[i, j] <- x[i]
+        }
+        list(a, i, j)
+    }, a, x, 3L, grouped = FALSE)
     check(function(a, x) {
         for (j in seq_len(ncol(a)))
             for (i in seq_along(x)) {
@@ -736,6 +745,22 @@ local({
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5, stats(g)["retries"] == 0)
     # Only the distance between visited rows matters for flat storage.
     # Leading and trailing steps must agree with the loop exit condition.
+    local_bounds <- function(y, x, last) {
+        for (j in 1L:8L) {
+            lo <- 1L
+            hi <- last
+            for (i in lo:hi)
+                y[(j - 1L) * 10L + i] <- x[i] + y[(j - 1L) * 10L + i]
+        }
+        list(y, j, i, lo, hi)
+    }
+    g <- accelerate(local_bounds)
+    for (last in c(10L, 11L, 9L)) {
+        before <- stats(g)
+        stopifnot(exact(g(y, x, last), local_bounds(y, x, last)),
+                  (groups(stats(g) - before) > 0) == (last <= 10L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
     check(function(y, x, pitch) {
         for (j in 1L:8L)
             for (i in 2L:length(x))

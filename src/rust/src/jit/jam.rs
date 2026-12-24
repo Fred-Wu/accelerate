@@ -76,11 +76,11 @@ struct Induction {
 }
 
 impl Rows {
-    fn sequence(seq: &Sequence) -> Option<Self> {
+    fn sequence(seq: &Sequence, builder: &Builder) -> Option<Self> {
         let (first, limit) = match seq {
-            Sequence::Count(n) => (Extent::Literal(1), extent(n)?),
+            Sequence::Count(n) => (Extent::Literal(1), builder.stable_extent(n)?),
             Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. } => {
-                (extent(a)?, extent(b)?)
+                (builder.stable_extent(a)?, builder.stable_extent(b)?)
             }
             Sequence::Elements(_) => return None,
         };
@@ -91,33 +91,33 @@ impl Rows {
                 Sequence::Seq {
                     by: Some(Expr::Unary(op, x)),
                     ..
-                } if op == "-" => extent(x),
-                Sequence::Seq { by: Some(by), .. } => extent(by),
+                } if op == "-" => builder.stable_extent(x),
+                Sequence::Seq { by: Some(by), .. } => builder.stable_extent(by),
                 _ => Some(Extent::Literal(1)),
             },
             induction: None,
         })
     }
 
-    fn counted(start: &Expr, plan: &counted::Inner) -> Option<Self> {
+    fn counted(start: &Expr, plan: &counted::Inner, builder: &Builder) -> Option<Self> {
         // A next can skip the trailing exit test of a repeat.
         if !plan.fixed || (plan.after && Effects::inspect(plan.payload).transfer) {
             return None;
         }
         Some(Self {
-            first: extent(start)?,
-            limit: extent(plan.limit)?,
+            first: builder.stable_extent(start)?,
+            limit: builder.stable_extent(plan.limit)?,
             by: Some(Extent::Literal(1)),
-            induction: Some(Induction::new(plan)?),
+            induction: Some(Induction::new(plan, builder)?),
         })
     }
 }
 
 impl Induction {
-    fn new(plan: &counted::Inner) -> Option<Self> {
+    fn new(plan: &counted::Inner, builder: &Builder) -> Option<Self> {
         Some(Self {
             enter: plan.enter,
-            amount: extent(plan.amount.0)?,
+            amount: builder.stable_extent(plan.amount.0)?,
             subtract: plan.amount.1,
             leading: plan.leading,
         })
@@ -611,7 +611,7 @@ impl<'a> Builder<'a> {
         }
         Some(Phase::Align {
             target,
-            step: Induction::new(plan)?,
+            step: Induction::new(plan, self)?,
             prefixes,
         })
     }
@@ -693,6 +693,7 @@ impl<'a> Builder<'a> {
         let mut shares_math = false;
         for stmt in body {
             let setup = self.selectors;
+            let outer = self.effects;
             // A selector may depend only on the column and stable inputs.
             // Invalidate it before a loop that can change it on any row.
             if matches!(
@@ -703,6 +704,10 @@ impl<'a> Builder<'a> {
                 for (id, selector) in self.selectors.iter_mut().enumerate().take(slots) {
                     if changes.writes(id) {
                         *selector = None;
+                    } else if selector.is_some_and(|x| outer.invariant(x)) {
+                        // Stable setup values can supply either endpoint.
+                        // Pre-loop guards use their source via stable_extent.
+                        self.effects = self.effects.without_counter(id);
                     }
                 }
             }
@@ -715,7 +720,7 @@ impl<'a> Builder<'a> {
                     let fixed = |x| self.effects.invariant(x);
                     if fixed_sequence(seq, self.effects) {
                         self.reuse |= matches!(seq, Sequence::Elements(_));
-                        self.block = Rows::sequence(seq).map(|rows| (*id, rows));
+                        self.block = Rows::sequence(seq, &self).map(|rows| (*id, rows));
                         let rows = self.fixed_rows(*id, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
@@ -777,7 +782,7 @@ impl<'a> Builder<'a> {
                         phases.push(self.align(&plan, test.is_none())?);
                     } else {
                         self.block = setup[plan.id]
-                            .and_then(|x| Rows::counted(x, &plan))
+                            .and_then(|x| Rows::counted(x, &plan, &self))
                             .map(|rows| (plan.id, rows));
                     }
                     let (rows, exits) = self.counted(plan, test.is_none())?;
@@ -794,6 +799,7 @@ impl<'a> Builder<'a> {
                 }
             };
             phases.push(phase);
+            self.effects = outer;
             self.block = None;
             // Only private scalar setup may be repeated when a dynamic
             // suffix proof transfers control to the ordinary outer loop.

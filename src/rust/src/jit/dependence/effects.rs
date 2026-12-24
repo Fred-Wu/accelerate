@@ -96,14 +96,16 @@ impl Effects {
                     self.visit(no);
                 }
             }
-            Stmt::For(id, _, inner) => {
-                self.written |= 1 << id;
+            Stmt::For(_, _, inner) | Stmt::While(_, inner) => {
+                // Nested writes remain visible. A break or next only
+                // transfers control within the loop that owns it.
+                let transfer = self.transfer;
                 self.nested = true;
+                if let Stmt::For(id, ..) = stmt {
+                    self.written |= 1 << id;
+                }
                 self.visit(inner);
-            }
-            Stmt::While(_, inner) => {
-                self.nested = true;
-                self.visit(inner);
+                self.transfer = transfer;
             }
             Stmt::Break | Stmt::Next => self.transfer = true,
             Stmt::Output(_) => {}
