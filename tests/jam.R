@@ -32,6 +32,59 @@ local({
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 27)
 
+    # Recheck the span on each invocation. On x86-64, long contiguous
+    # double sweeps retain the ordinary packed loop, including its odd tail.
+    x86 <- R.version$arch == "x86_64"
+    for (f in list(
+        function(a, x) {
+            for (j in 1L:ncol(a))
+                for (i in 1L:nrow(a)) a[i, j] <- a[i, j] + x[i]
+            a
+        },
+        function(a, x) {
+            p <- ncol(a)
+            a <- as.numeric(a)
+            for (j in seq_len(p))
+                for (i in seq_along(x))
+                    a[(j - 1L) * length(x) + i] <- a[(j - 1L) * length(x) + i] + x[i]
+            a
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                i <- 1L
+                while (i <= nrow(a)) {
+                    a[i, j] <- a[i, j] - x[i] * 0.5
+                    i <- i + 1L
+                }
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in ncol(a):1L) {
+                i <- nrow(a)
+                repeat {
+                    a[i, j] <- a[i, j] * x[i]
+                    i <- i - 1L
+                    if (i < 1L) break
+                }
+            }
+            list(a, i, j)
+        }
+    )) {
+        kernel <- accelerate(f)
+        for (n in c(63L, 64L, 1025L, 11L)) {
+            values <- seq_len(n) / n
+            m <- matrix(1, n, 8L)
+            before <- stats(kernel)
+            stopifnot(exact(kernel(m, values), f(m, values)))
+            delta <- stats(kernel) - before
+            stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                      (groups(delta) > 0) == (!x86 || n < 64L))
+            if (paired) stopifnot(delta["simd_elements"] == 8 * (n - n %% 2L))
+        }
+        stopifnot(stats(kernel)["kernels"] == 1)
+    }
+
     # Sharing a numerical call pays for a second, narrower body. Vary
     # the entire sweep and the remainder on the same cached kernel.
     math_sweep <- function(a, x, p) {
@@ -76,6 +129,35 @@ local({
         a
     }, a, x)
     if (paired) stopifnot(s["simd_elements"] > 0)
+
+    # A read-only matrix can still supply different cells to each column.
+    # Also reject private calls when there is a genuinely shared input.
+    b <- a
+    b[b < 5] <- -100
+    check(function(a, b) {
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a))
+                if (b[i, j] > 0) a[i, j] <- sqrt(b[i, j] + a[i, j])
+        a
+    }, a, b, grouped = FALSE)
+    check(function(a, b) {
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a))
+                if (b[i, j] > 0) a[i, j] <- b[i, j] + a[i, j]
+        a
+    }, a, b, grouped = FALSE)
+    check(function(a, b, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x))
+                if (b[i, j] < 0) a[i, j] <- x[i] else a[i, j] <- sqrt(b[i, j] + x[i])
+        a
+    }, a, b, x, grouped = FALSE)
+    check(function(a, b, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x))
+                if (b[i, j] > 0 && sqrt(b[i, j]) > 1) a[i, j] <- x[i]
+        a
+    }, a, b, x, grouped = FALSE)
 
     # A failed store in a later group publishes neither data nor work counts.
     bad <- a

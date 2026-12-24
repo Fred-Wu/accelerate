@@ -179,7 +179,7 @@ local({
     f <- function(a, x, n) {
         for (k in seq_len(n))
             for (j in 1L:ncol(a))
-                for (i in 1L:nrow(a)) a[i, j] <- a[i, j] + x[i]
+                for (i in 1L:nrow(a)) a[i, j] <- a[i, j] + sqrt(x[i])
         a
     }
     a <- matrix(1, 4097L, 9L)

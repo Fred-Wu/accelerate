@@ -46,6 +46,10 @@ pub(super) struct Loop<'a> {
 }
 
 impl Loop<'_> {
+    pub(super) fn cheap_contiguous(&self) -> bool {
+        self.plan.operations <= 2 && self.addresses.iter().all(|a| a.location.unit())
+    }
+
     pub(super) fn observe(&mut self, id: usize, position: Value) {
         self.terms.selectors.push((id, position));
     }

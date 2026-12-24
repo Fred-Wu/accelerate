@@ -73,7 +73,7 @@ pub(super) struct Plan<'a> {
     pub outputs: Vec<(usize, usize, Output)>,
     reads: Vec<usize>,
     statements: Vec<(usize, &'a Expr)>,
-    operations: usize,
+    pub(super) operations: usize,
 }
 
 pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> {

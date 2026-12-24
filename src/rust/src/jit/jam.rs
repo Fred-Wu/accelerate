@@ -35,6 +35,7 @@ pub(super) struct Plan<'a> {
     counters: Vec<usize>,
     phases: Vec<Phase<'a>>,
     partitions: Vec<Partition>,
+    sweep: Option<(usize, Rows, &'a [Stmt])>,
     slots: usize,
     pair: Option<Box<Plan<'a>>>,
 }
@@ -197,8 +198,9 @@ struct Builder<'a> {
     streams: usize,
     peak: usize,
     doubles: u64,
-    reads: u64,
     stores: u64,
+    // Stays active under divergent guards even where moving work is unsafe.
+    group: Option<Effects>,
     shared: Vec<(&'a Expr, usize)>,
     reuse: bool,
     shared_call: bool,
@@ -342,7 +344,6 @@ impl<'a> Builder<'a> {
             self.stores |= 1 << id;
         } else {
             self.streams += 1;
-            self.reads |= 1 << id;
         }
         if self.effects.writes(id) {
             // A diagonal element belongs to both a row and a column.
@@ -396,6 +397,9 @@ impl<'a> Builder<'a> {
             Expr::Element(id, at) => {
                 let indices = args(at)?;
                 self.access(*id, at, false)?;
+                // Guarded copies can reuse a cache line without hoisting
+                // a load. The whole subscript must agree across copies.
+                self.reuse |= self.group.is_some_and(|s| s.invariant(x));
                 Expr::Element(*id, indices)
             }
             Expr::Unary(op, a) => {
@@ -414,7 +418,8 @@ impl<'a> Builder<'a> {
                 // Repeating a scalar library call for each column costs
                 // more than sharing its operands saves. A packed square
                 // uses the existing multiply path.
-                if share.is_some() && super::simd::square(target, xs).is_none() {
+                // A shared expression is emitted only for lane zero.
+                if lane != 0 && self.group.is_some() && super::simd::square(target, xs).is_none() {
                     return None;
                 }
                 self.work += 4;
@@ -443,6 +448,8 @@ impl<'a> Builder<'a> {
 
     fn assignments(&mut self, body: &'a [Stmt], common: Option<Effects>) -> Option<Vec<Stmt>> {
         let mut result = Vec::new();
+        let enclosing = self.group;
+        self.group = common.or(enclosing);
         let mut stable = common;
         let setup = self.selectors;
         for stmt in body {
@@ -543,7 +550,6 @@ impl<'a> Builder<'a> {
                         (!no.is_empty()).then(|| branch(&no)),
                     ));
                 }
-                self.reuse |= common.is_some() && self.reads & !self.stores != 0;
                 continue;
             }
             let Stmt::Set(id, at, rhs) = stmt else {
@@ -588,6 +594,7 @@ impl<'a> Builder<'a> {
             }
         }
         self.selectors = setup;
+        self.group = enclosing;
         Some(result)
     }
 
@@ -732,6 +739,7 @@ impl<'a> Builder<'a> {
         let mut phases = Vec::new();
         let mut can_resume = true;
         let mut shares_math = false;
+        let mut sweep = None;
         for stmt in body {
             let setup = self.selectors;
             let outer = self.effects;
@@ -755,13 +763,14 @@ impl<'a> Builder<'a> {
             self.streams = 0;
             self.stores = 0;
             self.shared_call = false;
-            self.reads = 0;
+            let mut payload = None;
             let phase = match stmt {
                 Stmt::For(id, seq, inner) => {
                     let fixed = |x| self.effects.invariant(x);
                     if fixed_sequence(seq, self.effects) {
                         self.reuse |= matches!(seq, Sequence::Elements(_));
                         self.block = Rows::sequence(seq, &self).map(|rows| (*id, rows));
+                        payload = Some(list(inner));
                         let rows = self.fixed_rows(*id, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
@@ -836,6 +845,7 @@ impl<'a> Builder<'a> {
                             .and_then(|x| Rows::counted(x, &plan, &self))
                             .map(|rows| (plan.id, rows));
                     }
+                    payload = Some(plan.payload);
                     let (rows, exits) = self.counted(plan, test.is_none())?;
                     Phase::Counted(rows, exits)
                 }
@@ -850,6 +860,14 @@ impl<'a> Builder<'a> {
                 }
             };
             phases.push(phase);
+            // A single sweep, possibly preceded by scalar setup. A
+            // reduction followed by an update has different reuse.
+            sweep = match (self.block, payload) {
+                (Some((id, rows)), Some(body)) if cfg!(target_arch = "x86_64") && can_resume => {
+                    Some((id, rows, body))
+                }
+                _ => None,
+            };
             self.effects = outer;
             self.block = None;
             // Only private scalar setup may be repeated when a dynamic
@@ -885,6 +903,7 @@ impl<'a> Builder<'a> {
         let plan = Plan {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             phases,
+            sweep,
             partitions: self
                 .partitions
                 .into_iter()
@@ -938,8 +957,8 @@ impl Emitter<'_, '_> {
                 doubles: self.locals.iter().enumerate().fold(0, |mask, (id, l)| {
                     mask | (u64::from(l.kind == super::DOUBLE) << id)
                 }),
-                reads: 0,
                 stores: 0,
+                group: None,
                 shared: Vec::new(),
                 reuse: false,
                 shared_call: false,
@@ -1077,6 +1096,27 @@ impl Emitter<'_, '_> {
                 }
                 seen.push(n);
             }
+        }
+        // With the outer index bound, ask the ordinary packed planner
+        // about the original row loop. On x86-64 a long, inexpensive
+        // contiguous sweep runs faster on one stream at a time.
+        if let Some((row, rows, body)) = plan.sweep
+            && rows.by == Some(Extent::Literal(1))
+            && rows
+                .induction
+                .is_none_or(|step| step.amount == Extent::Literal(1))
+            && self
+                .independent(row, body)
+                .is_some_and(|p| p.cheap_contiguous())
+        {
+            // Eight full iterations of the four-way unrolled packed loop.
+            const MIN_ROWS: i64 = 8 * 4 * 2;
+            let span = self.row_distance(rows, done);
+            let short = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThan, span, MIN_ROWS - 1);
+            self.loop_test(short, done);
         }
         let zero = self.b.ins().iconst(I64, 0);
         for phase in plan.phases {

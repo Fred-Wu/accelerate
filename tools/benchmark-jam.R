@@ -1,4 +1,4 @@
-# Rscript --vanilla tools/benchmark-jam.R [results.csv]
+# Rscript --vanilla tools/benchmark-jam.R [results.csv] [--sweeps]
 # Use separate release installations and identical inputs on the same host.
 library(accelerate)
 
@@ -24,6 +24,14 @@ private_math <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in 1L:ncol(a))
             for (i in seq_along(x)) a[i, j] <- sqrt(x[i] + a[i, j])
+    list(a, i, j)
+}
+guarded_private <- function(a, x, passes) {
+    b <- a
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in 1L:nrow(a))
+                if (b[i, j] > 0.25) a[i, j] <- sqrt(b[i, j] + a[i, j])
     list(a, i, j)
 }
 multiple <- function(a, x, passes) {
@@ -176,6 +184,9 @@ single <- function(a, x, passes) {
     list(a, i)
 }
 
+args <- commandArgs(trailingOnly = TRUE)
+sweeps <- "--sweeps" %in% args
+work <- if (sweeps) 2^27 else 2^24
 measure <- function(name, f, p = 16L, n = 8193L) {
     make <- function(n, passes) {
         a <- matrix(seq_len(n * p) / (n * p), n)
@@ -185,7 +196,7 @@ measure <- function(name, f, p = 16L, n = 8193L) {
     # Check small cases separately so the timed kernel starts cold.
     small <- make(37L, 3L)
     stopifnot(identical(do.call(f, small), do.call(accelerate(f), small), num.eq = FALSE))
-    args <- make(n, as.integer(ceiling(2^24 / (n * p))))
+    args <- make(n, as.integer(ceiling(work / (n * p))))
     g <- accelerate(f)
     run <- function() {
         start <- proc.time()[["elapsed"]]
@@ -204,9 +215,14 @@ measure <- function(name, f, p = 16L, n = 8193L) {
                simd = count("simd_elements"), unroll4 = count("unrolled_by_4"))
 }
 
-results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
+results <- if (sweeps) {
+    rbind(measure("blocks", blocks, 16L, 1025L), measure("blocks", blocks),
+          measure("blocks", blocks, 16L, 32769L), measure("wide", sweep_columns, 32L, 1025L),
+          measure("single", single))
+} else rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
                  measure("narrow_math", math_columns, 2L), measure("wide_math", math_columns, 32L),
                  measure("composed", composed), measure("private_math", private_math),
+                 measure("guarded_private", guarded_private),
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
                  measure("counted", counted_blocks), measure("diagonal", diagonal),
@@ -214,5 +230,4 @@ results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_col
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
-args <- commandArgs(trailingOnly = TRUE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)
