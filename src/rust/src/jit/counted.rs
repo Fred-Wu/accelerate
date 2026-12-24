@@ -99,9 +99,9 @@ impl<'a> Counted<'a> {
             let bounds = effects.with_counter(id);
             let mut selectors = Selectors::default();
             // The shared inner body retains its original test and step.
-            // Turning the loop into a count also needs a safe pre-test.
+            // A transfer owned by this loop can skip a trailing step or
+            // post-test even when a different branch runs a nested loop.
             if (!sharing
-                && !effects.nested
                 && effects.transfer
                 && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
                 || effects.writes(id)

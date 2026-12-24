@@ -378,6 +378,38 @@ local({
         list(a, i, j)
     }, a, x, TRUE)
     # A transfer owned by the outer loop still applies to individual columns.
+    # Breaking before the step or post-test leaves its promise unforced.
+    for (f in list(
+        function(a, x, ok, value) {
+            j <- 1L
+            while (j <= ncol(a)) {
+                if (ok) for (i in seq_along(x)) a[i, j] <- x[i] else break
+                j <- j + value
+            }
+            list(a, j, function() value)
+        },
+        function(a, x, ok, value) {
+            j <- 1L
+            repeat {
+                if (ok) for (i in seq_along(x)) a[i, j] <- x[i] else break
+                j <- j + 1L
+                if (j > value) break
+            }
+            list(a, j, function() value)
+        }
+    )) {
+        kernel <- accelerate(f)
+        for (ok in c(FALSE, TRUE, FALSE)) {
+            value <- 2L
+            expected <- f(a, x, ok, value)
+            actual <- kernel(a, x, ok, value)
+            value <- 3L
+            stopifnot(exact(actual[1:2], expected[1:2]), identical(actual[[3L]](), expected[[3L]]()))
+        }
+        stopifnot(stats(kernel)["runs"] == 3, stats(kernel)["kernels"] == 1,
+                  stats(kernel)["retries"] == 0, groups(stats(kernel)) == 0)
+    }
+
     check(function(a, x, stop) {
         for (j in 1L:ncol(a)) {
             if (j == stop) break
