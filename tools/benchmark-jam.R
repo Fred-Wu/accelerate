@@ -14,6 +14,18 @@ math_columns <- function(a, x, passes) {
             for (i in seq_along(x)) a[i, j] <- a[i, j] + exp(x[i])
     list(a, i, j)
 }
+composed <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- a[i, j] + exp(sqrt(x[i]))
+    list(a, i, j)
+}
+private_math <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- sqrt(x[i] + a[i, j])
+    list(a, i, j)
+}
 multiple <- function(a, x, passes) {
     b <- a
     for (k in seq_len(passes))
@@ -194,6 +206,7 @@ measure <- function(name, f, p = 16L, n = 8193L) {
 
 results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
                  measure("narrow_math", math_columns, 2L), measure("wide_math", math_columns, 32L),
+                 measure("composed", composed), measure("private_math", private_math),
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
                  measure("counted", counted_blocks), measure("diagonal", diagonal),

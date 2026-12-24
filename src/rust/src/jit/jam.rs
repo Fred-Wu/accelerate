@@ -165,6 +165,23 @@ fn fixed_sequence(seq: &Sequence, effects: Effects) -> bool {
     }
 }
 
+// A common expression is evaluated at its original row, inside its
+// original guards. Report whether it also saves a numerical call.
+fn common_value(effects: Effects, x: &Expr) -> Option<bool> {
+    let common = |arg| common_value(effects, arg);
+    match x {
+        Expr::Call(target, args) if target.reorderable => {
+            for arg in args {
+                common(arg)?;
+            }
+            Some(true)
+        }
+        Expr::Unary(_, arg) => common(arg),
+        Expr::Binary(_, a, b) => Some(common(a)? | common(b)?),
+        _ => effects.invariant(x).then_some(false),
+    }
+}
+
 struct Builder<'a> {
     outer: usize,
     selectors: [Option<&'a Expr>; 64],
@@ -348,18 +365,13 @@ impl<'a> Builder<'a> {
     // keep a short-circuit operand and a missing-value predicate intact.
     fn expr(&mut self, x: &'a Expr, lane: usize, share: Option<Effects>) -> Option<Expr> {
         if let Some(stable) = share
-            && match x {
-                Expr::Element(..) | Expr::Unary(..) | Expr::Binary(..) => stable.invariant(x),
-                Expr::Call(target, args) => {
-                    target.reorderable && args.iter().all(|a| stable.invariant(a))
-                }
-                _ => false,
-            }
+            && !matches!(x, Expr::Literal(..) | Expr::Scalar(..) | Expr::Size(..))
+            && let Some(call) = common_value(stable, x)
         {
             if lane == 0 {
                 let id = self.temporary()?;
                 self.shared.push((x, id));
-                self.shared_call |= matches!(x, Expr::Call(..));
+                self.shared_call |= call;
                 self.reuse = true;
                 return Some(Expr::Scalar(id));
             }
@@ -399,6 +411,12 @@ impl<'a> Builder<'a> {
                 )
             }
             Expr::Call(target, xs) if target.reorderable => {
+                // Repeating a scalar library call for each column costs
+                // more than sharing its operands saves. A packed square
+                // uses the existing multiply path.
+                if share.is_some() && super::simd::square(target, xs).is_none() {
+                    return None;
+                }
                 self.work += 4;
                 Expr::Call(
                     target.clone(),
@@ -475,9 +493,10 @@ impl<'a> Builder<'a> {
                 continue;
             }
             if let Stmt::If(test, yes, no) = stmt
-                && stable.is_some_and(|s| s.invariant(test))
+                && let Some(call) = stable.and_then(|s| common_value(s, test))
             {
                 self.reuse |= !matches!(test, Expr::Literal(..));
+                self.shared_call |= call;
                 // The same rows execute in every copy. Keep any shared
                 // expressions inside the branch that actually uses them.
                 let before = self.defined;
@@ -555,7 +574,7 @@ impl<'a> Builder<'a> {
                         .then_some(rhs);
                 }
                 stable = stable.map(|s| {
-                    if s.invariant(rhs) {
+                    if common_value(s, rhs).is_some() {
                         s.without_counter(*id)
                     } else {
                         s.with_counter(*id)

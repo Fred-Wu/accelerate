@@ -49,6 +49,34 @@ local({
     }
     stopifnot(stats(math_kernel)["kernels"] == 1, stats(math_kernel)["runs"] == 9)
 
+    # Compose registered calls within one row, including a saved input.
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                u <- sqrt(x[i])
+                a[i, j] <- a[i, j] + exp(-u) + exp(sqrt(x[i]) + 1)
+            }
+        list(a, i, j, u)
+    }, a, x)
+    # Column-dependent library calls keep their scalar schedule. The
+    # recognised square still has a packed multiplication path.
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- sqrt(x[i] + a[i, j])
+        a
+    }, a, x, grouped = FALSE)
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- exp(x[i]) + sqrt(a[i, j])
+        a
+    }, a, x, grouped = FALSE)
+    s <- check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) a[i, j] <- x[i] + a[i, j]^2
+        a
+    }, a, x)
+    if (paired) stopifnot(s["simd_elements"] > 0)
+
     # A failed store in a later group publishes neither data nor work counts.
     bad <- a
     bad[9L, 3L] <- NA_real_
