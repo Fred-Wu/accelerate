@@ -78,7 +78,7 @@ fn fixed_sequence(seq: &Sequence, effects: Effects) -> bool {
 
 struct Builder<'a> {
     outer: usize,
-    copies: u64,
+    selectors: [Option<&'a Expr>; 64],
     effects: Effects,
     // Every access to a writable binding must select the same partition
     // (linear index, row or column, including the same stable offset).
@@ -123,17 +123,29 @@ impl<'a> Builder<'a> {
         Some(())
     }
 
+    // Resolve an unchanged setup value for the proof only. The emitted
+    // loop still evaluates the assignment and retains the visible local.
+    fn selector<'b>(&self, x: &'b Expr) -> &'b Expr
+    where
+        'a: 'b,
+    {
+        match x {
+            Expr::Scalar(id) => self.selectors[*id].unwrap_or(x),
+            _ => x,
+        }
+    }
+
     fn stable_extent(&self, x: &Expr) -> Option<Extent> {
-        match extent(x)? {
+        match extent(self.selector(x))? {
             Extent::Count(id) if self.effects.writes(id) || self.defined & (1 << id) != 0 => None,
             n => Some(n),
         }
     }
 
     fn partition(&self, at: &[Expr]) -> Option<Partition> {
-        let counter = |e: &Expr| matches!(e, Expr::Scalar(k) if self.copies & (1 << k) != 0);
+        let counter = |e: &Expr| matches!(self.selector(e), Expr::Scalar(k) if *k == self.outer);
         for (axis, x) in at.iter().enumerate() {
-            let (base, shift) = bounds::split_shift(x);
+            let (base, shift) = bounds::split_shift(self.selector(x));
             let mut scale = Extent::Literal(1);
             let mut offset = None;
             if !counter(base) {
@@ -177,10 +189,10 @@ impl<'a> Builder<'a> {
         let (_, offset) = operands(x, "+")?
             .into_iter()
             .find(|(i, _)| matches!(i, Expr::Scalar(k) if *k == row))?;
-        for (n, col) in operands(offset, "*")? {
+        for (n, col) in operands(self.selector(offset), "*")? {
             if let Some(pitch) = self.stable_extent(n)
-                && let Some((id, shift)) = bounds::shifted(col)
-                && self.copies & (1 << id) != 0
+                && let Some((id, shift)) = bounds::shifted(self.selector(col))
+                && id == self.outer
             {
                 return Some(Partition::Block {
                     extent: size,
@@ -278,8 +290,14 @@ impl<'a> Builder<'a> {
 
     fn assignments(&mut self, body: &'a [Stmt], common: Option<usize>) -> Option<Vec<Stmt>> {
         let mut result = Vec::new();
-        let stable = common.map(|id| self.effects.without_counter(id));
+        let initial = common.map(|id| self.effects.without_counter(id));
+        let mut stable = initial;
         for stmt in body {
+            // A row-local value stays common along a straight-line path.
+            // Branches and nested loops can overwrite it on just one path.
+            if !matches!(stmt, Stmt::Set(..)) {
+                stable = initial;
+            }
             if let Stmt::Block(block) = stmt {
                 result.extend(self.assignments(block, common)?);
                 continue;
@@ -297,7 +315,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             if let Stmt::If(test, yes, no) = stmt
-                && stable?.invariant(test)
+                && stable.is_some_and(|s| s.invariant(test))
             {
                 self.reuse |= !matches!(test, Expr::Literal(..));
                 // The same rows execute in every copy. Keep any shared
@@ -347,7 +365,7 @@ impl<'a> Builder<'a> {
                         (!no.is_empty()).then(|| branch(&no)),
                     ));
                 }
-                self.reuse |= self.reads & !self.stores != 0;
+                self.reuse |= common.is_some() && self.reads & !self.stores != 0;
                 continue;
             }
             let Stmt::Set(id, at, rhs) = stmt else {
@@ -367,6 +385,13 @@ impl<'a> Builder<'a> {
             }
             if at.is_empty() {
                 self.private(*id)?;
+                stable = stable.map(|s| {
+                    if s.invariant(rhs) {
+                        s.without_counter(*id)
+                    } else {
+                        s.with_counter(*id)
+                    }
+                });
                 self.uniform &= !(1 << id);
                 if self.effects.invariant(rhs) {
                     self.uniform |= 1 << id;
@@ -480,21 +505,16 @@ impl<'a> Builder<'a> {
         let mut phases = Vec::new();
         let mut can_resume = true;
         for stmt in body {
-            // A setup copy names the same partition until any path can
-            // overwrite it, including a write later in the inner loop.
-            let copy = match stmt {
-                Stmt::Set(id, at, Expr::Scalar(src))
-                    if at.is_empty() && self.copies & (1 << src) != 0 =>
-                {
-                    1 << id
-                }
-                _ => 0,
-            };
-            if self.copies != 1 << self.outer {
+            // A selector may depend only on the column and stable inputs.
+            // Invalidate it before a loop that can change it on any row.
+            if matches!(
+                stmt,
+                Stmt::For(..) | Stmt::While(..) | Stmt::If(..) | Stmt::Block(..)
+            ) {
                 let changes = Effects::inspect(std::slice::from_ref(stmt));
-                for id in 0..slots {
+                for (id, selector) in self.selectors.iter_mut().enumerate().take(slots) {
                     if changes.writes(id) {
-                        self.copies &= !(1 << id);
+                        *selector = None;
                     }
                 }
             }
@@ -581,7 +601,16 @@ impl<'a> Builder<'a> {
             // Only private scalar setup may be repeated when a dynamic
             // suffix proof transfers control to the ordinary outer loop.
             can_resume &= matches!(stmt, Stmt::Set(_, at, _) if at.is_empty());
-            self.copies |= copy;
+            if let Stmt::Set(id, at, rhs) = stmt
+                && at.is_empty()
+            {
+                let x = self.selector(rhs);
+                self.selectors[*id] = self
+                    .effects
+                    .without_counter(self.outer)
+                    .invariant(x)
+                    .then_some(x);
+            }
             // Concurrent stores to multiple double arrays cost more
             // than the shared loads save in the sweep benchmarks.
             if !self.shared_call && (self.doubles & self.stores).count_ones() >= 2 {
@@ -640,7 +669,7 @@ impl Emitter<'_, '_> {
         for width in [4, 2] {
             let builder = Builder {
                 outer: id,
-                copies: 1 << id,
+                selectors: [None; 64],
                 effects: effects.with_counter(id),
                 defined: 0,
                 uniform: 0,

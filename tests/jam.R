@@ -162,7 +162,7 @@ local({
         }
     )) {
         g <- accelerate(f)
-        for (start in c(0, -0, 0)) {
+        for (start in c(1, -1, 1) * 0) {
             before <- stats(g)
             stopifnot(exact(g(a, nonzero, start), f(a, nonzero, start)),
                       (groups(stats(g) - before) > 0) == (1 / start > 0))
@@ -386,6 +386,30 @@ local({
         list(a, j, k, i)
     }, a, abs(x))
     check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            k <- 10L - j
+            for (i in seq_along(x)) a[i, k] <- x[i] + a[i, k]
+        }
+        list(a, j, k, i)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq_along(x)) {
+                row <- i
+                a[row, j] <- x[row] + a[row, j]
+                row <- j
+                a[i, j] <- a[i, j] - x[row]
+            }
+        list(a, j, i, row)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:9L) {
+            start <- (j - 1L) * length(x)
+            for (i in seq_along(x)) a[start + i] <- x[i] + a[start + i]
+        }
+        list(a, j, start, i)
+    }, as.numeric(a), x)
+    check(function(a, x) {
         for (j in 1L:ncol(a))
             for (i in seq_along(x))
                 if (x[i] > 0) a[i, 10L - j] <- a[i, 10L - j] + 1
@@ -434,6 +458,46 @@ local({
         for (j in 1L:5L)
             for (i in seq.int(2L * j, nrow(a), by = 2L))
                 a[i, j] <- x[i] + a[i, j]
+        list(a, i, j)
+    }, a, x)
+
+    # With no aligned suffix, the original loop must restart at the
+    # first unprocessed counter, even after binding a whole group.
+    for (f in list(
+        function(a, x) {
+            j <- 1
+            while (j <= 5) {
+                for (i in seq.int(j, 11, by = 2)) a[i, j] <- x[i] + a[i, j]
+                j <- j + 1
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            j <- 0
+            repeat {
+                j <- j + 1
+                for (i in seq.int(j, 11, by = 2)) a[i, j] <- x[i] + a[i, j]
+                if (j >= 5) break
+            }
+            list(a, i, j)
+        }
+    )) check(f, a, x, grouped = FALSE)
+
+    # Guard both the shared rows and each private remainder.
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in 1L:j)
+                if (x[i] > 0) a[i, j] <- sqrt(x[i]) + a[i, j]
+        list(a, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            i <- 1L
+            while (i <= j) {
+                if (x[i] > 0) a[i, j] <- sqrt(x[i]) + a[i, j]
+                i <- i + 1L
+            }
+        }
         list(a, i, j)
     }, a, x)
 

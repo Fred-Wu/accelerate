@@ -86,6 +86,15 @@ varying <- function(a, x, passes) {
             for (i in j:nrow(a)) a[i, j] <- a[i, j] - x[i]
     list(a, i, j)
 }
+guarded <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            col <- ncol(a) - j + 1L
+            for (i in j:nrow(a))
+                if (x[i] > 0.25) a[i, col] <- sqrt(x[i]) + a[i, col]
+        }
+    list(a, i, j, col)
+}
 no_reuse <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in 1L:ncol(a))
@@ -130,7 +139,7 @@ results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_col
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
-                 measure("no_reuse", no_reuse), measure("single", single))
+                 measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)

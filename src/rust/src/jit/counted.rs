@@ -313,11 +313,15 @@ impl Emitter<'_, '_> {
                     last: Some(terminal),
                     bound: None,
                 };
+                // A rejected group may already have bound its last lane
+                // to the visible counter. Restore it from the number of
+                // completed iterations even when that number is zero.
                 self.jam_prefix(jam, items, zero, count)?
             } else {
-                self.indexed_prefix(pairs?, initial, stride, count, unit)?
+                let processed = self.indexed_prefix(pairs?, initial, stride, count, unit)?;
+                self.loop_test(processed, scalar);
+                processed
             };
-            self.loop_test(processed, scalar);
             let delta = self.b.ins().imul(processed, stride);
             let tail = self.b.ins().iadd(first, delta);
             self.advance_counter(id, tail)?;
