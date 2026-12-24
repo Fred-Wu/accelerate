@@ -33,6 +33,27 @@ enum Phase<'a> {
     },
 }
 
+// The grouping guards establish distinct row or column indices for all
+// copies. Share this proof with the packed inner traversals.
+#[derive(Default)]
+pub(super) struct Panel {
+    indices: u64,
+    pub revisit: bool,
+}
+
+impl Panel {
+    pub(super) fn partition(&self, at: &[Expr]) -> Option<(usize, usize)> {
+        let [row, col] = at else { return None };
+        [row, col]
+            .into_iter()
+            .enumerate()
+            .find_map(|(axis, x)| match x {
+                Expr::Scalar(i) if self.indices & (1 << i) != 0 => Some((axis, *i)),
+                _ => None,
+            })
+    }
+}
+
 pub(super) struct Plan<'a> {
     counters: Vec<usize>,
     guards: Vec<(&'a Expr, bool)>,
@@ -42,6 +63,7 @@ pub(super) struct Plan<'a> {
     varying_limits: Vec<(usize, &'a [Stmt])>,
     slots: usize,
     reduction: bool,
+    pub shares_math: bool,
     remainder: Option<Box<Plan<'a>>>,
 }
 
@@ -139,13 +161,13 @@ impl Induction {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Extent {
+pub(super) enum Extent {
     Size(usize, usize, i64),
     Count(usize, i64),
     Literal(i64),
 }
 
-fn extent(x: &Expr) -> Option<Extent> {
+pub(super) fn extent(x: &Expr) -> Option<Extent> {
     let (base, shift) = bounds::split_shift(x);
     Some(match base {
         Expr::Size(op, id) => Extent::Size(*id, super::size_offset(op)?, shift),
@@ -154,14 +176,14 @@ fn extent(x: &Expr) -> Option<Extent> {
     })
 }
 
-fn operands<'a>(x: &'a Expr, operator: &str) -> Option<[(&'a Expr, &'a Expr); 2]> {
+pub(super) fn operands<'a>(x: &'a Expr, operator: &str) -> Option<[(&'a Expr, &'a Expr); 2]> {
     let Expr::Binary(op, a, b) = x else {
         return None;
     };
     (op == operator).then_some([(a, b), (b, a)])
 }
 
-fn fixed_sequence(seq: &Sequence, effects: Effects) -> bool {
+pub(super) fn fixed_sequence(seq: &Sequence, effects: Effects) -> bool {
     let fixed = |x| effects.invariant(x);
     match seq {
         Sequence::Count(n) => fixed(n),
@@ -193,6 +215,7 @@ fn common_value(effects: Effects, x: &Expr) -> Option<bool> {
 struct Builder<'a> {
     outer: usize,
     selectors: [Option<&'a Expr>; 64],
+    row_setup: bool,
     effects: Effects,
     // Every access to a writable binding must select the same partition
     // (linear index, row or column, including the same stable offset).
@@ -357,6 +380,16 @@ impl<'a> Builder<'a> {
         if write {
             self.streams += self.names.len();
             self.stores |= 1 << id;
+            // A row-local setup must still run once per row. Grouping
+            // adjacent rows lets their stores share a cache line without
+            // moving that setup into the column loop.
+            if let [Expr::Scalar(i), Expr::Scalar(j)] = at
+                && *i == self.outer
+                && self.block.is_some_and(|(inner, _)| inner == *j)
+                && self.row_setup
+            {
+                self.reuse = true;
+            }
         } else {
             self.streams += 1;
         }
@@ -759,7 +792,7 @@ impl<'a> Builder<'a> {
         Some((common, loops))
     }
 
-    fn build(mut self, body: &'a [Stmt]) -> Option<(Plan<'a>, usize, bool)> {
+    fn build(mut self, body: &'a [Stmt]) -> Option<(Plan<'a>, usize)> {
         let slots = self.slots;
         self.private(self.outer)?;
         let mut phases = Vec::new();
@@ -956,6 +989,7 @@ impl<'a> Builder<'a> {
             if let Stmt::Set(id, at, rhs) = stmt
                 && at.is_empty()
             {
+                self.row_setup = true;
                 let x = self.selector(rhs);
                 self.selectors[*id] = self
                     .effects
@@ -993,9 +1027,10 @@ impl<'a> Builder<'a> {
                 .collect(),
             slots: self.slots,
             reduction,
+            shares_math,
             remainder: None,
         };
-        Some((plan, self.work, shares_math))
+        Some((plan, self.work))
     }
 }
 
@@ -1030,6 +1065,7 @@ impl Emitter<'_, '_> {
             let builder = Builder {
                 outer: id,
                 selectors: [None; 64],
+                row_setup: false,
                 effects: effects.with_counter(id),
                 defined: 0,
                 partitions: std::array::from_fn(|_| Vec::new()),
@@ -1050,12 +1086,12 @@ impl Emitter<'_, '_> {
             };
             builder.build(body)
         };
-        let Some((mut plan, mut work, shares_math)) = build(4) else {
+        let Some((mut plan, mut work)) = build(4) else {
             return Some(build(2)?.0);
         };
         // Two leftover outputs can still carry independent sums.
-        if (shares_math || plan.reduction)
-            && let Some((pair, extra, _)) = build(2)
+        if (plan.shares_math || plan.reduction)
+            && let Some((pair, extra)) = build(2)
             && work + extra <= MAX_WORK
         {
             work += extra;
@@ -1066,7 +1102,7 @@ impl Emitter<'_, '_> {
         // the sums) or more live inputs exhausts the same expansion budget.
         if cfg!(target_arch = "aarch64")
             && plan.reduction
-            && let Some((mut wide, extra, _)) = build(8)
+            && let Some((mut wide, extra)) = build(8)
             && work + extra <= MAX_WORK
         {
             wide.remainder = Some(Box::new(plan));
@@ -1077,7 +1113,7 @@ impl Emitter<'_, '_> {
 
     // Inspect the prepared value without marking a promise as read.
     // A failed proof leaves the ordinary loop to evaluate its subscript.
-    fn extent_value(&mut self, n: Extent, resume: super::Block) -> Value {
+    pub(super) fn extent_value(&mut self, n: Extent, resume: super::Block) -> Value {
         let (value, shift) = match n {
             Extent::Size(id, dim, shift) => (self.dim(id, dim), shift),
             Extent::Literal(n) => return self.b.ins().iconst(I64, n),
@@ -1259,7 +1295,12 @@ impl Emitter<'_, '_> {
             self.loop_test(short, done);
         }
         let zero = self.b.ins().iconst(I64, 0);
+        self.panel.indices = plan.counters.iter().fold(0u64, |mask, id| mask | (1 << id));
         for phase in plan.phases {
+            let traversal = matches!(
+                phase,
+                Phase::For(..) | Phase::Counted(..) | Phase::Varying { .. }
+            );
             let before = self.b.use_var(self.simd_elements);
             let mut private = Vec::new();
             match phase {
@@ -1376,7 +1417,9 @@ impl Emitter<'_, '_> {
             let extra = self.b.ins().imul_imm_s(pairs, width - 1);
             self.add_count(self.simd_elements, extra);
             self.block(&private, None)?;
+            self.panel.revisit |= traversal;
         }
+        self.panel = Panel::default();
         self.count_one(match width {
             8 => self.jammed_by_8,
             4 => self.jammed_by_4,

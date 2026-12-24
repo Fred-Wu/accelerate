@@ -208,7 +208,12 @@ impl Emitter<'_, '_> {
         }
         let nested = Effects::inspect(plan.payload).nested;
         let jam = self.jam_plan(id, plan.payload);
-        if nested && jam.is_none() {
+        let sweep = if nested {
+            self.locality_plan(id, plan.payload)
+        } else {
+            None
+        };
+        if nested && jam.is_none() && sweep.is_none() {
             return Some(false);
         }
         let mut pairs = self.independent(id, plan.payload);
@@ -227,7 +232,7 @@ impl Emitter<'_, '_> {
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
         // A trailing step exposes the original double on the first
         // iteration. Integer induction would turn -0 into +0.
-        if (jam.is_some() || pairs.is_some()) && !plan.leading {
+        if (jam.is_some() || pairs.is_some() || sweep.is_some()) && !plan.leading {
             self.check_counter_zero(id, general);
         }
         let (limit, stop_ok) = self.counter_value(stop)?;
@@ -277,26 +282,37 @@ impl Emitter<'_, '_> {
         } else {
             self.b.create_block()
         };
-        if jam.is_some() || pairs.is_some() {
+        if jam.is_some() || pairs.is_some() || sweep.is_some() {
             let unit = super::bounds::literal(amount).is_some_and(|n| n.abs() == 1);
             let count = self.b.ins().iadd_imm_s(steps, 1);
+            let zero = self.b.ins().iconst(super::I64, 0);
+            let items = super::sequence::Items::Indices {
+                first: initial,
+                stride,
+                unit,
+                last: Some(terminal),
+                bound: None,
+            };
+            if let Some(plan) = sweep {
+                let fallback = self.b.create_block();
+                let traversal =
+                    self.counted_items(initial, stride, terminal, unit, self.locals[id].kind);
+                self.emit_locality(plan, traversal, zero, count, fallback)?;
+                self.advance_counter(id, final_value)?;
+                self.b.ins().jump(end, &[]);
+                self.b.switch_to_block(fallback);
+            }
             let processed = if let Some(jam) = jam {
-                let zero = self.b.ins().iconst(super::I64, 0);
-                let items = super::sequence::Items::Indices {
-                    first: initial,
-                    stride,
-                    unit,
-                    last: Some(terminal),
-                    bound: None,
-                };
                 // A rejected group may already have bound its last lane
                 // to the visible counter. Restore it from the number of
                 // completed iterations even when that number is zero.
                 self.jam_prefix(jam, items, zero, count)?
-            } else {
-                let processed = self.indexed_prefix(pairs?, initial, stride, count, unit)?;
+            } else if let Some(pairs) = pairs {
+                let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
                 self.loop_test(processed, scalar);
                 processed
+            } else {
+                zero
             };
             let delta = self.b.ins().imul(processed, stride);
             let tail = self.b.ins().iadd(first, delta);
@@ -389,7 +405,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn advance_counter(&mut self, id: usize, next: Value) -> Option<()> {
+    pub(super) fn advance_counter(&mut self, id: usize, next: Value) -> Option<()> {
         if self.locals[id].kind == DOUBLE {
             let v = self.b.ins().fcvt_from_sint(super::F64, next);
             self.assign(id, &[], super::Number(v, DOUBLE))

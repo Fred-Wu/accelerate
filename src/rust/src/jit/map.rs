@@ -50,7 +50,7 @@ impl Emitter<'_, '_> {
         // Every linear input has the output length.
         let start = if let Some(plan) = self.map_plan(body, access) {
             let one = self.b.ins().iconst(I64, 1);
-            self.simd_prefix(plan, len, one)?
+            self.simd_prefix(plan, len, one, false)?
         } else {
             zero
         };

@@ -37,7 +37,16 @@ impl Usage {
 struct Access {
     id: usize,
     location: Location,
+    partition: Option<(usize, usize)>,
     usage: Usage,
+}
+
+impl Access {
+    fn separate(&self, other: &Self) -> bool {
+        self.id != other.id
+            || matches!((self.partition, other.partition),
+            (Some((axis, p)), Some((other, q))) if axis == other && p != q)
+    }
 }
 
 pub(super) struct Loop<'a> {
@@ -252,6 +261,7 @@ impl Emitter<'_, '_> {
                     .position(|a| a.id == id && a.location == location)
                     .unwrap_or_else(|| {
                         addresses.push(Access {
+                            partition: self.panel.partition(at),
                             id,
                             location,
                             usage: Usage::default(),
@@ -324,7 +334,7 @@ impl Emitter<'_, '_> {
             let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
             safe = self.b.ins().band(safe, distinct);
             for (j, b) in addresses.iter().enumerate() {
-                if i == j || a.id != b.id {
+                if i == j || a.separate(b) {
                     continue;
                 }
                 let y = spans[j];
@@ -589,7 +599,22 @@ impl Emitter<'_, '_> {
             }
             self.locals[counter].index = None;
         }
-        let elements = self.simd_prefix(plan, count, direction)?;
+        // Pair independence alone cannot justify changing the order of
+        // whole blocks. Require a distinct contiguous stream per output,
+        // with no other access to its partition and no ordered fold.
+        let revisit = self.panel.revisit
+            && unit
+            && plan.folds.is_empty()
+            && addresses.iter().enumerate().all(|(i, a)| {
+                a.usage.first_write.is_none()
+                    || (a.location.unit()
+                        && a.partition.is_some()
+                        && addresses
+                            .iter()
+                            .enumerate()
+                            .all(|(j, b)| i == j || a.separate(b)))
+            });
+        let elements = self.simd_prefix(plan, count, direction, revisit)?;
         for (i, (id, _, address)) in fixed.into_iter().enumerate() {
             let value = self.scalar_value(self.locals[real + i]);
             self.store(address, self.locals[id].kind, value);

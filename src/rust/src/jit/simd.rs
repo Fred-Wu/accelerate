@@ -381,6 +381,7 @@ impl Emitter<'_, '_> {
         plan: Plan,
         count: Value,
         direction: Value,
+        revisit: bool,
     ) -> Option<Value> {
         let zero = self.b.ins().iconst(I64, 0);
         let limit = self.b.ins().band_imm_s(count, -2);
@@ -399,7 +400,7 @@ impl Emitter<'_, '_> {
                 cost.factor().min(2)
             }
         };
-        self.pair_range(zero, limit, factor, |this, k| {
+        let emit = |this: &mut Self, k| {
             let delta = this.b.ins().imul(k, direction);
             let packed = this.packed_body(&plan, delta, Some(descending))?;
             for &(register, id, output) in &plan.outputs {
@@ -421,7 +422,27 @@ impl Emitter<'_, '_> {
                 this.write(id);
             }
             Some(())
-        })?;
+        };
+        if revisit {
+            // Visit the recently read end of a panel first. Each tile
+            // streams forward. Keep the last tile (including the last
+            // pair) in place for scalar outputs and the odd tail.
+            const ROWS: i64 = 8192;
+            let step = self.b.ins().iconst(I64, ROWS);
+            let prev = self.b.ins().iadd_imm_s(limit, -1);
+            let full = self.b.ins().band_imm_s(prev, -ROWS);
+            self.block_range(zero, limit, step, |this, (a, b)| {
+                this.count_one(this.blocked_panels);
+                let tail = this.b.ins().icmp(I::Equal, b, limit);
+                let x = this.b.ins().isub(full, b);
+                let y = this.b.ins().isub(full, a);
+                let start = this.b.ins().select(tail, a, x);
+                let end = this.b.ins().select(tail, b, y);
+                this.pair_range(start, end, factor, emit)
+            })?;
+        } else {
+            self.pair_range(zero, limit, factor, emit)?;
+        }
         for fold in &plan.folds {
             let local = self.locals[fold.id];
             if local.kind == DOUBLE {

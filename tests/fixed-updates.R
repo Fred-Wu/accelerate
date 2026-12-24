@@ -36,7 +36,7 @@ local({
                 stopifnot(equal(g(a, x, y, r, cols), f(a, x, y, r, cols)))
                 delta <- stats(g) - before
                 fixed <- packed && cols == p && r == n && pad == 0L
-                grouped <- packed && r <= 2L && cols <= 16L
+                grouped <- packed && r <= 2L && (cols <= 16L || layout == 2L)
                 cells <- (r - r %% 2L) * cols
                 if (r %% 2L && fixed) cells <- cells + cols - cols %% 2L
                 if (r == 1L && grouped && !fixed) cells <- cols - cols %% 4L
