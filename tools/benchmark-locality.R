@@ -66,6 +66,11 @@ transpose <- function(a, b) {
         for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
     a
 }
+transpose_sum <- function(a, b) {
+    for (j in seq_len(nrow(b)))
+        for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
+    a
+}
 triangle <- function(a, x) {
     for (i in seq_len(nrow(a)))
         for (j in i:ncol(a)) a[i, j] <- a[i, j] - x[j]
@@ -139,6 +144,7 @@ x <- matrix(rnorm(513L * 256L), 513L)
 y <- matrix(rnorm(17L * 256L), 17L)
 panel <- square[1:512, 1:512]
 input <- square[1:32, 1:512]
+transposed <- matrix(runif(2049L * 4095L), 2049L)
 print(rbind(
     measure("rows first", rows_first, square, square[, 1L]),
     measure("rows first", rows_first, tall, tall[, 1L]),
@@ -148,6 +154,8 @@ print(rbind(
     measure("diagonal", diagonal, square),
     measure("transpose", transpose, square, square),
     measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
+    measure("transpose", transpose, matrix(0, 4095L, 2049L), transposed),
+    measure("transpose sum", transpose_sum, numeric(4095L), transposed),
     measure("transpose", transpose, tall, t(tall)),
     measure("triangle", triangle, square, square[, 1L]),
     measure("passes", passes, as.vector(square), runif(16L)),

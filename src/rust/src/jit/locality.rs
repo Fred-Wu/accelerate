@@ -184,7 +184,7 @@ pub(super) struct Sweep<'a> {
     swap: bool,
     pass: Option<(usize, &'a Sequence)>,
     height: i64,
-    transpose: u64,
+    stream_inputs: u64,
     pitches: Vec<Extent>,
     ordered_rows: bool,
     same_direction: Option<bool>,
@@ -420,7 +420,9 @@ impl Emitter<'_, '_> {
                 body,
                 swap,
                 height,
-                transpose: proof.transpose,
+                // Repeated writes profit from keeping the output strip hot
+                // even when the transposed input could stream in one pass.
+                stream_inputs: if proof.repeated { 0 } else { proof.transpose },
             });
         }
         None
@@ -548,16 +550,14 @@ impl Emitter<'_, '_> {
         Some((n, items, final_counter))
     }
 
-    // A transposed input with a multiple of 2 KiB between reads can
-    // concentrate them in a few cache sets. For other strides the shape
-    // sweep favours streaming unless a long column offers enough reuse.
+    // Each row can bring in a different cache line. Limit a single pass
+    // to short columns, regardless of how far apart those lines are.
+    // A multiple of 2 KiB can concentrate even short reads in a few sets.
     fn split_columns(&mut self, mut inputs: u64, height: Value, stride: Value) -> Value {
-        let long = self
+        let mut split = self
             .b
             .ins()
-            .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, 2048);
-        let quarter = self.b.ins().ushr_imm_s(height, 2);
-        let mut split = self.b.ins().iconst(cranelift_codegen::ir::types::I8, 0);
+            .icmp_imm_s(I::UnsignedGreaterThan, height, 1024);
         while inputs != 0 {
             let id = inputs.trailing_zeros() as usize;
             inputs &= inputs - 1;
@@ -570,14 +570,7 @@ impl Emitter<'_, '_> {
             };
             let low = self.b.ins().band_imm_s(pitch, elements - 1);
             let aligned = self.b.ins().icmp_imm_s(I::Equal, low, 0);
-            let pitch = self.b.ins().iabs(pitch);
-            let narrow = self
-                .b
-                .ins()
-                .icmp(I::UnsignedLessThanOrEqual, pitch, quarter);
-            let reuse = self.b.ins().band(narrow, long);
-            let tile = self.b.ins().bor(aligned, reuse);
-            split = self.b.ins().bor(split, tile);
+            split = self.b.ins().bor(split, aligned);
         }
         split
     }
@@ -645,8 +638,8 @@ impl Emitter<'_, '_> {
         let mut use_tiles = self.b.ins().band(tall, wide);
         let mut size = self.b.ins().iconst(I64, plan.height);
         let panels = if !plan.swap && plan.pass.is_none() {
-            if plan.transpose != 0 {
-                let split = self.split_columns(plan.transpose, height, stride);
+            if plan.stream_inputs != 0 {
+                let split = self.split_columns(plan.stream_inputs, height, stride);
                 use_tiles = self.b.ins().band(use_tiles, split);
             }
             // A single full-height strip is the original column order.

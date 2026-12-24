@@ -51,7 +51,8 @@ local({
     }
     g <- accelerate(f)
     for (shape in list(c(257L, 4097L, 0L), c(256L, 256L, 8L),
-                       c(2047L, 17L, 0L), c(2048L, 17L, 64L), c(65L, 65L, 0L))) {
+                       c(1024L, 17L, 0L), c(1025L, 17L, 33L),
+                       c(2047L, 1025L, 64L), c(65L, 65L, 0L))) {
         a <- values(shape[1L], shape[2L])
         b <- t(a)
         before <- stats(g)
@@ -60,6 +61,14 @@ local({
         stopifnot(delta["update_panels"] == shape[3L], delta["runs"] == 1,
                   delta["retries"] == 0, stats(g)["kernels"] == 1)
     }
+    # Repeated writes reuse a strip of the same output across input columns.
+    accumulate <- check(function(a, b) {
+        for (j in seq_len(nrow(b)))
+            for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
+        list(a, i, j)
+    })
+    for (n in c(63L, 64L, 257L, 2047L))
+        accumulate(if (n < 64L) 0 else ceiling(n / 32), numeric(n), values(257L, n))
     # Both strip sizes use the same counted loop. The general native
     # condition remains available when the exit cannot be precomputed.
     counted_columns <- check(function(a, b, limit) {
@@ -379,9 +388,11 @@ local({
             stopifnot(same(g(a, x, y), f(a, x, y)))
             delta <- stats(g) - before
             keep <- (transposed || n < 16L) && endsWith(order, "k")
-            # Without paired arithmetic the inner loops can still interchange i/j.
-            strips <- (order %in% c("kij", "ikj") || (!transposed && endsWith(order, "k"))) &&
-                      n >= 16L
+            # Without paired arithmetic the inner loops can interchange
+            # i/j or tile repeated writes to one column across passes.
+            strips <- ((order %in% c("kij", "ikj") || (!transposed && endsWith(order, "k"))) &&
+                       n >= 16L) ||
+                      (order == "jki" && transposed && n >= 64L)
             stopifnot(delta["runs"] == 1, delta["retries"] == 0,
                       (delta["update_panels"] > 0) == (if (paired) !keep else strips))
         }
