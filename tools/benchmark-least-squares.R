@@ -147,7 +147,11 @@ local({
 
     jit <- function(f) sum(vapply(accelerate:::loop_stats(f), `[[`, numeric(1L), "compile_seconds"))
     qr_jit <- jit(qr_fast) + jit(ols_fast)
+    tolerance <- 1e-9
     if (jit_only) {
+        beta_lm <- stats::lm.fit(x, y)$coefficients
+        stopifnot(length(beta_fast) == p, max(abs(beta_fast - beta_lm)) < tolerance)
+
         qr <- accelerate:::loop_stats(qr_fast)[[1L]]
         fits <- accelerate:::loop_stats(ols_fast)
         retries <- qr[["retries"]] + sum(vapply(fits, `[[`, numeric(1L), "retries"))
@@ -176,7 +180,7 @@ local({
     errors <- vapply(estimates, function(b) max(abs(b - beta_lm)), numeric(1L))
     stopifnot(identical(beta_r, beta_fast, num.eq = FALSE),
               identical(beta_r_arma, beta_arma, num.eq = FALSE),
-              all(lengths(estimates) == p), all(errors < 1e-9))
+              all(lengths(estimates) == p), all(errors < tolerance))
 
     print(data.frame(
         method = c("R + QR written in R", "Accelerated R + QR written in R",
