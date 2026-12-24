@@ -214,7 +214,7 @@ impl Emitter<'_, '_> {
             loads: inputs as usize,
             live: sums.len(),
         }
-        .factor();
+        .factor(false);
         let update = |this: &mut Self, k, offset| {
             let i = this.b.ins().imul_imm_s(k, p.height);
             let left = this.element_address(p.x, i);

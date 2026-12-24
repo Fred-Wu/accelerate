@@ -61,6 +61,14 @@ jobs:
         env:
           R_LIBS: check/accelerate.Rcheck
         run: Rscript --vanilla tools/benchmark-jam.R --sweeps
+      - name: Report JIT and cached loop timings
+        if: matrix.r == 'release' && (runner.os == 'Linux' || runner.os == 'macOS')
+        env:
+          R_LIBS: check/accelerate.Rcheck
+        run: |
+          Rscript --vanilla tools/benchmark-jit.R
+          Rscript --vanilla tools/benchmark-locality.R 7
+          Rscript --vanilla tools/benchmark-least-squares.R 1000000 50 --jit
       - name: Check Rust formatting, lints and tests
         if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
         run: Rscript tools/build-rust.R --test

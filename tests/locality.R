@@ -38,9 +38,105 @@ local({
         list(a, i, j)
     })
     for (n in c(31L, 32L, 33L, 63L, 64L, 65L, 1L)) {
-        a <- values(n, n)
-        transpose(if (n < 64L) 0 else ceiling(n / 32), a, a)
+        a <- values(n, 9L)
+        transpose(if (n < 64L) 0 else ceiling(n / 32), a, values(256L, n))
+        transpose(0, a, values(257L, n))
     }
+    # The physical pitch depends on the storage type. Competing inputs
+    # retain strips even when neither pitch is aligned.
+    transpose(3, values(65L, 9L), values(64L, 65L))
+    transpose(0, values(65L, 9L), matrix(seq_len(64L * 65L), 64L))
+    transpose(3, values(65L, 9L), matrix(seq_len(128L * 65L), 128L))
+    product <- check(function(a, b, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
+        a
+    })
+    for (n in c(63L, 64L, 768L))
+        product(if (n < 64L) 0 else ceiling(n / 32), values(n, 9L), values(129L, n), values(131L, n))
+    # Distinguish shifted reads from reuse of the very same cell.
+    for (other in list(quote(b[j, i]), quote(b[j + 1L, i]), quote(b[j, i + 1L]),
+                       quote(b[j + offset, i]), quote(b[j, i + offset]))) {
+        f <- function(a, b, offset) NULL
+        body(f) <- substitute({
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- b[j, i] * Y
+            a
+        }, list(Y = other))
+        check(f)(if (identical(other, quote(b[j, i]))) 0 else 3, values(65L, 9L), values(129L, 66L), 1L)
+    }
+    # Unsplit columns can share x[i]. Switch between grouping and tiling
+    # on the same kernel, including an odd final column and row.
+    for (f in list(
+        function(a, b, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+            list(a, i, j)
+        },
+        function(a, b, x) {
+            j <- 1L
+            while (j <= ncol(a)) {
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+                j <- j + 1L
+            }
+            list(a, i, j)
+        },
+        function(a, b, x) {
+            j <- 1L
+            repeat {
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+                j <- j + 1L
+                if (j > ncol(a)) break
+            }
+            list(a, i, j)
+        }
+    )) {
+        shared <- check(f)
+        for (n in c(2L, 65L, 3L, 1025L, 1L)) {
+            panels <- if (n < 64L) 0 else ceiling(n / 32)
+            s <- shared(panels, values(n, 9L), values(256L, n), seq_len(n) / 7)
+            stopifnot((sum(s[c("jammed_by_2", "jammed_by_4")]) > 0) == (panels == 0))
+        }
+    }
+    # Change both the shape and the physical stride on one kernel.
+    # Unsplit columns keep the ordinary loop and count no panels.
+    f <- function(a, b) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
+        list(a, i, j)
+    }
+    g <- accelerate(f)
+    for (shape in list(c(2L, 257L, 0L), c(257L, 4097L, 0L), c(256L, 256L, 8L),
+                       c(1024L, 17L, 0L), c(1025L, 17L, 33L),
+                       c(2047L, 1025L, 64L), c(65L, 65L, 0L))) {
+        a <- values(shape[1L], shape[2L])
+        b <- t(a)
+        before <- stats(g)
+        stopifnot(same(g(a, b), f(a, b)))
+        delta <- stats(g) - before
+        stopifnot(delta["update_panels"] == shape[3L], delta["runs"] == 1,
+                  delta["retries"] == 0, stats(g)["kernels"] == 1)
+    }
+    # Repeated writes reuse a strip of the same output across input columns.
+    accumulate <- check(function(a, b) {
+        for (j in seq_len(nrow(b)))
+            for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
+        list(a, i, j)
+    })
+    for (n in c(63L, 64L, 257L, 2047L))
+        accumulate(if (n < 64L) 0 else ceiling(n / 32), numeric(n), values(257L, n))
+    # The original native test handles exits that cannot be precomputed.
+    counted_columns <- check(function(a, b, limit) {
+        j <- 1
+        while (j <= limit) {
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
+            j <- j + 1
+        }
+        list(a, i, j)
+    })
+    for (limit in c(3, 3.5, 3))
+        counted_columns(if (limit == 3) 3 else 0, values(65L, 3L), values(256L, 65L), limit)
+    counted_columns(0, values(2L, 9L), values(9L, 2L), 9)
     across <- check(function(a, b) {
         for (i in seq_len(nrow(a)))
             for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] + b[j, i]
@@ -348,8 +444,8 @@ local({
             stopifnot(same(g(a, x, y), f(a, x, y)))
             delta <- stats(g) - before
             keep <- (transposed || n < 16L) && endsWith(order, "k")
-            # Without paired arithmetic, the inner two loops can still
-            # interchange i/j or tile a transposed x[k, i] read.
+            # Without paired arithmetic the inner loops can interchange
+            # i/j or tile repeated writes to one column across passes.
             strips <- ((order %in% c("kij", "ikj") || (!transposed && endsWith(order, "k"))) &&
                        n >= 16L) ||
                       (order == "jki" && transposed && n >= 64L)
@@ -514,9 +610,12 @@ local({
         }
         list(a, i, j, t, s)
     })
-    for (n in c(8191L, 8192L, 8193L, 24578L, 24579L))
-        project(if (paired) ceiling((n - n %% 2L) / 8192) else 0,
-                values(n, 2L), seq_len(n) / n)
+    revisit <- Sys.info()[["sysname"]] == "Darwin" && R.version$arch %in% c("aarch64", "arm64")
+    for (n in c(8191L, 8192L, 8193L, 24578L, 24579L)) {
+        s <- project(if (revisit) ceiling((n - n %% 2L) / 8192) else 0,
+                     values(n, 2L), seq_len(n) / n)
+        if (paired) stopifnot(s["simd_elements"] == 4 * (n - n %% 2L))
+    }
 
     # A late invalid result rolls back earlier tiles and keeps the cached kernel.
     f <- function(a) {
@@ -535,10 +634,13 @@ local({
               same(g(original), f(original)), stats(g)["kernels"] == 1)
 
     probe <- function() NULL
-    a <- values(33L, 3L)
-    expected <- a + 1
-    body(probe) <- accelerate:::prepare_loop(quote(for (i in seq_len(nrow(a)))
-        for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] + 1), NULL, environment())
-    eval(body(probe), envir = environment())
-    stopifnot(same(a, expected), i == 33L, j == 3L, stats(probe)["update_panels"] == 1)
+    for (n in c(33L, 4096L, 4097L)) {
+        a <- values(n, 2L)
+        expected <- a + 1
+        body(probe) <- accelerate:::prepare_loop(quote(for (i in seq_len(nrow(a)))
+            for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] + 1), NULL, environment())
+        eval(body(probe), envir = environment())
+        stopifnot(same(a, expected), i == n, j == 2L, stats(probe)["runs"] == 1,
+                  stats(probe)["update_panels"] == as.integer(n > 4096L))
+    }
 })

@@ -171,4 +171,29 @@ local({
     g <- accelerate(updates)
     stopifnot(equal(g(a), updates(a)), counts(g)["runs"] == 1,
               counts(g)["simd_elements"] == lanes(72))
+
+    # A short dot-product tile and a long column reduction can share an
+    # outer loop. Only the traversal that earns back compilation packs.
+    for (n in c(4L, 16384L)) {
+        x <- matrix(1, n, 8L)
+        y <- matrix(1, 16388L - n, 8L)
+        out <- matrix(0, 8L, 8L)
+        z <- numeric(8L)
+        probe <- function() NULL
+        body(probe) <- accelerate:::prepare_loop(quote(for (j in seq_len(ncol(x))) {
+            for (k in seq_len(ncol(x))) {
+                s <- 0
+                for (i in seq_len(nrow(x))) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(nrow(y))) t <- t + y[r, j]
+            z[j] <- t
+        }), NULL, environment())
+        eval(body(probe), envir = environment())
+        stats <- accelerate:::loop_stats(probe)[[1L]]
+        stopifnot(all(out == n), all(z == nrow(y)), stats["runs"] == 1,
+                  stats["retries"] == 0, stats["reduction_tiles"] == lanes(if (n == 4L) 0 else 64),
+                  stats["simd_elements"] == lanes(if (n == 4L) 131072 else 1048576))
+    }
 })

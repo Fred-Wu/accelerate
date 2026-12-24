@@ -2,7 +2,7 @@
 //! rows through the original sequence of columns or passes. All visits
 //! to a given row stay in source order, even for in-place recurrences.
 use super::{
-    Block, DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, Stmt, Value,
+    Block, DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, Slot, Stmt, Value,
     bounds::shifted,
     counted,
     dependence::Effects,
@@ -11,7 +11,7 @@ use super::{
     updates::{self, statements},
 };
 use crate::syntax::Sequence;
-use std::borrow::Cow;
+use std::{borrow::Cow, mem::offset_of};
 
 // A transposed read touches a different cache line for each row.
 const TRANSPOSE_ROWS: i64 = 32;
@@ -33,7 +33,8 @@ struct Rows {
     independent_cells: bool,
     ordered_rows: bool,
     same_direction: Option<bool>,
-    transpose: bool,
+    transpose: Option<(usize, i64, i64)>,
+    multiple_inputs: bool,
     strided: u64,
     repeated: bool,
     calls: bool,
@@ -46,16 +47,24 @@ impl Rows {
             return false;
         }
         if !self.effects.writes(id) {
-            if let [_, column] = at
-                && let Some((id, _)) = shifted(column)
-            {
-                self.strided |= 1 << id;
+            if let [row, column] = at {
+                let axis = shifted(column);
+                if let Some((i, _)) = axis {
+                    self.strided |= 1 << i;
+                }
+                // Only identical offsets prove reuse. Keep strips when a
+                // second row-dependent read has an unknown displacement.
+                match (shifted(row), axis) {
+                    (Some((j, r)), Some((i, c))) if j == self.column && i == self.row => {
+                        let input = (id, r, c);
+                        self.multiple_inputs |= *self.transpose.get_or_insert(input) != input;
+                    }
+                    _ if !self.effects.with_counter(self.row).invariant(column) => {
+                        self.multiple_inputs = true;
+                    }
+                    _ => {}
+                }
             }
-            // A fixed input row, such as x[1, i], is shared across
-            // columns. Only x[j, i] advances both axes.
-            self.transpose |= at.len() == 2
-                && shifted(&at[0]).is_some_and(|(j, _)| j == self.column)
-                && shifted(&at[1]).is_some_and(|(i, _)| i == self.row);
             return true;
         }
         let key = if let Some((i, offset)) = at.first().and_then(shifted) {
@@ -181,6 +190,7 @@ pub(super) struct Sweep<'a> {
     swap: bool,
     pass: Option<(usize, &'a Sequence)>,
     height: i64,
+    stream_input: Option<usize>,
     pitches: Vec<Extent>,
     ordered_rows: bool,
     same_direction: Option<bool>,
@@ -217,7 +227,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn locality_plan<'a>(&self, outer: usize, stmts: &'a [Stmt]) -> Option<Sweep<'a>> {
         if self.checked_path
-            || self.compact_updates
+            || self.prefer_indexed()
             || self.counts.is_some()
             || self.locals.len() != self.initial_slots.len()
         {
@@ -334,7 +344,8 @@ impl Emitter<'_, '_> {
                 independent_cells: true,
                 ordered_rows: false,
                 same_direction: None,
-                transpose: false,
+                transpose: None,
+                multiple_inputs: false,
                 strided: 0,
                 repeated: false,
                 calls: false,
@@ -386,7 +397,7 @@ impl Emitter<'_, '_> {
             if varying.is_some() && !swap {
                 return None;
             }
-            let height = if proof.transpose {
+            let height = if proof.transpose.is_some() {
                 TRANSPOSE_ROWS
             } else if proof.repeated || pass.is_some() {
                 updates::PANEL_ROWS
@@ -416,6 +427,13 @@ impl Emitter<'_, '_> {
                 body,
                 swap,
                 height,
+                // Keep strips for repeated writes and competing transposed
+                // inputs. Only one independent stream can skip splitting.
+                stream_input: if swap || pass.is_some() || proof.repeated || proof.multiple_inputs {
+                    None
+                } else {
+                    proof.transpose.map(|(id, ..)| id)
+                },
             });
         }
         None
@@ -432,7 +450,7 @@ impl Emitter<'_, '_> {
             return None;
         };
         if self.checked_path
-            || self.compact_updates
+            || self.prefer_indexed()
             || self.counts.is_some()
             || row == *k
             || self.locals.len() != self.initial_slots.len()
@@ -543,6 +561,26 @@ impl Emitter<'_, '_> {
         Some((n, items, final_counter))
     }
 
+    // Each row can bring in a different cache line. Limit a single pass
+    // to short columns, regardless of how far apart those lines are.
+    // Pitches divisible by 512 bytes concentrate reads in fewer cache sets.
+    fn split_columns(&mut self, id: usize, height: Value, stride: Value) -> Value {
+        let long = self
+            .b
+            .ins()
+            .icmp_imm_s(I::UnsignedGreaterThan, height, 1024);
+        let rows = self.dim(id, offset_of!(Slot, rows));
+        let pitch = self.b.ins().imul(rows, stride);
+        let elements = if self.locals[id].kind == DOUBLE {
+            64
+        } else {
+            128
+        };
+        let low = self.b.ins().band_imm_s(pitch, elements - 1);
+        let aligned = self.b.ins().icmp_imm_s(I::Equal, low, 0);
+        self.b.ins().bor(long, aligned)
+    }
+
     pub(super) fn emit_locality(
         &mut self,
         plan: Sweep,
@@ -603,8 +641,14 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, min);
         let wide = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, width, 1);
+        // Unsplit columns keep the ordinary loop's simple row bounds
+        // and can share inputs across groups of columns.
         let use_tiles = self.b.ins().band(tall, wide);
         self.loop_test(use_tiles, fallback);
+        if let Some(input) = plan.stream_input {
+            let split = self.split_columns(input, height, stride);
+            self.loop_test(split, fallback);
+        }
         let size = self.b.ins().iconst(I64, plan.height);
         let passes = if let Some((k, seq)) = plan.pass {
             Some((k, self.sequence(seq)?))

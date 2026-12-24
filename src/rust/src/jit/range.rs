@@ -1,6 +1,133 @@
 //! Emit counted traversals over zero-based, half-open spans. The caller
 //! determines which iterations are independent and handles any scalar tail.
-use super::{Emitter, I, InstBuilder, Value, variable};
+use super::{
+    Emitter, Expr, I, InstBuilder, Slot, Stmt, Value, counted, dependence::Effects, variable,
+};
+use crate::syntax::Sequence;
+
+// Only inspect values already prepared by the caller. Unknown bounds
+// retain the general plan. These estimates never replace a loop guard.
+fn number(x: &Expr, slots: &[Slot]) -> Option<f64> {
+    let value = match x {
+        Expr::Literal(n, _) => *n,
+        Expr::Unary(op, x) if op == "-" => -number(x, slots)?,
+        Expr::Unary(op, x) if op == "+" => number(x, slots)?,
+        Expr::Scalar(id) => slots[*id].scalar,
+        Expr::Size(op, id) => match op.as_str() {
+            "length" => f64::from(slots[*id].len),
+            "nrow" => f64::from(slots[*id].rows),
+            "ncol" => f64::from(slots[*id].cols),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+pub(super) fn prepared(x: &Expr, slots: &[Slot]) -> Option<i64> {
+    let value = number(x, slots)?;
+    let n = value as i32;
+    (n as f64 == value).then_some(i64::from(n))
+}
+
+fn span(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
+    let n = |x| prepared(x, slots);
+    match seq {
+        Sequence::Count(x) => n(x)?.try_into().ok(),
+        Sequence::Elements(id) => slots[*id].len.try_into().ok(),
+        Sequence::Range(a, b)
+        | Sequence::Seq {
+            from: a,
+            to: b,
+            by: None,
+            ..
+        } => Some(n(a)?.abs_diff(n(b)?) + 1),
+        Sequence::Seq {
+            from,
+            to,
+            by: Some(step),
+            ..
+        } => {
+            let step = number(step, slots)?;
+            if step == 0. {
+                return None;
+            }
+            let steps = (number(to, slots)? - number(from, slots)?) / step;
+            // Allow the same endpoint tolerance as sequence::stepped.
+            (0.0..i32::MAX as f64)
+                .contains(&steps)
+                .then(|| (steps + 1e-10) as u64 + 1)
+        }
+    }
+}
+
+// Estimate a standalone loop once per source site. A schedule for a
+// whole nest needs the longest path, while each inner traversal pays
+// for its own packed body independently of its siblings.
+impl<'a> Emitter<'a, '_> {
+    pub(super) fn estimate_visits(
+        &mut self,
+        stmt: &'a Stmt,
+        outer: u64,
+        effects: Option<Effects>,
+        prior: &mut Vec<&'a Stmt>,
+    ) -> Option<u64> {
+        let (count, body) = match stmt {
+            Stmt::For(_, seq, body) => {
+                if effects.is_some_and(|e| !super::jam::fixed_sequence(seq, e)) {
+                    return None;
+                }
+                (span(seq, self.initial_slots)?, body)
+            }
+            Stmt::While(test, body) => {
+                // Each inner invocation needs a fresh, invariant reset.
+                let reset = effects.map(|e| (prior.as_slice(), e));
+                (
+                    counted::span(test.as_ref(), body, self.initial_slots, reset)?,
+                    body,
+                )
+            }
+            Stmt::Block(stmts) => {
+                let mut longest = Some(outer);
+                for s in stmts {
+                    let n = self.estimate_visits(s, outer, effects, prior);
+                    longest = longest.zip(n).map(|(a, b)| a.max(b));
+                    // Braces share the enclosing R bindings.
+                    if !matches!(s, Stmt::Block(_)) {
+                        prior.push(s);
+                    }
+                }
+                return longest;
+            }
+            Stmt::If(_, yes, no) => {
+                let before = prior.len();
+                let a = self.estimate_visits(yes, outer, effects, prior);
+                prior.truncate(before);
+                let b = match no {
+                    Some(no) => self.estimate_visits(no, outer, effects, prior),
+                    None => Some(outer),
+                };
+                prior.truncate(before);
+                return Some(a?.max(b?));
+            }
+            _ => return Some(outer),
+        };
+        let effects = effects.unwrap_or_else(|| Effects::inspect(std::slice::from_ref(stmt)));
+        let visits = self.estimate_visits(
+            body,
+            outer.saturating_mul(count),
+            Some(effects),
+            &mut Vec::new(),
+        )?;
+        self.visits.push((&**body, visits));
+        Some(visits)
+    }
+}
+
+// Leave room for address arithmetic and polling in grouped loops.
+pub(super) fn registers(arm64: bool) -> usize {
+    if arm64 { 28 } else { 14 }
+}
 
 // Estimate the cost of one copy independently of its logical step. Allow
 // headroom for temporaries on targets with sixteen vector registers.
@@ -11,14 +138,17 @@ pub(super) struct LoopCost {
 }
 
 impl LoopCost {
-    pub(super) fn factor(self) -> i64 {
+    pub(super) fn factor(self, ordered: bool) -> i64 {
         // A compact body can hide loop control. Larger copies tend to
         // spill registers or add compilation work for little benefit.
-        const MAX_WORK: usize = 32;
-        const MAX_REGISTERS: usize = 14;
+        // Ordered folds update the same sums in source order. Two pairs
+        // can amortise a poll even with extra live inputs on AArch64.
+        let wide = ordered && cfg!(target_arch = "aarch64");
+        let work = if wide { 48 } else { 32 };
         for copies in [4, 2] {
-            if (self.operations + self.loads) * copies <= MAX_WORK
-                && self.live + self.loads * copies <= MAX_REGISTERS
+            if (!ordered || copies == 2)
+                && (self.operations + self.loads) * copies <= work
+                && self.live + self.loads * copies <= registers(wide)
             {
                 return copies as i64;
             }
@@ -27,7 +157,20 @@ impl LoopCost {
     }
 }
 
+// A standalone traversal must recover compilation of a second body
+// in one call. Reusable kernels still pack each complete pair.
+pub(super) fn worth_packing(visits: Option<u64>, operations: usize, streams: usize) -> bool {
+    const MIN_WORK: u64 = 1 << 17;
+    let work = (operations + streams).max(1) as u64;
+    visits.is_none_or(|n| n.saturating_mul(work) > MIN_WORK)
+}
+
 impl Emitter<'_, '_> {
+    // Tiny standalone nests cannot pay for a second loop ordering.
+    pub(super) fn prefer_indexed(&self) -> bool {
+        self.compact_updates || self.single_span.is_some_and(|n| n <= 8192)
+    }
+
     // Split off the complete groups of a power-of-two width.
     pub(super) fn full_groups(&mut self, start: Value, count: Value, width: i64) -> (Value, Value) {
         debug_assert!(width > 0 && (width & (width - 1)) == 0);
@@ -172,7 +315,7 @@ mod tests {
                 loads,
                 live,
             }
-            .factor()
+            .factor(false)
         };
         assert_eq!(factor(5, 3, 2), 4);
         assert_eq!(factor(6, 3, 2), 2);

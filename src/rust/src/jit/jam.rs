@@ -57,7 +57,8 @@ impl Panel {
 pub(super) struct Plan<'a> {
     counters: Vec<usize>,
     guards: Vec<(&'a Expr, bool)>,
-    phases: Vec<Phase<'a>>,
+    phases: Vec<(&'a Stmt, Phase<'a>)>,
+    nested: Vec<(&'a Stmt, *const Stmt)>,
     partitions: Vec<Partition>,
     sweep: Option<(usize, Rows, &'a [Stmt])>,
     varying_limits: Vec<(usize, &'a [Stmt])>,
@@ -214,6 +215,7 @@ fn common_value(effects: Effects, x: &Expr) -> Option<bool> {
 
 struct Builder<'a> {
     outer: usize,
+    nested: Vec<(&'a Stmt, *const Stmt)>,
     selectors: [Option<&'a Expr>; 64],
     row_setup: bool,
     effects: Effects,
@@ -531,6 +533,9 @@ impl<'a> Builder<'a> {
                 let saved = std::mem::replace(&mut self.effects, enclosing);
                 let (rows, exits) = self.counted(plan, test.is_none())?;
                 self.effects = saved;
+                if let Stmt::While(_, body) = &rows {
+                    self.nested.push((stmt, &**body));
+                }
                 result.push(rows);
                 result.extend(exits);
                 continue;
@@ -554,7 +559,9 @@ impl<'a> Builder<'a> {
                 let saved = std::mem::replace(&mut self.effects, enclosing);
                 let rows = self.fixed_rows(*id, inner)?;
                 self.effects = saved;
-                result.push(Stmt::For(*id, seq.clone(), Box::new(Stmt::Block(rows))));
+                let body = Box::new(Stmt::Block(rows));
+                self.nested.push((stmt, &*body));
+                result.push(Stmt::For(*id, seq.clone(), body));
                 continue;
             }
             if let Stmt::If(test, yes, no) = stmt
@@ -929,7 +936,7 @@ impl<'a> Builder<'a> {
                             return None;
                         }
                         self.block = Some((plan.id, None));
-                        phases.push(self.align(&plan, shared_start)?);
+                        phases.push((stmt, self.align(&plan, shared_start)?));
                     } else {
                         self.block = setup[plan.id]
                             .and_then(|x| Rows::counted(x, &plan, &self))
@@ -970,7 +977,7 @@ impl<'a> Builder<'a> {
                 // The accumulator stays live instead of being reloaded.
                 self.work = self.work.saturating_sub(self.names.len());
             }
-            phases.push(phase);
+            phases.push((stmt, phase));
             // A single sweep, possibly preceded by scalar setup. A
             // reduction followed by an update has different reuse.
             sweep = match (self.block, payload) {
@@ -1018,6 +1025,7 @@ impl<'a> Builder<'a> {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             guards,
             phases,
+            nested: self.nested,
             sweep,
             varying_limits,
             partitions: self
@@ -1041,13 +1049,13 @@ const MAX_WORK: usize = 128;
 // Eight full iterations of the four-way unrolled packed loop.
 const MIN_PACKED_ROWS: i64 = 8 * 4 * 2;
 fn fits(work: usize, live: usize, arm64: bool) -> bool {
-    work <= MAX_WORK && live <= if arm64 { 28 } else { 14 }
+    work <= MAX_WORK && live <= super::range::registers(arm64)
 }
 
 impl Emitter<'_, '_> {
     pub(super) fn jam_plan<'a>(&self, id: usize, body: &'a [Stmt]) -> Option<Plan<'a>> {
         if self.checked_path
-            || self.compact_updates
+            || self.prefer_indexed()
             || self.counts.is_some()
             || self.locals.len() != self.initial_slots.len()
         {
@@ -1064,6 +1072,7 @@ impl Emitter<'_, '_> {
         let build = |width| {
             let builder = Builder {
                 outer: id,
+                nested: Vec::new(),
                 selectors: [None; 64],
                 row_setup: false,
                 effects: effects.with_counter(id),
@@ -1296,11 +1305,25 @@ impl Emitter<'_, '_> {
         }
         let zero = self.b.ins().iconst(I64, 0);
         self.panel.indices = plan.counters.iter().fold(0u64, |mask, id| mask | (1 << id));
-        for phase in plan.phases {
+        // Loops inside a shared branch or a deeper nest are copied into
+        // the group. Keep each one's own estimate through that copy.
+        let original = self.visits.len();
+        for (source, copy) in plan.nested {
+            if let Some(n) = self.visits_for(source) {
+                self.visits.push((copy, n.div_ceil(width as u64)));
+            }
+        }
+        for (source, phase) in plan.phases {
             let traversal = matches!(
                 phase,
                 Phase::For(..) | Phase::Counted(..) | Phase::Varying { .. }
             );
+            // The combined body already includes each lane's operations.
+            // It executes once per group, including for counted copies.
+            let parent = self.single_span;
+            if traversal && !self.visits.is_empty() {
+                self.single_span = self.visits_for(source).map(|n| n.div_ceil(width as u64));
+            }
             let before = self.b.use_var(self.simd_elements);
             let mut private = Vec::new();
             match phase {
@@ -1417,8 +1440,10 @@ impl Emitter<'_, '_> {
             let extra = self.b.ins().imul_imm_s(pairs, width - 1);
             self.add_count(self.simd_elements, extra);
             self.block(&private, None)?;
+            self.single_span = parent;
             self.panel.revisit |= traversal;
         }
+        self.visits.truncate(original);
         self.panel = Panel::default();
         self.count_one(match width {
             8 => self.jammed_by_8,

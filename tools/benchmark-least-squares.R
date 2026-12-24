@@ -1,4 +1,5 @@
 # Rscript --vanilla tools/benchmark-least-squares.R [rows columns]
+# Add --jit to time only accelerated R loops with no external QR provider.
 # Use an installed release build and RcppArmadillo. The README uses 1000000 50.
 library(accelerate)
 
@@ -54,7 +55,8 @@ qr_factor <- function(x) {
 
 # Return the thin Q and triangular R. Write Q into its R result buffer
 # to avoid a second copy of the largest matrix.
-Rcpp::sourceCpp(code = '
+jit_only <- "--jit" %in% commandArgs(trailingOnly = TRUE)
+if (!jit_only) Rcpp::sourceCpp(code = '
 // [[Rcpp::depends(RcppArmadillo)]]
 #include <RcppArmadillo.h>
 
@@ -115,6 +117,7 @@ ols <- function(x, y, factorise = qr_factor) {
 
 local({
     args <- if (interactive()) character() else commandArgs(trailingOnly = TRUE)
+    args <- args[args != "--jit"]
     dims <- if (length(args)) as.integer(args) else c(100000L, 10L)
     n <- dims[1L]
     p <- dims[2L]
@@ -122,7 +125,7 @@ local({
     x <- cbind(1, matrix(rnorm(n * (p - 1L)), n, p - 1L))
     y <- drop(x %*% (1 / seq_len(p))) + rnorm(n)
 
-    cat(sprintf("accelerate %s, RcppArmadillo %s, %s, %d rows, %d columns\n",
+    if (!jit_only) cat(sprintf("accelerate %s, RcppArmadillo %s, %s, %d rows, %d columns\n",
                 packageVersion("accelerate"), packageVersion("RcppArmadillo"),
                 R.version.string, n, p))
     elapsed <- function(expr) system.time(expr)[["elapsed"]]
@@ -134,13 +137,34 @@ local({
         }))
     }
 
-    plain <- elapsed(beta_r <- ols(x, y))
+    if (!jit_only) plain <- elapsed(beta_r <- ols(x, y))
     first <- elapsed({
         qr_fast <- accelerate(qr_factor)
         ols_fast <- accelerate(ols)
         beta_fast <- ols_fast(x, y, qr_fast)
     })
     reuse <- cached(function() ols_fast(x, y, qr_fast), beta_fast)
+
+    jit <- function(f) sum(vapply(accelerate:::loop_stats(f), `[[`, numeric(1L), "compile_seconds"))
+    qr_jit <- jit(qr_fast) + jit(ols_fast)
+    tolerance <- 1e-9
+    if (jit_only) {
+        beta_lm <- stats::lm.fit(x, y)$coefficients
+        stopifnot(length(beta_fast) == p, max(abs(beta_fast - beta_lm)) < tolerance)
+
+        qr <- accelerate:::loop_stats(qr_fast)[[1L]]
+        fits <- accelerate:::loop_stats(ols_fast)
+        retries <- qr[["retries"]] + sum(vapply(fits, `[[`, numeric(1L), "retries"))
+        # The length check, reflector loop and triangular solve all run.
+        # The branch for an explicit Q is unused with qr_factor().
+        active <- sum(vapply(fits, `[[`, numeric(1L), "runs") == 6)
+        stopifnot(qr["runs"] == 6, retries == 0, active == 3L)
+        print(data.frame(arch = R.version$arch, rows = n, columns = p, first_s = first,
+                         jit_s = qr_jit, cached_median_s = reuse, qr_runs = qr[["runs"]],
+                         ols_plans = active, retries, qr_simd = qr[["simd_elements"]] / 6,
+                         qr_panels = qr[["update_panels"]] / 6), row.names = FALSE)
+        return(invisible(NULL))
+    }
 
     plain_arma <- elapsed(beta_r_arma <- ols(x, y, qr_arma))
     first_arma <- elapsed({
@@ -156,13 +180,14 @@ local({
     errors <- vapply(estimates, function(b) max(abs(b - beta_lm)), numeric(1L))
     stopifnot(identical(beta_r, beta_fast, num.eq = FALSE),
               identical(beta_r_arma, beta_arma, num.eq = FALSE),
-              all(lengths(estimates) == p), all(errors < 1e-9))
+              all(lengths(estimates) == p), all(errors < tolerance))
 
     print(data.frame(
         method = c("R + QR written in R", "Accelerated R + QR written in R",
                    "R + RcppArmadillo QR", "Accelerated R + RcppArmadillo QR",
                    "qr.solve", "lm.fit"),
         first_s = c(plain, first, plain_arma, first_arma, base, lm),
+        jit_s = c(NA, qr_jit, NA, jit(ols_arma), NA, NA),
         cached_median_s = c(NA, reuse, NA, reuse_arma, NA, NA),
         max_abs_diff_vs_lm = errors
     ), row.names = FALSE)

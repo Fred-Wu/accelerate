@@ -1389,12 +1389,47 @@ local({
         list(a, i, j)
     }, a, x, 1L, 2L, grouped = FALSE)
 
-    # The standalone path updates the caller's bindings.
-    probe <- function() NULL
-    body(probe) <- accelerate:::prepare_loop(quote(for (j in 1L:8L)
-        for (i in seq_along(x)) a[i, j] <- a[i, j] + x[i]), NULL, environment())
-    expected <- a
-    expected[, 1:8] <- a[, 1:8] + x
-    eval(body(probe), envir = environment())
-    stopifnot(exact(a, expected), i == 11L, j == 8L, groups(stats(probe)) > 0)
+    # A standalone loop keeps one body for a small update and groups
+    # columns when there is enough work. Both update the caller.
+    for (p in c(8L, 1024L, 2048L, 8192L)) for (counted in c(FALSE, TRUE)) {
+        a <- matrix(0, 11L, p)
+        probe <- function() NULL
+        loop <- if (counted) quote(for (j in 1L:p) {
+            i <- 1L
+            while (i <= length(x)) { a[i, j] <- a[i, j] + x[i]; i <- i + 1L }
+        }) else quote(for (j in 1L:p)
+            for (i in seq_along(x)) a[i, j] <- a[i, j] + x[i])
+        body(probe) <- accelerate:::prepare_loop(loop, NULL, environment())
+        expected <- a + x
+        eval(body(probe), envir = environment())
+        s <- stats(probe)
+        stopifnot(exact(a, expected), i == 11L + counted, j == p, s["runs"] == 1,
+                  (groups(s) > 0) == (p > 8L),
+                  s["simd_elements"] == if (paired && p == 8192L) 10 * p else 0)
+    }
+
+    # The two grouped sweeps have independent compilation costs.
+    x <- seq_len(16L) / 11
+    y <- seq_len(16384L) / 97
+    flag <- TRUE
+    # A common guard keeps the shorter traversal inside the grouped body.
+    for (short in list(quote(for (i in seq_along(x)) a[i, j] <- x[i] * 2 + 1),
+                       quote(if (flag) for (i in seq_along(x)) a[i, j] <- x[i] * 2 + 1),
+                       quote(if (flag) {
+                           i <- 1L
+                           while (i <= length(x)) { a[i, j] <- x[i] * 2 + 1; i <- i + 1L }
+                       }))) {
+        a <- matrix(0, 16L, 8L)
+        b <- matrix(0, 16384L, 8L)
+        loop <- substitute(for (j in 1L:8L) {
+            for (k in seq_along(y)) b[k, j] <- y[k] * 2 + 1
+            SHORT
+        }, list(SHORT = short))
+        body(probe) <- accelerate:::prepare_loop(loop, NULL, environment())
+        eval(body(probe), envir = environment())
+        s <- stats(probe)
+        stopifnot(exact(a, matrix(x * 2 + 1, 16L, 8L)), exact(b, matrix(y * 2 + 1, 16384L, 8L)),
+                  s["runs"] == 1, s["retries"] == 0, groups(s) > 0,
+                  s["simd_elements"] == if (paired) 131072L else 0)
+    }
 })

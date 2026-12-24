@@ -145,7 +145,10 @@ impl Emitter<'_, '_> {
             }
             x => (input(x)?, None),
         };
-        if column.is_some() && x.column != column && !y.is_some_and(|y| y.column == column) {
+        let terms = 1 + usize::from(y.is_some());
+        if (outer.is_none() && !super::range::worth_packing(self.single_span, terms, terms))
+            || (column.is_some() && x.column != column && !y.is_some_and(|y| y.column == column))
+        {
             return None;
         }
         Some(Reduction {

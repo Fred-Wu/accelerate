@@ -151,17 +151,9 @@ fn count_limit(seq: &Sequence) -> Option<&Expr> {
 // Estimate from prepared values only. Evaluating a computed bound here
 // would duplicate work and could change R's evaluation order.
 fn prepared_count(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
-    match count_limit(seq)? {
-        Expr::Literal(n, _) => Some(*n as u64),
-        Expr::Scalar(id) => Some(slots[*id].scalar as u64),
-        Expr::Size(op, id) => match op.as_str() {
-            "length" => Some(slots[*id].len as u64),
-            "nrow" => Some(slots[*id].rows as u64),
-            "ncol" => Some(slots[*id].cols as u64),
-            _ => None,
-        },
-        _ => None,
-    }
+    super::range::prepared(count_limit(seq)?, slots)?
+        .try_into()
+        .ok()
 }
 
 fn update_shape(
@@ -187,17 +179,28 @@ impl Emitter<'_, '_> {
     // Only estimate a complete top-level update. Nested updates may run
     // many times. The ordinary sequence and subscript checks still apply.
     pub(super) fn small_update(&self, stmt: &Stmt, slots: &[Slot]) -> bool {
-        let Stmt::For(id, outer @ Sequence::Count(_), body) = stmt else {
+        let Stmt::For(id, outer, body) = stmt else {
             return false;
         };
         let Some(plan) = self.update_plan(*id, outer, body) else {
             return false;
         };
+        // Keep the count-based calibration. Unit ranges can run in
+        // either direction, and repay reordering sooner on strided work.
+        let strided_range = !matches!(outer, Sequence::Count(_))
+            && (plan.repeat.is_some_and(|r| r.inner != plan.i)
+                || plan.sources.contains(&Some(Source::PassByRow)));
         let (outer, columns) = plan
             .repeat
             .map_or((outer, None), |r| (r.passes, Some(r.columns)));
-        update_shape(outer, columns, plan.rows, slots)
-            .is_some_and(|shape| shape.assignments() <= shape.compact_limit())
+        update_shape(outer, columns, plan.rows, slots).is_some_and(|shape| {
+            let limit = if strided_range {
+                1 << 19
+            } else {
+                shape.compact_limit()
+            };
+            shape.assignments() <= limit
+        })
     }
 
     // A column-local binding may capture a value before an in-place
@@ -253,7 +256,7 @@ impl Emitter<'_, '_> {
         seq: &'a Sequence,
         body: &'a Stmt,
     ) -> Option<Update<'a>> {
-        if self.compact_updates || self.checked_path || self.counts.is_some() {
+        if self.prefer_indexed() || self.checked_path || self.counts.is_some() {
             return None;
         }
         let effects = Effects::inspect(statements(body)).with_counter(outer);

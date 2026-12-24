@@ -272,7 +272,13 @@ impl Emitter<'_, '_> {
                 Some(registers + register)
             })?;
         }
-        if !ordered && !addresses.iter().any(|a| a.usage.first_write.is_some()) {
+        // In "for (v in x)" a read of v also consumes one input stream.
+        // Computed sequence values and unused counters have no such load.
+        let elements = matches!(values, Some((Items::Elements(_), _))) && scalars[counter].input;
+        let streams = addresses.len() + usize::from(elements);
+        if !super::range::worth_packing(self.single_span, plan.operations, streams)
+            || (!ordered && !addresses.iter().any(|a| a.usage.first_write.is_some()))
+        {
             return None;
         }
         plan.inputs
@@ -602,7 +608,10 @@ impl Emitter<'_, '_> {
         // Pair independence alone cannot justify changing the order of
         // whole blocks. Require a distinct contiguous stream per output,
         // with no other access to its partition and no ordered fold.
-        let revisit = self.panel.revisit
+        // Apple silicon benefits from reusing the hot end of a panel.
+        // Keep a single forward stream on other hosts, including x86-64.
+        let revisit = cfg!(all(target_arch = "aarch64", target_vendor = "apple"))
+            && self.panel.revisit
             && unit
             && plan.folds.is_empty()
             && addresses.iter().enumerate().all(|(i, a)| {

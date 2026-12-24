@@ -66,6 +66,35 @@ transpose <- function(a, b) {
         for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
     a
 }
+shared <- function(a, b, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) a[i, j] <- x[i] + b[j, i]
+    a
+}
+counted_columns <- function(a, b) {
+    j <- 1L
+    while (j <= ncol(a)) {
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
+        j <- j + 1L
+    }
+    a
+}
+product <- function(a, b, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
+    a
+}
+offsets <- function(a, b) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a)))
+            a[i, j] <- a[i, j] + b[j, i] * b[j + 257L, i] + b[j + 514L, i] * b[j + 771L, i]
+    a
+}
+transpose_sum <- function(a, b) {
+    for (j in seq_len(nrow(b)))
+        for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
+    a
+}
 triangle <- function(a, x) {
     for (i in seq_len(nrow(a)))
         for (j in i:ncol(a)) a[i, j] <- a[i, j] - x[j]
@@ -139,6 +168,7 @@ x <- matrix(rnorm(513L * 256L), 513L)
 y <- matrix(rnorm(17L * 256L), 17L)
 panel <- square[1:512, 1:512]
 input <- square[1:32, 1:512]
+transposed <- matrix(runif(2049L * 4095L), 2049L)
 print(rbind(
     measure("rows first", rows_first, square, square[, 1L]),
     measure("rows first", rows_first, tall, tall[, 1L]),
@@ -147,6 +177,16 @@ print(rbind(
     measure("counted", counted, square, square[, 1L]),
     measure("diagonal", diagonal, square),
     measure("transpose", transpose, square, square),
+    measure("transpose", transpose, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
+    measure("transpose", transpose, matrix(0, 512L, 384L), matrix(1, 384L, 512L)),
+    measure("counted columns", counted_columns, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
+    measure("two inputs", product, matrix(0, 768L, 129L), matrix(1, 129L, 768L), matrix(2, 129L, 768L)),
+    measure("offset inputs", offsets, matrix(0, 768L, 257L), matrix(1, 1029L, 768L)),
+    measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
+    measure("transpose", transpose, matrix(0, 4095L, 2049L), transposed),
+    measure("transpose sum", transpose_sum, numeric(4095L), transposed),
+    measure("transpose", transpose, tall, t(tall)),
+    measure("shared input", shared, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L), c(1, 2)),
     measure("triangle", triangle, square, square[, 1L]),
     measure("passes", passes, as.vector(square), runif(16L)),
     measure("project", project, tall, tall[, 1L]),

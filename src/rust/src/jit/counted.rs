@@ -134,6 +134,57 @@ impl<'a> Counted<'a> {
     }
 }
 
+// Use the same inclusive, strict and reachable exits as counted_steps.
+pub(super) fn span(
+    test: Option<&Expr>,
+    body: &Stmt,
+    slots: &[super::Slot],
+    reset: Option<(&[&Stmt], Effects)>,
+) -> Option<u64> {
+    let p = Counted::parse(test, body, false)?;
+    let n = |x: &Expr| super::range::prepared(x, slots);
+    let first = match reset {
+        None => n(&Expr::Scalar(p.id))?,
+        Some((prior, effects)) => {
+            // Unrelated setup can follow the reset. A conditional or a
+            // loop that may have changed the counter hides earlier writes.
+            let last = prior
+                .iter()
+                .rev()
+                .find(|s| Effects::default().after(s).writes(p.id))?;
+            let Stmt::Set(_, at, init) = last else {
+                return None;
+            };
+            if !at.is_empty()
+                || ![init, p.stop, p.step.0]
+                    .into_iter()
+                    .all(|x| effects.invariant(x))
+            {
+                return None;
+            }
+            n(init)?
+        }
+    };
+    let distance = n(p.stop)? - first;
+    let step = n(p.step.0)?;
+    let step = if p.step.1 { -step } else { step };
+    if p.enter == I::NotEqual {
+        let count = distance.checked_div(step)?;
+        return (count > 0 && count * step == distance).then_some(count as u64);
+    }
+    let ascending = matches!(p.enter, I::SignedLessThan | I::SignedLessThanOrEqual);
+    if step == 0 || ascending != (step > 0) {
+        return None;
+    }
+    let inclusive = matches!(
+        p.enter,
+        I::SignedLessThanOrEqual | I::SignedGreaterThanOrEqual
+    );
+    let span = if ascending { distance } else { -distance } + i64::from(inclusive);
+    let count = (span.max(0) as u64).div_ceil(step.unsigned_abs());
+    Some(count.max(u64::from(p.after)))
+}
+
 // A counted inner loop with a common starting value and step can
 // advance together until the first copy reaches its exit.
 pub(super) struct Inner<'a> {
