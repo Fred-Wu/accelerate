@@ -7,6 +7,13 @@ use super::{
 };
 use crate::syntax::Sequence;
 
+#[derive(Clone, Copy, PartialEq)]
+enum SharedRows {
+    Prefix,
+    Suffix,
+    Overlap,
+}
+
 enum Phase<'a> {
     Statements(Vec<Stmt>),
     Align {
@@ -18,7 +25,7 @@ enum Phase<'a> {
     For(usize, &'a Sequence, Stmt),
     Varying {
         row: usize,
-        suffix: bool,
+        part: SharedRows,
         common: Stmt,
         edges: Vec<(usize, Sequence, Stmt)>,
     },
@@ -280,7 +287,7 @@ impl<'a> Builder<'a> {
         if keys.is_empty()
             && let [x] = at
         {
-            keys.extend(self.block_partition(x));
+            keys.extend(self.block_partition(self.selector(x)));
         }
         keys
     }
@@ -419,7 +426,11 @@ impl<'a> Builder<'a> {
     fn assignments(&mut self, body: &'a [Stmt], common: Option<Effects>) -> Option<Vec<Stmt>> {
         let mut result = Vec::new();
         let mut stable = common;
+        let setup = self.selectors;
         for stmt in body {
+            if !matches!(stmt, Stmt::Set(..)) {
+                self.selectors = setup;
+            }
             if let Stmt::While(test, inner) = stmt {
                 // A row-local assignment can seed a deeper counted
                 // traversal. Its start and exit must agree in every copy.
@@ -533,6 +544,16 @@ impl<'a> Builder<'a> {
             }
             if at.is_empty() {
                 self.private(*id)?;
+                // A flat index saved in a local is valid only on this
+                // straight-line path through the current row.
+                if let Some((row, _)) = self.block {
+                    self.selectors[*id] = self
+                        .effects
+                        .without_counter(row)
+                        .without_counter(self.outer)
+                        .invariant(rhs)
+                        .then_some(rhs);
+                }
                 stable = stable.map(|s| {
                     if s.invariant(rhs) {
                         s.without_counter(*id)
@@ -547,6 +568,7 @@ impl<'a> Builder<'a> {
                 result.push(Stmt::Set(self.names[lane][*id], indices, value));
             }
         }
+        self.selectors = setup;
         Some(result)
     }
 
@@ -724,26 +746,32 @@ impl<'a> Builder<'a> {
                         let rows = self.fixed_rows(*id, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
-                        // A shared endpoint aligns unit ranges. With different
-                        // starts, finish each private prefix before the common
-                        // suffix. Otherwise finish the private tails last.
-                        let suffix = match seq {
-                            Sequence::Count(_) => false,
+                        let part = match seq {
+                            Sequence::Count(_) => SharedRows::Prefix,
                             Sequence::Seq {
                                 from,
                                 by: Some(step),
                                 ..
-                            } if fixed(from) && fixed(step) => false,
+                            } if fixed(from) && fixed(step) => SharedRows::Prefix,
                             Sequence::Seq {
                                 to, by: Some(step), ..
-                            } if can_resume && fixed(to) && fixed(step) => true,
+                            } if can_resume && fixed(to) && fixed(step) => SharedRows::Suffix,
                             Sequence::Range(a, b)
                             | Sequence::Seq {
                                 from: a,
                                 to: b,
                                 by: None,
                                 ..
-                            } if fixed(a) || fixed(b) => fixed(b),
+                            } if fixed(a) || fixed(b) => {
+                                if fixed(b) {
+                                    SharedRows::Suffix
+                                } else {
+                                    SharedRows::Prefix
+                                }
+                            }
+                            Sequence::Range(..) | Sequence::Seq { .. } if can_resume => {
+                                SharedRows::Overlap
+                            }
                             _ => return None,
                         };
                         let sequences = (0..self.names.len())
@@ -758,14 +786,18 @@ impl<'a> Builder<'a> {
                         let mut edges = Vec::new();
                         self.peak = self.peak.max(self.streams);
                         self.streams = 0;
+                        let before = self.work;
                         let rows = self.assignments(list(inner), None)?;
+                        if part == SharedRows::Overlap {
+                            self.work += self.work - before;
+                        }
                         for (lane, seq) in sequences.into_iter().enumerate() {
                             let body = rows.iter().skip(lane).step_by(width).cloned().collect();
                             edges.push((self.names[lane][*id], seq, Stmt::Block(body)));
                         }
                         Phase::Varying {
                             row: *id,
-                            suffix,
+                            part,
                             common,
                             edges,
                         }
@@ -1087,11 +1119,11 @@ impl Emitter<'_, '_> {
                 Phase::For(i, seq, body) => self.for_from(i, seq, &body, zero)?,
                 Phase::Varying {
                     row,
-                    suffix,
+                    part,
                     common,
                     edges,
                 } => {
-                    self.varying_rows(row, suffix, &common, edges, done)?;
+                    self.varying_rows(row, part, &common, edges, done)?;
                 }
             }
             // Each packed row of the combined body represents every
@@ -1127,7 +1159,7 @@ impl Emitter<'_, '_> {
     fn varying_rows(
         &mut self,
         row: usize,
-        suffix: bool,
+        part: SharedRows,
         common: &Stmt,
         edges: Vec<(usize, Sequence, Stmt)>,
         resume: super::Block,
@@ -1139,7 +1171,7 @@ impl Emitter<'_, '_> {
         let mut endpoint = None;
         for (id, seq, body) in edges {
             let (n, items) = self.sequence(&seq)?;
-            if suffix && matches!(seq, Sequence::Seq { by: Some(_), .. }) {
+            if part == SharedRows::Suffix && matches!(seq, Sequence::Seq { by: Some(_), .. }) {
                 // Equal requested limits do not imply that stepped ranges
                 // visit the same last element. Floating steps can also round
                 // differently when calculated from different origins.
@@ -1171,46 +1203,86 @@ impl Emitter<'_, '_> {
             } else {
                 (count, stride)
             });
-            rows.push((id, n, items, body));
+            rows.push((id, n, items, body, zero));
         }
-        let len = span?.0;
-        let (_, n, items, _) = rows[0];
-        let shared = |this: &mut Self| {
-            let (start, stop) = if suffix {
-                (this.b.ins().isub(n, len), n)
+        let (_, n, items, _, _) = rows[0];
+        let mut len = span?.0;
+        if part == SharedRows::Overlap {
+            // Express every interval in positions relative to the first
+            // sequence. The intersection must be nonempty and on the same
+            // integer progression before any private prefix can run.
+            let mut lo = zero;
+            let mut hi = n;
+            if let Items::Indices {
+                first: origin,
+                stride: step,
+                ..
+            } = items
+            {
+                for (_, count, source, _, offset) in &mut rows {
+                    let Items::Indices { first, stride, .. } = *source else {
+                        self.loop_test(zero, resume);
+                        continue;
+                    };
+                    let same = self.b.ins().icmp(I::Equal, step, stride);
+                    self.loop_test(same, resume);
+                    let d = self.b.ins().isub(first, origin);
+                    *offset = self.b.ins().sdiv(d, step);
+                    let aligned = self.b.ins().imul(*offset, step);
+                    let exact = self.b.ins().icmp(I::Equal, aligned, d);
+                    self.loop_test(exact, resume);
+                    lo = self.b.ins().smax(lo, *offset);
+                    let end = self.b.ins().iadd(*offset, *count);
+                    hi = self.b.ins().smin(hi, end);
+                }
+                let overlap = self.b.ins().icmp(I::SignedLessThan, lo, hi);
+                self.loop_test(overlap, resume);
             } else {
-                (zero, len)
-            };
-            if matches!(items, Items::Steps { .. }) {
-                this.for_range(start, stop, 1, |e, k| {
-                    e.bind_item(row, items, k)?;
-                    e.statement(common, None)?;
-                    Some(())
-                })
-            } else {
-                this.emit_iterations(row, common, start, stop, items)
+                self.loop_test(zero, resume);
             }
-        };
-        if !suffix {
-            shared(self)?;
+            len = self.b.ins().isub(hi, lo);
+            for (_, _, _, _, offset) in &mut rows {
+                *offset = self.b.ins().isub(lo, *offset);
+            }
+        } else if part == SharedRows::Suffix {
+            for (_, n, _, _, start) in &mut rows {
+                *start = self.b.ins().isub(*n, len);
+            }
         }
-        for &(id, n, items, ref body) in &rows {
-            let (start, stop) = if suffix {
-                (zero, self.b.ins().isub(n, len))
-            } else {
-                (len, n)
-            };
-            self.for_range(start, stop, 1, |this, k| {
-                this.bind_item(id, items, k)?;
-                this.statement(body, None)?;
-                this.locals[id].index = None;
+        let edges = |this: &mut Self, before| {
+            for &(id, n, items, ref body, k) in &rows {
+                let (start, stop) = if before {
+                    (zero, k)
+                } else {
+                    (this.b.ins().iadd(k, len), n)
+                };
+                this.for_range(start, stop, 1, |e, index| {
+                    e.bind_item(id, items, index)?;
+                    e.statement(body, None)?;
+                    e.locals[id].index = None;
+                    Some(())
+                })?;
+            }
+            Some(())
+        };
+        if part != SharedRows::Prefix {
+            edges(self, true)?;
+        }
+        let start = rows[0].4;
+        let stop = self.b.ins().iadd(start, len);
+        if matches!(items, Items::Steps { .. }) {
+            self.for_range(start, stop, 1, |e, k| {
+                e.bind_item(row, items, k)?;
+                e.statement(common, None)?;
                 Some(())
             })?;
+        } else {
+            self.emit_iterations(row, common, start, stop, items)?;
         }
-        if suffix {
-            shared(self)?;
+        if part != SharedRows::Suffix {
+            edges(self, false)?;
         }
-        for (id, n, items, _) in rows {
+        for (id, n, items, _, _) in rows {
             let last = self.b.ins().iadd_imm_s(n, -1);
             self.bind_item(id, items, last)?;
             if let Some(item) = self.locals[id].index.take() {

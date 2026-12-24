@@ -381,6 +381,24 @@ local({
     }, a, x)
 
     # Interleaved vector blocks require distinct residues within the group.
+    check(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                idx <- (j - 1L) * length(x) + i
+                a[idx] <- a[idx] + x[i]
+            }
+        list(a, i, j, idx)
+    }, a, x)
+    check(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                idx <- (i - 1L) * ncol(a) + j
+                a[idx] <- a[idx] + x[i]
+                idx <- i
+                a[idx] <- x[i]
+            }
+        list(a, i, j, idx)
+    }, a, x, grouped = FALSE)
     interleaved <- function(y, x, pitch) {
         for (j in 1L:8L)
             for (i in seq_along(x))
@@ -414,6 +432,28 @@ local({
             list(a, i, j)
         }
     )) check(f, a, x)
+
+    # Moving windows have two private edges and an ordered intersection.
+    # On a cache hit the windows can be disjoint or reverse direction.
+    windows <- function(a, x, shift) {
+        for (j in seq_len(ncol(a)))
+            for (i in (j + 4L):(j + shift)) a[i, j] <- x[i] + a[i, j]
+        list(a, i, j)
+    }
+    g <- accelerate(windows)
+    wide <- matrix(0, 18L, 8L)
+    rows <- as.double(1:18)
+    for (shift in c(8L, 4L, 0L, 9L)) {
+        before <- stats(g)
+        stopifnot(exact(g(wide, rows, shift), windows(wide, rows, shift)),
+                  (groups(stats(g) - before) > 0) == (shift != 4L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 4, stats(g)["retries"] == 0)
+    check(function(a, x) {
+        for (j in 1L:ncol(a))
+            for (i in seq.int(j + 8L, j, by = -1L)) a[i, j] <- x[i] - a[i, j]
+        list(a, i, j)
+    }, wide, rows)
 
     # A skipped branch must leave the argument promise untouched.
     guarded <- function(a, x, flag) {
