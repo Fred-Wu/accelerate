@@ -29,6 +29,7 @@ pub(super) struct Plan<'a> {
     phases: Vec<Phase<'a>>,
     partitions: Vec<Partition>,
     slots: usize,
+    pair: Option<Box<Plan<'a>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,7 +38,8 @@ enum Partition {
         rank: usize,
         axis: usize,
         scale: Extent,
-        offset: Option<(Extent, bool)>,
+        before_scale: i64,
+        offset: Option<(Extent, Offset)>,
         shift: i64,
     },
     Block {
@@ -46,6 +48,13 @@ enum Partition {
         shift: i64,
         interleaved: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Offset {
+    Add,
+    Subtract,
+    Reverse,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -158,7 +167,6 @@ struct Builder<'a> {
     partitions: [Vec<Partition>; 64],
     block: Option<(usize, Rows)>,
     defined: u64,
-    uniform: u64,
     names: Vec<[usize; 64]>,
     slots: usize,
     work: usize,
@@ -215,47 +223,60 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn partitions(&self, at: &[Expr]) -> Vec<Partition> {
-        let mut keys = Vec::new();
-        let counter = |e: &Expr| matches!(self.selector(e), Expr::Scalar(k) if *k == self.outer);
-        for (axis, x) in at.iter().enumerate() {
-            let (base, shift) = bounds::split_shift(self.selector(x));
-            let mut scale = Extent::Literal(1);
-            let mut offset = None;
-            if !counter(base) {
-                let Expr::Binary(op, a, b) = base else {
-                    continue;
-                };
-                let (term, reversed) = if counter(a) {
-                    (b, false)
-                } else if counter(b) {
-                    (a, true)
-                } else {
-                    continue;
-                };
-                let Some(n) = self.stable_extent(term) else {
-                    continue;
-                };
-                match op.as_str() {
-                    "*" => scale = n,
-                    "+" => offset = Some((n, false)),
-                    "-" => {
-                        if reversed {
-                            scale = Extent::Literal(-1);
-                        }
-                        offset = Some((n, !reversed));
-                    }
-                    _ => continue,
-                }
-            }
-            keys.push(Partition::Axis {
-                rank: at.len(),
-                axis,
-                scale,
-                offset,
-                shift,
-            });
+    // Keep the shifts before and after multiplication distinct. A
+    // zero-based block number j - 1 selects a different column from j.
+    fn axis_term(&self, x: &Expr) -> Option<(Extent, i64)> {
+        let column = |e| {
+            let (base, shift) = bounds::split_shift(self.selector(e));
+            matches!(self.selector(base), Expr::Scalar(k) if *k == self.outer).then_some(shift)
+        };
+        if let Some(shift) = column(x) {
+            return Some((Extent::Literal(1), shift));
         }
+        operands(self.selector(x), "*")?
+            .into_iter()
+            .find_map(|(a, b)| Some((self.stable_extent(a)?, column(b)?)))
+    }
+
+    fn axis_partition(&self, x: &Expr, rank: usize, axis: usize) -> Option<Partition> {
+        let (base, shift) = bounds::split_shift(self.selector(x));
+        let mut offset = None;
+        let (scale, before_scale) = if let Some(term) = self.axis_term(base) {
+            term
+        } else {
+            let Expr::Binary(op, a, b) = base else {
+                return None;
+            };
+            let (term, other, reversed) = if let Some(term) = self.axis_term(a) {
+                (term, b, false)
+            } else {
+                (self.axis_term(b)?, a, true)
+            };
+            let op = match op.as_str() {
+                "+" => Offset::Add,
+                "-" if reversed => Offset::Reverse,
+                "-" => Offset::Subtract,
+                _ => return None,
+            };
+            offset = Some((self.stable_extent(other)?, op));
+            term
+        };
+        Some(Partition::Axis {
+            rank,
+            axis,
+            scale,
+            before_scale,
+            offset,
+            shift,
+        })
+    }
+
+    fn partitions(&self, at: &[Expr]) -> Vec<Partition> {
+        let mut keys: Vec<_> = at
+            .iter()
+            .enumerate()
+            .filter_map(|(axis, x)| self.axis_partition(x, at.len(), axis))
+            .collect();
         if keys.is_empty()
             && let [x] = at
         {
@@ -383,6 +404,18 @@ impl<'a> Builder<'a> {
         })
     }
 
+    fn fixed_rows(&mut self, id: usize, inner: &'a Stmt) -> Option<Vec<Stmt>> {
+        self.defined |= 1 << id;
+        let before = self.defined;
+        let rows = self.assignments(list(inner), Some(id))?;
+        // A transfer can bypass every assignment after it. Only bindings
+        // defined on entry are guaranteed to exist when the loop exits.
+        if Effects::inspect(list(inner)).transfer {
+            self.defined = before;
+        }
+        Some(rows)
+    }
+
     fn assignments(&mut self, body: &'a [Stmt], common: Option<usize>) -> Option<Vec<Stmt>> {
         let mut result = Vec::new();
         let initial = common.map(|id| self.effects.without_counter(id));
@@ -409,9 +442,8 @@ impl<'a> Builder<'a> {
                 if !fixed_sequence(seq, enclosing) {
                     return None;
                 }
-                self.defined |= 1 << id;
                 let saved = std::mem::replace(&mut self.effects, enclosing);
-                let rows = self.assignments(list(inner), Some(*id))?;
+                let rows = self.fixed_rows(*id, inner)?;
                 self.effects = saved;
                 result.push(Stmt::For(*id, seq.clone(), Box::new(Stmt::Block(rows))));
                 continue;
@@ -430,7 +462,6 @@ impl<'a> Builder<'a> {
                     None => None,
                 };
                 self.defined &= after_yes;
-                self.uniform = 0;
                 self.work += 1;
                 result.push(Stmt::If(test.clone(), Box::new(Stmt::Block(yes)), no));
                 continue;
@@ -452,7 +483,6 @@ impl<'a> Builder<'a> {
                     None => vec![],
                 };
                 self.streams = self.streams.max(taken);
-                self.uniform = 0;
                 if self.defined != assigned {
                     return None;
                 }
@@ -495,10 +525,6 @@ impl<'a> Builder<'a> {
                         s.with_counter(*id)
                     }
                 });
-                self.uniform &= !(1 << id);
-                if self.effects.invariant(rhs) {
-                    self.uniform |= 1 << id;
-                }
             } else {
                 self.access(*id, at, true)?;
             }
@@ -577,9 +603,11 @@ impl<'a> Builder<'a> {
 
     fn counted(&mut self, plan: counted::Inner<'a>, repeat: bool) -> Option<Phase<'a>> {
         let id = plan.id;
-        for names in &mut self.names {
-            names[id] = id;
-        }
+        let counters: Vec<_> = self
+            .names
+            .iter_mut()
+            .map(|names| std::mem::replace(&mut names[id], id))
+            .collect();
         let before = self.defined;
         let mut rows = self.assignments(plan.payload, Some(id))?;
         let step = plan.step.clone();
@@ -610,21 +638,24 @@ impl<'a> Builder<'a> {
         };
         let common = Stmt::While(guard, Box::new(Stmt::Block(rows)));
         let mut loops = Vec::new();
+        // A later branch may overwrite only some counters. Seed every
+        // private binding with the exit value, including on a zero-trip loop.
+        for (names, counter) in self.names.iter_mut().zip(counters) {
+            names[id] = counter;
+            if counter != id {
+                loops.push(Stmt::Set(counter, vec![], Expr::Scalar(id)));
+            }
+        }
         if !plan.fixed {
             // A lane which never executes cannot supply the visible value
             // of a conditional assignment made by an earlier lane.
             if !plan.after && self.defined != before {
                 return None;
             }
-            self.private(id)?;
             self.peak = self.peak.max(self.streams);
             self.streams = 0;
             let rest = self.assignments(plan.body, None)?;
             for lane in 0..width {
-                let dest = self.names[lane][id];
-                if dest != id {
-                    loops.push(Stmt::Set(dest, vec![], Expr::Scalar(id)));
-                }
                 let test = self.expr(plan.condition, lane, None)?;
                 let enter = if repeat {
                     Expr::Unary("!".into(), Box::new(test))
@@ -636,15 +667,15 @@ impl<'a> Builder<'a> {
             }
         }
         self.defined = before;
-        self.uniform = 0;
         Some(Phase::Counted(common, loops))
     }
 
-    fn build(mut self, body: &'a [Stmt]) -> Option<Plan<'a>> {
+    fn build(mut self, body: &'a [Stmt]) -> Option<(Plan<'a>, usize, bool)> {
         let slots = self.slots;
         self.private(self.outer)?;
         let mut phases = Vec::new();
         let mut can_resume = true;
+        let mut shares_math = false;
         for stmt in body {
             let setup = self.selectors;
             // A selector may depend only on the column and stable inputs.
@@ -668,14 +699,9 @@ impl<'a> Builder<'a> {
                 Stmt::For(id, seq, inner) => {
                     let fixed = |x| self.effects.invariant(x);
                     if fixed_sequence(seq, self.effects) {
-                        self.defined |= 1 << id;
                         self.reuse |= matches!(seq, Sequence::Elements(_));
                         self.block = Rows::sequence(seq).map(|rows| (*id, rows));
-                        let before = self.defined;
-                        let rows = self.assignments(list(inner), Some(*id))?;
-                        if Effects::inspect(list(inner)).transfer {
-                            self.defined = before;
-                        }
+                        let rows = self.fixed_rows(*id, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
                         // A shared endpoint aligns unit ranges. With different
@@ -725,7 +751,9 @@ impl<'a> Builder<'a> {
                 }
                 Stmt::While(test, inner) => {
                     let plan = counted::inner(test.as_ref(), inner, self.effects)?;
-                    if self.uniform & (1 << plan.id) == 0 {
+                    // Only an unchanged setup assignment proves the same
+                    // start for every copy. A skipped write proves nothing.
+                    if !setup[plan.id].is_some_and(|x| self.effects.invariant(x)) {
                         if !can_resume {
                             return None;
                         }
@@ -759,6 +787,7 @@ impl<'a> Builder<'a> {
             if !self.shared_call && (self.doubles & self.stores).count_ones() >= 2 {
                 return None;
             }
+            shares_math |= self.shared_call;
             self.peak = self.peak.max(self.streams);
         }
         if !self.reuse
@@ -770,7 +799,7 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
-        Some(Plan {
+        let plan = Plan {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             phases,
             partitions: self
@@ -779,15 +808,18 @@ impl<'a> Builder<'a> {
                 .filter_map(|keys| keys.into_iter().next())
                 .collect(),
             slots: self.slots,
-        })
+            pair: None,
+        };
+        Some((plan, self.work, shares_math))
     }
 }
 
 // Reserve room for addressing, validity checks and interrupt polling.
 // AArch64 has 32 vector registers and baseline x86-64 has 16. Estimate
 // pressure from the expanded body's streams and private scalar registers.
+const MAX_WORK: usize = 128;
 fn fits(work: usize, live: usize, arm64: bool) -> bool {
-    work <= 128 && live <= if arm64 { 28 } else { 14 }
+    work <= MAX_WORK && live <= if arm64 { 28 } else { 14 }
 }
 
 impl Emitter<'_, '_> {
@@ -813,13 +845,12 @@ impl Emitter<'_, '_> {
         if effects.writes(id) {
             return None;
         }
-        for width in [4, 2] {
+        let build = |width| {
             let builder = Builder {
                 outer: id,
                 selectors: [None; 64],
                 effects: effects.with_counter(id),
                 defined: 0,
-                uniform: 0,
                 partitions: std::array::from_fn(|_| Vec::new()),
                 block: None,
                 names: vec![std::array::from_fn(|i| i); width],
@@ -836,11 +867,20 @@ impl Emitter<'_, '_> {
                 reuse: false,
                 shared_call: false,
             };
-            if let Some(plan) = builder.build(body) {
-                return Some(plan);
-            }
+            builder.build(body)
+        };
+        let Some((mut plan, work, shares_math)) = build(4) else {
+            return Some(build(2)?.0);
+        };
+        // Saving a numerical call also pays off for two columns. Keep
+        // both bodies within the same code-size budget.
+        if shares_math
+            && let Some((pair, extra, _)) = build(2)
+            && work + extra <= MAX_WORK
+        {
+            plan.pair = Some(Box::new(pair));
         }
-        None
+        Some(plan)
     }
 
     // Inspect the prepared value without marking a promise as read.
@@ -1048,7 +1088,15 @@ impl Emitter<'_, '_> {
         self.b.switch_to_block(done);
         self.locals[outer].index = None;
         self.locals.truncate(real);
-        Some(self.b.use_var(position))
+        let tail = self.b.use_var(position);
+        if let Some(pair) = plan.pair {
+            // Only normal remainders can use the pair. A rejected proof
+            // must restore the original traversal at the rejected group.
+            let complete = self.b.ins().icmp(I::Equal, tail, end);
+            let stop = self.b.ins().select(complete, len, tail);
+            return self.jam_prefix(*pair, items, tail, stop);
+        }
+        Some(tail)
     }
 
     fn varying_rows(

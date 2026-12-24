@@ -31,6 +31,24 @@ local({
                   delta["simd_elements"] == if (paired) p * (n - n %% 2L) else 0)
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 27)
+
+    # Sharing a numerical call pays for a second, narrower body. Vary
+    # the entire sweep and the remainder on the same cached kernel.
+    math_sweep <- function(a, x, p) {
+        for (j in 1L:p)
+            for (i in seq_along(x)) a[i, j] <- a[i, j] + exp(x[i])
+        list(a, i, j)
+    }
+    math_kernel <- accelerate(math_sweep)
+    for (p in 1:9) {
+        before <- stats(math_kernel)
+        stopifnot(exact(math_kernel(a, x, p), math_sweep(a, x, p)))
+        delta <- stats(math_kernel) - before
+        stopifnot(delta["jammed_by_4"] == p %/% 4L,
+                  delta["jammed_by_2"] == (p %% 4L) %/% 2L)
+    }
+    stopifnot(stats(math_kernel)["kernels"] == 1, stats(math_kernel)["runs"] == 9)
+
     # A failed store in a later group publishes neither data nor work counts.
     bad <- a
     bad[9L, 3L] <- NA_real_
@@ -238,6 +256,60 @@ local({
             }
         list(a, i, j, u)
     }, a, x, grouped = FALSE)
+
+    # A skipped reset leaves the per-column start in force. An inner
+    # transfer may bypass the reset in every iteration of the nested loop.
+    for (f in list(
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                i <- j
+                for (k in 1L:2L) {
+                    if (x[k] > 0) break
+                    i <- 1L
+                }
+                while (i <= nrow(a)) {
+                    a[i, j] <- x[i]
+                    i <- i + 1L
+                }
+            }
+            list(a, i, j, k)
+        },
+        function(a, x) {
+            for (j in 1L:ncol(a)) {
+                i <- j
+                for (k in 1L:2L)
+                    for (r in 1L:2L) {
+                        if (x[r] > 0) next
+                        i <- 1L
+                    }
+                while (i <= nrow(a)) {
+                    a[i, j] <- x[i]
+                    i <- i + 1L
+                }
+            }
+            list(a, i, j, k, r)
+        }
+    )) check(f, a, as.double(seq_along(x)), grouped = FALSE)
+    # After a shared loop, a conditional overwrite in one group must
+    # leave the other counters at this group's actual exit value.
+    exit_value <- function(a, x, n) {
+        for (j in 1L:ncol(a)) {
+            i <- 1L
+            while (i <= n) {
+                a[i, j] <- x[i]
+                i <- i + 1L
+            }
+            if (j <= 4L) i <- 2L
+            a[1L, j] <- i
+        }
+        list(a, i, j)
+    }
+    g <- accelerate(exit_value)
+    for (n in c(4L, 0L, 5L)) {
+        before <- stats(g)
+        stopifnot(exact(g(a, x, n), exit_value(a, x, n)), groups(stats(g) - before) > 0)
+    }
+    stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0, stats(g)["kernels"] == 1)
 
     # Before processing private rows, verify entry and step alignment.
     start_at <- function(a, x, starts, by) {
@@ -693,6 +765,28 @@ local({
                   (groups(stats(g) - before) > 0) == (k != 0L))
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3)
+
+    # A dynamic origin and stride can select disjoint columns together.
+    strided <- function(a, x, offset, stride) {
+        for (j in 1L:4L)
+            for (i in seq_along(x))
+                a[i, offset + (j - 1L) * stride] <- x[i] + a[i, offset + (j - 1L) * stride]
+        list(a, i, j)
+    }
+    g <- accelerate(strided)
+    for (stride in c(2L, 0L, -2L, 1L)) {
+        offset <- if (stride < 0) 9L else 2L
+        before <- stats(g)
+        stopifnot(exact(g(a, x, offset, stride), strided(a, x, offset, stride)),
+                  (groups(stats(g) - before) > 0) == (stride != 0L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 4, stats(g)["retries"] == 0)
+    check(function(a, x, k, s) {
+        for (j in 1L:4L)
+            for (i in seq_along(x))
+                a[i, k + j * s] <- x[i] + a[i, k + (j - 1L) * s]
+        list(a, i, j)
+    }, a, x, 1L, 2L, grouped = FALSE)
 
     # The standalone path updates the caller's bindings.
     probe <- function() NULL
