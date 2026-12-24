@@ -478,6 +478,39 @@ local({
         }
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 6, stats(g)["retries"] == 0)
+    # A common equality exit requires every start to reach it exactly.
+    until <- function(a, x, starts, end, by) {
+        for (j in seq_len(ncol(a))) {
+            i <- starts[j]
+            while (i != end) {
+                a[i, j] <- a[i, j] + exp(x[i])
+                i <- i + by
+            }
+        }
+        list(a, i, j)
+    }
+    kernel <- accelerate(until)
+    v <- seq_len(nrow(a)) / nrow(a)
+    for (by in c(1L, -1L, 2L, -2L)) {
+        end <- if (by > 0L) 12L else 0L
+        for (starts in list(rep(end, 9L), end - by * rep(1:3, 3L))) {
+            before <- stats(kernel)
+            stopifnot(exact(kernel(a, v, starts, end, by), until(a, v, starts, end, by)),
+                      (groups(stats(kernel) - before) > 0) == all(starts != end))
+        }
+    }
+    stopifnot(stats(kernel)["kernels"] == 1, stats(kernel)["retries"] == 0)
+    check(function(a, x) {
+        for (j in seq_len(ncol(a))) {
+            i <- j
+            repeat {
+                a[i, j] <- a[i, j] + exp(x[i])
+                i <- i + 1L
+                if (i == length(x) + 1L) break
+            }
+        }
+        list(a, i, j)
+    }, a, v)
     check(function(a, x) {
         for (j in 1L:ncol(a)) {
             i <- j
@@ -652,7 +685,7 @@ local({
             for (j in 1L:ncol(a)) {
                 i <- 1L
                 while (i <= j) {
-                    a[i, j] <- x[i] + a[i, j]
+                    a[i, j] <- sqrt(abs(x[i])) + a[i, j]
                     i <- i + 1L
                 }
                 a[11L, j] <- i
@@ -664,7 +697,7 @@ local({
                 i <- 0L
                 repeat {
                     i <- i + 1L
-                    a[i, j] <- x[i] + a[i, j]
+                    a[i, j] <- sqrt(abs(x[i])) + a[i, j]
                     if (i >= j) break
                 }
                 a[11L, j] <- i
@@ -727,20 +760,58 @@ local({
         list(a, b)
     }, a, a, abs(x))
 
-    # The varying counted loop uses scalar shared tests. Only the private
-    # suffixes contribute paired elements, each exactly once.
-    s <- check(function(a, x) {
-        for (j in seq_len(ncol(a))) {
-            i <- 1L
-            while (i <= j * 4L) {
-                a[i, j] <- x[i] + a[i, j]
-                i <- i + 1L
+    # Different exit tests and floating steps would make the combined
+    # traversal scalar. Retain all the pairs in each original column.
+    values <- seq_len(256L) / 256
+    m <- matrix(0, 256L, 8L)
+    for (f in list(
+        function(a, x) {
+            for (j in seq_len(ncol(a))) {
+                i <- 1L
+                while (i <= length(x) - j) {
+                    a[i, j] <- x[i] + a[i, j]
+                    i <- i + 1L
+                }
             }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in seq_len(ncol(a))) {
+                i <- length(x)
+                repeat {
+                    a[i, j] <- x[i] + a[i, j]
+                    i <- i - 1L
+                    if (i <= j) break
+                }
+            }
+            list(a, i, j)
+        },
+        function(a, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq(1, length(x) - j, by = 1)) a[i, j] <- x[i] + a[i, j]
+            list(a, i, j)
         }
+    )) {
+        s <- check(f, m, values, grouped = !paired)
+        if (paired) stopifnot(s["simd_elements"] == sum(2L * ((256L - 1:8) %/% 2L)))
+    }
+
+    # Recheck overlap on the same kernel, including a late rejected group.
+    varying <- function(a, x, starts) {
+        for (j in seq_len(ncol(a)))
+            for (i in starts[j]:length(x)) a[i, j] <- x[i] + a[i, j]
         list(a, i, j)
-    }, matrix(1, 32L, 8L), as.double(1:32))
-    tails <- 24L * s[["jammed_by_4"]] + 4L * s[["jammed_by_2"]]
-    stopifnot(s["simd_elements"] == if (paired) tails else 0)
+    }
+    kernel <- accelerate(varying)
+    for (starts in list(1:8, rep(c(256L, 1L, 1L, 1L), 2L), c(1:4, 256L, 1:3), 1:8)) {
+        before <- stats(kernel)
+        stopifnot(exact(kernel(m, values, starts), varying(m, values, starts)))
+        delta <- stats(kernel) - before
+        stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                  (groups(delta) > 0) == (!paired || starts[1L] == 1L))
+        if (paired && starts[1L] == 256L) stopifnot(delta["simd_elements"] == 6 * 256)
+    }
+    stopifnot(stats(kernel)["kernels"] == 1)
 
     # A setup copy and literal reversal select distinct columns. Reads
     # from a common condition or element sequence also justify sharing.
@@ -893,6 +964,25 @@ local({
                   (groups(stats(g) - before) > 0) == (pitch >= length(x)))
     }
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5, stats(g)["retries"] == 0)
+    check(function(y, x) {
+        for (j in 1L:8L) {
+            d <- length(x) + 1L
+            for (i in seq_along(x)) y[(j - 1L) * d + i] <- exp(x[i])
+        }
+        list(y, i, j, d)
+    }, y, v)
+    padded <- function(y, x, n) {
+        for (j in 1L:8L)
+            for (i in seq_along(x)) y[(j - 1L) * (n + 1L) + i] <- exp(x[i])
+        list(y, i, j)
+    }
+    kernel <- accelerate(padded)
+    for (n in c(11L, 9L, 10L)) {
+        before <- stats(kernel)
+        stopifnot(exact(kernel(y, v, n), padded(y, v, n)),
+                  (groups(stats(kernel) - before) > 0) == (n + 1L >= length(v)))
+    }
+    stopifnot(stats(kernel)["kernels"] == 1, stats(kernel)["retries"] == 0)
     # Only the distance between visited rows matters for flat storage.
     # Leading and trailing steps must agree with the loop exit condition.
     local_bounds <- function(y, x, last) {

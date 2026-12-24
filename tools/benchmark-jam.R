@@ -163,6 +163,50 @@ varying <- function(a, x, passes) {
             for (i in j:nrow(a)) a[i, j] <- a[i, j] - x[i]
     list(a, i, j)
 }
+varying_limit <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            i <- 1L
+            while (i <= length(x) - j) {
+                a[i, j] <- a[i, j] + x[i]
+                i <- i + 1L
+            }
+        }
+    list(a, i, j)
+}
+short_overlap <- function(a, x, passes) {
+    rows <- rep(c(length(x), 1L, 1L, 1L), length.out = ncol(a))
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a)))
+            for (i in rows[j]:length(x)) a[i, j] <- a[i, j] + x[i]
+    list(a, i, j)
+}
+double_steps <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a)))
+            for (i in seq(1, length(x) - j, by = 1)) a[i, j] <- a[i, j] + x[i]
+    list(a, i, j)
+}
+equality_exit <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            i <- j
+            while (i != length(x) + 1L) {
+                a[i, j] <- a[i, j] + exp(x[i])
+                i <- i + 1L
+            }
+        }
+    list(a, i, j)
+}
+padded <- function(a, x, passes) {
+    y <- numeric(length(a) + ncol(a))
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            d <- length(x) + 1L
+            for (i in seq_along(x)) y[(j - 1L) * d + i] <- exp(x[i])
+        }
+    list(y, i, j, d)
+}
 guarded <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in seq_len(ncol(a))) {
@@ -218,7 +262,8 @@ measure <- function(name, f, p = 16L, n = 8193L) {
 results <- if (sweeps) {
     rbind(measure("blocks", blocks, 16L, 1025L), measure("blocks", blocks),
           measure("blocks", blocks, 16L, 32769L), measure("wide", sweep_columns, 32L, 1025L),
-          measure("single", single))
+          measure("single", single), measure("varying_limit", varying_limit),
+          measure("short_overlap", short_overlap), measure("double_steps", double_steps))
 } else rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_columns, 32L),
                  measure("narrow_math", math_columns, 2L), measure("wide_math", math_columns, 32L),
                  measure("composed", composed), measure("private_math", private_math),
@@ -228,6 +273,8 @@ results <- if (sweeps) {
                  measure("counted", counted_blocks), measure("diagonal", diagonal),
                  measure("interleaved", interleaved), measure("suffix", suffix), measure("skip", skip),
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
+                 measure("varying_limit", varying_limit), measure("short_overlap", short_overlap),
+                 measure("double_steps", double_steps), measure("equality_exit", equality_exit), measure("padded", padded),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)

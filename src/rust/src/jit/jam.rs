@@ -19,6 +19,7 @@ enum Phase<'a> {
     Align {
         target: usize,
         step: Induction,
+        exact_limit: Option<Extent>,
         prefixes: Vec<(usize, Expr, Stmt)>,
     },
     Counted(Stmt, Vec<Stmt>),
@@ -26,6 +27,7 @@ enum Phase<'a> {
     Varying {
         row: usize,
         part: SharedRows,
+        can_resume: bool,
         common: Stmt,
         edges: Vec<(usize, Sequence, Stmt)>,
     },
@@ -36,6 +38,7 @@ pub(super) struct Plan<'a> {
     phases: Vec<Phase<'a>>,
     partitions: Vec<Partition>,
     sweep: Option<(usize, Rows, &'a [Stmt])>,
+    varying_limits: Vec<(usize, &'a [Stmt])>,
     slots: usize,
     pair: Option<Box<Plan<'a>>>,
 }
@@ -134,15 +137,16 @@ impl Induction {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Extent {
-    Size(usize, usize),
-    Count(usize),
+    Size(usize, usize, i64),
+    Count(usize, i64),
     Literal(i64),
 }
 
 fn extent(x: &Expr) -> Option<Extent> {
-    Some(match x {
-        Expr::Size(op, id) => Extent::Size(*id, super::size_offset(op)?),
-        Expr::Scalar(id) => Extent::Count(*id),
+    let (base, shift) = bounds::split_shift(x);
+    Some(match base {
+        Expr::Size(op, id) => Extent::Size(*id, super::size_offset(op)?, shift),
+        Expr::Scalar(id) => Extent::Count(*id, shift),
         _ => Extent::Literal(bounds::literal(x)?),
     })
 }
@@ -244,7 +248,9 @@ impl<'a> Builder<'a> {
 
     fn stable_extent(&self, x: &Expr) -> Option<Extent> {
         match extent(self.selector(x))? {
-            Extent::Count(id) if self.effects.writes(id) || self.defined & (1 << id) != 0 => None,
+            Extent::Count(id, _) if self.effects.writes(id) || self.defined & (1 << id) != 0 => {
+                None
+            }
             n => Some(n),
         }
     }
@@ -626,7 +632,7 @@ impl<'a> Builder<'a> {
     // A counted traversal starting at a different row in each column
     // can reach the common suffix using the original private body.
     fn align(&mut self, plan: &counted::Inner<'a>, repeat: bool) -> Option<Phase<'a>> {
-        if !plan.fixed || self.defined & (1 << plan.id) == 0 || plan.enter == I::NotEqual {
+        if !plan.fixed || self.defined & (1 << plan.id) == 0 {
             return None;
         }
         let target = self.temporary()?;
@@ -660,6 +666,11 @@ impl<'a> Builder<'a> {
         Some(Phase::Align {
             target,
             step: Induction::new(plan, self)?,
+            exact_limit: if plan.enter == I::NotEqual {
+                Some(self.stable_extent(plan.limit)?)
+            } else {
+                None
+            },
             prefixes,
         })
     }
@@ -740,6 +751,7 @@ impl<'a> Builder<'a> {
         let mut can_resume = true;
         let mut shares_math = false;
         let mut sweep = None;
+        let mut varying_limits = Vec::new();
         for stmt in body {
             let setup = self.selectors;
             let outer = self.effects;
@@ -823,9 +835,13 @@ impl<'a> Builder<'a> {
                             let body = rows.iter().skip(lane).step_by(width).cloned().collect();
                             edges.push((self.names[lane][*id], seq, Stmt::Block(body)));
                         }
+                        if !can_resume {
+                            varying_limits.push((*id, list(inner)));
+                        }
                         Phase::Varying {
                             row: *id,
                             part,
+                            can_resume,
                             common,
                             edges,
                         }
@@ -846,6 +862,9 @@ impl<'a> Builder<'a> {
                             .map(|rows| (plan.id, rows));
                     }
                     payload = Some(plan.payload);
+                    if !plan.fixed {
+                        varying_limits.push((plan.id, plan.payload));
+                    }
                     let (rows, exits) = self.counted(plan, test.is_none())?;
                     Phase::Counted(rows, exits)
                 }
@@ -904,6 +923,7 @@ impl<'a> Builder<'a> {
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             phases,
             sweep,
+            varying_limits,
             partitions: self
                 .partitions
                 .into_iter()
@@ -920,6 +940,8 @@ impl<'a> Builder<'a> {
 // AArch64 has 32 vector registers and baseline x86-64 has 16. Estimate
 // pressure from the expanded body's streams and private scalar registers.
 const MAX_WORK: usize = 128;
+// Eight full iterations of the four-way unrolled packed loop.
+const MIN_PACKED_ROWS: i64 = 8 * 4 * 2;
 fn fits(work: usize, live: usize, arm64: bool) -> bool {
     work <= MAX_WORK && live <= if arm64 { 28 } else { 14 }
 }
@@ -982,20 +1004,34 @@ impl Emitter<'_, '_> {
     // Inspect the prepared value without marking a promise as read.
     // A failed proof leaves the ordinary loop to evaluate its subscript.
     fn extent_value(&mut self, n: Extent, resume: super::Block) -> Value {
-        match n {
-            Extent::Size(id, dim) => self.dim(id, dim),
-            Extent::Literal(n) => self.b.ins().iconst(I64, n),
-            Extent::Count(id) => {
+        let (value, shift) = match n {
+            Extent::Size(id, dim, shift) => (self.dim(id, dim), shift),
+            Extent::Literal(n) => return self.b.ins().iconst(I64, n),
+            Extent::Count(id, shift) => {
                 let local = self.locals[id];
-                if let Some(index) = local.index {
-                    return index.one_based;
-                }
-                let v = self.scalar_value(local);
-                let (whole, valid) = self.whole_number(v);
-                self.loop_test(valid, resume);
-                whole
+                let value = if let Some(index) = local.index {
+                    index.one_based
+                } else {
+                    let v = self.scalar_value(local);
+                    let (whole, valid) = self.whole_number(v);
+                    self.loop_test(valid, resume);
+                    whole
+                };
+                (value, shift)
             }
+        };
+        if shift == 0 {
+            return value;
         }
+        // A padded pitch such as length(x) + 1L must also fit R's integer range.
+        let shifted = self.b.ins().iadd_imm_s(value, shift);
+        let magnitude = self.b.ins().iabs(shifted);
+        let fits = self
+            .b
+            .ins()
+            .icmp_imm_s(I::UnsignedLessThanOrEqual, magnitude, i32::MAX as i64);
+        self.loop_test(fits, resume);
+        shifted
     }
 
     // The pitch must exceed the maximum distance between any two rows.
@@ -1082,7 +1118,7 @@ impl Emitter<'_, '_> {
             // Vector iteration can repeat a subscript. A floating step can
             // round or clip at its endpoint. Resume before the first store.
             if !matches!(items, Items::Indices { .. }) || !pitches.is_empty() {
-                let n = self.extent_value(Extent::Count(id), done);
+                let n = self.extent_value(Extent::Count(id, 0), done);
                 for &other in &seen {
                     let distinct = self.b.ins().icmp(I::NotEqual, n, other);
                     self.loop_test(distinct, done);
@@ -1097,9 +1133,22 @@ impl Emitter<'_, '_> {
                 seen.push(n);
             }
         }
-        // With the outer index bound, ask the ordinary packed planner
-        // about the original row loop. On x86-64 a long, inexpensive
-        // contiguous sweep runs faster on one stream at a time.
+        // Different counted exits require a scalar test. A varying for
+        // after other work cannot resume once we know the overlap. Keep
+        // an available packed traversal in both cases.
+        if plan
+            .varying_limits
+            .iter()
+            .any(|&(row, body)| self.independent(row, body).is_some())
+        {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.locals[outer].index = None;
+            self.locals.truncate(real);
+            return Some(start);
+        }
+        // On x86-64 a long, inexpensive contiguous sweep runs faster
+        // on one stream at a time.
         if let Some((row, rows, body)) = plan.sweep
             && rows.by == Some(Extent::Literal(1))
             && rows
@@ -1109,13 +1158,11 @@ impl Emitter<'_, '_> {
                 .independent(row, body)
                 .is_some_and(|p| p.cheap_contiguous())
         {
-            // Eight full iterations of the four-way unrolled packed loop.
-            const MIN_ROWS: i64 = 8 * 4 * 2;
             let span = self.row_distance(rows, done);
             let short = self
                 .b
                 .ins()
-                .icmp_imm_s(I::UnsignedLessThan, span, MIN_ROWS - 1);
+                .icmp_imm_s(I::UnsignedLessThan, span, MIN_PACKED_ROWS - 1);
             self.loop_test(short, done);
         }
         let zero = self.b.ins().iconst(I64, 0);
@@ -1129,6 +1176,7 @@ impl Emitter<'_, '_> {
                 Phase::Align {
                     target,
                     step,
+                    exact_limit,
                     prefixes,
                 } => {
                     // Prove that every copy enters and can reach the
@@ -1137,30 +1185,34 @@ impl Emitter<'_, '_> {
                     if step.subtract {
                         delta = self.b.ins().ineg(delta);
                     }
-                    let up = matches!(step.enter, I::SignedLessThan | I::SignedLessThanOrEqual);
-                    let direction = if up {
-                        I::SignedGreaterThan
-                    } else {
-                        I::SignedLessThan
+                    let direction = match step.enter {
+                        I::SignedLessThan | I::SignedLessThanOrEqual => I::SignedGreaterThan,
+                        I::NotEqual => I::NotEqual,
+                        _ => I::SignedLessThan,
                     };
                     let valid = self.b.ins().icmp_imm_s(direction, delta, 0);
                     self.loop_test(valid, done);
+                    let up = self.b.ins().icmp_imm_s(I::SignedGreaterThan, delta, 0);
+                    let limit = exact_limit.map(|n| self.extent_value(n, done));
                     let mut furthest = None;
                     for (id, enter, _) in &prefixes {
                         let active = self.condition(enter)?;
                         self.loop_test(active, done);
-                        let n = self.extent_value(Extent::Count(*id), done);
+                        let n = self.extent_value(Extent::Count(*id, 0), done);
                         self.check_counter_zero(*id, done);
+                        if let Some(limit) = limit {
+                            // Inequality alone says nothing about direction
+                            // or whether a stepped loop reaches its exit.
+                            self.counted_steps(I::NotEqual, n, limit, delta, done);
+                        }
                         furthest = Some(if let Some(prev) = furthest {
                             let diff = self.b.ins().isub(n, prev);
                             let rem = self.b.ins().srem(diff, delta);
                             let aligned = self.b.ins().icmp_imm_s(I::Equal, rem, 0);
                             self.loop_test(aligned, done);
-                            if up {
-                                self.b.ins().smax(prev, n)
-                            } else {
-                                self.b.ins().smin(prev, n)
-                            }
+                            let high = self.b.ins().smax(prev, n);
+                            let low = self.b.ins().smin(prev, n);
+                            self.b.ins().select(up, high, low)
                         } else {
                             n
                         });
@@ -1179,10 +1231,11 @@ impl Emitter<'_, '_> {
                 Phase::Varying {
                     row,
                     part,
+                    can_resume,
                     common,
                     edges,
                 } => {
-                    self.varying_rows(row, part, &common, edges, done)?;
+                    self.varying_rows(row, part, &common, edges, can_resume, done)?;
                 }
             }
             // Each packed row of the combined body represents every
@@ -1221,6 +1274,7 @@ impl Emitter<'_, '_> {
         part: SharedRows,
         common: &Stmt,
         edges: Vec<(usize, Sequence, Stmt)>,
+        can_resume: bool,
         resume: super::Block,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
@@ -1307,6 +1361,27 @@ impl Emitter<'_, '_> {
             for (_, n, _, _, start) in &mut rows {
                 *start = self.b.ins().isub(*n, len);
             }
+        }
+        // Private edges and floating steps run scalarly. On a long
+        // packed sweep require at least seven eighths of every column
+        // to stay packed before committing any writes.
+        if can_resume && self.independent(rows[0].0, list(&rows[0].3)).is_some() {
+            let longest = rows.iter().fold(n, |max, r| self.b.ins().umax(max, r.1));
+            let short = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThan, longest, MIN_PACKED_ROWS);
+            let worthwhile = if matches!(items, Items::Indices { .. })
+                && self.independent(row, list(common)).is_some()
+            {
+                let edge = self.b.ins().isub(longest, len);
+                let budget = self.b.ins().ushr_imm_s(longest, 3);
+                let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, edge, budget);
+                self.b.ins().bor(short, fits)
+            } else {
+                short
+            };
+            self.loop_test(worthwhile, resume);
         }
         let edges = |this: &mut Self, before| {
             for &(id, n, items, ref body, k) in &rows {
