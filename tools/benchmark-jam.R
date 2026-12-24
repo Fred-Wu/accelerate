@@ -198,6 +198,28 @@ equality_exit <- function(a, x, passes) {
         }
     list(a, i, j)
 }
+counted_window <- function(a, x, passes) {
+    width <- nrow(a) - ncol(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            i <- j
+            while (i <= j + width) {
+                a[i, j] <- a[i, j] + exp(x[i])
+                i <- i + 1L
+            }
+        }
+    list(a, i, j)
+}
+flat_suffix <- function(a, x, passes) {
+    p <- ncol(a)
+    n <- length(x)
+    y <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(p))
+            for (i in j:n)
+                y[(j - 1L) * n + i] <- y[(j - 1L) * n + i] + exp(x[i])
+    list(y, i, j)
+}
 padded <- function(a, x, passes) {
     y <- numeric(length(a) + ncol(a))
     for (k in seq_len(passes))
@@ -249,10 +271,11 @@ measure <- function(name, f, p = 16L, n = 8193L) {
     }
     gc()
     first <- run()
-    initial <- accelerate:::loop_stats(g)[[1L]]
+    # A scalar setup expression can have a kernel of its own.
+    initial <- Reduce(`+`, accelerate:::loop_stats(g))
     cached <- replicate(9L, run())
-    counts <- accelerate:::loop_stats(g)[[1L]]
-    stopifnot(counts[["runs"]] == 10, counts[["retries"]] == 0)
+    for (counts in accelerate:::loop_stats(g))
+        stopifnot(counts[["runs"]] == 10, counts[["retries"]] == 0)
     count <- function(key) if (key %in% names(initial)) initial[[key]] else 0
     data.frame(name, n, p, first, median = median(cached), min = min(cached), max = max(cached),
                groups2 = count("jammed_by_2"), groups4 = count("jammed_by_4"),
@@ -275,6 +298,7 @@ results <- if (sweeps) {
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
                  measure("varying_limit", varying_limit), measure("short_overlap", short_overlap),
                  measure("double_steps", double_steps), measure("equality_exit", equality_exit), measure("padded", padded),
+                 measure("counted_window", counted_window), measure("flat_suffix", flat_suffix),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)

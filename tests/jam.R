@@ -511,6 +511,82 @@ local({
         }
         list(a, i, j)
     }, a, v)
+    # Both endpoints move. A common window requires at least one
+    # reachable shared row before any private prefix executes.
+    for (f in list(
+        function(a, x, width) {
+            for (j in 1L:8L) {
+                i <- j
+                while (i <= j + width) {
+                    a[i, j] <- a[i, j] + exp(x[i])
+                    i <- i + 1L
+                }
+            }
+            list(a, i, j)
+        },
+        function(a, x, width) {
+            for (j in 1L:8L) {
+                i <- j + width
+                repeat {
+                    a[i, j] <- a[i, j] + exp(x[i])
+                    i <- i - 1L
+                    if (i < j) break
+                }
+            }
+            list(a, i, j)
+        }
+    )) {
+        kernel <- accelerate(f)
+        m <- matrix(0, 16L, 8L)
+        values <- seq_len(16L) / 16
+        for (w in c(8L, 0L, 4L)) {
+            before <- stats(kernel)
+            stopifnot(exact(kernel(m, values, w), f(m, values, w)),
+                      (groups(stats(kernel) - before) > 0) == (w > 0L))
+        }
+        stopifnot(stats(kernel)["kernels"] == 1, stats(kernel)["retries"] == 0)
+    }
+
+    # The entire union of row ranges must fit between flat blocks,
+    # including the private rows on either side of the shared interval.
+    for (f in list(
+        function(y, x, pitch) {
+            for (j in 1L:8L)
+                for (i in j:length(x))
+                    y[(j - 1L) * pitch + i] <- y[(j - 1L) * pitch + i] + exp(x[i])
+            list(y, i, j)
+        },
+        function(y, x, pitch) {
+            for (j in 1L:8L) {
+                i <- j
+                while (i <= length(x)) {
+                    y[(j - 1L) * pitch + i] <- y[(j - 1L) * pitch + i] + exp(x[i])
+                    i <- i + 1L
+                }
+            }
+            list(y, i, j)
+        },
+        function(y, x, pitch) {
+            for (j in 1L:8L) {
+                i <- 1L
+                repeat {
+                    y[(j - 1L) * pitch + i] <- y[(j - 1L) * pitch + i] + exp(x[i])
+                    i <- i + 1L
+                    if (i > j) break
+                }
+            }
+            list(y, i, j)
+        }
+    )) {
+        kernel <- accelerate(f)
+        y <- numeric(128L)
+        for (pitch in c(16L, 1L, 16L)) {
+            before <- stats(kernel)
+            stopifnot(exact(kernel(y, values, pitch), f(y, values, pitch)),
+                      (groups(stats(kernel) - before) > 0) == (pitch == 16L))
+        }
+        stopifnot(stats(kernel)["kernels"] == 1, stats(kernel)["retries"] == 0)
+    }
     check(function(a, x) {
         for (j in 1L:ncol(a)) {
             i <- j

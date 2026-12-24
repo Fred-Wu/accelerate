@@ -376,7 +376,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
+    pub(super) fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
         if self.integer_expr(expr) {
             Some((self.integer_value(expr)?, None))
         } else {
