@@ -84,6 +84,12 @@ product <- function(a, b, x) {
         for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
     a
 }
+offsets <- function(a, b) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a)))
+            a[i, j] <- a[i, j] + b[j, i] * b[j + 257L, i] + b[j + 514L, i] * b[j + 771L, i]
+    a
+}
 transpose_sum <- function(a, b) {
     for (j in seq_len(nrow(b)))
         for (i in seq_along(a)) a[i] <- a[i] + b[j, i]
@@ -175,6 +181,7 @@ print(rbind(
     measure("transpose", transpose, matrix(0, 512L, 384L), matrix(1, 384L, 512L)),
     measure("counted columns", counted_columns, matrix(0, 2L, 500001L), matrix(1, 500001L, 2L)),
     measure("two inputs", product, matrix(0, 768L, 129L), matrix(1, 129L, 768L), matrix(2, 129L, 768L)),
+    measure("offset inputs", offsets, matrix(0, 768L, 257L), matrix(1, 1029L, 768L)),
     measure("transpose", transpose, matrix(0, 257L, 4097L), matrix(1, 4097L, 257L)),
     measure("transpose", transpose, matrix(0, 4095L, 2049L), transposed),
     measure("transpose sum", transpose_sum, numeric(4095L), transposed),

@@ -93,3 +93,15 @@ cat(R.version.string, R.version$platform, "\n")
 if (.Platform$OS.type == "windows") cat(Sys.getenv("PROCESSOR_IDENTIFIER"), "\n")
 cat("Median milliseconds\n")
 print(do.call(rbind, results), row.names = FALSE)
+
+# Measure the standalone decision when the inner loop crosses columns.
+across <- quote(for (i in 1L:nrow(a)) for (k in 1L:ncol(x)) for (j in 1L:ncol(a))
+    a[i, j] <- a[i, j] + x[i, k] * y[j, k])
+for (passes in c(8L, 9L, 48L)) {
+    x <- matrix(1, 512L, passes)
+    y <- matrix(2, 128L, passes)
+    expected <- matrix(2 * passes, 512L, 128L)
+    trials <- replicate(8L, measure(across, x, y, expected, "auto"), simplify = FALSE)
+    cat("Inner columns,", length(expected) * passes, "assignments,", trials[[1L]]$policy,
+        median(vapply(trials, `[[`, numeric(1), "ms")), "ms\n")
+}

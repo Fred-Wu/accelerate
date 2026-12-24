@@ -33,7 +33,8 @@ struct Rows {
     independent_cells: bool,
     ordered_rows: bool,
     same_direction: Option<bool>,
-    transpose: u64,
+    transpose: Option<(usize, i64, i64)>,
+    multiple_inputs: bool,
     strided: u64,
     repeated: bool,
     calls: bool,
@@ -46,18 +47,19 @@ impl Rows {
             return false;
         }
         if !self.effects.writes(id) {
-            if let [_, column] = at
-                && let Some((id, _)) = shifted(column)
+            if let [row, column] = at
+                && let Some((i, col_offset)) = shifted(column)
             {
-                self.strided |= 1 << id;
-            }
-            // A fixed input row, such as x[1, i], is shared across
-            // columns. Only x[j, i] advances both axes.
-            if at.len() == 2
-                && shifted(&at[0]).is_some_and(|(j, _)| j == self.column)
-                && shifted(&at[1]).is_some_and(|(i, _)| i == self.row)
-            {
-                self.transpose |= 1 << id;
+                self.strided |= 1 << i;
+                // Both axes must advance. Different offsets into one
+                // matrix can compete for cache just like separate inputs.
+                if i == self.row
+                    && let Some((j, row_offset)) = shifted(row)
+                    && j == self.column
+                {
+                    let input = (id, row_offset, col_offset);
+                    self.multiple_inputs |= *self.transpose.get_or_insert(input) != input;
+                }
             }
             return true;
         }
@@ -338,7 +340,8 @@ impl Emitter<'_, '_> {
                 independent_cells: true,
                 ordered_rows: false,
                 same_direction: None,
-                transpose: 0,
+                transpose: None,
+                multiple_inputs: false,
                 strided: 0,
                 repeated: false,
                 calls: false,
@@ -390,7 +393,7 @@ impl Emitter<'_, '_> {
             if varying.is_some() && !swap {
                 return None;
             }
-            let height = if proof.transpose != 0 {
+            let height = if proof.transpose.is_some() {
                 TRANSPOSE_ROWS
             } else if proof.repeated || pass.is_some() {
                 updates::PANEL_ROWS
@@ -422,11 +425,11 @@ impl Emitter<'_, '_> {
                 height,
                 // Keep strips for repeated writes and competing transposed
                 // inputs. Only one independent stream can skip splitting.
-                stream_input: (!swap
-                    && pass.is_none()
-                    && !proof.repeated
-                    && proof.transpose.is_power_of_two())
-                .then_some(proof.transpose.trailing_zeros() as usize),
+                stream_input: if swap || pass.is_some() || proof.repeated || proof.multiple_inputs {
+                    None
+                } else {
+                    proof.transpose.map(|(id, ..)| id)
+                },
             });
         }
         None
@@ -634,14 +637,14 @@ impl Emitter<'_, '_> {
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, height, min);
         let wide = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, width, 1);
-        let mut use_tiles = self.b.ins().band(tall, wide);
-        if let Some(input) = plan.stream_input {
-            let split = self.split_columns(input, height, stride);
-            use_tiles = self.b.ins().band(use_tiles, split);
-        }
         // Unsplit columns keep the ordinary loop's simple row bounds
         // and can share inputs across groups of columns.
+        let use_tiles = self.b.ins().band(tall, wide);
         self.loop_test(use_tiles, fallback);
+        if let Some(input) = plan.stream_input {
+            let split = self.split_columns(input, height, stride);
+            self.loop_test(split, fallback);
+        }
         let size = self.b.ins().iconst(I64, plan.height);
         let passes = if let Some((k, seq)) = plan.pass {
             Some((k, self.sequence(seq)?))

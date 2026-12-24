@@ -54,6 +54,16 @@ local({
     })
     for (n in c(63L, 64L, 768L))
         product(if (n < 64L) 0 else ceiling(n / 32), values(n, 9L), values(129L, n), values(131L, n))
+    # Distinguish shifted reads from reuse of the very same cell.
+    for (other in list(quote(b[j, i]), quote(b[j + 1L, i]), quote(b[j, i + 1L]))) {
+        f <- function(a, b) NULL
+        body(f) <- substitute({
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- b[j, i] * Y
+            a
+        }, list(Y = other))
+        check(f)(if (identical(other, quote(b[j, i]))) 0 else 3, values(65L, 9L), values(129L, 66L))
+    }
     # Unsplit columns can share x[i]. Switch between grouping and tiling
     # on the same kernel, including an odd final column and row.
     for (f in list(
