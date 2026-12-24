@@ -62,6 +62,11 @@ impl Emitter<'_, '_> {
                 let limits = last.map_or(Limits::Count(len), |end| Limits::Range(first, end));
                 self.bounded_loop(id, body, bound, limits, emit)
             }
+            // Fractional values can be paired as data. Only address
+            // calculations require the integral step proof below.
+            Items::Steps { .. } if self.paired_body(id, body, Some((items, start))).is_some() => {
+                emit(self)
+            }
             Items::Steps { from, to, by, .. } => {
                 self.bounded_loop(id, body, None, Limits::Steps { from, to, by, len }, emit)
             }
@@ -104,8 +109,18 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
+        } else if !matches!(items, Items::Indices { .. })
+            && let Some(pairs) =
+                self.paired_body(id, std::slice::from_ref(body), Some((items, start)))
+        {
+            let count = self.b.ins().isub(len, start);
+            let unit = self.b.ins().iconst(I64, 1);
+            let processed = self.indexed_prefix(pairs, start, unit, count, true)?;
+            let last = self.b.ins().iadd_imm_s(len, -1);
+            self.bind_item(id, items, last)?;
+            Some(self.b.ins().iadd(start, processed))
         } else if !matches!(items, Items::Elements(_))
-            && let Some(pairs) = self.independent(id, std::slice::from_ref(body))
+            && let Some(mut pairs) = self.independent(id, std::slice::from_ref(body))
         {
             let (first, stride, unit) = match items {
                 Items::Indices {
@@ -125,12 +140,9 @@ impl Emitter<'_, '_> {
             let initial = self.index_at(first, stride, start);
             let count = self.b.ins().isub(len, start);
             if matches!(items, Items::Steps { .. }) {
-                // A scalar tail will overwrite this value, including for a
-                // singleton where the sign of zero may be significant.
+                pairs.values = Some((items, start));
                 let k = self.b.ins().iadd_imm_s(len, -1);
-                let last = self.index_at(first, stride, k);
-                let value = self.b.ins().fcvt_from_sint(F64, last);
-                self.assign(id, &[], Number(value, DOUBLE))?;
+                self.bind_item(id, items, k)?;
             }
             let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
             Some(self.b.ins().iadd(start, processed))
@@ -195,28 +207,36 @@ impl Emitter<'_, '_> {
                 let value = self.load_element(source, address);
                 self.assign(id, &[], value)?;
             }
-            Items::Steps {
-                from,
-                to,
-                by,
-                ascending,
-                equal,
-            } => {
-                // R uses from + k * by, avoiding cumulative rounding error.
-                let position = self.b.ins().fcvt_from_sint(F64, k);
-                let delta = self.b.ins().fmul(position, by);
-                let value = self.b.ins().fadd(from, delta);
-                // R clips only an overshoot. On a tie fmin/fmax can change
-                // the sign of zero. If both endpoints are zero R returns to.
-                let above = self.b.ins().fcmp(F::GreaterThan, value, to);
-                let below = self.b.ins().fcmp(F::LessThan, value, to);
-                let overshot = self.b.ins().select(ascending, above, below);
-                let use_end = self.b.ins().bor(equal, overshot);
-                let value = self.b.ins().select(use_end, to, value);
+            Items::Steps { .. } => {
+                let value = self.step_value(items, k);
                 self.assign(id, &[], Number(value, DOUBLE))?;
             }
         }
         Some(())
+    }
+
+    pub(super) fn step_value(&mut self, items: Items, k: Value) -> Value {
+        let Items::Steps {
+            from,
+            to,
+            by,
+            ascending,
+            equal,
+        } = items
+        else {
+            unreachable!()
+        };
+        // R uses from + k * by, avoiding cumulative rounding error.
+        let position = self.b.ins().fcvt_from_sint(F64, k);
+        let delta = self.b.ins().fmul(position, by);
+        let value = self.b.ins().fadd(from, delta);
+        // R clips only an overshoot. On a tie fmin/fmax can change
+        // the sign of zero. If both endpoints are zero R returns to.
+        let above = self.b.ins().fcmp(F::GreaterThan, value, to);
+        let below = self.b.ins().fcmp(F::LessThan, value, to);
+        let overshot = self.b.ins().select(ascending, above, below);
+        let use_end = self.b.ins().bor(equal, overshot);
+        self.b.ins().select(use_end, to, value)
     }
 
     fn index_at(&mut self, first: Value, stride: Value, k: Value) -> Value {

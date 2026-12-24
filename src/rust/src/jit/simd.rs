@@ -1,6 +1,6 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! The callers supply the addresses and prove both lanes are in bounds.
-use super::{DOUBLE, Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, UNBOUND, Value};
+use super::{DOUBLE, Emitter, Expr, F64, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
 use crate::jit::{lanes::Cells, range::LoopCost};
 use crate::{INTEGER, functions::Target};
 
@@ -9,6 +9,13 @@ pub(super) enum Input {
     Fresh,
     Scalar,
     Buffer(Stream),
+    Narrow(Stream, i32),
+    Steps(super::sequence::Items, Value),
+    Row {
+        first: Value,
+        step: Value,
+        kind: i32,
+    },
     Shared(usize),
     Packed(Value),
 }
@@ -67,6 +74,8 @@ impl Alias {
 }
 
 pub(super) struct Plan<'a> {
+    pub sizes: u64,
+    pub folds: Vec<super::reduction::Fold<'a>>,
     pub forwards: Vec<(usize, usize, Alias)>,
     pub inputs: Vec<Input>,
     // Register, original R slot, destination.
@@ -90,18 +99,54 @@ pub(super) fn arithmetic_cost(
     expr: &Expr,
     access: &mut impl FnMut(usize, &[Expr]) -> bool,
 ) -> Option<usize> {
+    arithmetic(expr, None, access)
+}
+
+// Only move packed terms past definitions that cannot change their
+// inputs, including every subscript and the base of a square.
+pub(super) fn unchanged(expr: &Expr, writes: super::dependence::Effects) -> bool {
+    arithmetic(expr, Some(&mut 0), &mut |id, at| {
+        !writes.writes(id) && at.iter().all(|x| writes.invariant(x))
+    })
+    .is_some()
+}
+
+// These operations can discard a NaN. Check inputs before using them.
+pub(super) fn tests_values(op: &str) -> bool {
+    matches!(
+        op,
+        "min" | "max" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "xor"
+    )
+}
+
+fn arithmetic(
+    expr: &Expr,
+    mut sizes: Option<&mut u64>,
+    access: &mut impl FnMut(usize, &[Expr]) -> bool,
+) -> Option<usize> {
     match expr {
-        Expr::Literal(_, DOUBLE) => Some(0),
+        Expr::Literal(_, kind) if sizes.is_some() || *kind == DOUBLE => Some(0),
+        Expr::Size(_, id) => {
+            *sizes? |= 1 << id;
+            Some(0)
+        }
         Expr::Scalar(id) => access(*id, &[]).then_some(0),
         Expr::Element(id, at) => access(*id, at).then_some(0),
-        Expr::Call(target, args) => Some(1 + arithmetic_cost(square(target, args)?, access)?),
-        Expr::Unary(op, x) if matches!(op.as_str(), "+" | "-") => {
-            Some(1 + arithmetic_cost(x, access)?)
+        Expr::Call(target, args) => Some(1 + arithmetic(square(target, args)?, sizes, access)?),
+        Expr::Unary(op, x)
+            if matches!(op.as_str(), "+" | "-") || (sizes.is_some() && op == "!") =>
+        {
+            Some(1 + arithmetic(x, sizes.as_deref_mut(), access)?)
         }
-        Expr::Binary(op, x, y) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+        Expr::Binary(op, x, y)
+            if matches!(op.as_str(), "+" | "-" | "*" | "/")
+                || (sizes.is_some() && tests_values(op)) =>
+        {
             // Allow less duplication for a high-latency packed divide.
             let cost = if op == "/" { 4 } else { 1 };
-            Some(cost + arithmetic_cost(x, access)? + arithmetic_cost(y, access)?)
+            Some(
+                cost + arithmetic(x, sizes.as_deref_mut(), access)? + arithmetic(y, sizes, access)?,
+            )
         }
         _ => None,
     }
@@ -124,6 +169,8 @@ impl<'a> Plan<'a> {
             return None;
         }
         Some(Self {
+            sizes: 0,
+            folds: Vec::new(),
             forwards: Vec::new(),
             inputs: vec![Input::Fresh; slots],
             outputs: Vec::new(),
@@ -137,21 +184,27 @@ impl<'a> Plan<'a> {
         // Each assignment compares both lanes and combines the validity
         // bits with a shared mask. Scalar broadcasts live across copies.
         LoopCost {
-            operations: self.operations + self.outputs.len() + 2 * self.statements.len(),
+            operations: self.operations
+                + self.outputs.len()
+                + 2 * (self.statements.len() - self.folds.len()),
             loads: self
                 .inputs
                 .iter()
                 .map(|i| match i {
-                    Input::Buffer(Stream { pitch: Some(_), .. }) => 2,
+                    Input::Narrow(..)
+                    | Input::Row { .. }
+                    | Input::Buffer(Stream { pitch: Some(_), .. }) => 2,
                     Input::Buffer(_) => 1,
                     _ => 0,
                 })
                 .sum(),
-            live: 1 + self
-                .inputs
-                .iter()
-                .filter(|i| matches!(i, Input::Scalar | Input::Packed(_)))
-                .count(),
+            live: 1
+                + self.folds.len()
+                + self
+                    .inputs
+                    .iter()
+                    .filter(|i| matches!(i, Input::Scalar | Input::Packed(_)))
+                    .count(),
         }
     }
 
@@ -171,35 +224,112 @@ impl<'a> Plan<'a> {
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            // Visit elements in the same order as expr(), including a
-            // single read for a squared base.
-            self.operations += arithmetic_cost(rhs, &mut |id, at| {
-                let Some(reg) = access(id, at, false) else {
-                    return false;
-                };
-                if !at.is_empty() {
-                    self.reads.push(reg);
-                }
-                true
-            })?;
-            self.statements.push((access(id, indices, true)?, rhs));
+            self.scan_value(id, indices, rhs, access)?;
         }
+        Some(())
+    }
+
+    pub(super) fn scan_value(
+        &mut self,
+        id: usize,
+        indices: &[Expr],
+        rhs: &'a Expr,
+        access: &mut impl FnMut(usize, &[Expr], bool) -> Option<usize>,
+    ) -> Option<()> {
+        // Visit elements in the same order as expr(), including a
+        // single read for a squared base.
+        let mut read = |id: usize, at: &[Expr]| {
+            let Some(reg) = access(id, at, false) else {
+                return false;
+            };
+            if !at.is_empty() {
+                self.reads.push(reg);
+            }
+            true
+        };
+        if let Some(fold) = self.folds.iter().find(|f| f.id == id) {
+            for step in &fold.steps {
+                self.operations += 1 + arithmetic(step.term, Some(&mut self.sizes), &mut read)?;
+            }
+        } else {
+            self.operations += arithmetic(
+                rhs,
+                (!self.folds.is_empty()).then_some(&mut self.sizes),
+                &mut read,
+            )?;
+        }
+        self.statements.push((access(id, indices, true)?, rhs));
         Some(())
     }
 }
 
 impl Emitter<'_, '_> {
     pub(super) fn packed_values(&mut self, plan: &Plan, delta: Value) -> Option<Vec<Local>> {
+        self.packed_body(plan, delta, None)
+    }
+
+    fn packed_body(
+        &mut self,
+        plan: &Plan,
+        delta: Value,
+        descending: Option<Value>,
+    ) -> Option<Vec<Local>> {
         let clean = self.b.ins().iconst(I32, 0);
         let empty = self.b.ins().f64const(0.);
         let mut packed = Vec::with_capacity(plan.inputs.len());
         for (id, input) in plan.inputs.iter().copied().enumerate() {
+            let mut kind = DOUBLE;
             let value = match input {
                 // A complete fill may have uninitialised output storage.
                 Input::Fresh => self.broadcast(empty),
                 Input::Scalar => {
-                    let scalar = self.scalar_value(self.locals[id]);
+                    let local = self.locals[id];
+                    if !plan.folds.is_empty() {
+                        kind = local.kind;
+                    }
+                    let scalar = if let Some(index) = local.index {
+                        kind = INTEGER;
+                        self.b.ins().fcvt_from_sint(F64, index.one_based)
+                    } else {
+                        self.scalar_value(local)
+                    };
                     self.broadcast(scalar)
+                }
+                Input::Row {
+                    first,
+                    step,
+                    kind: ty,
+                } => {
+                    kind = ty;
+                    let offset = self.b.ins().imul(delta, step);
+                    let lo = self.b.ins().iadd(first, offset);
+                    let hi = self.b.ins().iadd(lo, step);
+                    let lo = self.b.ins().fcvt_from_sint(F64, lo);
+                    let hi = self.b.ins().fcvt_from_sint(F64, hi);
+                    self.pair(lo, hi)
+                }
+                Input::Steps(items, start) => {
+                    let lo = self.b.ins().iadd(start, delta);
+                    let hi = self.b.ins().iadd_imm_s(lo, 1);
+                    let a = self.step_value(items, lo);
+                    let b = self.step_value(items, hi);
+                    self.pair(a, b)
+                }
+                Input::Narrow(stream, ty) => {
+                    kind = ty;
+                    let Cells::Strided(lo, step) = stream.cells(self, delta) else {
+                        return None;
+                    };
+                    let hi = self.b.ins().iadd(lo, step);
+                    let mut load = |address| {
+                        let x = self.b.ins().load(I32, super::MEM, address, 0);
+                        let valid = self.b.ins().icmp_imm_s(I::NotEqual, x, i32::MIN as i64);
+                        self.guard(valid);
+                        self.b.ins().fcvt_from_sint(F64, x)
+                    };
+                    let a = load(lo);
+                    let b = load(hi);
+                    self.pair(a, b)
                 }
                 Input::Packed(value) => value,
                 Input::Shared(owner) => self.scalar_value(packed[owner]),
@@ -208,13 +338,29 @@ impl Emitter<'_, '_> {
                     self.load_cells(cells)
                 }
             };
-            packed.push(Local::new(self.b, 0, Number(value, DOUBLE), clean));
+            // Integer and logical inputs are widened exactly for the packed
+            // arithmetic. Retain their R type for intermediate overflow checks.
+            let mut local = Local::new(self.b, 0, Number(value, DOUBLE), clean);
+            local.kind = kind;
+            if id < self.locals.len() && plan.sizes & (1 << id) != 0 {
+                local.buffer = self.locals[id].buffer;
+            }
+            packed.push(local);
         }
         let original = std::mem::replace(&mut self.locals, packed);
         self.packed_reads.extend(plan.reads.iter().rev());
         for &(id, rhs) in &plan.statements {
+            if let Some(fold) = plan.folds.iter().find(|f| f.id == id) {
+                self.fold_pair(fold, original[id], descending?)?;
+                continue;
+            }
             let result = self.expr(rhs)?;
             self.check_lanes(result.0);
+            // A store into a double buffer promotes integer data. Only
+            // temporary scalar bindings retain the expression's type.
+            if id < original.len() {
+                self.locals[id].kind = result.1;
+            }
             self.b.def_var(self.locals[id].scalar, result.0);
             for (src, dst, alias) in &plan.forwards {
                 if *src == id {
@@ -239,9 +385,23 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         let limit = self.b.ins().band_imm_s(count, -2);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, direction, 0);
-        self.pair_range(zero, limit, plan.cost().factor(), |this, k| {
+        let factor = if plan.folds.is_empty() {
+            plan.cost().factor()
+        } else {
+            // Two pairs amortise the poll while keeping independent sums live.
+            let cost = plan.cost();
+            if cfg!(target_arch = "aarch64")
+                && cost.live + cost.loads * 2 <= 28
+                && cost.operations + cost.loads <= 24
+            {
+                2
+            } else {
+                cost.factor().min(2)
+            }
+        };
+        self.pair_range(zero, limit, factor, |this, k| {
             let delta = this.b.ins().imul(k, direction);
-            let packed = this.packed_values(&plan, delta)?;
+            let packed = this.packed_body(&plan, delta, Some(descending))?;
             for &(register, id, output) in &plan.outputs {
                 let value = this.scalar_value(packed[register]);
                 match output {
@@ -250,21 +410,26 @@ impl Emitter<'_, '_> {
                         this.store_cells(cells, value);
                     }
                     Output::Last => {
-                        // An index assignment may have established an integer
-                        // local since planning. Preserve scalar type checks.
-                        if !matches!(this.locals[id].kind, UNBOUND | DOUBLE) {
-                            return None;
-                        }
                         let [lo, hi] = this.unpack_pair(value);
                         let last = this.b.ins().select(descending, lo, hi);
-                        this.locals[id].kind = DOUBLE;
-                        this.b.def_var(this.locals[id].scalar, last);
+                        let mask = this.lane_mask.take();
+                        this.assign(id, &[], Number(last, packed[register].kind))?;
+                        this.lane_mask = mask;
+                        continue;
                     }
                 }
                 this.write(id);
             }
             Some(())
         })?;
+        for fold in &plan.folds {
+            let local = self.locals[fold.id];
+            if local.kind == DOUBLE {
+                let sum = self.scalar_value(local);
+                self.checked(sum, DOUBLE);
+            }
+            self.write(fold.id);
+        }
         self.add_count(self.simd_elements, limit);
         Some(limit)
     }

@@ -53,6 +53,7 @@ pub struct Counts {
     pub reduction_tiles: u64,
     pub jammed_by_2: u64,
     pub jammed_by_4: u64,
+    pub jammed_by_8: u64,
 }
 
 // The pointer never leaves its owning plan.
@@ -250,6 +251,14 @@ impl Local {
 #[derive(Clone, Copy)]
 struct Number(Value, i32);
 
+impl Number {
+    // Replacing an element preserves the buffer's storage type. All
+    // supported promotions are exact in the binary64 expression register.
+    fn for_cell(self, kind: i32) -> Option<Self> {
+        (self.1 <= kind).then_some(Self(self.0, kind))
+    }
+}
+
 struct Emitter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     // Dimensions observed during compilation are hints only. Every
@@ -279,6 +288,7 @@ struct Emitter<'a, 'b> {
     reduction_tiles: Variable,
     jammed_by_2: Variable,
     jammed_by_4: Variable,
+    jammed_by_8: Variable,
     nested: bool,
     inlined: Option<Rc<Program>>,
 }
@@ -326,7 +336,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             reduction_tiles,
             jammed_by_2,
             jammed_by_4,
-        ] = [(); 7].map(|_| variable(b, initial));
+            jammed_by_8,
+        ] = [(); 8].map(|_| variable(b, initial));
         let mut locals = Vec::new();
         for (i, (&role, slot)) in roles.iter().zip(slots).enumerate() {
             let kind = slot.kind;
@@ -374,6 +385,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             reduction_tiles,
             jammed_by_2,
             jammed_by_4,
+            jammed_by_8,
             nested: false,
             inlined: None,
         }
@@ -405,6 +417,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             (self.fixed_updates, offset_of!(Run, counts.fixed_updates)),
             (self.jammed_by_2, offset_of!(Run, counts.jammed_by_2)),
             (self.jammed_by_4, offset_of!(Run, counts.jammed_by_4)),
+            (self.jammed_by_8, offset_of!(Run, counts.jammed_by_8)),
             (
                 self.reduction_tiles,
                 offset_of!(Run, counts.reduction_tiles),
@@ -506,10 +519,31 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn truth(&mut self, x: Value) -> Value {
         let zero = self.b.ins().f64const(0.0);
+        let zero = if self.b.func.dfg.value_type(x).is_vector() {
+            self.check_lanes(x);
+            self.splat_pair(zero)
+        } else {
+            zero
+        };
         self.b.ins().fcmp(F::NotEqual, x, zero)
     }
 
+    fn select_pair(&mut self, test: Value, yes: Value, no: Value) -> Value {
+        let mask = self
+            .b
+            .ins()
+            .bitcast(cranelift_codegen::ir::types::F64X2, MEM, test);
+        self.b.ins().bitselect(mask, yes, no)
+    }
+
     fn logical(&mut self, test: Value) -> Number {
+        if self.b.func.dfg.value_type(test).is_vector() {
+            let one = self.b.ins().f64const(1.);
+            let zero = self.b.ins().f64const(0.);
+            let yes = self.splat_pair(one);
+            let no = self.splat_pair(zero);
+            return Number(self.select_pair(test, yes, no), LOGICAL);
+        }
         let x = self.b.ins().uextend(I32, test);
         Number(self.b.ins().fcvt_from_sint(F64, x), LOGICAL)
     }
@@ -517,6 +551,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
     fn checked(&mut self, x: Value, kind: i32) -> Number {
         if kind == INTEGER {
             let limit = self.b.ins().f64const(i32::MAX as f64);
+            if self.b.func.dfg.value_type(x).is_vector() {
+                let limit = self.splat_pair(limit);
+                let magnitude = self.b.ins().fabs(x);
+                let valid = self.b.ins().fcmp(F::LessThanOrEqual, magnitude, limit);
+                let ok = self.b.ins().vall_true(valid);
+                self.guard(ok);
+                let zero = self.b.ins().f64const(0.);
+                let zero = self.splat_pair(zero);
+                return Number(self.b.ins().fadd(x, zero), kind);
+            }
             let magnitude = self.b.ins().fabs(x);
             let ok = self.b.ins().fcmp(F::LessThanOrEqual, magnitude, limit);
             self.guard(ok);
@@ -714,12 +758,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 if op != "length" {
                     self.guard(n)
                 }
-                Number(self.b.ins().fcvt_from_sint(F64, n), INTEGER)
+                let value = self.b.ins().fcvt_from_sint(F64, n);
+                Number(self.broadcast(value), INTEGER)
             }
             // The SIMD plan has already loaded each validated pair.
             Expr::Element(..) if self.lane_mask.is_some() => {
                 let register = self.packed_reads.pop()?;
-                Number(self.scalar_value(self.locals[register]), DOUBLE)
+                Number(
+                    self.scalar_value(self.locals[register]),
+                    self.locals[register].kind,
+                )
             }
             Expr::Element(id, indices) => {
                 let addr = self.address(*id, indices)?;
@@ -732,7 +780,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Expr::Call(target, args) if self.lane_mask.is_some() => {
                 // Base R_pow(x, 2) multiplies the base by itself.
                 let base = self.expr(simd::square(target, args)?)?;
-                self.binary("*", base, base)?
+                self.binary("*", Number(base.0, DOUBLE), base)?
             }
             Expr::Call(target, args) => self.call(target, args)?,
             Expr::Stat(call) => self.stat(call)?,
@@ -749,6 +797,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     }
                     "!" => {
                         let zero = self.b.ins().f64const(0.0);
+                        let zero = self.broadcast(zero);
+                        self.check_lanes(x);
                         let test = self.b.ins().fcmp(F::Equal, x, zero);
                         self.logical(test)
                     }
@@ -827,7 +877,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     F::GreaterThan
                 };
                 let use_second = self.b.ins().fcmp(cc, y, x);
-                self.b.ins().select(use_second, y, x)
+                if self.b.func.dfg.value_type(x).is_vector() {
+                    self.check_lanes(x);
+                    self.check_lanes(y);
+                    self.select_pair(use_second, y, x)
+                } else {
+                    self.b.ins().select(use_second, y, x)
+                }
             }
             "&" | "|" | "xor" => {
                 let x = self.truth(x);
@@ -849,6 +905,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     "!=" => F::NotEqual,
                     _ => return None,
                 };
+                // A comparison discards the NaN that would otherwise
+                // propagate to the accumulator's final check.
+                if self.b.func.dfg.value_type(x).is_vector() {
+                    self.check_lanes(x);
+                    self.check_lanes(y);
+                }
                 let test = self.b.ins().fcmp(cc, x, y);
                 return Some(self.logical(test));
             }
@@ -870,11 +932,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             self.locals[id].kind = rhs.1;
             self.b.def_var(self.locals[id].scalar, rhs.0);
         } else {
-            if rhs.1 > kind {
-                return None;
-            }
+            let rhs = rhs.for_cell(kind)?;
             let addr = self.address(id, indices)?;
-            self.store(addr, kind, rhs.0);
+            self.store(addr, rhs.1, rhs.0);
         }
         self.write(id);
         Some(())

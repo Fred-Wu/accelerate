@@ -3,7 +3,7 @@
 //! so the ordinary emitters also handle the last group and all visible locals.
 use super::{
     Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, UNBOUND, Value, bounds, counted,
-    dependence::Effects, sequence::Items, variable,
+    dependence::Effects, reduction::Fold, sequence::Items, variable,
 };
 use crate::syntax::Sequence;
 
@@ -41,7 +41,8 @@ pub(super) struct Plan<'a> {
     sweep: Option<(usize, Rows, &'a [Stmt])>,
     varying_limits: Vec<(usize, &'a [Stmt])>,
     slots: usize,
-    pair: Option<Box<Plan<'a>>>,
+    reduction: bool,
+    remainder: Option<Box<Plan<'a>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -764,6 +765,7 @@ impl<'a> Builder<'a> {
         let mut phases = Vec::new();
         let mut can_resume = true;
         let mut shares_math = false;
+        let mut reduction = false;
         let mut sweep = None;
         let mut varying_limits = Vec::new();
         let mut pending: Vec<_> = body.iter().rev().collect();
@@ -917,6 +919,24 @@ impl<'a> Builder<'a> {
                     Phase::Statements(self.assignments(stmts, guard)?)
                 }
             };
+            // A separate sum per column breaks the carry chain even
+            // when the columns share no input. The normal privacy and
+            // partition proofs still apply to the entire outer body.
+            if payload.is_some_and(|body| {
+                let Some((row, _)) = self.block else {
+                    return false;
+                };
+                let effects = Effects::inspect(body).with_counter(row);
+                let statements: Vec<_> = body.iter().collect();
+                (0..body.len()).any(|i| {
+                    Fold::chain(&statements[i..])
+                        .is_some_and(|f| f.at.iter().all(|x| effects.invariant(x)))
+                })
+            }) {
+                reduction = true;
+                // The accumulator stays live instead of being reloaded.
+                self.work = self.work.saturating_sub(self.names.len());
+            }
             phases.push(phase);
             // A single sweep, possibly preceded by scalar setup. A
             // reduction followed by an update has different reuse.
@@ -951,7 +971,7 @@ impl<'a> Builder<'a> {
             shares_math |= self.shared_call;
             self.peak = self.peak.max(self.streams);
         }
-        if !self.reuse
+        if (!self.reuse && !reduction)
             || !fits(
                 self.work,
                 self.peak + self.slots - slots,
@@ -972,7 +992,8 @@ impl<'a> Builder<'a> {
                 .filter_map(|keys| keys.into_iter().next())
                 .collect(),
             slots: self.slots,
-            pair: None,
+            reduction,
+            remainder: None,
         };
         Some((plan, self.work, shares_math))
     }
@@ -1029,16 +1050,27 @@ impl Emitter<'_, '_> {
             };
             builder.build(body)
         };
-        let Some((mut plan, work, shares_math)) = build(4) else {
+        let Some((mut plan, mut work, shares_math)) = build(4) else {
             return Some(build(2)?.0);
         };
-        // Saving a numerical call also pays off for two columns. Keep
-        // both bodies within the same code-size budget.
-        if shares_math
+        // Two leftover outputs can still carry independent sums.
+        if (shares_math || plan.reduction)
             && let Some((pair, extra, _)) = build(2)
             && work + extra <= MAX_WORK
         {
-            plan.pair = Some(Box::new(pair));
+            work += extra;
+            plan.remainder = Some(Box::new(pair));
+        }
+        // On larger register files a short reduction can stream eight
+        // independent columns. A second traversal (e.g. an update using
+        // the sums) or more live inputs exhausts the same expansion budget.
+        if cfg!(target_arch = "aarch64")
+            && plan.reduction
+            && let Some((mut wide, extra, _)) = build(8)
+            && work + extra <= MAX_WORK
+        {
+            wide.remainder = Some(Box::new(plan));
+            return Some(wide);
         }
         Some(plan)
     }
@@ -1345,10 +1377,10 @@ impl Emitter<'_, '_> {
             self.add_count(self.simd_elements, extra);
             self.block(&private, None)?;
         }
-        self.count_one(if width == 4 {
-            self.jammed_by_4
-        } else {
-            self.jammed_by_2
+        self.count_one(match width {
+            8 => self.jammed_by_8,
+            4 => self.jammed_by_4,
+            _ => self.jammed_by_2,
         });
         let next = self.b.ins().iadd_imm_s(k, width);
         self.b.def_var(position, next);
@@ -1357,12 +1389,12 @@ impl Emitter<'_, '_> {
         self.locals[outer].index = None;
         self.locals.truncate(real);
         let tail = self.b.use_var(position);
-        if let Some(pair) = plan.pair {
-            // Only normal remainders can use the pair. A rejected proof
+        if let Some(smaller) = plan.remainder {
+            // Only normal remainders can use the smaller group. A rejected proof
             // must restore the original traversal at the rejected group.
             let complete = self.b.ins().icmp(I::Equal, tail, end);
             let stop = self.b.ins().select(complete, len, tail);
-            return self.jam_prefix(*pair, items, tail, stop);
+            return self.jam_prefix(*smaller, items, tail, stop);
         }
         Some(tail)
     }

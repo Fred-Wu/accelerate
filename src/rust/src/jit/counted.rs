@@ -227,7 +227,7 @@ impl Emitter<'_, '_> {
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
         // A trailing step exposes the original double on the first
         // iteration. Integer induction would turn -0 into +0.
-        if jam.is_some() && !plan.leading {
+        if (jam.is_some() || pairs.is_some()) && !plan.leading {
             self.check_counter_zero(id, general);
         }
         let (limit, stop_ok) = self.counter_value(stop)?;
