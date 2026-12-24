@@ -4,3 +4,8 @@
 # The source archive omits prebuilt Windows import libraries.
 export RUSTFLAGS += --cfg windows_raw_dylib
 PKG_LIBS += -ldbghelp -lsynchronization
+
+# Rtools45's ld 2.43 incorrectly rebases native TLS offsets from Rust 1.101.
+# Let Rtools g++ use the GNU linker bundled with the Rust target for the DLL.
+RUST_LD_DIR = $(subst \,/,$(shell rustc --print sysroot))/lib/rustlib/$(TARGET)/bin/self-contained
+PKG_LIBS += -B"$(RUST_LD_DIR)/"
