@@ -9,7 +9,7 @@ use std::mem::offset_of;
 // The counter always counts positions. These values are computed once at
 // loop entry, before the body can change a bound or step.
 #[derive(Clone, Copy)]
-enum Items {
+pub(super) enum Items {
     Indices {
         first: Value,
         stride: Value,
@@ -86,7 +86,7 @@ impl Emitter<'_, '_> {
         ordinary(self)
     }
 
-    fn emit_iterations(
+    pub(super) fn emit_iterations(
         &mut self,
         id: usize,
         body: &Stmt,
@@ -134,6 +134,10 @@ impl Emitter<'_, '_> {
             }
             let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
             Some(self.b.ins().iadd(start, processed))
+        } else if tiles.is_none()
+            && let Some(plan) = self.jam_plan(id, std::slice::from_ref(body))
+        {
+            Some(self.jam_prefix(plan, items, start, len)?)
         } else {
             None
         };
@@ -148,6 +152,31 @@ impl Emitter<'_, '_> {
         let next = self.b.ins().iadd_imm_s(k, 1);
         self.b.def_var(counter, next);
 
+        self.bind_item(id, items, k)?;
+        // Both fallthrough and next test the advanced counter. Break
+        // goes straight to the end with the current one-based index.
+        if let Some(tiles) = tiles {
+            self.finish_column(tiles, k, next)?;
+            self.b.ins().jump(advance, &[]);
+        } else {
+            self.loop_body(body, advance, end)?;
+        }
+        self.b.switch_to_block(advance);
+        let more = self.b.ins().icmp(I::UnsignedLessThan, next, len);
+        self.b.ins().brif(more, top, &[], end, &[]);
+        self.b.switch_to_block(end);
+        if let Items::Indices { first, stride, .. } = items {
+            self.locals[id].index = None;
+            // The counter advances before the body, including on break/next.
+            let next = self.b.use_var(counter);
+            let last = self.b.ins().iadd_imm_s(next, -1);
+            let value = self.index_at(first, stride, last);
+            self.assign_integer(id, value)?;
+        }
+        Some(())
+    }
+
+    pub(super) fn bind_item(&mut self, id: usize, items: Items, k: Value) -> Option<()> {
         match items {
             Items::Indices {
                 first,
@@ -187,26 +216,6 @@ impl Emitter<'_, '_> {
                 self.assign(id, &[], Number(value, DOUBLE))?;
             }
         }
-        // Both fallthrough and next test the advanced counter. Break
-        // goes straight to the end with the current one-based index.
-        if let Some(tiles) = tiles {
-            self.finish_column(tiles, k, next)?;
-            self.b.ins().jump(advance, &[]);
-        } else {
-            self.loop_body(body, advance, end)?;
-        }
-        self.b.switch_to_block(advance);
-        let more = self.b.ins().icmp(I::UnsignedLessThan, next, len);
-        self.b.ins().brif(more, top, &[], end, &[]);
-        self.b.switch_to_block(end);
-        if let Items::Indices { first, stride, .. } = items {
-            self.locals[id].index = None;
-            // The counter advances before the body, including on break/next.
-            let next = self.b.use_var(counter);
-            let last = self.b.ins().iadd_imm_s(next, -1);
-            let value = self.index_at(first, stride, last);
-            self.assign_integer(id, value)?;
-        }
         Some(())
     }
 
@@ -219,7 +228,7 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
-    fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
+    pub(super) fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
         let (n, items) = match sequence {
             Sequence::Count(limit) => {
                 let (n, bound) = if let Expr::Size(op, source) = limit {

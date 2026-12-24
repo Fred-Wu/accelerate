@@ -64,6 +64,8 @@ struct Cache {
     register_columns: u64,
     fixed_updates: u64,
     reduction_tiles: u64,
+    jammed_by_2: u64,
+    jammed_by_4: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -160,6 +162,8 @@ impl Cache {
             self.register_columns += counts.register_columns;
             self.fixed_updates += counts.fixed_updates;
             self.reduction_tiles += counts.reduction_tiles;
+            self.jammed_by_2 += counts.jammed_by_2;
+            self.jammed_by_4 += counts.jammed_by_4;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -442,6 +446,8 @@ fn stats(ptr: Robj) -> Robj {
             kernels.clone().map(|k| k.unrolled.by_two).sum::<usize>() as f64,
             kernels.map(|k| k.unrolled.by_four).sum::<usize>() as f64,
             cache.reduction_tiles as f64,
+            cache.jammed_by_2 as f64,
+            cache.jammed_by_4 as f64,
         ]);
     }
     counts.into()

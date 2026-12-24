@@ -56,6 +56,11 @@ jobs:
         env:
           R_LIBS: check/accelerate.Rcheck
         run: Rscript --vanilla tools/benchmark-update-threshold.R
+      - name: Report packed vector and matrix sweep timings
+        if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
+        env:
+          R_LIBS: check/accelerate.Rcheck
+        run: Rscript --vanilla tools/benchmark-jam.R --sweeps
       - name: Check Rust formatting, lints and tests
         if: matrix.os == 'ubuntu-latest' && matrix.r == 'release'
         run: Rscript tools/build-rust.R --test

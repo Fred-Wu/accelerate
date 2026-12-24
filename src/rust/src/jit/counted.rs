@@ -54,7 +54,7 @@ struct Counted<'a> {
 }
 
 impl<'a> Counted<'a> {
-    fn parse(test: Option<&'a Expr>, body: &'a Stmt) -> Option<Self> {
+    fn parse(test: Option<&'a Expr>, body: &'a Stmt, sharing: bool) -> Option<Self> {
         let Stmt::Block(stmts) = body else {
             return None;
         };
@@ -98,9 +98,12 @@ impl<'a> Counted<'a> {
             let effects = Effects::inspect(payload);
             let bounds = effects.with_counter(id);
             let mut selectors = Selectors::default();
-            if effects.nested
-                || (effects.transfer
-                    && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
+            // The shared inner body retains its original test and step.
+            // A transfer owned by this loop can skip a trailing step or
+            // post-test even when a different branch runs a nested loop.
+            if (!sharing
+                && effects.transfer
+                && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
                 || effects.writes(id)
                 || !selectors.collect(bounds, stop)
                 || !selectors.collect(bounds, delta.0)
@@ -131,9 +134,67 @@ impl<'a> Counted<'a> {
     }
 }
 
+// A counted inner loop with a common starting value and step can
+// advance together until the first copy reaches its exit.
+pub(super) struct Inner<'a> {
+    pub id: usize,
+    pub payload: &'a [Stmt],
+    pub body: &'a [Stmt],
+    pub condition: &'a Expr,
+    pub after: bool,
+    pub fixed: bool,
+    pub step: &'a Stmt,
+    pub leading: bool,
+    pub limit: &'a Expr,
+    pub enter: I,
+    pub amount: (&'a Expr, bool),
+}
+
+pub(super) fn inner<'a>(
+    test: Option<&'a Expr>,
+    body: &'a Stmt,
+    effects: Effects,
+) -> Option<Inner<'a>> {
+    let plan = Counted::parse(test, body, true)?;
+    if !effects.invariant(plan.step.0) || !plan.selectors.0.is_empty() {
+        return None;
+    }
+    let Stmt::Block(stmts) = body else {
+        return None;
+    };
+    let (body, condition) = if let Some(expr) = test {
+        (stmts.as_slice(), expr)
+    } else {
+        let (exit, body) = if plan.after {
+            stmts.split_last()?
+        } else {
+            stmts.split_first()?
+        };
+        (body, exit_test(exit)?)
+    };
+    let step = if plan.leading {
+        body.first()?
+    } else {
+        body.last()?
+    };
+    Some(Inner {
+        id: plan.id,
+        payload: plan.payload,
+        body,
+        condition,
+        after: plan.after,
+        fixed: effects.invariant(plan.stop),
+        step,
+        leading: plan.leading,
+        limit: plan.stop,
+        enter: plan.enter,
+        amount: plan.step,
+    })
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn counted_loop(&mut self, test: Option<&Expr>, body: &Stmt) -> Option<bool> {
-        let Some(plan) = Counted::parse(test, body) else {
+        let Some(plan) = Counted::parse(test, body, false) else {
             return Some(false);
         };
         let Counted {
@@ -143,6 +204,11 @@ impl Emitter<'_, '_> {
             ..
         } = plan;
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
+            return Some(false);
+        }
+        let nested = Effects::inspect(plan.payload).nested;
+        let jam = self.jam_plan(id, plan.payload);
+        if nested && jam.is_none() {
             return Some(false);
         }
         let mut pairs = self.independent(id, plan.payload);
@@ -159,12 +225,17 @@ impl Emitter<'_, '_> {
             self.bail = general;
         }
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
+        // A trailing step exposes the original double on the first
+        // iteration. Integer induction would turn -0 into +0.
+        if jam.is_some() && !plan.leading {
+            self.check_counter_zero(id, general);
+        }
         let (limit, stop_ok) = self.counter_value(stop)?;
         for valid in [start_ok, stop_ok].into_iter().flatten() {
             self.loop_test(valid, general);
         }
-        let enter = self.b.ins().icmp(plan.enter, first, limit);
         if !plan.after {
+            let enter = self.b.ins().icmp(plan.enter, first, limit);
             self.loop_test(enter, end);
         }
         // Check a cached invocation's actual step before dividing. The
@@ -184,35 +255,7 @@ impl Emitter<'_, '_> {
         } else {
             stride
         };
-        let direction = match plan.enter {
-            I::SignedLessThan | I::SignedLessThanOrEqual => I::SignedGreaterThan,
-            I::SignedGreaterThan | I::SignedGreaterThanOrEqual => I::SignedLessThan,
-            _ => I::NotEqual,
-        };
-        let valid = self.b.ins().icmp_imm_s(direction, stride, 0);
-        self.loop_test(valid, general);
-        let steps = if plan.enter == I::NotEqual {
-            let distance = self.b.ins().isub(limit, first);
-            let count = self.b.ins().sdiv(distance, stride);
-            let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, count, 0);
-            let delta = self.b.ins().imul(count, stride);
-            let exact = self.b.ins().icmp(I::Equal, delta, distance);
-            let reachable = self.b.ins().band(positive, exact);
-            self.loop_test(reachable, general);
-            self.b.ins().iadd_imm_s(count, -1)
-        } else {
-            let mut bound = match plan.enter {
-                I::SignedLessThan => self.b.ins().iadd_imm_s(limit, -1),
-                I::SignedGreaterThan => self.b.ins().iadd_imm_s(limit, 1),
-                _ => limit,
-            };
-            if plan.after {
-                // A post-tested repeat executes at least once.
-                bound = self.b.ins().select(enter, bound, first);
-            }
-            let distance = self.b.ins().isub(bound, first);
-            self.b.ins().sdiv(distance, stride)
-        };
+        let steps = self.counted_steps(plan.enter, first, limit, stride, general);
         let delta = self.b.ins().imul(steps, stride);
         let last = self.b.ins().iadd(first, delta);
         let final_value = self.b.ins().iadd(last, stride);
@@ -234,11 +277,27 @@ impl Emitter<'_, '_> {
         } else {
             self.b.create_block()
         };
-        if let Some(pairs) = pairs {
+        if jam.is_some() || pairs.is_some() {
             let unit = super::bounds::literal(amount).is_some_and(|n| n.abs() == 1);
             let count = self.b.ins().iadd_imm_s(steps, 1);
-            let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
-            self.loop_test(processed, scalar);
+            let processed = if let Some(jam) = jam {
+                let zero = self.b.ins().iconst(super::I64, 0);
+                let items = super::sequence::Items::Indices {
+                    first: initial,
+                    stride,
+                    unit,
+                    last: Some(terminal),
+                    bound: None,
+                };
+                // A rejected group may already have bound its last lane
+                // to the visible counter. Restore it from the number of
+                // completed iterations even when that number is zero.
+                self.jam_prefix(jam, items, zero, count)?
+            } else {
+                let processed = self.indexed_prefix(pairs?, initial, stride, count, unit)?;
+                self.loop_test(processed, scalar);
+                processed
+            };
             let delta = self.b.ins().imul(processed, stride);
             let tail = self.b.ins().iadd(first, delta);
             self.advance_counter(id, tail)?;
@@ -267,7 +326,57 @@ impl Emitter<'_, '_> {
         Some(true)
     }
 
-    fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
+    pub(super) fn check_counter_zero(&mut self, id: usize, resume: super::Block) {
+        if self.locals[id].kind == DOUBLE {
+            let value = self.b.use_var(self.locals[id].scalar);
+            let bits = self.b.ins().bitcast(super::I64, super::MEM, value);
+            let exact = self.b.ins().icmp_imm_s(I::NotEqual, bits, i64::MIN);
+            self.loop_test(exact, resume);
+        }
+    }
+
+    // Number of steps between the first and last visits. Counted
+    // execution and flat block separation must agree on this distance.
+    pub(super) fn counted_steps(
+        &mut self,
+        test: I,
+        first: Value,
+        limit: Value,
+        stride: Value,
+        general: super::Block,
+    ) -> Value {
+        let direction = match test {
+            I::SignedLessThan | I::SignedLessThanOrEqual => I::SignedGreaterThan,
+            I::SignedGreaterThan | I::SignedGreaterThanOrEqual => I::SignedLessThan,
+            _ => I::NotEqual,
+        };
+        let valid = self.b.ins().icmp_imm_s(direction, stride, 0);
+        self.loop_test(valid, general);
+        if test == I::NotEqual {
+            let distance = self.b.ins().isub(limit, first);
+            let count = self.b.ins().sdiv(distance, stride);
+            let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, count, 0);
+            let delta = self.b.ins().imul(count, stride);
+            let exact = self.b.ins().icmp(I::Equal, delta, distance);
+            let reachable = self.b.ins().band(positive, exact);
+            self.loop_test(reachable, general);
+            self.b.ins().iadd_imm_s(count, -1)
+        } else {
+            let mut bound = match test {
+                I::SignedLessThan => self.b.ins().iadd_imm_s(limit, -1),
+                I::SignedGreaterThan => self.b.ins().iadd_imm_s(limit, 1),
+                _ => limit,
+            };
+            // A post-tested repeat executes at least once. The same
+            // bound also safely covers a while loop with no iterations.
+            let enter = self.b.ins().icmp(test, first, limit);
+            bound = self.b.ins().select(enter, bound, first);
+            let distance = self.b.ins().isub(bound, first);
+            self.b.ins().sdiv(distance, stride)
+        }
+    }
+
+    pub(super) fn counter_value(&mut self, expr: &Expr) -> Option<(Value, Option<Value>)> {
         if self.integer_expr(expr) {
             Some((self.integer_value(expr)?, None))
         } else {

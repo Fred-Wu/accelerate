@@ -77,6 +77,16 @@ impl Effects {
         self
     }
 
+    pub(in crate::jit) fn without_counter(mut self, id: usize) -> Self {
+        self.written &= !(1 << id);
+        self
+    }
+
+    pub(in crate::jit) fn after(mut self, stmt: &Stmt) -> Self {
+        self.visit(stmt);
+        self
+    }
+
     fn visit(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Set(id, ..) => self.written |= 1 << id,
@@ -91,14 +101,16 @@ impl Effects {
                     self.visit(no);
                 }
             }
-            Stmt::For(id, _, inner) => {
-                self.written |= 1 << id;
+            Stmt::For(_, _, inner) | Stmt::While(_, inner) => {
+                // Nested writes remain visible. A break or next only
+                // transfers control within the loop that owns it.
+                let transfer = self.transfer;
                 self.nested = true;
+                if let Stmt::For(id, ..) = stmt {
+                    self.written |= 1 << id;
+                }
                 self.visit(inner);
-            }
-            Stmt::While(_, inner) => {
-                self.nested = true;
-                self.visit(inner);
+                self.transfer = transfer;
             }
             Stmt::Break | Stmt::Next => self.transfer = true,
             Stmt::Output(_) => {}

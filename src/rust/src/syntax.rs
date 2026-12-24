@@ -8,6 +8,7 @@ mod scalar;
 pub use parse_stats::{StatArg, StatCall};
 pub use scalar::{Scalar, parse_scalar};
 
+#[derive(Clone)]
 pub enum Expr {
     Literal(f64, i32),
     Scalar(usize),
@@ -20,6 +21,7 @@ pub enum Expr {
     Binary(String, Box<Expr>, Box<Expr>),
 }
 
+#[derive(Clone)]
 pub enum Sequence {
     Count(Expr),
     Elements(usize),
@@ -33,6 +35,7 @@ pub enum Sequence {
     },
 }
 
+#[derive(Clone)]
 pub enum Stmt {
     Block(Vec<Stmt>),
     Output(Expr),
