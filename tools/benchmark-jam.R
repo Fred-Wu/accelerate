@@ -41,6 +41,35 @@ counted_blocks <- function(a, x, passes) {
         }
     list(a, i, j)
 }
+interleaved <- function(a, x, passes) {
+    p <- ncol(a)
+    a <- as.numeric(a)
+    for (k in seq_len(passes))
+        for (j in seq_len(p))
+            for (i in seq_along(x))
+                a[(i - 1L) * p + j] <- a[(i - 1L) * p + j] + sqrt(x[i])
+    list(a, i, j)
+}
+suffix <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a))) {
+            i <- j
+            while (i <= nrow(a)) {
+                a[i, j] <- a[i, j] + sqrt(x[i])
+                i <- i + 1L
+            }
+        }
+    list(a, i, j)
+}
+skip <- function(a, x, passes) {
+    for (k in seq_len(passes))
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                if (x[i] <= 0.25) next
+                a[i, j] <- sqrt(x[i]) + a[i, j]
+            }
+    list(a, i, j)
+}
 diagonal <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in seq_len(ncol(a))) {
@@ -161,6 +190,7 @@ results <- rbind(measure("narrow", sweep_columns, 2L), measure("wide", sweep_col
                  measure("short", sweep_columns, 17L, 7L), measure("multiple", multiple),
                  measure("outputs", outputs), measure("blocks", blocks),
                  measure("counted", counted_blocks), measure("diagonal", diagonal),
+                 measure("interleaved", interleaved), measure("suffix", suffix), measure("skip", skip),
                  measure("pressure", four_sums), measure("multi_dots", multi_dots), measure("dots", dots, 17L), measure("varying", varying),
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)

@@ -170,7 +170,7 @@ local({
         stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
     }
 
-    # Cross-column input, loop-carried local and a transfer all need the
+    # Cross-column input, loop-carried local and a divergent exit need the
     # original schedule. Independent work with no reuse keeps its SIMD loop.
     check(function(a, x) {
         for (j in 2L:ncol(a))
@@ -188,7 +188,7 @@ local({
     check(function(a, x) {
         for (j in seq_len(ncol(a)))
             for (i in seq_along(x)) {
-                if (x[i] < 0) break
+                if (i == j) break
                 a[i, j] <- x[i]
             }
         list(a, i, j)
@@ -198,6 +198,95 @@ local({
             for (i in 1L:nrow(a)) a[i, j] <- a[i, j] * 2
         a
     }, a, grouped = FALSE)
+
+    # A shared exit or skip must happen at exactly the same row in each copy.
+    check(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                if (x[i] < 0) next
+                if (x[i] == 0) break
+                a[i, j] <- sqrt(x[i])
+            }
+        list(a, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            i <- 0L
+            repeat {
+                i <- i + 1L
+                if (x[i] < 0) break
+                a[i, j] <- x[i]
+                if (i == length(x)) break
+            }
+        }
+        list(a, i, j)
+    }, a, x)
+    check(function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                if (a[i, j] > 5) u <- a[i, j] * 2 else u <- 0
+                a[i, j] <- x[i] + u
+            }
+        list(a, i, j, u)
+    }, a, x)
+    check(function(a, x) {
+        u <- 1
+        for (j in seq_len(ncol(a)))
+            for (i in seq_along(x)) {
+                if (a[i, j] > 5) u <- a[i, j]
+                a[i, j] <- x[i] + u
+            }
+        list(a, i, j, u)
+    }, a, x, grouped = FALSE)
+
+    # Before processing private rows, verify entry and step alignment.
+    start_at <- function(a, x, starts, by) {
+        for (j in seq_len(ncol(a))) {
+            i <- starts[j]
+            while (i <= nrow(a)) {
+                a[i, j] <- x[i] + a[i, j]
+                i <- i + by
+            }
+        }
+        list(a, i, j)
+    }
+    g <- accelerate(start_at)
+    for (starts in list(1:9, rep(12L, 9L), rep(c(1L, 3L), length.out = 9L))) {
+        for (by in 1:2) {
+            before <- stats(g)
+            eligible <- all(starts <= nrow(a)) && (by == 1L || all(starts %% 2L == 1L))
+            stopifnot(exact(g(a, x, starts, by), start_at(a, x, starts, by)),
+                      (groups(stats(g) - before) > 0) == eligible)
+        }
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 6, stats(g)["retries"] == 0)
+    check(function(a, x) {
+        for (j in 1L:ncol(a)) {
+            i <- j
+            repeat {
+                a[i, j] <- x[i] + a[i, j]
+                i <- i - 1L
+                if (i <= 0L) break
+            }
+        }
+        list(a, i, j)
+    }, a, x)
+
+    # Interleaved vector blocks require distinct residues within the group.
+    interleaved <- function(y, x, pitch) {
+        for (j in 1L:8L)
+            for (i in seq_along(x))
+                y[(i - 1L) * pitch + j] <- x[i] + y[(i - 1L) * pitch + j]
+        list(y, i, j)
+    }
+    g <- accelerate(interleaved)
+    for (p in c(8L, 1L, 8L)) {
+        before <- stats(g)
+        y <- as.numeric(a)
+        stopifnot(exact(g(y, x, p), interleaved(y, x, p)),
+                  (groups(stats(g) - before) > 0) == (p == 8L))
+    }
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 3, stats(g)["retries"] == 0)
 
     # Different directions can meet at just the common endpoint. Preserve
     # each private final index for use by the finalisation statement.

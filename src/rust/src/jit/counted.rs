@@ -54,7 +54,7 @@ struct Counted<'a> {
 }
 
 impl<'a> Counted<'a> {
-    fn parse(test: Option<&'a Expr>, body: &'a Stmt) -> Option<Self> {
+    fn parse(test: Option<&'a Expr>, body: &'a Stmt, sharing: bool) -> Option<Self> {
         let Stmt::Block(stmts) = body else {
             return None;
         };
@@ -98,9 +98,10 @@ impl<'a> Counted<'a> {
             let effects = Effects::inspect(payload);
             let bounds = effects.with_counter(id);
             let mut selectors = Selectors::default();
-            // The nested planner separately rejects transfers out of
-            // the payload. An inner repeat may have its own local break.
-            if (!effects.nested
+            // The shared inner body retains its original test and step.
+            // Turning the loop into a count also needs a safe pre-test.
+            if (!sharing
+                && !effects.nested
                 && effects.transfer
                 && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
                 || effects.writes(id)
@@ -154,7 +155,7 @@ pub(super) fn inner<'a>(
     body: &'a Stmt,
     effects: Effects,
 ) -> Option<Inner<'a>> {
-    let plan = Counted::parse(test, body)?;
+    let plan = Counted::parse(test, body, true)?;
     if !effects.invariant(plan.step.0) || !plan.selectors.0.is_empty() {
         return None;
     }
@@ -193,7 +194,7 @@ pub(super) fn inner<'a>(
 
 impl Emitter<'_, '_> {
     pub(super) fn counted_loop(&mut self, test: Option<&Expr>, body: &Stmt) -> Option<bool> {
-        let Some(plan) = Counted::parse(test, body) else {
+        let Some(plan) = Counted::parse(test, body, false) else {
             return Some(false);
         };
         let Counted {
@@ -226,11 +227,8 @@ impl Emitter<'_, '_> {
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
         // A trailing step exposes the original double on the first
         // iteration. Integer induction would turn -0 into +0.
-        if jam.is_some() && !plan.leading && self.locals[id].kind == DOUBLE {
-            let value = self.b.use_var(self.locals[id].scalar);
-            let bits = self.b.ins().bitcast(super::I64, super::MEM, value);
-            let exact = self.b.ins().icmp_imm_s(I::NotEqual, bits, i64::MIN);
-            self.loop_test(exact, general);
+        if jam.is_some() && !plan.leading {
+            self.check_counter_zero(id, general);
         }
         let (limit, stop_ok) = self.counter_value(stop)?;
         for valid in [start_ok, stop_ok].into_iter().flatten() {
@@ -326,6 +324,15 @@ impl Emitter<'_, '_> {
         self.b.ins().jump(end, &[]);
         self.b.switch_to_block(end);
         Some(true)
+    }
+
+    pub(super) fn check_counter_zero(&mut self, id: usize, resume: super::Block) {
+        if self.locals[id].kind == DOUBLE {
+            let value = self.b.use_var(self.locals[id].scalar);
+            let bits = self.b.ins().bitcast(super::I64, super::MEM, value);
+            let exact = self.b.ins().icmp_imm_s(I::NotEqual, bits, i64::MIN);
+            self.loop_test(exact, resume);
+        }
     }
 
     // Number of steps between the first and last visits. Counted
