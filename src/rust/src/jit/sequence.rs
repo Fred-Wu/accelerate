@@ -53,7 +53,7 @@ impl Emitter<'_, '_> {
         // once lets the body dominate normal exits, including its writes.
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
-        let emit = |this: &mut Self| this.emit_for(id, body, start, len, items);
+        let emit = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
         let body = std::slice::from_ref(body);
         match items {
             Items::Indices {
@@ -77,18 +77,44 @@ impl Emitter<'_, '_> {
     fn emit_for(
         &mut self,
         id: usize,
+        sequence: &Sequence,
         body: &Stmt,
         start: Value,
         len: Value,
         items: Items,
     ) -> Option<()> {
         let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
-        if matches!(items, Items::Indices { last: None, .. })
-            && let Some(plan) = self.update_plan(id, body)
+        if let Items::Indices { stride, .. } = items
+            && let Some(plan) = self.update_plan(id, sequence, body)
         {
-            return self.emit_updates(plan, start, len, ordinary);
+            return self.emit_updates(plan, start, len, stride, ordinary);
         }
-        ordinary(self)
+        let sweep = self.locality_plan(id, std::slice::from_ref(body));
+        let exchange = if sweep.is_none() && matches!(items, Items::Indices { .. }) {
+            self.exchange_outer(id, sequence, body)
+        } else {
+            None
+        };
+        if sweep.is_none() && exchange.is_none() {
+            return ordinary(self);
+        }
+        let fallback = self.b.create_block();
+        let done = self.b.create_block();
+        if let Some(plan) = sweep {
+            self.emit_locality(plan, items, start, len, fallback)?;
+        } else if let Some((k, seq, swapped)) = exchange {
+            let zero = self.b.ins().iconst(I64, 0);
+            let full = self.b.ins().icmp(I::Equal, start, zero);
+            self.loop_test(full, fallback);
+            let (n, passes) = self.sequence(seq)?;
+            self.emit_iterations(k, &swapped, zero, n, passes)?;
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(fallback);
+        ordinary(self)?;
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Some(())
     }
 
     pub(super) fn emit_iterations(
@@ -239,7 +265,7 @@ impl Emitter<'_, '_> {
         self.b.ins().select(use_end, to, value)
     }
 
-    fn index_at(&mut self, first: Value, stride: Value, k: Value) -> Value {
+    pub(super) fn index_at(&mut self, first: Value, stride: Value, k: Value) -> Value {
         let delta = self.b.ins().imul(k, stride);
         self.b.ins().iadd(first, delta)
     }

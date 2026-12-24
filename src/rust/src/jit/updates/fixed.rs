@@ -46,7 +46,7 @@ impl Update<'_> {
             _ => return None,
         };
         let height = prepared_count(self.rows, slots)?;
-        let width = prepared_count(self.repeat?.1, slots)?;
+        let width = prepared_count(self.repeat?.columns, slots)?;
         if !(1..=4).contains(&height) || !(1..=REGISTER_COLUMNS as u64).contains(&width) {
             return None;
         }

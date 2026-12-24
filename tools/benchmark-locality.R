@@ -1,0 +1,159 @@
+# Rscript --vanilla tools/benchmark-locality.R [cached trials]
+# Run in each package installation with the same arguments.
+library(accelerate)
+args <- commandArgs(trailingOnly = TRUE)
+trials <- if (length(args)) as.integer(args[[1L]]) else 11L
+set.seed(123L)
+
+measure <- function(label, f, a, ...) {
+    inputs <- list(a, ...)
+    expected <- do.call(f, inputs)
+    clock <- function() as.numeric(Sys.time())
+    invisible(gc())
+    start <- clock()
+    g <- accelerate(f)
+    result <- do.call(g, inputs)
+    first <- clock() - start
+    exact <- function(x) identical(x, expected, num.eq = FALSE, single.NA = FALSE)
+    stopifnot(exact(result))
+    elapsed <- replicate(trials, {
+        invisible(gc())
+        start <- clock()
+        result <- do.call(g, inputs)
+        time <- clock() - start
+        stopifnot(exact(result))
+        time
+    })
+    s <- accelerate:::loop_stats(g)[[1L]]
+    data.frame(case = label, rows = NROW(a), cols = NCOL(a),
+               first_ms = first * 1000, jit_ms = unname(s["compile_seconds"]) * 1000,
+               cached_ms = median(elapsed) * 1000, iqr_ms = IQR(elapsed) * 1000,
+               runs = unname(s["runs"]), retries = unname(s["retries"]),
+               panels = unname(s["update_panels"]) / (trials + 1L),
+               simd = unname(s["simd_elements"]) / (trials + 1L))
+}
+
+rows_first <- function(a, x) {
+    for (i in seq_len(nrow(a)))
+        for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] - x[i] * 0.5
+    a
+}
+flat <- function(a, x, pitch, columns) {
+    for (i in seq_along(x))
+        for (j in seq_len(columns))
+            a[(j - 1L) * pitch + i] <- a[(j - 1L) * pitch + i] - x[i] * 0.5
+    a
+}
+counted <- function(a, x) {
+    i <- 1
+    while (i <= nrow(a)) {
+        j <- 1
+        while (j <= ncol(a)) {
+            a[i, j] <- a[i, j] - x[i]
+            j <- j + 1
+        }
+        i <- i + 1
+    }
+    a
+}
+diagonal <- function(a) {
+    for (i in 2L:nrow(a))
+        for (j in 2L:ncol(a)) a[i, j] <- a[i - 1L, j - 1L] + 1
+    a
+}
+transpose <- function(a, b) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i]
+    a
+}
+triangle <- function(a, x) {
+    for (i in seq_len(nrow(a)))
+        for (j in i:ncol(a)) a[i, j] <- a[i, j] - x[j]
+    a
+}
+passes <- function(a, x) {
+    for (k in seq_along(x))
+        for (i in seq_along(a)) a[i] <- a[i] * 0.99 + x[k]
+    a
+}
+project <- function(a, x) {
+    for (j in seq_len(ncol(a))) {
+        s <- 0
+        for (t in seq_along(x)) s <- s + x[t] * a[t, j]
+        for (i in seq_along(x)) a[i, j] <- a[i, j] - x[i] * s
+    }
+    a
+}
+
+jk <- function(a, x, y) {
+    for (k in seq_len(ncol(x)))
+        for (i in seq_len(nrow(a)))
+            for (j in seq_len(ncol(a)))
+                a[i, j] <- a[i, j] + x[i, k] * y[j, k]
+    a
+}
+kj <- function(a, x, y) {
+    for (k in seq_len(ncol(x)))
+        for (i in seq_len(nrow(a)))
+            for (j in seq_len(ncol(a)))
+                a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+    a
+}
+
+ki <- function(a, x, y) {
+    for (i in seq_len(nrow(a)))
+        for (k in seq_len(nrow(x)))
+            for (j in seq_len(ncol(a)))
+                a[i, j] <- a[i, j] + x[k, i] * y[k, j]
+    a
+}
+
+broadcast <- function(a, y) {
+    for (i in seq_len(nrow(a)))
+        for (k in seq_len(nrow(y)))
+            for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] + y[k, j]
+    a
+}
+descending <- function(a, x, y) {
+    for (i in seq_len(nrow(a)))
+        for (k in nrow(y):1L)
+            for (j in seq_len(ncol(a)))
+                a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+    a
+}
+dots <- function(a, x, y) {
+    for (i in seq_len(nrow(a)))
+        for (j in seq_len(ncol(a))) {
+            s <- 0
+            for (k in seq_len(nrow(x))) s <- s + x[k, i] * y[k, j]
+            a[i, j] <- s
+        }
+    a
+}
+
+square <- matrix(rnorm(1024L^2), 1024L)
+tall <- matrix(rnorm(131073L * 8L), 131073L)
+wide <- matrix(rnorm(33L * 32768L), 33L)
+a <- matrix(0, 513L, 17L)
+x <- matrix(rnorm(513L * 256L), 513L)
+y <- matrix(rnorm(17L * 256L), 17L)
+panel <- square[1:512, 1:512]
+input <- square[1:32, 1:512]
+print(rbind(
+    measure("rows first", rows_first, square, square[, 1L]),
+    measure("rows first", rows_first, tall, tall[, 1L]),
+    measure("rows first", rows_first, wide, wide[, 1L]),
+    measure("flat", flat, as.vector(square), square[, 1L], 1024L, 1024L),
+    measure("counted", counted, square, square[, 1L]),
+    measure("diagonal", diagonal, square),
+    measure("transpose", transpose, square, square),
+    measure("triangle", triangle, square, square[, 1L]),
+    measure("passes", passes, as.vector(square), runif(16L)),
+    measure("project", project, tall, tall[, 1L]),
+    measure("y[j, k]", jk, a, x, y),
+    measure("y[k, j]", kj, a, x, t(y)),
+    measure("x[k, i]", ki, a, t(x), t(y)),
+    measure("broadcast", broadcast, panel, input),
+    measure("descending", descending, panel, t(input), input),
+    measure("dot products", dots, panel, input, input)
+), digits = 4, row.names = FALSE)

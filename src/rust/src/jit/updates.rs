@@ -3,6 +3,7 @@
 mod fixed;
 mod registers;
 
+use super::sequence::Items;
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
 use crate::jit::{
@@ -14,8 +15,8 @@ use std::mem::offset_of;
 
 // A 4-column panel of 512 doubles per column occupies 16 KiB. For a
 // single sweep only a row input is reused, so keep longer contiguous runs.
-const PANEL_ROWS: i64 = 512;
-const BLOCK_ROWS: i64 = 32_768;
+pub(super) const PANEL_ROWS: i64 = 512;
+pub(super) const BLOCK_ROWS: i64 = 32_768;
 const COLUMNS: i64 = 4;
 const REGISTER_ROWS: i64 = 2;
 // Bound the size of the straight-line code. Wider y[j,k] also benefits
@@ -30,7 +31,9 @@ const PASS_BATCH: i64 = 8;
 enum Source {
     Row,
     Column,
+    Pass,
     RowByPass,
+    PassByRow,
     ColumnByPass,
     PassByColumn,
     Cell,
@@ -44,13 +47,22 @@ struct Passes {
     end: Value,
 }
 
+#[derive(Clone, Copy)]
+struct Repeat<'a> {
+    id: usize,
+    columns: &'a Sequence,
+    passes: &'a Sequence,
+    moved: bool,
+    inner: usize,
+}
+
 pub(super) struct Update<'a> {
     i: usize,
     j: usize,
     dst: usize,
     rows: &'a Sequence,
     selectors: Selectors<'a>,
-    repeat: Option<(usize, &'a Sequence)>,
+    repeat: Option<Repeat<'a>>,
     prefix: &'a [Stmt],
     store: &'a Stmt,
     sources: Vec<Option<Source>>,
@@ -58,7 +70,7 @@ pub(super) struct Update<'a> {
     block_rows: bool,
 }
 
-fn statements(stmt: &Stmt) -> &[Stmt] {
+pub(super) fn statements(stmt: &Stmt) -> &[Stmt] {
     match stmt {
         Stmt::Block(stmts) => stmts,
         _ => std::slice::from_ref(stmt),
@@ -115,13 +127,34 @@ impl UpdateShape {
     }
 }
 
+// Only one-based integer sequences can use the rectangular kernels.
+// The direction of a colon range is checked on each invocation.
+fn count_limit(seq: &Sequence) -> Option<&Expr> {
+    match seq {
+        Sequence::Count(n) => Some(n),
+        Sequence::Range(from, to)
+        | Sequence::Seq {
+            from, to, by: None, ..
+        } if super::bounds::literal(from) == Some(1) => Some(to),
+        Sequence::Seq {
+            from,
+            to,
+            by: Some(step),
+            ..
+        } if super::bounds::literal(from) == Some(1) && super::bounds::literal(step) == Some(1) => {
+            Some(to)
+        }
+        _ => None,
+    }
+}
+
 // Estimate from prepared values only. Evaluating a computed bound here
 // would duplicate work and could change R's evaluation order.
 fn prepared_count(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
-    match seq {
-        Sequence::Count(Expr::Literal(n, _)) => Some(*n as u64),
-        Sequence::Count(Expr::Scalar(id)) => Some(slots[*id].scalar as u64),
-        Sequence::Count(Expr::Size(op, id)) => match op.as_str() {
+    match count_limit(seq)? {
+        Expr::Literal(n, _) => Some(*n as u64),
+        Expr::Scalar(id) => Some(slots[*id].scalar as u64),
+        Expr::Size(op, id) => match op.as_str() {
             "length" => Some(slots[*id].len as u64),
             "nrow" => Some(slots[*id].rows as u64),
             "ncol" => Some(slots[*id].cols as u64),
@@ -157,10 +190,12 @@ impl Emitter<'_, '_> {
         let Stmt::For(id, outer @ Sequence::Count(_), body) = stmt else {
             return false;
         };
-        let Some(plan) = self.update_plan(*id, body) else {
+        let Some(plan) = self.update_plan(*id, outer, body) else {
             return false;
         };
-        let columns = plan.repeat.map(|(_, seq)| seq);
+        let (outer, columns) = plan
+            .repeat
+            .map_or((outer, None), |r| (r.passes, Some(r.columns)));
         update_shape(outer, columns, plan.rows, slots)
             .is_some_and(|shape| shape.assignments() <= shape.compact_limit())
     }
@@ -212,41 +247,94 @@ impl Emitter<'_, '_> {
         Some((Some(*t), block_rows))
     }
 
-    pub(super) fn update_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Update<'a>> {
+    pub(super) fn update_plan<'a>(
+        &self,
+        outer: usize,
+        seq: &'a Sequence,
+        body: &'a Stmt,
+    ) -> Option<Update<'a>> {
         if self.compact_updates || self.checked_path || self.counts.is_some() {
             return None;
         }
-        let effects = Effects::inspect(statements(body)).with_counter(j);
-        // Interchange a third, outer loop only for a perfect rectangle.
-        // Every cell still visits its sequence of updates in source order.
-        let (j, body, repeat) = match statements(body) {
-            [Stmt::For(col, columns @ Sequence::Count(_), inner)]
-                if matches!(statements(inner), [Stmt::For(..)]) =>
-            {
-                (*col, inner.as_ref(), Some((j, columns)))
+        let effects = Effects::inspect(statements(body)).with_counter(outer);
+        // Only a perfect three-loop rectangle can move its pass loop.
+        let (body, middle) = match statements(body) {
+            [Stmt::For(id, n, inner)] if matches!(statements(inner), [Stmt::For(..)]) => {
+                (inner.as_ref(), Some((*id, n)))
             }
-            _ => (j, body, None),
+            _ => (body, None),
         };
         let (inner, prefix) = statements(body).split_last()?;
-        let Stmt::For(i, rows @ Sequence::Count(limit), store) = inner else {
+        let Stmt::For(id, n, store) = inner else {
             return None;
         };
         let [stmt @ Stmt::Set(dst, at, _)] = statements(store) else {
             return None;
         };
-        let (i, dst) = (*i, *dst);
-        if !cell(at, i, j) || self.locals[dst].kind != DOUBLE {
+        let [Expr::Scalar(i), Expr::Scalar(j)] = at.as_slice() else {
+            return None;
+        };
+        let (i, j, dst) = (*i, *j, *dst);
+        if i == j || self.locals[dst].kind != DOUBLE {
             return None;
         }
-
-        let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
-        let pass = repeat.map(|(k, _)| k);
         let mut selectors = Selectors::default();
-        if !selectors.collect(effects, limit)
-            || matches!(repeat, Some((_, Sequence::Count(p))) if !selectors.collect(effects, p))
-        {
+        if !selectors.collect(effects, count_limit(n)?) {
             return None;
         }
+        // The two destination subscripts identify the physical axes.
+        // Each cell visits the remaining axis in its original order.
+        let (rows, repeat) = if let Some((mid, m)) = middle {
+            count_limit(seq)?;
+            if !selectors.collect(effects, count_limit(m)?) {
+                return None;
+            }
+            let axes = [(outer, seq), (mid, m), (*id, n)];
+            // seq.default with an explicit step preserves double
+            // arguments. Its final R binding must remain a double.
+            for (_, axis) in axes {
+                if let Sequence::Seq {
+                    from,
+                    to,
+                    by: Some(by),
+                    seq_int: false,
+                    ..
+                } = axis
+                    && ![from, to, by]
+                        .iter()
+                        .all(|x| self.integer_expr(x) || matches!(x, Expr::Size(..)))
+                {
+                    return None;
+                }
+            }
+            let axis = |name| axes.iter().find(|(k, _)| *k == name).map(|&(_, s)| s);
+            let (k, passes) = axes.into_iter().find(|&(k, _)| k != i && k != j)?;
+            let moved = k != outer;
+            // A relocated outer count must still describe the same
+            // rectangle. Only replay invariant, side-effect-free bounds.
+            if moved && (!selectors.0.is_empty() || !super::jam::fixed_sequence(seq, effects)) {
+                return None;
+            }
+            (
+                axis(i)?,
+                Some(Repeat {
+                    id: k,
+                    columns: axis(j)?,
+                    passes,
+                    moved,
+                    inner: *id,
+                }),
+            )
+        } else if i == *id
+            && j == outer
+            && matches!((seq, n), (Sequence::Count(_), Sequence::Count(_)))
+        {
+            (n, None)
+        } else {
+            return None;
+        };
+        let (temp, block_rows) = self.column_setup(prefix, i, j, dst)?;
+        let pass = repeat.map(|r| r.id);
         let mut sources = vec![None; self.locals.len()];
         let pairs = simd::Plan::analyze(
             sources.len(),
@@ -267,9 +355,11 @@ impl Emitter<'_, '_> {
                     [] if self.locals[id].index.is_none() => Source::Scalar,
                     [Expr::Scalar(r)] if *r == i && id != dst => Source::Row,
                     [Expr::Scalar(c)] if *c == j && id != dst => Source::Column,
+                    [Expr::Scalar(k)] if Some(*k) == pass && id != dst => Source::Pass,
                     _ if cell(at, i, j) => Source::Cell,
                     [Expr::Scalar(r), Expr::Scalar(c)] if id != dst => match pass {
                         Some(k) if *r == i && *c == k => Source::RowByPass,
+                        Some(k) if *r == k && *c == i => Source::PassByRow,
                         Some(k) if *r == j && *c == k => Source::ColumnByPass,
                         Some(k) if *r == k && *c == j => Source::PassByColumn,
                         _ => return None,
@@ -283,10 +373,20 @@ impl Emitter<'_, '_> {
                     .then_some(id)
             },
         )?;
-        if !sources
-            .iter()
-            .any(|x| matches!(x, Some(Source::Row | Source::RowByPass)))
-            || (repeat.is_some() && sources[dst] != Some(Source::Cell))
+        // A single sweep needs a reusable row input. Repeated sweeps
+        // also reuse the output panel when every row gets the same value.
+        if (repeat.is_none() && !sources.contains(&Some(Source::Row)))
+            || (repeat.is_some() && sources[dst].is_some_and(|s| s != Source::Cell))
+        {
+            return None;
+        }
+        // When both inputs already stream along the innermost pass,
+        // keep the grouped dot products instead of gathering x[k, i].
+        if repeat.is_some_and(|r| r.inner == r.id)
+            && sources.contains(&Some(Source::PassByRow))
+            && sources.contains(&Some(Source::PassByColumn))
+            && !sources.contains(&Some(Source::RowByPass))
+            && !sources.contains(&Some(Source::ColumnByPass))
         {
             return None;
         }
@@ -305,31 +405,83 @@ impl Emitter<'_, '_> {
         })
     }
 
+    fn update_count(&mut self, seq: &Sequence, fallback: Option<super::Block>) -> Option<Value> {
+        let (n, Items::Indices { stride, .. }) = self.sequence(seq)? else {
+            return None;
+        };
+        if !matches!(seq, Sequence::Count(_)) {
+            let ascending = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
+            self.loop_test(ascending, fallback?);
+        }
+        Some(n)
+    }
+
     pub(super) fn emit_updates(
         &mut self,
         mut plan: Update,
         start: Value,
         len: Value,
+        stride: Value,
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let zero = self.b.ins().iconst(I64, 0);
-        let (start, len, pass) = if let Some((k, columns)) = plan.repeat {
+        // For a short, wide output, a contiguous column input or
+        // register-resident inner sum is cheaper than many tiny panels.
+        let short_limit = plan.repeat.and_then(|r| {
+            if r.inner == plan.j {
+                Some(3)
+            } else if r.inner == r.id {
+                // A contiguous pass loop already packs the reduction.
+                // Short strips lose that benefit on the odd row.
+                Some(if plan.sources.contains(&Some(Source::PassByColumn)) {
+                    super::locality::MIN_ROWS - 1
+                } else {
+                    4
+                })
+            } else {
+                None
+            }
+        });
+        let ranges = plan.repeat.is_some_and(|r| {
+            [r.passes, r.columns, plan.rows]
+                .iter()
+                .any(|s| !matches!(s, Sequence::Count(_)))
+        });
+        let overlap = (ranges
+            || !plan.selectors.0.is_empty()
+            || plan.repeat.is_some_and(|r| r.moved)
+            || short_limit.is_some())
+        .then(|| self.b.create_block());
+        if ranges {
+            let ascending = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
+            self.loop_test(ascending, overlap?);
+        }
+        let (start, len, pass) = if let Some(r) = plan.repeat {
+            let end = if r.moved {
+                // A resumed search can start in the middle of a row or
+                // column range. The original traversal owns that suffix.
+                let full = self.b.ins().icmp(I::Equal, start, zero);
+                self.loop_test(full, overlap?);
+                self.update_count(r.passes, overlap)?
+            } else {
+                len
+            };
             (
                 zero,
-                self.sequence_len(columns)?,
+                self.update_count(r.columns, overlap)?,
                 Some(Passes {
-                    id: k,
+                    id: r.id,
                     start,
-                    end: len,
+                    end,
                 }),
             )
         } else {
             (start, len, None)
         };
-        let (rows, join) = if plan.selectors.0.is_empty() {
-            (self.sequence_len(plan.rows)?, None)
+        let rows = if plan.selectors.0.is_empty() {
+            self.update_count(plan.rows, overlap)?
         } else {
-            let overlap = self.b.create_block();
+            let overlap = overlap?;
             // The prefix can replace an invalid count before R reads it.
             // Failed speculative reads must resume the original column loop.
             let bail = std::mem::replace(&mut self.bail, overlap);
@@ -339,33 +491,46 @@ impl Emitter<'_, '_> {
                 }
                 _ => None,
             };
-            let rows = self.sequence_len(plan.rows)?;
+            let rows = self.update_count(plan.rows, Some(overlap))?;
             let clear = plan
                 .selectors
                 .outside(self, plan.dst, rows, start..len, extra_row)??;
             self.bail = bail;
-            let fast = self.b.create_block();
-            let join = self.b.create_block();
-            self.b.ins().brif(clear, fast, &[], overlap, &[]);
-            self.b.switch_to_block(overlap);
-            fallback(self)?;
-            self.b.ins().jump(join, &[]);
-            self.b.switch_to_block(fast);
-            (rows, Some(join))
+            self.loop_test(clear, overlap);
+            rows
         };
+        if let Some(limit) = short_limit {
+            let tall = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, rows, limit);
+            let narrow = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedLessThanOrEqual, len, REGISTER_COLUMNS);
+            let mut profitable = self.b.ins().bor(tall, narrow);
+            if plan.repeat.is_some_and(|r| r.inner == plan.j)
+                && plan.sources.contains(&Some(Source::PassByColumn))
+            {
+                let reuse = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(I::UnsignedGreaterThan, pass?.end, 4);
+                profitable = self.b.ins().bor(profitable, reuse);
+            }
+            self.loop_test(profitable, overlap?);
+        }
         self.matrix_span(plan.dst, rows, len);
         for (id, source) in plan.sources.iter().enumerate() {
             match source {
                 Some(Source::Cell) if id != plan.dst => self.matrix_span(id, rows, len),
                 Some(Source::RowByPass) => self.matrix_span(id, rows, pass?.end),
+                Some(Source::PassByRow) => self.matrix_span(id, pass?.end, rows),
                 Some(Source::ColumnByPass) => self.matrix_span(id, len, pass?.end),
                 Some(Source::PassByColumn) => self.matrix_span(id, pass?.end, len),
-                Some(Source::Row | Source::Column) => {
+                Some(Source::Row | Source::Column | Source::Pass) => {
                     self.read(id);
-                    let n = if *source == Some(Source::Row) {
-                        rows
-                    } else {
-                        len
+                    let n = match source {
+                        Some(Source::Row) => rows,
+                        Some(Source::Pass) => pass?.end,
+                        _ => len,
                     };
                     let size = self.dim(id, offset_of!(Slot, len));
                     let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, n, size);
@@ -389,7 +554,11 @@ impl Emitter<'_, '_> {
                 .b
                 .ins()
                 .icmp_imm_s(I::UnsignedLessThanOrEqual, len, REGISTER_COLUMNS);
-            let fits = self.b.ins().band(short, narrow);
+            let fits = if plan.sources.contains(&Some(Source::PassByColumn)) {
+                short
+            } else {
+                self.b.ins().band(short, narrow)
+            };
             let blocked = self.b.create_block();
             self.loop_test(fits, blocked);
             self.add_count(self.register_columns, len);
@@ -425,7 +594,11 @@ impl Emitter<'_, '_> {
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
         self.assign_integer(plan.j, len)?;
-        if let Some(join) = join {
+        if let Some(overlap) = overlap {
+            let join = self.b.create_block();
+            self.b.ins().jump(join, &[]);
+            self.b.switch_to_block(overlap);
+            fallback(self)?;
             self.b.ins().jump(join, &[]);
             self.b.switch_to_block(join);
         }
@@ -441,7 +614,12 @@ impl Emitter<'_, '_> {
         full: Value,
         passes: Value,
     ) -> (Value, Value) {
-        let mut height = self.b.ins().iconst(I64, PANEL_ROWS);
+        let strip = if plan.sources.contains(&Some(Source::PassByRow)) {
+            SHORT_ROWS
+        } else {
+            PANEL_ROWS
+        };
+        let mut height = self.b.ins().iconst(I64, strip);
         let mut step = passes;
         if plan.sources.contains(&Some(Source::ColumnByPass)) {
             // Revisit adjacent j values before striding through too many
@@ -536,6 +714,7 @@ impl Emitter<'_, '_> {
                 Source::ColumnByPass => self.matrix_address(id, j, pass?),
                 Source::PassByColumn => self.matrix_address(id, pass?, j),
                 Source::Column => self.element_address(id, j),
+                Source::Pass => self.element_address(id, pass?),
                 _ => return None,
             };
             self.load_cells(Cells::Scalar(addr, 0))
@@ -572,7 +751,7 @@ impl Emitter<'_, '_> {
                         base: self.column_base(id, j),
                         pitch: None,
                     }),
-                    None | Some(Source::Row | Source::RowByPass) => continue,
+                    None | Some(Source::Row | Source::RowByPass | Source::PassByRow) => continue,
                     Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
                 };
                 inputs.push((id, input));
@@ -597,14 +776,17 @@ impl Emitter<'_, '_> {
         self.pair_range(first, even, 1, |this, i| {
             let bytes = this.b.ins().imul_imm_s(i, 8);
             for (id, source) in plan.sources.iter().enumerate() {
-                if matches!(source, Some(Source::Row | Source::RowByPass)) {
-                    let addr = if *source == Some(Source::Row) {
-                        this.element_address(id, i)
-                    } else {
-                        this.matrix_address(id, i, pass?)
-                    };
-                    plan.pairs.inputs[id] = Input::Packed(this.load_cells(Cells::Pair(addr, 0)));
-                }
+                let cells = match source {
+                    Some(Source::Row) => Cells::Pair(this.element_address(id, i), 0),
+                    Some(Source::RowByPass) => Cells::Pair(this.matrix_address(id, i, pass?), 0),
+                    Some(Source::PassByRow) => {
+                        let addr = this.matrix_address(id, pass?, i);
+                        let pitch = this.dim(id, offset_of!(Slot, rows));
+                        Cells::Strided(addr, this.b.ins().imul_imm_s(pitch, 8))
+                    }
+                    _ => continue,
+                };
+                plan.pairs.inputs[id] = Input::Packed(this.load_cells(cells));
             }
             for (base, inputs) in &columns {
                 for &(id, input) in inputs {

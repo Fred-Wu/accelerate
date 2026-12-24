@@ -8,6 +8,7 @@ mod integer;
 mod interrupt;
 mod jam;
 mod lanes;
+mod locality;
 mod map;
 mod offsets;
 mod range;
@@ -269,6 +270,7 @@ struct Emitter<'a, 'b> {
     locals: Vec<Local>,
     prechecked: Vec<bounds::Access>,
     checked_path: bool,
+    panel: jam::Panel,
     offsets: offsets::Offsets,
     run: Value,
     check: FuncRef,
@@ -366,6 +368,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             locals,
             prechecked: Vec::new(),
             checked_path: false,
+            panel: jam::Panel::default(),
             offsets: offsets::Offsets::default(),
             run,
             check,

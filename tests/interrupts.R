@@ -201,3 +201,26 @@ local({
     after <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(after["kernels"] == 1, after["runs"] == 4, after["retries"] == 0)
 })
+
+# Interrupt a repeated row strip after warming the same kernel.
+local({
+    f <- function(x, n) {
+        for (k in seq_len(n))
+            for (i in seq_along(x)) x[i] <- x[i] * 0.99 + 1
+        x
+    }
+    g <- accelerate(f)
+    x <- numeric(1025L)
+    run <- function(n) {
+        force(n)
+        g(x, n)
+    }
+    expected <- f(x, 4L)
+    for (trial in 1:3) stopifnot(identical(run(4L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    result <- limited(run, 500000L)
+    stopifnot(before["update_panels"] == 9, inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              identical(x, numeric(1025L)), identical(before, accelerate:::loop_stats(g)[[1L]]),
+              identical(run(4L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+})

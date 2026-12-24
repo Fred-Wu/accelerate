@@ -144,10 +144,26 @@ impl Emitter<'_, '_> {
 
         let update = |this: &mut Self, k| {
             for (id, src) in plan.sources.iter().copied().enumerate() {
-                if src == Some(Source::RowByPass) {
-                    let addr = this.column_base(id, k);
-                    plan.pairs.inputs[id] = Input::Packed(this.shared_rows(addr, lanes));
-                }
+                let row = match src {
+                    Some(Source::Pass) => this.column_value(Source::Pass, id, zero, Some(k))?,
+                    Some(Source::RowByPass) => {
+                        let addr = this.column_base(id, k);
+                        this.shared_rows(addr, lanes)
+                    }
+                    Some(Source::PassByRow) => {
+                        let addr = this.element_address(id, k);
+                        // The second row of x[k, i] is one input column away.
+                        let pitch = this.dim(id, offset_of!(Slot, rows));
+                        let stride = match lanes {
+                            Lanes::Columns => zero,
+                            Lanes::Rows => this.b.ins().imul_imm_s(pitch, 8),
+                            Lanes::Tail(bytes) => this.b.ins().imul(pitch, bytes),
+                        };
+                        this.load_cells(Cells::Strided(addr, stride))
+                    }
+                    _ => continue,
+                };
+                plan.pairs.inputs[id] = Input::Packed(row);
             }
             for &(j, acc, ref fixed) in &groups {
                 for &(id, value) in fixed {

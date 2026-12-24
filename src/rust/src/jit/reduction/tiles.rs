@@ -20,6 +20,14 @@ pub(in crate::jit) struct Plan<'a> {
     selectors: Selectors<'a>,
 }
 
+impl Plan<'_> {
+    pub(in crate::jit) fn independent_rectangle(&self) -> bool {
+        !self.triangular
+            && self.selectors.0.is_empty()
+            && ![self.left, self.right].contains(&self.group.output.id)
+    }
+}
+
 pub(in crate::jit) struct Tiles<'a> {
     plan: Plan<'a>,
     rows: Value,
