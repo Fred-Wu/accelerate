@@ -37,7 +37,7 @@ impl Usage {
 struct Access {
     id: usize,
     location: Location,
-    partition: Option<(usize, usize)>,
+    partition: Option<(usize, super::jam::Slice)>,
     usage: Usage,
     gather: Option<usize>,
 }
@@ -45,7 +45,7 @@ struct Access {
 impl Access {
     fn separate(&self, other: &Self) -> bool {
         self.id != other.id
-            || matches!((self.partition, other.partition),
+            || matches!((&self.partition, &other.partition),
             (Some((axis, p)), Some((other, q))) if axis == other && p != q)
     }
 }

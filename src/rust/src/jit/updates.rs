@@ -641,6 +641,26 @@ impl Emitter<'_, '_> {
             height = self.b.ins().select(stream, rows, height);
             step = self.b.ins().select(stream, one, step);
         }
+        // A register tile walks k first. Small pitches stream well, but
+        // long strides can evict the next row pair before it is reused.
+        // Check the physical pitch even for a short logical rectangle.
+        let mut pitch = None;
+        for (id, source) in plan.sources.iter().enumerate() {
+            if matches!(source, Some(Source::RowByPass | Source::ColumnByPass)) {
+                let n = self.dim(id, offset_of!(Slot, rows));
+                pitch = Some(pitch.map_or(n, |prev| self.b.ins().umax(prev, n)));
+            }
+        }
+        if let Some(pitch) = pitch
+            && plan.sources[plan.dst] == Some(Source::Cell)
+        {
+            let grouped = self.b.ins().icmp_imm_s(I::NotEqual, full, 0);
+            let strided = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, pitch, 32);
+            let use_batches = self.b.ins().band(grouped, strided);
+            let cap = self.b.ins().iconst(I64, HOST.passes);
+            let limited = self.b.ins().umin(step, cap);
+            step = self.b.ins().select(use_batches, limited, step);
+        }
         (height, step)
     }
 
@@ -672,9 +692,19 @@ impl Emitter<'_, '_> {
             this.count_one(this.blocked_panels);
 
             if let Some(pass) = pass {
+                let begin = if width == COLUMNS && plan.sources[plan.dst] == Some(Source::Cell) {
+                    this.register_panel(plan, pass, column, first, end)?
+                } else {
+                    first
+                };
+                let done = this.b.create_block();
+                let more = this.b.ins().icmp(I::UnsignedLessThan, begin, end);
+                this.loop_test(more, done);
                 this.each_pass(pass, |this, k| {
-                    this.update_panel(plan, first, end, column, width, Some(k))
+                    this.update_panel(plan, begin, end, column, width, Some(k))
                 })?;
+                this.b.ins().jump(done, &[]);
+                this.b.switch_to_block(done);
             } else {
                 this.update_panel(plan, first, end, column, width, None)?;
             }
@@ -792,7 +822,7 @@ impl Emitter<'_, '_> {
                 for &(id, input) in inputs {
                     plan.pairs.inputs[id] = input;
                 }
-                let values = this.packed_values(&plan.pairs, i)?;
+                let values = this.packed_body(&plan.pairs, i, None, false)?;
                 let result = this.scalar_value(values[plan.dst]);
                 let addr = this.b.ins().iadd(*base, bytes);
                 this.store_cells(Cells::Pair(addr, 0), result);

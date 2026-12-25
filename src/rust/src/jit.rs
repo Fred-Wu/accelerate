@@ -304,7 +304,7 @@ struct Emitter<'a, 'b> {
     drawing: Variable,
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
-    lane_mask: Option<Variable>,
+    lane_mask: Option<lanes::Validity>,
     packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,

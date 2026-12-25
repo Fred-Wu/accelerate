@@ -38,19 +38,36 @@ enum Phase<'a> {
 #[derive(Default)]
 pub(super) struct Panel {
     indices: u64,
+    excluded: Vec<Extent>,
     pub revisit: bool,
 }
 
+#[derive(PartialEq)]
+pub(super) enum Slice {
+    Lane(usize),
+    Outside,
+}
+
 impl Panel {
-    pub(super) fn partition(&self, at: &[Expr]) -> Option<(usize, usize)> {
-        let [row, col] = at else { return None };
-        [row, col]
-            .into_iter()
-            .enumerate()
-            .find_map(|(axis, x)| match x {
-                Expr::Scalar(i) if self.indices & (1 << i) != 0 => Some((axis, *i)),
-                _ => None,
-            })
+    pub(super) fn partition(&self, at: &[Expr]) -> Option<(usize, Slice)> {
+        let [_, _] = at else { return None };
+        for (axis, x) in at.iter().enumerate() {
+            if let Expr::Scalar(i) = x
+                && self.indices & (1 << i) != 0
+            {
+                return Some((axis, Slice::Lane(*i)));
+            }
+        }
+        // Two outside selectors may coincide. They are distinct only
+        // from a guarded lane on the same matrix axis.
+        if self.excluded.is_empty() {
+            return None;
+        }
+        at.iter().enumerate().find_map(|(axis, x)| {
+            self.excluded
+                .contains(&extent(x)?)
+                .then_some((axis, Slice::Outside))
+        })
     }
 }
 
@@ -1287,8 +1304,8 @@ impl Emitter<'_, '_> {
         // original loop at this group, including a non-monotone sequence.
         let excluded: Vec<_> = plan
             .excluded
-            .into_iter()
-            .map(|(source, shift)| {
+            .iter()
+            .map(|&(source, shift)| {
                 let value = self.extent_value(source, done);
                 self.b.ins().iadd_imm_s(value, -shift)
             })
@@ -1362,6 +1379,13 @@ impl Emitter<'_, '_> {
         }
         let zero = self.b.ins().iconst(I64, 0);
         self.panel.indices = plan.counters.iter().fold(0u64, |mask, id| mask | (1 << id));
+        // The guard excludes the source from each counter plus its shift.
+        // Only an unshifted comparison proves separation from a bare counter.
+        self.panel.excluded = plan
+            .excluded
+            .into_iter()
+            .filter_map(|(source, shift)| (shift == 0).then_some(source))
+            .collect();
         // Loops inside a shared branch or a deeper nest are copied into
         // the group. Keep each one's own estimate through that copy.
         let original = self.visits.len();

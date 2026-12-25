@@ -94,6 +94,38 @@ impl Emitter<'_, '_> {
         })
     }
 
+    fn group_cells(&mut self, id: usize, row: Value, j: Value, lanes: Lanes) -> Cells {
+        let base = self.matrix_address(id, row, j);
+        match lanes {
+            Lanes::Rows => Cells::Pair(base, 0),
+            _ => Cells::Strided(base, self.lane_stride(id, lanes)),
+        }
+    }
+
+    // A group of four row pairs stays live through each batch. Return
+    // the first unprocessed row for the ordinary panel traversal.
+    pub(super) fn register_panel(
+        &mut self,
+        plan: &mut Update,
+        pass: Passes,
+        column: Value,
+        first: Value,
+        end: Value,
+    ) -> Option<Value> {
+        let even = self.b.ins().band_imm_s(end, -2);
+        let passes = self.b.ins().isub(pass.end, pass.start);
+        let enough =
+            self.b
+                .ins()
+                .icmp_imm_s(I::UnsignedGreaterThanOrEqual, passes, super::PASS_BATCH);
+        let split = self.b.ins().select(enough, even, first);
+        self.for_range(first, split, 2, |this, row| {
+            this.count_one(this.reduction_tiles);
+            this.register_group(plan, pass, column, Lanes::Rows, COLUMNS, row)
+        })?;
+        Some(split)
+    }
+
     fn register_group(
         &mut self,
         plan: &mut Update,
@@ -101,28 +133,27 @@ impl Emitter<'_, '_> {
         first: Value,
         lanes: Lanes,
         width: i64,
-        zero: Value,
+        row: Value,
     ) -> Option<()> {
         let step = if matches!(lanes, Lanes::Columns) {
             2
         } else {
             1
         };
-        let stride = self.lane_stride(plan.dst, lanes);
+        let zero = self.b.ins().iconst(I64, 0);
         let mut groups = Vec::new();
         for c in (0..width).step_by(step) {
             let j = self.b.ins().iadd_imm_s(first, c);
-            let dst = self.column_base(plan.dst, j);
-            let acc = self.accumulator(Cells::Strided(dst, stride));
+            let dst = self.group_cells(plan.dst, row, j, lanes);
+            let acc = self.accumulator(dst);
             self.resume_accumulator(acc);
             // Capture pass-invariant inputs separately for each accumulator.
             let mut fixed = Vec::new();
             for (id, src) in plan.sources.iter().copied().enumerate() {
                 let value = match src {
                     Some(Source::Cell) if id != plan.dst => {
-                        let base = self.column_base(id, j);
-                        let bytes = self.lane_stride(id, lanes);
-                        self.load_cells(Cells::Strided(base, bytes))
+                        let cells = self.group_cells(id, row, j, lanes);
+                        self.load_cells(cells)
                     }
                     Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
                         let addr = self.element_address(id, j);
@@ -132,7 +163,7 @@ impl Emitter<'_, '_> {
                         self.column_value(s, id, j, None)?
                     }
                     Some(Source::Row) => {
-                        let addr = self.element_address(id, zero);
+                        let addr = self.element_address(id, row);
                         self.shared_rows(addr, lanes)
                     }
                     _ => continue,
@@ -142,16 +173,20 @@ impl Emitter<'_, '_> {
             groups.push((j, acc, fixed));
         }
 
+        // update_plan admits only NaN-propagating double arithmetic.
+        // If each pass consumes the preceding cell, the final guard
+        // covers every pass. A blind store can erase an earlier NaN.
+        let recurrence = plan.sources[plan.dst] == Some(Source::Cell);
         let update = |this: &mut Self, k| {
             for (id, src) in plan.sources.iter().copied().enumerate() {
-                let row = match src {
+                let input = match src {
                     Some(Source::Pass) => this.column_value(Source::Pass, id, zero, Some(k))?,
                     Some(Source::RowByPass) => {
-                        let addr = this.column_base(id, k);
+                        let addr = this.matrix_address(id, row, k);
                         this.shared_rows(addr, lanes)
                     }
                     Some(Source::PassByRow) => {
-                        let addr = this.element_address(id, k);
+                        let addr = this.matrix_address(id, k, row);
                         // The second row of x[k, i] is one input column away.
                         let pitch = this.dim(id, offset_of!(Slot, rows));
                         let stride = match lanes {
@@ -163,7 +198,7 @@ impl Emitter<'_, '_> {
                     }
                     _ => continue,
                 };
-                plan.pairs.inputs[id] = Input::Packed(row);
+                plan.pairs.inputs[id] = Input::Packed(input);
             }
             for &(j, acc, ref fixed) in &groups {
                 for &(id, value) in fixed {
@@ -188,7 +223,7 @@ impl Emitter<'_, '_> {
                     };
                     plan.pairs.inputs[id] = Input::Packed(value);
                 }
-                let values = this.packed_values(&plan.pairs, zero)?;
+                let values = this.packed_body(&plan.pairs, zero, None, recurrence)?;
                 let result = this.scalar_value(values[plan.dst]);
                 this.b.def_var(acc.value, result);
             }
@@ -196,7 +231,11 @@ impl Emitter<'_, '_> {
         };
         self.with_pairs(|this| this.each_pass(pass, update))?;
         for (_, acc, _) in groups {
-            self.store_prechecked(acc);
+            if recurrence {
+                self.store_reduction(acc);
+            } else {
+                self.store_prechecked(acc);
+            }
         }
         Some(())
     }

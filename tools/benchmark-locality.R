@@ -175,6 +175,54 @@ eliminate <- function(a, k) {
     }
     a
 }
+# Each pivot reads the result of the previous sweep. The reference
+# uses the same R operations, including row and column swaps.
+solve_r <- function(a) {
+    n <- nrow(a)
+    v <- numeric(n)
+    swaps <- integer(n)
+    for (k in seq_len(n)) {
+        p <- k
+        for (r in k:n) {
+            if (abs(a[r, k]) > abs(a[p, k])) p <- r
+        }
+        pivot <- a[p, k]
+        if (pivot == 0) break
+        swaps[k] <- p
+        if (p != k) {
+            for (h in seq_len(n)) {
+                tmp <- a[k, h]
+                a[k, h] <- a[p, h]
+                a[p, h] <- tmp
+            }
+        }
+        for (q in seq_len(n)) {
+            v[q] <- a[q, k] / pivot
+            a[q, k] <- 0
+        }
+        v[k] <- 0
+        a[k, k] <- 1
+        for (j in seq_len(n)) {
+            u <- a[k, j]
+            a[k, j] <- u / pivot
+            for (i in seq_len(n)) {
+                a[i, j] <- a[i, j] - v[i] * u
+            }
+        }
+    }
+    if (pivot == 0) stop("Singular matrix.")
+    for (k in n:1L) {
+        p <- swaps[k]
+        if (p != k) {
+            for (i in seq_len(n)) {
+                tmp <- a[i, k]
+                a[i, k] <- a[i, p]
+                a[i, p] <- tmp
+            }
+        }
+    }
+    a
+}
 cumulative <- function(x, y) {
     z <- numeric(length(x))
     for (i in 2L:length(x))
@@ -224,6 +272,7 @@ v <- as.vector(square)
 print(rbind(
     measure("in-place project", project_in_place, tall, 1L),
     measure("eliminate", eliminate, square, 1L),
+    measure("pivoted inverse", solve_r, square[1:192, 1:192]),
     measure("cumulative", cumulative, seq_along(v) / length(v), v),
     measure("chain", chain, square, t(square)),
     measure("two passes", two_passes, v),

@@ -29,6 +29,15 @@ pub(super) struct Accumulator {
     dst: Cells,
 }
 
+// Independent checks in the same loop body need not wait for one
+// running mask. Reserve fewer vector registers on x86-64.
+const MASKS: usize = if cfg!(target_arch = "aarch64") { 4 } else { 2 };
+
+pub(super) struct Validity {
+    masks: [Variable; MASKS],
+    checks: usize,
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn broadcast(&mut self, x: Value) -> Value {
         if self.lane_mask.is_some() {
@@ -40,7 +49,9 @@ impl Emitter<'_, '_> {
 
     // Fold both validity bits across iterations.
     pub(super) fn check_lanes(&mut self, x: Value) {
-        if let Some(mask) = self.lane_mask {
+        if let Some(state) = &mut self.lane_mask {
+            let mask = state.masks[state.checks % MASKS];
+            state.checks += 1;
             let previous = self.b.use_var(mask);
             let valid = self.b.ins().fcmp(F::Equal, x, x);
             let combined = self.b.ins().band(previous, valid);
@@ -54,13 +65,24 @@ impl Emitter<'_, '_> {
         debug_assert!(self.lane_mask.is_none());
         let ones = self.b.ins().iconst(I64, -1);
         let initial = self.b.ins().splat(I64X2, ones);
-        let mask = variable(self.b, initial);
-        self.lane_mask = Some(mask);
+        self.lane_mask = Some(Validity {
+            masks: std::array::from_fn(|_| variable(self.b, initial)),
+            checks: 0,
+        });
         let result = emit(self);
-        self.lane_mask = None;
+        let state = self.lane_mask.take()?;
         result?;
 
-        let valid = self.b.use_var(mask);
+        // The count is determined at emission time. Every executed check,
+        // including a partial unrolled tail, contributes to the final guard.
+        if state.checks == 0 {
+            return Some(());
+        }
+        let mut valid = self.b.use_var(state.masks[0]);
+        for &mask in state.masks.iter().take(state.checks).skip(1) {
+            let next = self.b.use_var(mask);
+            valid = self.b.ins().band(valid, next);
+        }
         let ok = self.b.ins().vall_true(valid);
         self.guard(ok);
         Some(())

@@ -44,6 +44,21 @@ local({
     })
     for (k in c(1L, 4L, 9L, 1L)) rows(a, k)
 
+    # Elimination can reuse the pivot column until a destination reaches
+    # it. With a shifted destination, compare k with j + 1 on every call.
+    eliminate <- check(function(a, k) {
+        for (j in seq_len(ncol(a) - 1L)) {
+            u <- a[1L, j + 1L]
+            for (i in 2L:nrow(a))
+                a[i, j + 1L] <- a[i, j + 1L] - a[i, k] * u
+        }
+        list(a, i, j, u)
+    })
+    for (k in c(1L, 2L, 5L, 7L, 9L, 1L)) {
+        s <- eliminate(a, k)
+        if (k == 1L) stopifnot(groups(s) > 0)
+    }
+
     # Running totals keep their exact order, even across the odd tail.
     x <- rep(c(1e16, 1, -1e16, 1, -0, 0.25, -0.5), 5L)
     integral <- check(function(x, y) {

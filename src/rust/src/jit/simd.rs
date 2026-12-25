@@ -86,7 +86,6 @@ pub(super) enum Arm {
 pub(super) struct Plan<'a> {
     pub selection: Option<(Arm, Arm)>,
     pub sizes: u64,
-    propagate: bool,
     pub scan: Option<(super::Variable, &'a str, bool)>,
     pub folds: Vec<super::reduction::Fold<'a>>,
     pub forwards: Vec<(usize, usize, Alias)>,
@@ -184,7 +183,6 @@ impl<'a> Plan<'a> {
         Some(Self {
             selection: None,
             sizes: 0,
-            propagate: false,
             scan: None,
             folds: Vec::new(),
             forwards: Vec::new(),
@@ -198,7 +196,7 @@ impl<'a> Plan<'a> {
 
     fn cost(&self) -> LoopCost {
         // Each assignment compares both lanes and combines the validity
-        // bits with a shared mask. Scalar broadcasts live across copies.
+        // bits with a running mask. Scalar broadcasts live across copies.
         LoopCost {
             operations: self.operations
                 + self.outputs.len()
@@ -279,15 +277,12 @@ impl<'a> Plan<'a> {
 }
 
 impl Emitter<'_, '_> {
-    pub(super) fn packed_values(&mut self, plan: &Plan, delta: Value) -> Option<Vec<Local>> {
-        self.packed_body(plan, delta, None)
-    }
-
-    fn packed_body(
+    pub(super) fn packed_body(
         &mut self,
         plan: &Plan,
         delta: Value,
         descending: Option<Value>,
+        propagate: bool,
     ) -> Option<Vec<Local>> {
         let clean = self.b.ins().iconst(I32, 0);
         let empty = self.b.ins().f64const(0.);
@@ -464,7 +459,7 @@ impl Emitter<'_, '_> {
                 let hi = self.b.ins().select(reverse, first, second);
                 result = Number(self.pair(lo, hi), DOUBLE);
             }
-            if plan.selection.is_none() && (plan.scan.is_some() || !plan.propagate) {
+            if plan.selection.is_none() && (plan.scan.is_some() || !propagate) {
                 self.check_lanes(result.0);
             }
             // A store into a double buffer promotes integer data. Only
@@ -491,7 +486,7 @@ impl Emitter<'_, '_> {
     // The original scalar loop handles an odd tail and failed proofs.
     pub(super) fn simd_prefix(
         &mut self,
-        mut plan: Plan,
+        plan: Plan,
         count: Value,
         direction: Value,
         revisit: bool,
@@ -499,7 +494,7 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         let limit = self.b.ins().band_imm_s(count, -2);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, direction, 0);
-        plan.propagate = matches!(plan.statements.as_slice(), [(_, x)] if self.propagates(x))
+        let propagate = matches!(plan.statements.as_slice(), [(_, x)] if self.propagates(x))
             && plan.folds.is_empty()
             && matches!(
                 plan.outputs.as_slice(),
@@ -510,7 +505,7 @@ impl Emitter<'_, '_> {
             .factor(!plan.folds.is_empty() || plan.scan.is_some());
         let emit = |this: &mut Self, k| {
             let delta = this.b.ins().imul(k, direction);
-            let packed = this.packed_body(&plan, delta, Some(descending))?;
+            let packed = this.packed_body(&plan, delta, Some(descending), propagate)?;
             for &(register, id, output) in &plan.outputs {
                 let value = this.scalar_value(packed[register]);
                 let kind = packed[register].kind;

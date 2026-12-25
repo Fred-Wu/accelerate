@@ -192,6 +192,20 @@ local({
     }
     stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
 
+    # Every column's validity bits must survive the following row pairs.
+    # A failed panel must also discard the earlier writes to the pivot row.
+    for (j in seq_len(4L)) for (i in 3:4) {
+        bad <- a
+        bad[i, j] <- if (i == 3L) NA_real_ else NaN
+        original <- bad + 0
+        before <- counts(g)
+        stopifnot(equal(g(bad, x, 1L), saved(bad, x, 1L)), equal(bad, original))
+        delta <- counts(g) - before
+        stopifnot(delta["retries"] == 1, delta["runs"] == 0,
+                  delta["simd_elements"] == 0, delta["update_panels"] == 0)
+    }
+    stopifnot(equal(g(a, x, 1L), saved(a, x, 1L)), counts(g)["kernels"] == 1)
+
     # Reading the pivot, with or without a subsequent store, requires one
     # full-height row block. Five columns use one group and one remainder.
     capture <- function(a, x, k) {
@@ -274,9 +288,11 @@ local({
     # Rows, columns, passes, expected panels.
     sizes <- list(c(1L, 3L, 17L, 3L), c(2L, 2L, 9L, 2L), c(3L, 3L, 9L, 6L),
                   c(1L, 8L, 17L, 8L), c(2L, 5L, 17L, 5L), c(3L, 7L, 9L, 8L),
-                  c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, as.integer(2 * ceiling(129 / blocks$panel))),
+                  c(128L, 5L, 16L, 4L),
+                  c(129L, 5L, 17L, as.integer(2 * ceiling(129 / blocks$panel) * ceiling(17 / blocks$passes))),
                   c(512L, 3L, 9L, if (blocks$panel < 512) 27L else 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
-                  c(513L, 4L, 9L, as.integer(ceiling(513 / blocks$panel))), c(9L, 7L, 2L, 4L))
+                  c(513L, 4L, 9L, as.integer(ceiling(513 / blocks$panel) * ceiling(9 / blocks$passes))),
+                  c(9L, 7L, 2L, 4L))
     for (dims in sizes) {
         n <- dims[1L]
         p <- dims[2L]
@@ -328,6 +344,54 @@ local({
               equal(a, matrix(seq_len(12L) / 3, 3L)), before["runs"] == 2,
               counts(g)["retries"] == 1, counts(g)["update_panels"] == before["update_panels"],
               counts(g)["register_columns"] == before["register_columns"])
+
+    # Revisit a padded output across pass batches. A partial batch, odd
+    # row and final column all use the same kernel as complete tiles.
+    repeat_cells <- function(a, b, x, y, n, m) {
+        for (k in seq_len(m))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(n))
+                    a[i, j] <- a[i, j] - x[i, k] * y[k, j] + b[i, j]
+        list(a, b, i, j, k)
+    }
+    g <- accelerate(repeat_cells)
+    a <- matrix(seq_len(60L) / 11, 12L)
+    m <- 2L * blocks$passes + 1L
+    x <- matrix(seq_len(65L * m) / 13, 65L)
+    y <- matrix(seq_len((m + 1L) * 5L) / 9, m + 1L)
+    y[blocks$passes + 0:1, ] <- c(1e16, -1e16)
+    for (passes in c(7L, 8L, m)) {
+        before <- counts(g)
+        stopifnot(equal(g(a, a, x, y, 11L, passes), repeat_cells(a, a, x, y, 11L, passes)))
+        delta <- counts(g) - before
+        tiles <- if (passes < 8L) 0 else if (passes == m) 10 else 5
+        stopifnot(delta["reduction_tiles"] == if (packed) tiles else 0,
+                  delta["runs"] == 1, delta["retries"] == 0)
+    }
+    bad <- x
+    bad[10L, m - 2L] <- NA_real_
+    before <- counts(g)
+    stopifnot(equal(g(a, a, bad, y, 11L, m), repeat_cells(a, a, bad, y, 11L, m)),
+              equal(a, matrix(seq_len(60L) / 11, 12L)), counts(g)["retries"] == 1,
+              counts(g)["reduction_tiles"] == before["reduction_tiles"],
+              equal(g(a, a, x, y, 11L, m), repeat_cells(a, a, x, y, 11L, m)),
+              counts(g)["kernels"] == 1)
+
+    # A later overwrite can erase an earlier NaN. Check each assignment.
+    overwrite <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i, k] * y[k, j]
+        a
+    }
+    g <- accelerate(overwrite)
+    for (n in c(2L, 11L)) {
+        z <- a[seq_len(n), ]
+        bad <- x
+        bad[n, 2L] <- NaN
+        stopifnot(equal(g(z, bad, y), overwrite(z, bad, y)))
+    }
+    stopifnot(counts(g)["retries"] == 2, counts(g)["reduction_tiles"] == 0)
 
     # A cached kernel must recheck each matrix dimension independently.
     # Transposing any operand preserves its storage type and length.

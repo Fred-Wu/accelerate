@@ -60,17 +60,18 @@ local({
         force(n)
         g(a, x, y, n)
     }
-    expected <- update(a, x, y, 2L)
-    stopifnot(identical(run(2L), expected))
+    expected <- update(a, x, y, 8L)
+    stopifnot(identical(run(8L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
-        stopifnot(before["simd_elements"] == 1024 * 7 * 2)
+        stopifnot(before["simd_elements"] == 1024 * 7 * 8,
+                  before["reduction_tiles"] == 512)
     result <- limited(run, 200000L)
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               all(a == 1), before["runs"] == 1,
               identical(accelerate:::loop_stats(g)[[1L]], before),
-              identical(run(2L), expected))
+              identical(run(8L), expected))
     after <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(after["runs"] == 2, after["kernels"] == 1, after["retries"] == 0)
 

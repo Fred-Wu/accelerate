@@ -457,6 +457,7 @@ fn stats(ptr: Robj) -> Robj {
     let host = &*jit::HOST;
     let rows = list!(
         panel = host.panel as i32,
+        passes = host.passes as i32,
         stream = host.stream as i32,
         dots = host.dots as i32,
         revisit = host.revisit as i32,

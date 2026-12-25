@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 pub(crate) struct Tuning {
     pub panel: i64,
+    pub passes: i64,
     pub stream: i64,
     pub dots: i64,
     pub revisit: i64,
@@ -35,6 +36,8 @@ impl Tuning {
         Self {
             // Four destination columns and room for the inputs.
             panel: (l1 / 64).clamp(128, 512),
+            // Bound the working set of strided passes over a row pair.
+            passes: (l1 / 1024).clamp(8, 32),
             // A full column sweep can reuse a vector in L2.
             stream: (l2 / 8).clamp(4096, 32768),
             // A 4 x 4 dot tile streams eight columns.
@@ -52,6 +55,7 @@ mod tests {
     #[test]
     fn cache_budgets() {
         let small = Tuning::new(16384, 131072);
+        assert_eq!(small.passes, 16);
         assert_eq!(
             (
                 small.panel,
@@ -65,6 +69,7 @@ mod tests {
         assert_eq!(Tuning::new(49152, 0).dots, 512);
         assert_eq!(Tuning::new(131072, 1 << 24).dots, 2048);
         let unknown = Tuning::new(-1, i64::MAX);
+        assert_eq!(unknown.passes, 32);
         assert_eq!(
             (
                 unknown.panel,
