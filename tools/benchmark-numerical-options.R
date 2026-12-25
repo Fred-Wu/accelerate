@@ -139,6 +139,12 @@ local({
                 for (i in j:ncol(x)) a[i, j] <- a[i, j] + x[k, i] * x[k, j]
         a
     }
+    diagonal <- function(a, lo, hi) {
+        for (k in seq_len(lo - 1L))
+            for (j in lo:hi)
+                for (i in lo:j) a[i, j] <- a[i, j] - a[k, i] * a[k, j]
+        a
+    }
     project <- function(a, x) {
         for (j in seq_len(ncol(a))) {
             s <- 0
@@ -210,6 +216,13 @@ local({
     panel <- l[seq_len(d), seq_len(d)]
     rhs <- m[seq_len(d), ]
     blocks <- cbind(panel, rhs)
+    start <- n - d + 1L
+    index <- start:n
+    top <- t(panel)
+    block_result <- m
+    corner <- m[index, index] - crossprod(m[seq_len(n - d), index])
+    corner[lower.tri(corner)] <- m[index, index][lower.tri(corner)]
+    block_result[index, index] <- corner
     product <- crossprod(m)
     thin <- a[, 1:4]
     seed <- diag(4L)
@@ -242,6 +255,8 @@ local({
             measure("Gram matrix", gram, product, z, m),
             measure("symmetric sum", symmetric, xy + t(xy), z, m, l),
             measure("lower update", triangle, half, z, m),
+            measure("in-place diagonal", diagonal, block_result, m, start, n),
+            measure("short back solve", upper, backsolve(top, rhs), top, rhs),
             measure("projection", project, a - v %*% crossprod(v, a), a, v),
             measure("panel", update, z - m %*% l, z, m, l),
             measure("block row", block, cbind(panel, forwardsolve(panel, rhs)), blocks, d),

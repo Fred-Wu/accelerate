@@ -85,21 +85,32 @@ impl Emitter<'_, '_> {
                 ordinary(this)
             }
         };
-        let body = std::slice::from_ref(body);
+        let block = std::slice::from_ref(body);
         match items {
             Items::Indices {
                 first, last, bound, ..
             } => {
                 let limits = last.map_or(Limits::Count(len), |end| Limits::Range(first, end));
-                self.bounded_loop(id, body, bound, limits, emit)
+                // The triangular sweep checks only active coefficient spans.
+                // A whole-loop bound would also require the unused column
+                // of a final pivot whose row update is empty.
+                if let Some(plan) = self.triangle(id, sequence, body) {
+                    self.emit_triangle(plan, start, (len, items), |this| {
+                        this.bounded_loop(id, block, bound, limits, |this| {
+                            this.emit_iterations(id, body, start, len, items)
+                        })
+                    })
+                } else {
+                    self.bounded_loop(id, block, bound, limits, emit)
+                }
             }
             // Fractional values can be paired as data. Only address
             // calculations require the integral step proof below.
-            Items::Steps { .. } if self.paired_body(id, body, Some((items, start))).is_some() => {
+            Items::Steps { .. } if self.paired_body(id, block, Some((items, start))).is_some() => {
                 emit(self)
             }
             Items::Steps { from, to, by, .. } => {
-                self.bounded_loop(id, body, None, Limits::Steps { from, to, by, len }, emit)
+                self.bounded_loop(id, block, None, Limits::Steps { from, to, by, len }, emit)
             }
             Items::Elements(_) => emit(self),
         }?;
@@ -164,11 +175,6 @@ impl Emitter<'_, '_> {
         items: Items,
     ) -> Option<()> {
         let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
-        if matches!(items, Items::Indices { .. })
-            && let Some(plan) = self.triangle(id, sequence, body)
-        {
-            return self.emit_triangle(plan, start, (len, items), ordinary);
-        }
         let sweep = self.locality_plan(id, std::slice::from_ref(body));
         let exchange = if sweep.is_none() && matches!(items, Items::Indices { .. }) {
             self.exchange_outer(id, sequence, body)

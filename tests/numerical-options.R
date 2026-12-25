@@ -434,14 +434,19 @@ local({
     }
     for (f in list(short, by_column)) {
         g <- accelerate(f)
-        for (size in c(8L, 17L, 32L, 33L, 64L)) {
-            rhs <- a[seq_len(size), 1:13]
-            for (width in c(size, size - 1L)) {
-                coeff <- x[seq_len(size), seq_len(width)]
-                stopifnot(same(g(coeff, rhs), f(coeff, rhs)))
+        for (size in c(8L, 17L, 32L, 33L, 64L, 65L)) {
+            for (cols in c(13L, 19L)) {
+                rhs <- a[seq_len(size), seq_len(cols)]
+                for (width in c(size, size - 1L)) {
+                    coeff <- x[seq_len(size), seq_len(width)]
+                    before <- stats(g)
+                    stopifnot(same(g(coeff, rhs), f(coeff, rhs)),
+                              (stats(g)["packed_panels"] > before["packed_panels"]) ==
+                                  (paired && cols == 19L))
+                }
             }
         }
-        stopifnot(stats(g)["runs"] == 10, stats(g)["retries"] == 0,
+        stopifnot(stats(g)["runs"] == 24, stats(g)["retries"] == 0,
                   (stats(g)["simd_elements"] > 0) == paired)
     }
 

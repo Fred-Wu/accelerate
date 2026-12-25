@@ -131,4 +131,101 @@ local({
     options(accelerate.numeric.mode = "strict")
     g <- accelerate(dependent)
     stopifnot(same(g(a / n), dependent(a / n)), stats(g)["packed_panels"] == 0)
+
+    # Both factors read the same matrix as the triangular output. Move
+    # their interval across the boundary on successive cached calls.
+    inplace <- function(a, lo, hi, first, last) {
+        for (k in first:last)
+            for (j in lo:hi)
+                for (i in lo:j) a[i, j] <- a[i, j] - a[k, i] * a[k, j]
+        list(a, i, j, k)
+    }
+    d <- 113L
+    m <- matrix(sin(seq_len(d * d)) / 20, d)
+    g <- accelerate(inplace)
+    for (first in c(1L, 2L, 82L, 81L, 1L)) {
+        before <- stats(g)
+        last <- first + 31L
+        actual <- g(m, 33L, 81L, first, last)
+        delta <- stats(g) - before
+        stopifnot(same(actual, inplace(m, 33L, 81L, first, last)),
+                  delta["runs"] == 1, delta["retries"] == 0,
+                  (delta["packed_panels"] > 0) == (paired && first %in% c(1L, 82L)))
+    }
+    stopifnot(stats(g)["kernels"] == 1)
+
+    # A moving lower bound, reflected writes, an existing cell as seed,
+    # and transposed reads. The final scalar and counters are observable.
+    reflected <- function(a, lo, hi) {
+        for (i in lo:hi)
+            for (j in seq.int(i, hi, by = 1L)) {
+                s <- a[i, j]
+                for (k in seq_len(lo - 1L)) s <- s + a[i, k] * a[j, k]
+                a[i, j] <- s
+                a[j, i] <- s
+            }
+        list(a, i, j, k, s)
+    }
+    g <- accelerate(reflected)
+    ref <- reflected(m, 33L, 81L)
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        before <- stats(g)
+        actual <- g(m, 33L, 81L)
+        stopifnot(if (mode == "strict") same(actual, ref) else close(actual, ref),
+                  same(actual[[5L]], actual[[1L]][81L, 81L]),
+                  (stats(g)["packed_panels"] > before["packed_panels"]) == paired)
+    }
+    options(accelerate.numeric.mode = "strict")
+    bad <- m
+    bad[80L, 32L] <- NA_real_
+    copy <- bad[, ]
+    before <- stats(g)
+    stopifnot(same(g(bad, 33L, 81L), reflected(bad, 33L, 81L)), same(bad, copy),
+              stats(g)["retries"] == before["retries"] + 1,
+              stats(g)["packed_panels"] == before["packed_panels"],
+              same(g(m, 33L, 81L), ref))
+
+    # The pass and row intervals overlap. Physical columns alone prove
+    # separation for the first read, and physical rows for the second.
+    crossed <- function(a, left) {
+        for (k in 1:32)
+            for (j in left:108L)
+                for (i in 1:48) a[i, j] <- a[i, j] + a[k, i] * a[j, k]
+        a
+    }
+    g <- accelerate(crossed)
+    for (left in c(49L, 48L, 49L)) {
+        before <- stats(g)
+        stopifnot(same(g(m, left), crossed(m, left)), stats(g)["retries"] == 0,
+                  (stats(g)["packed_panels"] > before["packed_panels"]) == (paired && left > 48L))
+    }
+
+    # A saved coefficient is shared by the inner loop. Its final value
+    # must be the one from the last column, including on the short path.
+    lower_block <- function(a, start, last) {
+        for (k in seq_len(start - 1L))
+            for (j in start:last) {
+                v <- a[j, k]
+                for (i in j:last) a[i, j] <- a[i, j] - v * a[i, k]
+            }
+        list(a, i, j, k, v)
+    }
+    g <- accelerate(lower_block)
+    for (last in c(93L, 46L, 93L)) {
+        before <- stats(g)
+        stopifnot(same(g(m, 45L, last), lower_block(m, 45L, last)), stats(g)["retries"] == 0,
+                  (stats(g)["packed_panels"] > before["packed_panels"]) == (paired && last == 93L))
+    }
+
+    # Both rectangular reads come from the same read-only matrix.
+    both <- function(a, x) {
+        for (k in 2:41)
+            for (i in 3:49)
+                for (j in 5:52) a[i, j] <- a[i, j] - x[k, i] * x[k, j]
+        a
+    }
+    g <- accelerate(both)
+    stopifnot(same(g(m, m), both(m, m)), stats(g)["runs"] == 1, stats(g)["retries"] == 0,
+              (stats(g)["packed_panels"] > 0) == paired)
 })

@@ -392,7 +392,12 @@ impl Emitter<'_, '_> {
             self.loop_test(separate, ordinary);
         }
         self.matrix_span(plan.dst, hi, right);
-        let step = self.b.ins().iconst(I64, HOST.passes);
+        let depth = if band.is_some() {
+            HOST.band
+        } else {
+            HOST.passes
+        };
+        let step = self.b.ins().iconst(I64, depth);
         let last_position = variable(self.b, zero);
         self.block_range(zero, len, step, |this, (from, to)| {
             let (start, end) = if upper {
@@ -418,6 +423,24 @@ impl Emitter<'_, '_> {
             };
             let bulk = product.map(|product| {
                 let defer = this.packable(product, top_row..bottom_row, left..right, pass, sparse);
+                // The final block may consist entirely of dependent rows.
+                // Keep sharing each coefficient across the right-hand sides
+                // even when there is no rectangle left to pack.
+                let defer = if band.is_some() {
+                    let many = this
+                        .b
+                        .ins()
+                        .icmp_imm_s(I::UnsignedGreaterThanOrEqual, cols, 16);
+                    let pivots = this.b.ins().isub(end, start);
+                    let enough = this
+                        .b
+                        .ins()
+                        .icmp_imm_s(I::UnsignedGreaterThanOrEqual, pivots, 8);
+                    let dense = this.b.ins().band(many, enough);
+                    this.b.ins().bor(defer, dense)
+                } else {
+                    defer
+                };
                 (product, defer)
             });
             // Empty columns at either edge can dominate the early steps

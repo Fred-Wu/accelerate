@@ -5,7 +5,7 @@ use super::{
     BAND_COLUMNS, DIVIDE, Expr, FUSE, Matrix, Panel, Product, REVERSE, SUB, Stmt, TRANSPOSE_Y,
     VECTOR,
 };
-use crate::jit::hardware::MAX_PASSES;
+use crate::jit::hardware::MAX_BAND;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,7 @@ impl Panel {
         };
         // Keep adjacent right-hand sides in adjacent lanes while each
         // coefficient updates all eight columns.
-        let mut scratch = [[0.; BAND_COLUMNS]; MAX_PASSES as usize + 1];
+        let mut scratch = [[0.; BAND_COLUMNS]; MAX_BAND as usize + 1];
         let rows = scratch.get_mut(..height)?;
         for j in cols.step_by(BAND_COLUMNS) {
             for (t, item) in rows.iter_mut().enumerate() {

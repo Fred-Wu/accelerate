@@ -124,6 +124,18 @@ impl Emitter<'_, '_> {
             .b
             .ins()
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, cells, minimum);
+        if !guarded {
+            // A deep reduction amortises packing even when the output is
+            // a small diagonal block. Count work up to one cache panel.
+            let depth = self.b.ins().iconst(I64, HOST.depth);
+            let useful = self.b.ins().umin(k, depth);
+            let work = self.b.ins().imul(cells, useful);
+            let deep = self
+                .b
+                .ins()
+                .icmp_imm_s(I::UnsignedGreaterThanOrEqual, work, 1 << 15);
+            ok = self.b.ins().bor(ok, deep);
+        }
         if guarded {
             let threads = self.b.ins().load(
                 I64,
@@ -134,7 +146,7 @@ impl Emitter<'_, '_> {
             let parallel = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, threads, 1);
             ok = self.b.ins().band(ok, parallel);
         }
-        for (size, min) in [(n, 32), (m, 16), (k, 8)] {
+        for (size, min) in [(n, 16), (m, 16), (k, 8)] {
             let enough = self
                 .b
                 .ins()
@@ -592,12 +604,18 @@ unsafe extern "C" fn apply(
         // before R proceeds to the next set of dependent pivots.
         let budget = 64 * 1024 * 1024 * run.threads / (last - first) / terms;
         let height = (budget / depth.min(end - start)).clamp(64, 2048);
-        for i in (top..bottom).step_by(height) {
+        // A band alone still needs one job for its dependent rows.
+        for i in (top..bottom.max(top + 1)).step_by(height) {
             let stop = (i + height).min(bottom);
-            let batch = (budget / (stop - i) / depth).max(1) * depth;
+            let batch = (budget / (stop - i).max(1) / depth).max(1) * depth;
             for base in (start..end).step_by(batch) {
                 let finish = (base + batch).min(end);
-                let cost = (stop - i) * (last - first) * (finish - base) * terms;
+                let band_rows = if prepare && i == top && base == start {
+                    (end - start) / 2
+                } else {
+                    0
+                };
+                let cost = (stop - i + band_rows) * (last - first) * (finish - base) * terms;
                 let centre = if triangular {
                     first + (last - first).div_ceil(2)
                 } else {

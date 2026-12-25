@@ -13,7 +13,7 @@ use crate::jit::{
     lanes::Cells,
 };
 use crate::syntax::Sequence;
-use std::mem::offset_of;
+use std::{mem::offset_of, ops::Range};
 
 use super::hardware::HOST;
 const COLUMNS: i64 = 4;
@@ -503,8 +503,8 @@ impl Emitter<'_, '_> {
                 };
                 // The packed expression never uses the counters as values.
                 // Their slots can hold two independent reads of the output.
-                let slot = if !window
-                    && pass.is_some()
+                let slot = if pass.is_some()
+                    && original == id
                     && id != dst
                     && sources[id].is_some_and(|old| old != source)
                 {
@@ -787,9 +787,33 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    // A product can read panels of its own destination. For a[i,k]
-    // the pass interval must miss the written columns. For a[k,j] it
-    // must miss the written rows. Recheck both on each invocation.
+    // Disjointness on either physical axis suffices, including when a
+    // factor is transposed. All intervals are zero-based and half open.
+    fn disjoint_input(
+        &mut self,
+        output: [Range<Value>; 2],
+        input: [Range<Value>; 2],
+        ordinary: super::Block,
+    ) {
+        let [rows, cols] = input;
+        let [a, b] = output;
+        let mut separate = |a: Range<Value>, b: Range<Value>| {
+            let before = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, a.end, b.start);
+            let after = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, b.end, a.start);
+            self.b.ins().bor(before, after)
+        };
+        let row = separate(a, rows);
+        let col = separate(b, cols);
+        let clear = self.b.ins().bor(row, col);
+        self.loop_test(clear, ordinary);
+    }
+
     fn update_window(
         &mut self,
         plan: &mut Update,
@@ -830,15 +854,14 @@ impl Emitter<'_, '_> {
             if id != plan.dst {
                 continue;
             }
-            let (lo, hi) = match source {
-                Some(Source::RowByPass | Source::ColumnByPass) => (left, right),
-                Some(Source::PassByRow | Source::PassByColumn) => (top, bottom),
+            let input = match source {
+                Some(Source::RowByPass) => [top..bottom, start..end],
+                Some(Source::PassByRow) => [start..end, top..bottom],
+                Some(Source::ColumnByPass) => [left..right, start..end],
+                Some(Source::PassByColumn) => [start..end, left..right],
                 _ => continue,
             };
-            let before = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, lo);
-            let after = self.b.ins().icmp(I::UnsignedLessThanOrEqual, hi, start);
-            let clear = self.b.ins().bor(before, after);
-            self.loop_test(clear, ordinary);
+            self.disjoint_input([top..bottom, left..right], input, ordinary);
         }
         let pass = Passes {
             id: k,
@@ -864,8 +887,8 @@ impl Emitter<'_, '_> {
     fn repeated_blocks(
         &mut self,
         plan: &mut Update,
-        rows: std::ops::Range<Value>,
-        columns: std::ops::Range<Value>,
+        rows: Range<Value>,
+        columns: Range<Value>,
         pass: Passes,
     ) -> Option<()> {
         let packed = if let Some(product) = plan.packed_product() {
@@ -1085,7 +1108,7 @@ impl Emitter<'_, '_> {
     fn update_panel(
         &mut self,
         plan: &mut Update,
-        rows: std::ops::Range<Value>,
+        rows: Range<Value>,
         column: Value,
         width: i64,
         pass: Option<Value>,

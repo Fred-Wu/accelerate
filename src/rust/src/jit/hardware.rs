@@ -2,11 +2,12 @@
 //! powers of two and are independent of the bounds checks in generated code.
 use std::sync::LazyLock;
 
-pub(super) const MAX_PASSES: i64 = 32;
+pub(super) const MAX_BAND: i64 = 64;
 
 pub(crate) struct Tuning {
     pub panel: i64,
     pub passes: i64,
+    pub band: i64,
     pub depth: i64,
     pub columns: i64,
     pub shared_cells: Option<i64>,
@@ -112,7 +113,9 @@ impl Tuning {
             columns: (l2 / (32 * panel)).clamp(16, 512),
             shared_cells: (l3 > l2 && l3 <= 1 << 30).then_some(capacity(l3, 0) / 64),
             // Bound the working set of strided passes over a row pair.
-            passes: (l1 / 1024).clamp(8, MAX_PASSES),
+            passes: (l1 / 1024).clamp(8, 32),
+            // Keep the square coefficient band within half the L1 cache.
+            band: (1 << ((l1 / 16).ilog2() / 2)).clamp(8, MAX_BAND),
             // An 8 by 4 tile consumes 96 bytes per pass. Keep its two
             // input strips below half L1 and each packed panel below half L2.
             depth: (l1 / 256).min(l2 / 1024).clamp(32, 256),
@@ -134,6 +137,17 @@ mod tests {
     fn cache_budgets() {
         let small = Tuning::new(16384, 131072, 0);
         assert_eq!(small.passes, 16);
+        for (l1, band) in [
+            (8192, 16),
+            (16384, 32),
+            (49152, 32),
+            (65536, 64),
+            (131072, 64),
+        ] {
+            let tuning = Tuning::new(l1, 0, 0);
+            assert_eq!(tuning.band, band);
+            assert!(tuning.band * tuning.band * 8 <= l1 / 2);
+        }
         assert_eq!((small.columns, small.shared_cells), (16, None));
         let shared = Tuning::new(32768, 1 << 20, 12 << 20);
         assert_eq!((shared.columns, shared.shared_cells), (64, Some(131072)));
