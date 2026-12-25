@@ -177,11 +177,11 @@ impl Emitter<'_, '_> {
         self.b.def_var(acc.value, initial);
     }
 
-    // Both operations must round separately, with no reassociation of terms.
+    // Retain the order across passes, even with contraction enabled.
     pub(super) fn add_product(&mut self, acc: Accumulator, x: Value, y: Value) {
         let term = self.b.ins().fmul(x, y);
         let prior = self.b.use_var(acc.value);
-        let update = self.b.ins().fadd(prior, term);
+        let update = self.sum(prior, term, false, [false, true]);
         self.b.def_var(acc.value, update);
     }
 

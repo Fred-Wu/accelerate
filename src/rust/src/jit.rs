@@ -1,3 +1,5 @@
+mod arithmetic;
+pub(crate) use arithmetic::Arithmetic;
 mod bounds;
 mod call;
 mod counted;
@@ -13,6 +15,7 @@ mod lanes;
 mod locality;
 mod map;
 mod offsets;
+mod parallel;
 mod range;
 mod reduction;
 mod sequence;
@@ -38,6 +41,9 @@ use std::rc::Rc;
 
 #[repr(C)]
 struct Run {
+    map_start: usize,
+    map_len: usize,
+    threads: usize,
     slots: *mut Slot,
     completed: i32,
     condition: extendr_ffi::SEXP,
@@ -47,6 +53,9 @@ struct Run {
 #[repr(C)]
 #[derive(Default)]
 pub struct Counts {
+    pub workers: u64,
+    pub packed_panels: u64,
+    pub packed_tiles: u64,
     pub iterations: u64,
     pub calls: u64,
     pub simd_elements: u64,
@@ -61,6 +70,8 @@ pub struct Counts {
 
 // The pointer never leaves its owning plan.
 pub struct Kernel {
+    indexed: Option<parallel::Indexed>,
+    parallel_map: bool,
     module: Option<JITModule>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     unwind: unwind::Table,
@@ -85,14 +96,27 @@ impl Kernel {
         helper: Option<&Rmath>,
     ) -> Result<Option<Counts>, extendr_api::Robj> {
         let mut run = Run {
+            threads: parallel::threads(),
+            map_start: 0,
+            map_len: slots.last().map_or(0, |s| s.len as usize),
             slots: slots.as_mut_ptr(),
             completed: 0,
             condition: unsafe { extendr_ffi::R_NilValue },
             counts: Counts::default(),
         };
+        let length = self.indexed.as_ref().and_then(|plan| plan.length(slots));
+        if self.indexed.is_some() {
+            run.map_len = length.unwrap_or(usize::MAX);
+        }
         let data = std::ptr::from_mut(&mut run).cast();
         unsafe {
-            let condition = if let Some(math) = math {
+            let condition = if (self.parallel_map || length.is_some())
+                && run.threads > 1
+                && run.map_len >= 1 << 20
+            {
+                run.chunks(self.entry, self.indexed.as_ref(), slots.len());
+                run.condition
+            } else if let Some(math) = math {
                 math.run(self.entry, data, helper)
             } else {
                 (self.entry)(data)
@@ -132,6 +156,7 @@ pub fn compile(
     inlined: Option<Rc<Program>>,
     access: &[Access],
     single_use: bool,
+    arithmetic: Arithmetic,
 ) -> Option<Kernel> {
     // Check the IR we emit once in production. In debug builds also
     // verify Cranelift's internal transformations after each pass.
@@ -164,6 +189,7 @@ pub fn compile(
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
     let mut emitter = Emitter::new(&mut b, run, check, &program.roles, slots, access);
+    emitter.arithmetic = arithmetic;
     emitter.inlined = inlined;
     if single_use {
         emitter.compact_updates = emitter.small_update(&program.body, slots);
@@ -173,12 +199,15 @@ pub fn compile(
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
+    let indexed = parallel::Indexed::inspect(&program.body);
+    emitter.split_range = indexed.is_some();
     let output_kind = if access.is_empty() {
         emitter.statement(&program.body, None)?;
         None
     } else {
         Some(emitter.map(&program.body, access)?)
     };
+    let parallel_map = emitter.parallel_map;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
     let unrolled = emitter.unrolled;
@@ -210,6 +239,8 @@ pub fn compile(
     let code = module.get_finalized_function(id);
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     Some(Kernel {
+        indexed,
+        parallel_map,
         module: Some(module),
         #[cfg(all(windows, target_arch = "x86_64"))]
         unwind: _unwind,
@@ -285,6 +316,10 @@ impl Number {
 }
 
 struct Emitter<'a, 'b> {
+    parallel_map: bool,
+    map_start: Option<Value>,
+    split_range: bool,
+    arithmetic: Arithmetic,
     b: &'a mut FunctionBuilder<'b>,
     // Dimensions observed during compilation are hints only. Every
     // specialization must validate its assumptions on each invocation.
@@ -390,6 +425,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         Self {
             b,
+            parallel_map: false,
+            map_start: None,
+            split_range: false,
+            arithmetic: Arithmetic::Strict,
             initial_slots: slots,
             base,
             bail,
@@ -771,11 +810,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn map_value(&mut self, x: &Expr) -> Option<Number> {
         if let Expr::Binary(op, a, b) = x {
+            let inline = [arithmetic::multiply(a), arithmetic::multiply(b)];
             let a = self.map_value(a)?.0;
             let b = self.map_value(b)?.0;
             let value = match op.as_str() {
-                "+" => self.b.ins().fadd(a, b),
-                "-" => self.b.ins().fsub(a, b),
+                "+" => self.sum(a, b, false, inline),
+                "-" => self.sum(a, b, true, inline),
                 "*" => self.b.ins().fmul(a, b),
                 _ => return None,
             };
@@ -877,7 +917,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
                 let lhs = self.arithmetic_operand(a)?;
                 let rhs = self.arithmetic_operand(b)?;
-                self.binary(op, lhs, rhs)?
+                self.infix(
+                    op,
+                    lhs,
+                    rhs,
+                    [arithmetic::multiply(a), arithmetic::multiply(b)],
+                )?
             }
             Expr::Binary(op, a, b) => {
                 let lhs = self.expr(a)?;
@@ -928,6 +973,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn binary(&mut self, op: &str, a: Number, b: Number) -> Option<Number> {
+        self.infix(op, a, b, [false; 2])
+    }
+
+    fn infix(&mut self, op: &str, a: Number, b: Number, inline: [bool; 2]) -> Option<Number> {
         let (x, y) = (a.0, b.0);
         let kind = if op == "/" {
             DOUBLE
@@ -935,6 +984,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             a.1.max(b.1).max(INTEGER)
         };
         let value = match op {
+            "+" if kind == DOUBLE => self.sum(x, y, false, inline),
+            "-" if kind == DOUBLE => self.sum(x, y, true, inline),
             "+" => self.b.ins().fadd(x, y),
             "-" => self.b.ins().fsub(x, y),
             "*" => self.b.ins().fmul(x, y),
@@ -1036,7 +1087,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let addr = self.address(id, at)?;
             let lhs = self.load_element(id, addr);
             let rhs = self.arithmetic_operand(right)?;
-            let result = self.binary(op, lhs, rhs)?;
+            let result = self.infix(op, lhs, rhs, [false, arithmetic::multiply(right)])?;
             self.store(addr, DOUBLE, result.0);
             self.write(id);
             return Some(true);

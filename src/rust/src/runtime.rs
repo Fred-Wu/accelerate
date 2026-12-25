@@ -22,6 +22,7 @@ pub type Entry = unsafe extern "C" fn(*mut c_void) -> SEXP;
     reason = "SEXP is an opaque pointer to extendr-ffi's non-exhaustive SEXPREC"
 )]
 unsafe extern "C" {
+    fn Rf_GetOption1(name: SEXP) -> SEXP;
     fn MAYBE_SHARED(x: SEXP) -> i32;
     fn R_GetBindingType(sym: SEXP, env: SEXP) -> i32;
     fn R_DelayedBindingExpression(sym: SEXP, env: SEXP) -> SEXP;
@@ -44,6 +45,18 @@ unsafe extern "C" {
     ) -> SEXP;
     fn wilcox_free();
     fn signrank_free();
+}
+
+// Read once on R's thread. Never consult options inside generated loops.
+pub(crate) fn option(key: &std::ffi::CStr) -> Robj {
+    unsafe {
+        let value = Robj::from_sexp(Rf_GetOption1(ffi::Rf_install(key.as_ptr())));
+        if value.is_altrep() || value.is_object() {
+            ().into()
+        } else {
+            value
+        }
+    }
 }
 
 // An Rmath warning or error leaves the run incomplete, so R can replay

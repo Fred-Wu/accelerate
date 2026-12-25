@@ -260,3 +260,31 @@ local({
               identical(x, numeric(1025L)), identical(before, accelerate:::loop_stats(g)[[1L]]),
               identical(run(4L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
+
+# Interrupt while executing packed matrix panels. The R thread joins
+# every worker before signalling, rolling back or reusing the kernel.
+local({
+    saved <- options(accelerate.threads = 2L)
+    on.exit(options(saved))
+    g <- accelerate(function(a, x, y, n) {
+        for (k in seq_len(n))
+            for (j in seq_len(n))
+                for (i in seq_len(n)) a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+        a
+    })
+    n <- 1536L
+    a <- matrix(1, n, n)
+    x <- matrix(2, n, n)
+    y <- matrix(3, n, n)
+    run <- function(m) g(a, x, y, m)
+    expected <- run(193L)
+    stopifnot(identical(run(193L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("aarch64", "arm64", "x86_64"))
+        stopifnot(before["packed_panels"] > 0)
+    interrupted <- limited(run, n)
+    stopifnot(inherits(interrupted, "error"),
+              conditionMessage(interrupted) == gettext("reached elapsed time limit", domain = "R"),
+              identical(before, accelerate:::loop_stats(g)[[1L]]),
+              all(a == 1), all(x == 2), identical(run(193L), expected))
+})

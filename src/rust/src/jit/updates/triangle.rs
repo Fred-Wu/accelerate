@@ -396,6 +396,14 @@ impl Emitter<'_, '_> {
             } else {
                 (this.b.ins().isub(outer, even), outer)
             };
+            let bulk = plan.packed_product().map(|product| {
+                let defer = this.packable(product, top_row..bottom_row, left..right, pass, sparse);
+                (product, defer)
+            });
+            // Empty columns at either edge can dominate the early steps
+            // of a sparse solve. Divide just the active range among jobs.
+            let span = (sparse && bulk.is_some())
+                .then(|| (variable(this.b, right), variable(this.b, left)));
             let pending = variable(this.b, left);
             this.nonempty_range(left, right, 1, |this, j| {
                 let active = variable(this.b, zero);
@@ -449,6 +457,21 @@ impl Emitter<'_, '_> {
                 this.loop_test(even, done);
                 let total = this.b.ins().imul(even, count);
                 this.add_count(this.simd_elements, total);
+                if let Some((first, last)) = span {
+                    let start = this.b.use_var(first);
+                    let end = this.b.use_var(last);
+                    let begin = this.b.ins().umin(start, j);
+                    let next = this.b.ins().iadd_imm_s(j, 1);
+                    let start = this.b.ins().select(count, begin, start);
+                    let end = this.b.ins().select(count, next, end);
+                    this.b.def_var(first, start);
+                    this.b.def_var(last, end);
+                }
+                if let Some((_, defer)) = bulk {
+                    let now = this.b.create_block();
+                    this.b.ins().brif(defer, done, &[], now, &[]);
+                    this.b.switch_to_block(now);
+                }
                 this.finish_triangle_columns(
                     plan,
                     pass,
@@ -460,7 +483,24 @@ impl Emitter<'_, '_> {
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
                 Some(())
-            })
+            })?;
+            if let Some((product, defer)) = bulk {
+                let done = this.b.create_block();
+                this.loop_test(defer, done);
+                let cols = if let Some((first, last)) = span {
+                    let start = this.b.use_var(first);
+                    let end = this.b.use_var(last);
+                    let any = this.b.ins().icmp(I::UnsignedLessThan, start, end);
+                    this.loop_test(any, done);
+                    start..end
+                } else {
+                    left..right
+                };
+                this.packed_update(product, top_row..bottom_row, cols, pass, sparse);
+                this.b.ins().jump(done, &[]);
+                this.b.switch_to_block(done);
+            }
+            Some(())
         })?;
         let last = if upper {
             self.b.ins().iadd_imm_s(lo, 1)

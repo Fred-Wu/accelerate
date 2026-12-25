@@ -33,6 +33,7 @@ struct Group<'a> {
 pub(super) struct Reduction<'a> {
     acc: usize,
     product: bool,
+    contract: bool,
     x: Input,
     y: Option<Input>,
     group: Option<Group<'a>>,
@@ -154,6 +155,7 @@ impl Emitter<'_, '_> {
         Some(Reduction {
             acc: *acc,
             product: op == "*",
+            contract: super::arithmetic::multiply(term),
             x,
             y,
             group,
@@ -209,11 +211,11 @@ impl Emitter<'_, '_> {
         cols
     }
 
-    fn combine(&mut self, acc: Value, term: Value, product: bool) -> Value {
-        if product {
+    fn combine(&mut self, acc: Value, term: Value, plan: &Reduction) -> Value {
+        if plan.product {
             self.b.ins().fmul(acc, term)
         } else {
-            self.b.ins().fadd(acc, term)
+            self.sum(acc, term, false, [false, plan.contract])
         }
     }
 
@@ -256,7 +258,7 @@ impl Emitter<'_, '_> {
         Some(limit)
     }
 
-    // A single reduction can vectorise the term, never the fold.
+    // Ordered reductions pack only the term. Relaxed sums also pack the fold.
     fn reduce_pairs(&mut self, plan: &Reduction, start: Value, limit: Value) -> Option<()> {
         let acc = plan.acc;
         self.read(acc);
@@ -266,20 +268,19 @@ impl Emitter<'_, '_> {
             None => None,
         };
         let scalar = self.locals[acc].scalar;
+        if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
+            let seed = self.b.use_var(scalar);
+            let result = self.sum_pairs(start, limit, &[seed], |this, i| {
+                Some(vec![(this.column_term(a, b, i, true), plan.contract)])
+            })?[0];
+            let result = self.checked(result, DOUBLE);
+            return self.assign(acc, &[], result);
+        }
         self.for_range(start, limit, 2, |this, i| {
-            let offset = this.b.ins().imul_imm_s(i, 8);
-            let mut load = |base| {
-                let addr = this.b.ins().iadd(base, offset);
-                this.load_cells(Cells::Pair(addr, 0))
-            };
-            let mut term = load(a);
-            if let Some(b) = b {
-                let rhs = load(b);
-                term = this.b.ins().fmul(term, rhs);
-            }
+            let term = this.column_term(a, b, i, true);
             let mut value = this.b.use_var(scalar);
-            for item in this.unpack_pair(term) {
-                value = this.combine(value, item, plan.product);
+            for item in this.ordered_items(term, None, !plan.product && plan.contract) {
+                value = this.combine(value, item, plan);
             }
             this.b.def_var(scalar, value);
             Some(())
@@ -289,6 +290,25 @@ impl Emitter<'_, '_> {
         let result = self.checked(value, DOUBLE);
         self.assign(acc, &[], result)?;
         Some(())
+    }
+
+    fn column_term(&mut self, a: Value, b: Option<Value>, row: Value, pair: bool) -> Value {
+        let offset = self.b.ins().imul_imm_s(row, 8);
+        let mut load = |base| {
+            let addr = self.b.ins().iadd(base, offset);
+            self.load_cells(if pair {
+                Cells::Pair(addr, 0)
+            } else {
+                Cells::Scalar(addr, 0)
+            })
+        };
+        let term = load(a);
+        if let Some(b) = b {
+            let rhs = load(b);
+            self.b.ins().fmul(term, rhs)
+        } else {
+            term
+        }
     }
 
     fn reduce_group(
@@ -313,9 +333,49 @@ impl Emitter<'_, '_> {
             None => None,
         };
         let initial = self.b.ins().f64const(group.seed);
-        let initial = self.splat_pair(initial);
         let bytes = self.b.ins().imul_imm_s(k, 8);
         let address = self.b.ins().iadd(out, bytes);
+        if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
+            let zero = self.b.ins().iconst(I64, 0);
+            let even = self.b.ins().band_imm_s(rows, -2);
+            let values = self.sum_pairs(zero, even, &[initial; 4], |this, i| {
+                Some(
+                    (0..4)
+                        .map(|j| {
+                            (
+                                this.column_term(a[j], b.map(|x| x[j]), i, true),
+                                plan.contract,
+                            )
+                        })
+                        .collect(),
+                )
+            })?;
+            let sums = values
+                .into_iter()
+                .map(|x| super::variable(self.b, x))
+                .collect::<Vec<_>>();
+            let done = self.b.create_block();
+            let odd = self.b.ins().band_imm_s(rows, 1);
+            self.loop_test(odd, done);
+            for (j, &sum) in sums.iter().enumerate() {
+                let term = self.column_term(a[j], b.map(|x| x[j]), even, false);
+                let prior = self.b.use_var(sum);
+                let value = self.sum(prior, term, false, [false, plan.contract]);
+                self.b.def_var(sum, value);
+            }
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            for (j, &sum) in sums.iter().enumerate() {
+                let value = self.b.use_var(sum);
+                self.checked(value, DOUBLE);
+                self.store_cells(Cells::Scalar(address, 8 * j as i32), value);
+            }
+            self.write(group.output.id);
+            let last = self.b.use_var(sums[3]);
+            self.assign(plan.acc, &[], Number(last, DOUBLE))?;
+            return self.assign_integer(group.row, rows);
+        }
+        let initial = self.splat_pair(initial);
         let sums = [0, 16].map(|offset| {
             let acc = self.accumulator(Cells::Pair(address, offset));
             self.b.def_var(acc.value, initial);
@@ -341,7 +401,7 @@ impl Emitter<'_, '_> {
                     term = this.b.ins().fmul(term, rhs);
                 }
                 let value = this.b.use_var(sum.value);
-                let updated = this.combine(value, term, plan.product);
+                let updated = this.combine(value, term, plan);
                 this.b.def_var(sum.value, updated);
             }
             Some(())

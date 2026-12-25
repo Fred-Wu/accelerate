@@ -160,6 +160,24 @@ The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
+The default \code{options(accelerate.fastmath = FALSE)} preserves the
+order and rounding of supported R arithmetic. Setting it to \code{"fma"}
+allows a product and addition or subtraction to round once on hardware
+with fused multiply-add. Setting it to \code{TRUE} also permits independent
+partial sums in eligible double reductions. The setting is read at each
+kernel invocation. Changing it can trigger compilation of a new kernel.
+Rounding differences can grow under cancellation, change a comparison
+or affect a poorly conditioned result. Check the results against a
+reference at a tolerance appropriate to the data. No fixed error bound
+is guaranteed.
+
+\code{options(accelerate.threads = 2L)} sets the default upper limit
+for large independent numerical loops, including the calling thread.
+Use \code{1L} for serial execution. The limit is capped by the available
+parallelism and 32 threads. R callbacks and interrupt checks run on the
+calling thread. These options apply to package kernels. External providers
+control their own arithmetic and threading.
+
 Compilation and input checks can outweigh the benefit for short loops.
 Compare results and timings on representative inputs before relying on
 acceleration.

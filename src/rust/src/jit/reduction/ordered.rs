@@ -20,8 +20,9 @@ pub(in crate::jit) struct Fold<'a> {
 
 pub(in crate::jit) struct Step<'a> {
     pub term: &'a Expr,
-    op: &'a str,
+    pub(in crate::jit) op: &'a str,
     reversed: bool,
+    products: [bool; 2],
     store: bool,
 }
 
@@ -165,6 +166,7 @@ impl<'a> Fold<'a> {
             op,
             term,
             reversed,
+            products: [left.as_ref(), right.as_ref()].map(super::super::arithmetic::multiply),
             store: false,
         });
         true
@@ -182,10 +184,13 @@ impl Emitter<'_, '_> {
         let mut terms = Vec::with_capacity(fold.steps.len());
         for step in &fold.steps {
             let Number(value, kind) = self.expr(step.term)?;
-            let [lo, hi] = self.unpack_pair(value);
-            let first = self.b.ins().select(descending, hi, lo);
-            let second = self.b.ins().select(descending, lo, hi);
-            terms.push(([first, second], kind));
+            let product = step.products[usize::from(!step.reversed)];
+            let items = self.ordered_items(
+                value,
+                Some(descending),
+                product && matches!(step.op, "+" | "-"),
+            );
+            terms.push((items, kind));
         }
         let mut first = acc.0;
         for lane in 0..2 {
@@ -206,7 +211,7 @@ impl Emitter<'_, '_> {
                 } else {
                     (acc, item)
                 };
-                acc = self.binary(step.op, a, b)?;
+                acc = self.infix(step.op, a, b, step.products)?;
                 if lane == 1 {
                     self.save_fold(fold, n + 1, acc);
                 }

@@ -93,7 +93,7 @@ pub(super) struct Plan<'a> {
     // Register, original R slot, destination.
     pub outputs: Vec<(usize, usize, Output)>,
     reads: Vec<usize>,
-    statements: Vec<(usize, &'a Expr)>,
+    pub(super) statements: Vec<(usize, &'a Expr)>,
     pub(super) operations: usize,
 }
 
@@ -463,17 +463,16 @@ impl Emitter<'_, '_> {
                 result = Number(self.select_pair(test, left, right), self.locals[id].kind);
             }
             if let Some((sum, op, reversed)) = plan.scan {
-                let [a, b] = self.unpack_pair(result.0);
                 let reverse = descending?;
-                let first = self.b.ins().select(reverse, b, a);
-                let second = self.b.ins().select(reverse, a, b);
+                let product = super::arithmetic::multiply(rhs) && matches!(op, "+" | "-");
+                let [first, second] = self.ordered_items(result.0, Some(reverse), product);
                 let mut acc = self.b.use_var(sum);
                 let mut step = |x| {
                     let (s, t) = (Number(acc, DOUBLE), Number(x, result.1));
                     acc = if reversed {
-                        self.binary(op, t, s)?
+                        self.infix(op, t, s, [product, false])?
                     } else {
-                        self.binary(op, s, t)?
+                        self.infix(op, s, t, [false, product])?
                     }
                     .0;
                     Some(acc)
@@ -526,8 +525,16 @@ impl Emitter<'_, '_> {
                 plan.outputs.as_slice(),
                 [(_, _, Output::Map(_) | Output::Buffer(_))]
             );
+        if !revisit && self.can_sum(&plan) {
+            return self.sum_folds(plan, limit, direction);
+        }
         let factor = plan.unroll_factor();
         let emit = |this: &mut Self, k| {
+            let k = if let Some(offset) = this.map_start {
+                this.b.ins().iadd(offset, k)
+            } else {
+                k
+            };
             let delta = this.b.ins().imul(k, direction);
             let packed = this.packed_body(&plan, delta, Some(descending), propagate)?;
             for &(register, id, output) in &plan.outputs {

@@ -1,6 +1,7 @@
 //! Rectangular matrix updates. A row input is shared across columns,
 //! a column input across rows, and a matrix input belongs to one cell.
 mod fixed;
+mod packed;
 mod registers;
 mod triangle;
 
@@ -834,6 +835,18 @@ impl Emitter<'_, '_> {
         columns: std::ops::Range<Value>,
         pass: Passes,
     ) -> Option<()> {
+        let packed = if let Some(product) = plan.packed_product() {
+            let small = self.b.create_block();
+            let done = self.b.create_block();
+            let ok = self.packable(product, rows.clone(), columns.clone(), pass, false);
+            self.loop_test(ok, small);
+            self.packed_update(product, rows.clone(), columns.clone(), pass, false);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(small);
+            Some(done)
+        } else {
+            None
+        };
         let n = self.b.ins().isub(rows.end, rows.start);
         let m = self.b.ins().isub(columns.end, columns.start);
         let (full, split) = self.full_groups(columns.start, m, COLUMNS);
@@ -851,7 +864,12 @@ impl Emitter<'_, '_> {
                     this.update_columns(plan, block, edge, right, 1, batch)
                 })
             })
-        })
+        })?;
+        if let Some(done) = packed {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
+        Some(())
     }
 
     fn cache_columns(&mut self, pass: Passes, plan: &Update) -> Value {

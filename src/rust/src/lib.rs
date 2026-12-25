@@ -29,7 +29,7 @@ const CALLABLE: u8 = 128;
 // The generated code accesses these fields by offset. Each invocation keeps
 // its own R objects alive for as long as their data addresses are in use.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Slot {
     data: *mut c_void,
     object: *mut c_void,
@@ -46,6 +46,7 @@ struct Slot {
 }
 
 struct Entry {
+    arithmetic: jit::Arithmetic,
     types: Vec<i32>,
     access: Vec<shape::Access>,
     helper: Option<Rc<syntax::Program>>,
@@ -54,6 +55,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
+    workers: u64,
+    packed_panels: u64,
     entries: Vec<Entry>,
     single_use: bool,
     runs: u64,
@@ -92,9 +95,11 @@ impl Cache {
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
         let key: Vec<_> = slots.iter().map(|s| s.kind).collect();
+        let arithmetic = jit::Arithmetic::current();
         let find = |modes: &[shape::Access]| {
             self.entries.iter().position(|entry| {
-                entry.types == key
+                entry.arithmetic == arithmetic
+                    && entry.types == key
                     && entry.access == modes
                     && match (&entry.helper, helper) {
                         (None, None) => true,
@@ -131,9 +136,17 @@ impl Cache {
                     return Ok(false);
                 }
                 let start = Instant::now();
-                let kernel = jit::compile(program, slots, helper.clone(), access, self.single_use);
+                let kernel = jit::compile(
+                    program,
+                    slots,
+                    helper.clone(),
+                    access,
+                    self.single_use,
+                    arithmetic,
+                );
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
+                    arithmetic,
                     types: key,
                     access: access.to_vec(),
                     helper: helper.clone(),
@@ -157,12 +170,15 @@ impl Cache {
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;
+            self.workers += counts.workers;
+            self.packed_panels += counts.packed_panels;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
-            self.update_panels += counts.blocked_panels + counts.register_columns;
+            self.update_panels +=
+                counts.blocked_panels + counts.register_columns + counts.packed_panels;
             self.register_columns += counts.register_columns;
             self.fixed_updates += counts.fixed_updates;
-            self.reduction_tiles += counts.reduction_tiles;
+            self.reduction_tiles += counts.reduction_tiles + counts.packed_tiles;
             self.jammed_by_2 += counts.jammed_by_2;
             self.jammed_by_4 += counts.jammed_by_4;
             self.jammed_by_8 += counts.jammed_by_8;
@@ -451,6 +467,8 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_2 as f64,
             cache.jammed_by_4 as f64,
             cache.jammed_by_8 as f64,
+            cache.workers as f64,
+            cache.packed_panels as f64,
         ]);
     }
     let mut result = Robj::from(counts);

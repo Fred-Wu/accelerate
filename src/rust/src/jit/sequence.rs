@@ -49,6 +49,17 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (len, items) = self.sequence(sequence)?;
+        let len = if self.split_range {
+            let stop = self.b.ins().load(
+                I64,
+                super::LAYOUT,
+                self.run,
+                offset_of!(super::Run, map_len) as i32,
+            );
+            self.b.ins().umin(len, stop)
+        } else {
+            len
+        };
         // Empty sequences already use R. Checking the initial position
         // once lets the body dominate normal exits, including its writes.
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
