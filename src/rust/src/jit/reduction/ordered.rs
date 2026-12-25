@@ -28,7 +28,7 @@ pub(in crate::jit) struct Step<'a> {
 
 // Keep both occurrences of a fixed subscript structurally identical.
 // The normal affine proof separately checks bounds and stability.
-fn same_index(a: &Expr, b: &Expr) -> bool {
+pub(super) fn same_index(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
         (Expr::Element(i, at), Expr::Element(j, other)) => i == j && same_cell(at, other),
@@ -42,7 +42,7 @@ fn same_index(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn same_cell(at: &[Expr], other: &[Expr]) -> bool {
+pub(super) fn same_cell(at: &[Expr], other: &[Expr]) -> bool {
     at.len() == other.len() && at.iter().zip(other).all(|(a, b)| same_index(a, b))
 }
 

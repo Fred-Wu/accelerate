@@ -48,6 +48,11 @@ local({
         for (i in seq_along(x)) if (abs(x[i]) > abs(x[j])) j <- i
         j
     }
+    magnitude <- function(x) {
+        largest <- 0
+        for (i in seq_along(x)) if (abs(x[i]) > largest) largest <- abs(x[i])
+        largest
+    }
     norm <- function(x) {
         scale <- 0
         ssq <- 1
@@ -113,6 +118,16 @@ local({
             }
         b
     }
+    upper <- function(a, b) {
+        for (j in seq_len(ncol(b)))
+            for (k in nrow(a):1L) {
+                u <- b[k, j] / a[k, k]
+                b[k, j] <- u
+                if (k > 1L)
+                    for (i in seq_len(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        b
+    }
 
     set.seed(135L)
     x <- rnorm(3000001L)
@@ -122,6 +137,7 @@ local({
     n <- 513L
     l <- diag(n)
     l[lower.tri(l)] <- rnorm(n * (n - 1L) / 2L) / n
+    u <- t(l)
     m <- matrix(rnorm(n * n), n)
     z <- diag(n)
     product <- crossprod(m)
@@ -136,13 +152,15 @@ local({
             measure("absolute sum", absolute, sum(abs(x)), x),
             measure("dot product", dot, sum(x * y), x, y),
             measure("max index", peak, which.max(abs(x)), x),
+            measure("max magnitude", magnitude, max(abs(x)), x),
             measure("scaled norm", norm, sqrt(sum(x * x)), x),
             measure("Gram matrix", gram, product, z, m),
             measure("symmetric sum", symmetric, xy + t(xy), z, m, l),
             measure("lower update", triangle, half, z, m),
             measure("projection", project, a - v %*% crossprod(v, a), a, v),
             measure("panel", update, z - m %*% l, z, m, l),
-            measure("triangular", lower, forwardsolve(l, z), l, z)
+            measure("forward solve", lower, forwardsolve(l, z), l, z),
+            measure("back solve", upper, backsolve(u, m), u, m)
         ), row.names = FALSE, digits = 5)
     }
 })

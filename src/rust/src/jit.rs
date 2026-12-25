@@ -48,6 +48,7 @@ struct Run {
     completed: i32,
     condition: extendr_ffi::SEXP,
     counts: Counts,
+    panels: parallel::Workers,
 }
 
 #[repr(C)]
@@ -103,6 +104,7 @@ impl Kernel {
             completed: 0,
             condition: unsafe { extendr_ffi::R_NilValue },
             counts: Counts::default(),
+            panels: Default::default(),
         };
         let length = self.indexed.as_ref().and_then(|plan| plan.length(slots));
         if self.indexed.is_some() {

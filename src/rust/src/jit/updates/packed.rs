@@ -4,13 +4,9 @@
 mod products;
 
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
-use crate::jit::{AbiParam, Run, parallel};
+use crate::jit::{AbiParam, Run};
 use cranelift_codegen::ir::Signature;
-use std::{
-    mem::offset_of,
-    ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{mem::offset_of, ops::Range};
 
 const SUB: usize = 1;
 const REVERSE: usize = 2;
@@ -206,8 +202,8 @@ impl Matrix {
 }
 
 #[derive(Clone, Copy)]
-struct Panel<'a> {
-    tiles: &'a AtomicU64,
+struct Panel {
+    tiles: u64,
     dst: Matrix,
     x: Matrix,
     y: Matrix,
@@ -218,7 +214,7 @@ struct Panel<'a> {
 const ROWS: usize = 8;
 const COLS: usize = 4;
 
-impl Panel<'_> {
+impl Panel {
     // Compile the same register loop at the native vector width. The
     // scalar remainder and guarded columns keep the same zero checks.
     #[cfg(target_arch = "x86_64")]
@@ -260,11 +256,38 @@ impl Panel<'_> {
                 return self.avx2::<N, FMA>(sums, a, b);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if N == COLS {
+            // Keep each pair aligned to the same two rows for all columns.
+            // The scalar loop can otherwise be split at odd row boundaries.
+            use std::arch::aarch64::{float64x2_t, vaddq_f64, vfmaq_n_f64, vmulq_n_f64};
+            type Column = [float64x2_t; ROWS / 2];
+            // SAFETY: both representations contain eight adjacent f64 lanes.
+            let pairs = |v| unsafe { std::mem::transmute::<[f64; ROWS], Column>(v) };
+            let mut acc = sums.map(pairs);
+            for (&x, y) in a.iter().zip(b) {
+                let u = pairs(x);
+                for (col, &v) in acc.iter_mut().zip(y) {
+                    for (sum, &term) in col.iter_mut().zip(&u) {
+                        // SAFETY: this block is compiled only with NEON enabled.
+                        *sum = unsafe {
+                            if FMA {
+                                vfmaq_n_f64(*sum, term, v)
+                            } else {
+                                vaddq_f64(*sum, vmulq_n_f64(term, v))
+                            }
+                        };
+                    }
+                }
+            }
+            // SAFETY: reverse the layout conversion above.
+            return acc.map(|v| unsafe { std::mem::transmute::<Column, [f64; ROWS]>(v) });
+        }
         self.accumulate::<N, FMA>(sums, a, b)
     }
 
     #[inline(always)]
-    fn chunk(&self, rows: Range<usize>, cols: Range<usize>, passes: Range<usize>) -> bool {
+    fn chunk(&mut self, rows: Range<usize>, cols: Range<usize>, passes: Range<usize>) -> bool {
         let rows = if self.flags & UPPER != 0 {
             rows.start..rows.end.min(cols.end)
         } else if self.flags & LOWER != 0 {
@@ -373,7 +396,7 @@ impl Panel<'_> {
                 }
             }
         }
-        self.tiles.fetch_add(tiles, Ordering::Relaxed);
+        self.tiles += tiles;
         true
     }
 
@@ -495,10 +518,9 @@ unsafe extern "C" fn apply(
             col: strides[1],
         }
     };
-    let tiles = AtomicU64::new(0);
     let panel = Panel {
         seed: None,
-        tiles: &tiles,
+        tiles: 0,
         flags,
         dst: matrix(dst, false),
         x: matrix(x, flags & TRANSPOSE_X != 0),
@@ -511,8 +533,8 @@ unsafe extern "C" fn apply(
     let triangular = flags & (UPPER | LOWER) != 0;
     for first in (left..right).step_by(columns) {
         let last = (first + columns).min(right);
-        // Bound the interval between polls. Reuse the same scoped workers
-        // across depth panels when the whole batch fits the work budget.
+        // Bound the interval between polls. Workers finish each batch
+        // before R proceeds to the next set of dependent pivots.
         let budget = 64 * 1024 * 1024 * run.threads / (last - first) / terms;
         let height = (budget / depth.min(end - start)).clamp(64, 2048);
         for i in (top..bottom).step_by(height) {
@@ -526,41 +548,46 @@ unsafe extern "C" fn apply(
                 } else {
                     last
                 };
-                let (ok, workers) = parallel::split(first..centre, run.threads, cost, |_, cols| {
-                    // A short column and its long counterpart have roughly
-                    // the same combined cost everywhere in a triangle.
-                    let opposite =
-                        (first + last - cols.end).max(centre)..(first + last - cols.start);
-                    let mut panel = panel;
-                    for p in (base..finish).step_by(depth) {
-                        let limit = (p + depth).min(finish);
-                        let passes = if flags & REVERSE != 0 {
-                            (end - (limit - start))..(end - (p - start))
-                        } else {
-                            p..limit
-                        };
-                        panel.seed =
-                            (p == start && flags & RESET != 0).then_some(f64::from_bits(seed));
-                        panel.flags = if limit == end { flags } else { flags & !MIRROR };
-                        for span in [cols.clone(), opposite.clone()] {
-                            for j in (span.clone()).step_by(width) {
-                                let range = j..(j + width).min(span.end);
-                                if !panel.chunk(i..stop, range, passes.clone()) {
-                                    return false;
+                let (tiles, workers) =
+                    run.panels
+                        .run(first..centre, run.threads, cost, move |cols| {
+                            // A short column and its long counterpart have roughly
+                            // the same combined cost everywhere in a triangle.
+                            let opposite =
+                                (first + last - cols.end).max(centre)..(first + last - cols.start);
+                            let mut panel = panel;
+                            for p in (base..finish).step_by(depth) {
+                                let limit = (p + depth).min(finish);
+                                let passes = if flags & REVERSE != 0 {
+                                    (end - (limit - start))..(end - (p - start))
+                                } else {
+                                    p..limit
+                                };
+                                panel.seed = (p == start && flags & RESET != 0)
+                                    .then_some(f64::from_bits(seed));
+                                panel.flags = if limit == end { flags } else { flags & !MIRROR };
+                                for span in [cols.clone(), opposite.clone()] {
+                                    for j in (span.clone()).step_by(width) {
+                                        let range = j..(j + width).min(span.end);
+                                        if !panel.chunk(i..stop, range, passes.clone()) {
+                                            return None;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    true
-                });
+                            Some(panel.tiles)
+                        });
                 run.counts.workers += workers as u64;
                 run.counts.packed_panels += (finish - base).div_ceil(depth) as u64;
-                if !ok || !run.poll() {
+                let Some(tiles) = tiles else {
+                    return 0;
+                };
+                run.counts.packed_tiles += tiles;
+                if !run.poll() {
                     return 0;
                 }
             }
         }
     }
-    run.counts.packed_tiles += tiles.into_inner();
     1
 }

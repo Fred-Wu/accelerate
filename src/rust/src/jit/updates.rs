@@ -985,12 +985,12 @@ impl Emitter<'_, '_> {
                 let more = this.b.ins().icmp(I::UnsignedLessThan, begin, end);
                 this.loop_test(more, done);
                 this.each_pass(pass, |this, k| {
-                    this.update_panel(plan, begin, end, column, width, Some(k))
+                    this.update_panel(plan, begin..end, column, width, Some(k), &[])
                 })?;
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
             } else {
-                this.update_panel(plan, first, end, column, width, None)?;
+                this.update_panel(plan, first..end, column, width, None, plan.prefix)?;
             }
             Some(())
         })
@@ -1054,12 +1054,13 @@ impl Emitter<'_, '_> {
     fn update_panel(
         &mut self,
         plan: &mut Update,
-        first: Value,
-        end: Value,
+        rows: std::ops::Range<Value>,
         column: Value,
         width: i64,
         pass: Option<Value>,
+        setup: &[Stmt],
     ) -> Option<()> {
+        let (first, end) = (rows.start, rows.end);
         let size = self.b.ins().isub(end, first);
         let (_, even) = self.full_groups(first, size, 2);
         let odd = self.b.ins().icmp(I::NotEqual, even, end);
@@ -1071,9 +1072,7 @@ impl Emitter<'_, '_> {
                 one_based,
                 bound: None,
             });
-            if pass.is_none() {
-                self.block(plan.prefix, None)?;
-            }
+            self.block(setup, None)?;
             let mut inputs = Vec::new();
             for (slot, source) in plan.sources.iter().enumerate() {
                 let id = plan.bindings[slot];

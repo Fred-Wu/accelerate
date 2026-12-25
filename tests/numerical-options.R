@@ -281,6 +281,71 @@ local({
         }
     }
 
+    # Four columns share the diagonal band. Each odd row uses its own
+    # normalised pivot, and the final column publishes the saved value.
+    backward <- function(a, b) {
+        n <- nrow(a)
+        for (j in seq_len(ncol(b)))
+            for (k in n:1L) {
+                u <- b[k, j] / a[k, k]
+                b[k, j] <- u
+                if (k > 1L)
+                    for (i in seq_len(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        list(b, i, j, k, u)
+    }
+    solve_upper <- accelerate(backward)
+    n <- 337L
+    a <- diag(n) + matrix(sin(seq_len(n * n)) / n, n)
+    b <- matrix(cos(seq_len(n * 69L)), n)
+    for (cols in c(68L, 69L, 3L)) {
+        rhs <- b[, seq_len(cols)]
+        ref <- backward(a, rhs)
+        stopifnot(same(solve_upper(a, rhs), ref))
+    }
+    stopifnot((stats(solve_upper)["packed_panels"] > 1) == paired,
+              stats(solve_upper)["retries"] == 0)
+    # Enough work to use a worker even with the smallest pivot block.
+    wide <- b[, rep_len(seq_len(ncol(b)), 413L)]
+    before <- stats(solve_upper)
+    answer <- solve_upper(a, wide)
+    delta <- stats(solve_upper) - before
+    stopifnot(close(answer[[1L]], backsolve(a, wide)),
+              delta["workers"] == as.integer(paired && parallel),
+              delta["retries"] == 0)
+
+    # A skipped strip must preserve signed zeros, the last saved pivot
+    # and the counter of the last row update that actually ran.
+    sparse_upper <- function(a, b) {
+        i <- 0L
+        for (j in seq_len(ncol(b)))
+            for (k in nrow(b):2L) {
+                u <- b[k, j]
+                if (u != 0)
+                    for (i in seq_len(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        list(b, i, j, k, u)
+    }
+    sparse <- accelerate(sparse_upper)
+    b[] <- -0
+    b[n, 2L] <- 1
+    b[19L, 43L] <- 2
+    stopifnot(same(sparse(a, b), sparse_upper(a, b)), stats(sparse)["retries"] == 0)
+    # Zero strips still need their pivot stores when normalisation changes
+    # the sign of zero. An empty input column cannot be skipped here.
+    normalize <- function(a, b) {
+        for (k in nrow(b):2L)
+            for (j in seq_len(ncol(b))) {
+                b[k, j] <- b[k, j] / a[k, k]
+                if (b[k, j] != 0)
+                    for (i in seq_len(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * b[k, j]
+            }
+        b
+    }
+    diag(a) <- -1
+    norm <- accelerate(normalize)
+    stopifnot(same(norm(a, b), normalize(a, b)), stats(norm)["retries"] == 0)
+
     # A scalar saved between terms, a shared vector and an odd column tail.
     options(accelerate.numeric.mode = "relaxed")
     sums <- function(a, x) {

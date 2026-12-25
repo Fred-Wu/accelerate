@@ -1,7 +1,7 @@
-//! Index of a minimum or maximum. Reject a whole group when no lane
+//! Value or index of a minimum or maximum. Reject a whole group when no lane
 //! beats the incumbent, then visit winning groups in source order.
 use super::super::{
-    DOUBLE, Emitter, Expr, F, I, INTEGER, InstBuilder, Slot, Stmt, Value, lanes::Cells,
+    DOUBLE, Emitter, Expr, F, I, INTEGER, InstBuilder, Number, Slot, Stmt, Value, lanes::Cells,
     updates::statements, variable,
 };
 use std::mem::offset_of;
@@ -12,6 +12,7 @@ pub(in crate::jit) struct Extremum<'a> {
     column: Option<&'a Expr>,
     incumbent: &'a Expr,
     magnitude: bool,
+    indexed: bool,
     greater: bool,
 }
 
@@ -23,10 +24,10 @@ impl Emitter<'_, '_> {
         let [Stmt::If(Expr::Binary(op, a, b), yes, None)] = statements(body) else {
             return None;
         };
-        let [Stmt::Set(best, at, Expr::Scalar(i))] = statements(yes) else {
+        let [Stmt::Set(best, at, rhs)] = statements(yes) else {
             return None;
         };
-        if *i != id || *best == id || !at.is_empty() || self.locals[*best].kind != INTEGER {
+        if *best == id || !at.is_empty() {
             return None;
         }
         let gt = match op.as_str() {
@@ -35,32 +36,55 @@ impl Emitter<'_, '_> {
             _ => return None,
         };
         for (candidate, incumbent, greater) in [(a, b, gt), (b, a, !gt)] {
-            let (x, y, magnitude) = match (candidate.as_ref(), incumbent.as_ref()) {
-                (Expr::Unary(l, x), Expr::Unary(r, y)) if l == "abs" && l == r => (x, y, true),
-                _ => (candidate, incumbent, false),
+            let (x, magnitude) = match candidate.as_ref() {
+                Expr::Unary(op, x) if op == "abs" => (x, true),
+                _ => (candidate, false),
             };
-            let (Expr::Element(src, left), Expr::Element(other, right)) = (x.as_ref(), y.as_ref())
-            else {
-                return None;
+            let Expr::Element(src, left) = x.as_ref() else {
+                continue;
             };
-            if src != other || self.locals[*src].kind != DOUBLE {
-                return None;
+            if self.locals[*src].kind != DOUBLE {
+                continue;
             }
-            let column = match (left.as_slice(), right.as_slice()) {
-                ([Expr::Scalar(i)], [Expr::Scalar(j)]) if *i == id && j == best => None,
-                ([Expr::Scalar(i), c @ Expr::Scalar(col)], [Expr::Scalar(j), Expr::Scalar(d)])
-                    if *i == id && j == best && col == d && *col != id && col != best =>
+            let column = match left.as_slice() {
+                [Expr::Scalar(i)] if *i == id => None,
+                [Expr::Scalar(i), c @ Expr::Scalar(col)]
+                    if *i == id && *col != id && col != best =>
                 {
                     Some(c)
                 }
                 _ => continue,
             };
+            let indexed = matches!(rhs, Expr::Scalar(i) if *i == id);
+            if indexed {
+                let other = match incumbent.as_ref() {
+                    Expr::Unary(op, y) if magnitude && op == "abs" => y.as_ref(),
+                    y if !magnitude => y,
+                    _ => continue,
+                };
+                let Expr::Element(t, right) = other else {
+                    continue;
+                };
+                if self.locals[*best].kind != INTEGER
+                    || src != t
+                    || !matches!(right.first(), Some(Expr::Scalar(j)) if j == best)
+                    || !super::ordered::same_cell(&left[1..], &right[1..])
+                {
+                    continue;
+                }
+            } else if self.locals[*best].kind != DOUBLE
+                || !matches!(incumbent.as_ref(), Expr::Scalar(t) if t == best)
+                || !super::ordered::same_index(candidate, rhs)
+            {
+                continue;
+            }
             return Some(Extremum {
                 best: *best,
                 source: *src,
                 column,
                 incumbent,
                 magnitude,
+                indexed,
                 greater,
             });
         }
@@ -81,6 +105,7 @@ impl Emitter<'_, '_> {
             column,
             incumbent,
             magnitude,
+            indexed,
             greater,
         } = plan;
         let cursor = variable(self.b, start);
@@ -111,7 +136,10 @@ impl Emitter<'_, '_> {
         } else {
             offset
         };
-        let initial = self.expr(incumbent)?.0;
+        self.read(source);
+        let initial = self.expr(incumbent)?;
+        self.require_value(initial);
+        let initial = initial.0;
         let current = variable(self.b, initial);
         let reject = if greater {
             F::LessThanOrEqual
@@ -148,14 +176,20 @@ impl Emitter<'_, '_> {
                 let valid = this.b.ins().vall_true(valid);
                 this.guard(valid);
                 for (lane, v) in this.unpack_pair(pair).into_iter().enumerate() {
-                    let index = this.b.ins().iadd_imm_s(begin, (2 * j + lane) as i64);
                     let take = this.b.ins().fcmp(better, v, value);
                     value = this.b.ins().select(take, v, value);
-                    winner = this.b.ins().select(take, index, winner);
+                    if indexed {
+                        let index = this.b.ins().iadd_imm_s(begin, (2 * j + lane) as i64);
+                        winner = this.b.ins().select(take, index, winner);
+                    }
                 }
             }
             this.b.def_var(current, value);
-            this.assign_integer(best, winner)?;
+            if indexed {
+                this.assign_integer(best, winner)?;
+            } else {
+                this.assign(best, &[], Number(value, DOUBLE))?;
+            }
             this.b.ins().jump(advance, &[]);
             this.b.switch_to_block(advance);
             Some(())

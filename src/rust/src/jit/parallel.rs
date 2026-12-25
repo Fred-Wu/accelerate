@@ -3,7 +3,11 @@
 use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt, dependence::Effects};
 use crate::syntax::Sequence;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{ops::Range, sync::LazyLock, thread};
+use std::{
+    ops::Range,
+    sync::{Arc, Condvar, LazyLock, Mutex},
+    thread,
+};
 
 static CORES: LazyLock<usize> =
     LazyLock::new(|| thread::available_parallelism().map_or(1, usize::from));
@@ -17,6 +21,128 @@ pub(super) fn threads() -> usize {
     (n as usize).clamp(1, (*CORES).min(32))
 }
 
+// Matrix panels arrive from successive calls by the same compiled loop.
+// Reuse threads for this invocation only. Each job owns its descriptor,
+// and the caller waits for every result before accessing the next panel.
+type Job = Box<dyn FnOnce() -> Option<u64> + Send>;
+
+enum Panel {
+    Ready(Job),
+    Done(Option<u64>),
+    Stop,
+}
+
+struct Worker {
+    panel: Arc<(Mutex<Panel>, Condvar)>,
+    handle: thread::JoinHandle<bool>,
+}
+
+impl Worker {
+    fn start() -> Option<Self> {
+        let panel = Arc::new((Mutex::new(Panel::Done(None)), Condvar::new()));
+        let shared = panel.clone();
+        let handle = thread::Builder::new()
+            .spawn(move || {
+                let (lock, signal) = &*shared;
+                let Ok(mut state) = lock.lock() else {
+                    return false;
+                };
+                loop {
+                    let Ok(ready) = signal.wait_while(state, |s| matches!(s, Panel::Done(_)))
+                    else {
+                        return false;
+                    };
+                    state = ready;
+                    let Panel::Ready(job) = std::mem::replace(&mut *state, Panel::Stop) else {
+                        return true;
+                    };
+                    // This mutex belongs to one worker. A waiter can only
+                    // observe completion after the last matrix access.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    *state = Panel::Done(result.unwrap_or(None));
+                    signal.notify_one();
+                }
+            })
+            .ok()?;
+        Some(Self { panel, handle })
+    }
+
+    fn send(&self, panel: Panel) -> bool {
+        let (lock, signal) = &*self.panel;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        *state = panel;
+        signal.notify_one();
+        true
+    }
+
+    fn finish(&self) -> Option<u64> {
+        let (lock, signal) = &*self.panel;
+        let state = signal
+            .wait_while(lock.lock().ok()?, |s| matches!(s, Panel::Ready(_)))
+            .ok()?;
+        match *state {
+            Panel::Done(tiles) => tiles,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Workers(Vec<Worker>);
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for worker in self.0.drain(..) {
+            worker.send(Panel::Stop);
+            let _ = worker.handle.join();
+        }
+    }
+}
+
+fn partitions(len: usize, threads: usize, cost: usize) -> usize {
+    threads.min(len).min(cost / (1 << 19)).max(1)
+}
+
+impl Workers {
+    pub(super) fn run(
+        &mut self,
+        range: Range<usize>,
+        threads: usize,
+        cost: usize,
+        job: impl Fn(Range<usize>) -> Option<u64> + Copy + Send + 'static,
+    ) -> (Option<u64>, usize) {
+        let n = partitions(range.len(), threads, cost);
+        if n == 1 {
+            return (job(range), 0);
+        }
+        let size = range.len().div_ceil(n);
+        let before = self.0.len();
+        let mut first = range.start;
+        let mut sent = 0;
+        while first + size < range.end {
+            if sent == self.0.len() {
+                let Some(worker) = Worker::start() else { break };
+                self.0.push(worker);
+            }
+            let cols = first..first + size;
+            if !self.0[sent].send(Panel::Ready(Box::new(move || job(cols)))) {
+                break;
+            }
+            sent += 1;
+            first += size;
+        }
+        let mut tiles = job(first..range.end);
+        // Always wait for every worker, even after a failed numerical guard.
+        for worker in &self.0[..sent] {
+            let result = worker.finish();
+            tiles = tiles.zip(result).map(|(a, b)| a + b);
+        }
+        (tiles, self.0.len() - before)
+    }
+}
+
 // The caller owns the last chunk. If the OS declines a worker, process
 // its range here. Every worker has joined before a failed guard escapes.
 pub(super) fn split(
@@ -25,7 +151,7 @@ pub(super) fn split(
     cost: usize,
     job: impl Fn(usize, Range<usize>) -> bool + Sync,
 ) -> (bool, usize) {
-    let n = threads.min(range.len()).min(cost / (1 << 19));
+    let n = partitions(range.len(), threads, cost);
     if n < 2 {
         return (job(0, range), 0);
     }
@@ -196,7 +322,7 @@ impl Indexed {
 
 impl Run {
     pub(super) fn poll(&mut self) -> bool {
-        // SAFETY: called on the R thread, with no workers alive. The C
+        // SAFETY: called on the R thread, after all jobs have finished. The C
         // bridge catches non-local jumps before returning a condition.
         unsafe {
             self.condition = super::interrupt::accelerate_check_interrupt();
@@ -238,6 +364,7 @@ impl Run {
                         condition: nil as _,
                         completed: 0,
                         counts: Default::default(),
+                        panels: Default::default(),
                     };
                     // SAFETY: the original slots are immutable until all
                     // jobs join. An explicit loop writes its own copy.
@@ -299,6 +426,21 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panels_reuse_workers_and_drain_failures() {
+        let mut workers = Workers::default();
+        let count = |r: Range<usize>| Some(r.len() as u64);
+        assert_eq!(workers.run(1..14, 3, 10, count), (Some(13), 0));
+        assert_eq!(workers.run(1..14, 3, 1 << 22, count), (Some(13), 2));
+        for bad in [1, 7, 13] {
+            let failed = workers.run(1..14, 3, 1 << 22, move |r| {
+                (!r.contains(&bad)).then_some(100)
+            });
+            assert_eq!(failed, (None, 0));
+            assert_eq!(workers.run(0..7, 3, 1 << 22, count), (Some(7), 0));
+        }
+    }
 
     #[test]
     fn jobs_cover_disjoint_ranges_and_join_after_guard_failure() {

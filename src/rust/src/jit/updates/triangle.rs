@@ -8,6 +8,7 @@ use crate::jit::{
     F, INTEGER, Variable,
     bounds::{literal, shifted, split_shift},
     jam::fixed_sequence,
+    lanes::Cells,
     variable,
 };
 
@@ -404,9 +405,63 @@ impl Emitter<'_, '_> {
             // of a sparse solve. Divide just the active range among jobs.
             let span = (sparse && bulk.is_some())
                 .then(|| (variable(this.b, right), variable(this.b, left)));
-            let pending = variable(this.b, left);
-            this.nonempty_range(left, right, 1, |this, j| {
+            // The dense rectangle has no skipped pivots. Update its band
+            // four columns at a time so all four share each coefficient.
+            // Leave the final group to publish the exact R loop bindings.
+            let begin = if !sparse && let Some((_, defer)) = bulk {
+                let count = this.b.ins().iadd_imm_s(cols, -1);
+                let (_, split) = this.full_groups(left, count, COLUMNS);
+                let ready = this.b.create_block();
+                this.loop_test(defer, ready);
+                let rows = if upper {
+                    this.b.ins().iadd_imm_s(end, -1)
+                } else {
+                    edge
+                };
+                this.update_spans(plan, rows, right, Some(pass))?;
+                this.for_range(left, split, COLUMNS, |this, j| {
+                    this.each_pass(pass, |this, pivot| {
+                        let (first, last) = if upper {
+                            (bottom_row, pivot)
+                        } else {
+                            (this.b.ins().iadd_imm_s(pivot, 1), top_row)
+                        };
+                        this.update_panel(plan, first..last, j, COLUMNS, Some(pivot), setup)?;
+                        let count = this.b.ins().isub(last, first);
+                        let paired = this.b.ins().band_imm_s(count, -2);
+                        let rows = this.b.ins().iadd(paired, even);
+                        let total = this.b.ins().imul_imm_s(rows, COLUMNS);
+                        this.add_count(this.simd_elements, total);
+                        Some(())
+                    })
+                })?;
+                this.b.ins().jump(ready, &[]);
+                this.b.switch_to_block(ready);
+                this.b.ins().select(defer, split, left)
+            } else {
+                left
+            };
+            let pending = variable(this.b, begin);
+            // A zero pivot leaves the entire column unchanged. With no
+            // pivot writes a full strip of zeros skips every row update.
+            let skip_zeros = sparse
+                && (setup.is_empty() || matches!(setup, [Stmt::Set(_, at, _)] if at.is_empty()));
+            this.nonempty_range(begin, right, 1, |this, j| {
                 let active = variable(this.b, zero);
+                let checked = this.b.create_block();
+                if skip_zeros {
+                    // Run the last column normally to publish saved scalars.
+                    let passes = this.b.ins().isub(end, start);
+                    let full = this.b.ins().icmp(I::Equal, passes, step);
+                    let last = this.b.ins().iadd_imm_s(right, -1);
+                    let earlier = this.b.ins().icmp(I::UnsignedLessThan, j, last);
+                    let inspect = this.b.ins().band(full, earlier);
+                    let visit = this.b.create_block();
+                    this.loop_test(inspect, visit);
+                    let all = this.zero_pivots(plan.dst, start, j);
+                    this.b.ins().brif(all, checked, &[], visit, &[]);
+                    this.b.switch_to_block(visit);
+                }
                 this.each_pass(pass, |this, pivot| {
                     let col = this.b.ins().iadd_imm_s(j, 1);
                     this.assign_integer(plan.j, col)?;
@@ -427,7 +482,7 @@ impl Emitter<'_, '_> {
                     } else {
                         (this.b.ins().iadd_imm_s(pivot, 1), top_row)
                     };
-                    this.update_panel(plan, first, last, j, 1, Some(pivot))?;
+                    this.update_panel(plan, first..last, j, 1, Some(pivot), &[])?;
                     let n = this.b.ins().isub(last, first);
                     let count = this.b.ins().band_imm_s(n, -2);
                     this.add_count(this.simd_elements, count);
@@ -452,6 +507,8 @@ impl Emitter<'_, '_> {
                     this.b.switch_to_block(skip);
                     Some(())
                 })?;
+                this.b.ins().jump(checked, &[]);
+                this.b.switch_to_block(checked);
                 let done = this.b.create_block();
                 let count = this.b.use_var(active);
                 this.loop_test(even, done);
@@ -511,6 +568,22 @@ impl Emitter<'_, '_> {
         self.update_fallback(ordinary, fallback)
     }
 
+    // The caller has established a full strip of consecutive pivot rows.
+    // Both signs of zero compare equal. A NaN takes the checked pivot path.
+    fn zero_pivots(&mut self, dst: usize, start: Value, j: Value) -> Value {
+        let ptr = self.matrix_address(dst, start, j);
+        let zero = self.b.ins().f64const(0.);
+        let zeros = self.splat_pair(zero);
+        let first = self.load_cells(Cells::Pair(ptr, 0));
+        let mut empty = self.b.ins().fcmp(F::Equal, first, zeros);
+        for row in (2..HOST.passes).step_by(2) {
+            let pair = self.load_cells(Cells::Pair(ptr, row as i32 * 8));
+            let eq = self.b.ins().fcmp(F::Equal, pair, zeros);
+            empty = self.b.ins().band(empty, eq);
+        }
+        self.b.ins().vall_true(empty)
+    }
+
     // Defer consecutive complete columns until four can share the same
     // row input. A skipped pivot ends the group.
     fn finish_triangle_columns(
@@ -561,7 +634,7 @@ impl Emitter<'_, '_> {
                 let z = this.b.ins().f64const(0.);
                 let nonzero = this.b.ins().fcmp(F::NotEqual, u.0, z);
                 this.loop_test(nonzero, skip);
-                this.update_panel(plan, top, bottom, j, 1, Some(pivot))?;
+                this.update_panel(plan, top..bottom, j, 1, Some(pivot), &[])?;
                 this.b.ins().jump(skip, &[]);
                 this.b.switch_to_block(skip);
                 Some(())

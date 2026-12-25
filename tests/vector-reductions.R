@@ -51,6 +51,38 @@ local({
     for (k in 1:2) stopifnot(same(low(m, k), minimum(m, k)))
     stopifnot(stats(low)["retries"] == 0, (stats(low)["simd_elements"] > 0) == paired)
 
+    # A value scan can discard a group only if no entry improves the seed.
+    # Equal values keep the first sign of zero, even across a group boundary.
+    largest <- function(x, a, b, best) {
+        for (i in a:b) if (best < abs(x[i])) best <- abs(x[i])
+        list(best, i)
+    }
+    smallest <- function(x, j, best) {
+        for (i in seq_len(nrow(x))) if (x[i, j] < best) best <- x[i, j]
+        list(best, i)
+    }
+    hi <- accelerate(largest)
+    lo <- accelerate(smallest)
+    for (ends in list(c(2L, 35L), c(1L, 32L), c(35L, 2L), c(4L, 4L))) {
+        a <- ends[1L]
+        b <- ends[2L]
+        stopifnot(same(hi(z, a, b, 0), largest(z, a, b, 0)))
+    }
+    w <- cbind(c(rep(1, 7L), -0, rep(0, 11L)), rep(2, 19L))
+    for (j in 1:2) stopifnot(same(lo(w, j, Inf), smallest(w, j, Inf)))
+    stopifnot(same(lo(w, 2L, -0), list(-0, 19L)),
+              (stats(hi)["simd_elements"] > 0) == paired,
+              (stats(lo)["simd_elements"] > 0) == paired,
+              inherits(try(hi(bad, 1L, 32L, Inf), silent = TRUE), "try-error"),
+              same(hi(z, 1L, 32L, Inf), list(Inf, 32L)))
+    # The assigned value must match the expression being compared.
+    signed_peak <- function(x) {
+        best <- 0
+        for (i in seq_along(x)) if (abs(x[i]) > best) best <- x[i]
+        best
+    }
+    stopifnot(same(accelerate(signed_peak)(z), signed_peak(z)))
+
     # Use exact sums so changes to the seed, partition ends and counter
     # are visible independently of the permitted arithmetic ordering.
     v <- rep_len(c(-3, -2, 1, 0), 2097161L)
