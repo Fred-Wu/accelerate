@@ -285,6 +285,7 @@ impl Emitter<'_, '_> {
         let full = self.b.ins().icmp(I::Equal, start, zero);
         self.loop_test(full, ordinary);
         let inner = self.sequence(second)?;
+        self.loop_test(inner.0, ordinary);
         let (passes, columns) = if column_first {
             (inner, outer)
         } else {
@@ -345,7 +346,10 @@ impl Emitter<'_, '_> {
         };
         let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThanOrEqual, lo, 0);
         self.loop_test(positive, ordinary);
-        let allow_empty = test.is_some() && !sparse;
+        // seq_len(k - 1L) visits no rows at pivot one. The colon
+        // range 1L:(k - 1L) instead visits 1 and 0 at that pivot.
+        let empty_count = upper && plan.rows.can_be_empty();
+        let allow_empty = empty_count || (test.is_some() && !sparse);
         let fits = if upper {
             let limit = if allow_empty {
                 self.b.ins().iadd_imm_s(edge, -1)
@@ -508,6 +512,12 @@ impl Emitter<'_, '_> {
                         let yes = this.condition(test)?;
                         this.loop_test(yes, skip);
                     }
+                    // A zero count still executes the pivot setup and
+                    // binds the counter, without touching a coefficient.
+                    let bind = empty_count.then(|| this.b.create_block());
+                    if let Some(bind) = bind {
+                        this.loop_test(pivot, bind);
+                    }
                     // Guard only rows and coefficients actually consumed.
                     // A skipped pivot need not have a coefficient column.
                     let rows = if upper { pivot } else { edge };
@@ -524,6 +534,10 @@ impl Emitter<'_, '_> {
                     let count = this.b.ins().band_imm_s(n, -2);
                     this.add_count(this.simd_elements, count);
                     this.write(plan.dst);
+                    if let Some(bind) = bind {
+                        this.b.ins().jump(bind, &[]);
+                        this.b.switch_to_block(bind);
+                    }
                     if upper && sparse {
                         // The last executed row loop can belong to an earlier
                         // column. Compare positions in the original R order.
@@ -539,7 +553,11 @@ impl Emitter<'_, '_> {
                         this.loop_test(later, skip);
                         this.b.def_var(last_position, pos);
                     }
-                    this.assign_integer(plan.i, if upper { pivot } else { edge })?;
+                    if empty_count {
+                        this.finish_count(plan.i, pivot)?;
+                    } else {
+                        this.assign_integer(plan.i, if upper { pivot } else { edge })?;
+                    }
                     this.b.ins().jump(skip, &[]);
                     this.b.switch_to_block(skip);
                     Some(())

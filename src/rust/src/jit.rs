@@ -569,7 +569,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let local = self.locals[id];
         if local.needs_init {
             let dirty = self.b.use_var(local.dirty);
-            self.guard(dirty);
+            // NULL after an empty for loop is observable at exit, but it
+            // cannot supply a numeric operand to the current kernel.
+            let numeric = self.b.ins().icmp_imm_s(I::Equal, dirty, 1);
+            self.guard(numeric);
             return;
         }
         let one = self.b.ins().iconst(I32, 1);
@@ -627,7 +630,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let limit = self.b.ins().f64const(i32::MAX as f64);
             if self.b.func.dfg.value_type(x).is_vector() {
                 let limit = self.splat_pair(limit);
-                let magnitude = self.b.ins().fabs(x);
+                let active = self.active_values(x);
+                let magnitude = self.b.ins().fabs(active);
                 let valid = self.b.ins().fcmp(F::LessThanOrEqual, magnitude, limit);
                 let ok = self.b.ins().vall_true(valid);
                 self.guard(ok);
@@ -657,6 +661,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         let v = self.b.ins().load(I32, LAYOUT, self.base, field(id, offset));
         self.b.ins().uextend(I64, v)
+    }
+
+    // nrow/ncol can be zero on a matrix. They are NULL on a vector,
+    // including one passed to a kernel previously used with a matrix.
+    fn size(&mut self, id: usize, offset: usize) -> Value {
+        if offset != offset_of!(Slot, len) {
+            let matrix = self.dim(id, offset_of!(Slot, matrix));
+            self.guard(matrix);
+        }
+        self.dim(id, offset)
     }
 
     fn exact_integer(&mut self, n: Number) -> Option<Value> {
@@ -865,10 +879,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     });
                 }
                 let offset = size_offset(op)?;
-                let n = self.dim(*id, offset);
-                if op != "length" {
-                    self.guard(n)
-                }
+                let n = self.size(*id, offset);
                 let value = self.b.ins().fcvt_from_sint(F64, n);
                 Number(self.broadcast(value), INTEGER)
             }

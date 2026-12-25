@@ -33,6 +33,22 @@ local({
         for (i in seq_along(x)) y[i] <- x[i] * y[i] + 1
         y
     }
+    conditional <- function(x, y, k) {
+        for (i in seq_along(x)) if (x[i] > k) y[i] <- x[i] - k
+        y
+    }
+    prefix <- function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) {
+            s <- s + x[i]
+            y[i] <- s * x[i]
+        }
+        y
+    }
+    scatter <- function(x, y, r) {
+        for (i in seq_along(r)) y[r[i]] <- y[r[i]] + (x[i]^2 - 3) * x[i]
+        y
+    }
     absolute <- function(x) {
         s <- 0
         for (i in seq_along(x)) s <- s + abs(x[i])
@@ -43,9 +59,38 @@ local({
         for (i in seq_along(x)) s <- s + x[i] * y[i]
         s
     }
+    subtract <- function(x, y) {
+        s <- 1
+        for (i in seq_along(x)) s <- s - x[i] * y[i]
+        s
+    }
+    small <- function(a, x) {
+        for (k in seq_len(nrow(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[k, i] * x[k, j]
+        a
+    }
+    cholesky <- function(a) {
+        n <- nrow(a)
+        for (j in seq_len(n)) {
+            for (k in seq_len(j)) {
+                s <- a[k, j]
+                for (i in seq_len(k - 1L)) s <- s - a[i, k] * a[i, j]
+                if (k < j) a[k, j] <- s / a[k, k]
+                else a[j, j] <- sqrt(s)
+            }
+            if (j < n) for (i in (j + 1L):n) a[i, j] <- 0
+        }
+        a
+    }
     peak <- function(x) {
         j <- 1L
         for (i in seq_along(x)) if (abs(x[i]) > abs(x[j])) j <- i
+        j
+    }
+    reverse_peak <- function(x) {
+        j <- 1L
+        for (i in length(x):1L) if (abs(x[i]) > abs(x[j])) j <- i
         j
     }
     magnitude <- function(x) {
@@ -166,17 +211,32 @@ local({
     rhs <- m[seq_len(d), ]
     blocks <- cbind(panel, rhs)
     product <- crossprod(m)
+    thin <- a[, 1:4]
+    seed <- diag(4L)
+    spd <- product[1:257, 1:257] / n + diag(257L)
     xy <- crossprod(m, l)
     half <- z + product
     half[upper.tri(half)] <- 0
+    blank <- numeric(length(x))
+    order <- sample.int(length(x))
+    values <- as.double(order)
+    indexed_result <- y
+    indexed_result[order] <- y[order] + (x^2 - 3) * x
     for (mode in c("strict", "ordered", "relaxed")) {
         options(accelerate.numeric.mode = mode)
         print(rbind(
             measure("element-wise", function(x, y) x * y + 1, x * y + 1, x, y),
             measure("indexed", indexed, x * y + 1, x, y),
+            measure("conditional", conditional, pmax(x - 1, 0), x, blank, 1),
+            measure("weighted prefix", prefix, cumsum(values) * values, values, blank),
+            measure("indexed update", scatter, indexed_result, x, y, order),
             measure("absolute sum", absolute, sum(abs(x)), x),
             measure("dot product", dot, sum(x * y), x, y),
+            measure("subtract dot", subtract, 1 - sum(x * y), x, y),
+            measure("small update", small, seed - crossprod(thin), seed, thin),
+            measure("Cholesky", cholesky, chol(spd), spd),
             measure("max index", peak, which.max(abs(x)), x),
+            measure("reverse index", reverse_peak, which.max(abs(x)), x),
             measure("max magnitude", magnitude, max(abs(x)), x),
             measure("scaled norm", norm, sqrt(sum(x * x)), x),
             measure("Gram matrix", gram, product, z, m),

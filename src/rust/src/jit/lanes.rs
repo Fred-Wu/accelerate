@@ -35,6 +35,7 @@ const USE_MAX: bool = cfg!(target_arch = "aarch64");
 const MASKS: usize = if USE_MAX { 4 } else { 2 };
 
 pub(super) struct Validity {
+    pub(super) active: Option<Value>,
     masks: [Variable; MASKS],
     checks: usize,
 }
@@ -48,9 +49,22 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // Only selected lanes can trigger R recovery, including for an
+    // intermediate integer overflow or a comparison that consumes NaN.
+    pub(super) fn active_values(&mut self, x: Value) -> Value {
+        if let Some(mask) = self.lane_mask.as_ref().and_then(|state| state.active) {
+            let zero = self.b.ins().f64const(0.);
+            let zero = self.splat_pair(zero);
+            self.select_pair(mask, x, zero)
+        } else {
+            x
+        }
+    }
+
     // Only the validity check uses the maximum. Store the original
     // result, preserving signed zeros and infinities.
     pub(super) fn check_lanes(&mut self, x: Value) {
+        let x = self.active_values(x);
         if let Some(state) = &mut self.lane_mask {
             let mask = state.masks[state.checks % MASKS];
             state.checks += 1;
@@ -77,6 +91,7 @@ impl Emitter<'_, '_> {
             self.b.ins().splat(I64X2, ones)
         };
         self.lane_mask = Some(Validity {
+            active: None,
             masks: std::array::from_fn(|_| variable(self.b, initial)),
             checks: 0,
         });
@@ -178,10 +193,16 @@ impl Emitter<'_, '_> {
     }
 
     // Retain the order across passes, even with contraction enabled.
-    pub(super) fn add_product(&mut self, acc: Accumulator, x: Value, y: Value) {
+    pub(super) fn accumulate_product(
+        &mut self,
+        acc: Accumulator,
+        x: Value,
+        y: Value,
+        subtract: bool,
+    ) {
         let term = self.b.ins().fmul(x, y);
         let prior = self.b.use_var(acc.value);
-        let update = self.sum(prior, term, false, [false, true]);
+        let update = self.sum(prior, term, subtract, [false, true]);
         self.b.def_var(acc.value, update);
     }
 

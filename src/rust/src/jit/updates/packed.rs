@@ -36,6 +36,19 @@ pub(super) struct Product {
     seed: Option<f64>,
 }
 
+impl Product {
+    pub(super) fn factors(self) -> [(usize, bool); 2] {
+        [
+            (self.x, self.flags & TRANSPOSE_X != 0),
+            (self.y, self.flags & TRANSPOSE_Y == 0),
+        ]
+    }
+
+    pub(super) fn subtract(self) -> bool {
+        self.flags & SUB != 0
+    }
+}
+
 impl Update<'_> {
     pub(super) fn packed_product(&self) -> Option<Product> {
         let Stmt::Set(_, _, Expr::Binary(op, lhs, rhs)) = self.store else {

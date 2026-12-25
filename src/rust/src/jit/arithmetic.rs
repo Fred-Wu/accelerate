@@ -1,6 +1,6 @@
 //! Numeric modes control contraction and reassociation. Only independent sums can be
 //! split across lanes. Scans and intermediate stores expose prefix values.
-use super::{DOUBLE, Emitter, I64, InstBuilder, Value, simd, variable};
+use super::{DOUBLE, Emitter, Expr, I64, InstBuilder, Value, simd, variable};
 use cranelift_codegen::ir::{Opcode, ValueDef};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -37,6 +37,20 @@ impl Arithmetic {
 // the R assignment has already rounded that value.
 pub(super) fn multiply(x: &super::Expr) -> bool {
     matches!(x,super::Expr::Binary(op,_,_) if op=="*")
+}
+
+// A partial sum can carry the sign of each term. Swapping the
+// operands of subtraction would also negate the previous accumulator.
+pub(super) fn accumulator_term(rhs: &Expr, id: usize) -> Option<(&str, &Expr)> {
+    let Expr::Binary(op, a, b) = rhs else {
+        return None;
+    };
+    let acc = |x: &Expr| matches!(x, Expr::Scalar(s) if *s == id);
+    match op.as_str() {
+        "+" | "-" | "*" if acc(a) => Some((op, b)),
+        "+" | "*" if acc(b) => Some((op, a)),
+        _ => None,
+    }
 }
 
 impl Emitter<'_, '_> {
@@ -108,7 +122,7 @@ impl Emitter<'_, '_> {
         start: Value,
         limit: Value,
         seeds: &[Value],
-        mut terms: impl FnMut(&mut Self, Value) -> Option<Vec<(Value, bool)>>,
+        mut terms: impl FnMut(&mut Self, Value) -> Option<Vec<(Value, bool, bool)>>,
     ) -> Option<Vec<Value>> {
         // A missing term must preserve either sign of a zero seed.
         let zero = self.b.ins().f64const(-0.);
@@ -136,10 +150,10 @@ impl Emitter<'_, '_> {
                 if items.len() != slots.len() {
                     return None;
                 }
-                for ((item, product), row) in items.into_iter().zip(&slots) {
+                for ((item, product, subtract), row) in items.into_iter().zip(&slots) {
                     let slot = row[off as usize / 2];
                     let prior = this.b.use_var(slot);
-                    let next = this.sum(prior, item, false, [false, product]);
+                    let next = this.sum(prior, item, subtract, [false, product]);
                     this.b.def_var(slot, next);
                 }
                 Some(())
@@ -173,6 +187,7 @@ impl Emitter<'_, '_> {
     pub(super) fn can_sum(&self, plan: &simd::Plan) -> bool {
         self.arithmetic == Arithmetic::Relaxed
             && !plan.folds.is_empty()
+            && !plan.uses_prefix
             && plan
                 .outputs
                 .iter()
@@ -184,7 +199,7 @@ impl Emitter<'_, '_> {
                 // indexed_prefix has already isolated any fixed cell in
                 // a private local, after checking for conflicting reads.
                 f.steps.len() == 1
-                    && f.steps[0].op == "+"
+                    && (f.steps[0].op == "+" || (f.steps[0].op == "-" && !f.steps[0].reversed))
                     && f.saves.is_empty()
                     && self.locals[f.id].kind == DOUBLE
             })
@@ -201,7 +216,7 @@ impl Emitter<'_, '_> {
         for fold in plan.folds.drain(..) {
             let (_, rhs) = plan.statements.iter_mut().find(|(id, _)| *id == fold.id)?;
             *rhs = fold.steps[0].term;
-            ids.push((fold.id, multiply(rhs)));
+            ids.push((fold.id, multiply(rhs), fold.steps[0].op == "-"));
             seeds.push(self.scalar_value(self.locals[fold.id]));
         }
         let zero = self.b.ins().iconst(I64, 0);
@@ -224,11 +239,13 @@ impl Emitter<'_, '_> {
             }
             Some(
                 ids.iter()
-                    .map(|&(id, product)| (this.scalar_value(packed[id]), product))
+                    .map(|&(id, product, subtract)| {
+                        (this.scalar_value(packed[id]), product, subtract)
+                    })
                     .collect(),
             )
         })?;
-        for ((id, _), sum) in ids.into_iter().zip(sums) {
+        for ((id, _, _), sum) in ids.into_iter().zip(sums) {
             let checked = self.checked(sum, DOUBLE);
             self.assign(id, &[], checked)?;
         }

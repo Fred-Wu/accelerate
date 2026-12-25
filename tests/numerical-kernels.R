@@ -377,6 +377,104 @@ local({
         stopifnot(copy(x1, y)["simd_elements"] == pairs(2L))
     }
 
+    # Both arms reuse the tested cell. Inactive lanes must not report
+    # integer overflow, 0/0 or a missing value in a preserved destination.
+    scale <- check(function(x, y, cutoff) {
+        for (i in seq_along(x))
+            if (cutoff < x[i]) y[i] <- x[i] * 2L else y[i] <- abs(x[i])
+        y
+    })
+    for (v in list(c(-2147483647L, 3L, 0L, 2L, 1L), c(-0, 1, -2, 3, 0)))
+        stopifnot(scale(v, v, 0L)["simd_elements"] == pairs(length(v)))
+    # Equivalent eager conditions can skip a store with next or if.
+    # The leading step in the counted loop always executes.
+    for (f in list(
+        function(x, y) {
+            for (i in seq_along(x)) if (x[i] > -1 & x[i] < 1) y[i] <- x[i] * 2
+            list(i, y)
+        },
+        function(x, y) {
+            for (i in seq_along(x)) {
+                if (x[i] <= -1 | x[i] >= 1) next
+                y[i] <- x[i] * 2
+            }
+            list(i, y)
+        },
+        function(x, y) {
+            for (i in length(x):1L)
+                if (x[i]) y[i] <- x[i]^2 else next
+            list(i, y)
+        },
+        function(x, y) {
+            i <- 0L
+            while (i < length(x)) {
+                i <- i + 1L
+                if (!x[i]) next else y[i] <- x[i] + 2
+            }
+            list(i, y)
+        }
+    )) {
+        masked <- check(f)
+        for (v in list(c(-2, 0, 0.5, 1, -0), c(TRUE, FALSE, TRUE, TRUE)))
+            stopifnot(masked(v, numeric(length(v)))["simd_elements"] == pairs(length(v)))
+    }
+    # A skipped short-circuit operand may read past the end.
+    short <- check(function(x, y) {
+        for (i in seq_along(x))
+            if (x[i] > 0 && x[i + 1L] > 0) y[i] <- 1
+        y
+    })
+    stopifnot(short(c(1, 1, 0, 0), numeric(4L))["simd_elements"] == 0)
+    threshold <- check(function(x, y, k) {
+        for (i in seq_along(x))
+            if (x[i] > k) y[i] <- x[i] - k
+        y
+    })
+    clamp <- check(function(x, y, j) {
+        for (i in seq_len(nrow(x)))
+            if (x[i, j] > y[i, j]) y[i, j] <- x[i, j]
+        y
+    })
+    for (k in c(-1L, 0L, 3L)) {
+        v <- -4L:4L
+        m <- matrix(c(v, -v), ncol = 2L)
+        stopifnot(threshold(v, v, k)["simd_elements"] == pairs(length(v)),
+                  clamp(m, -m, 2L)["simd_elements"] == pairs(length(v)))
+    }
+    rows <- check(function(x, y) {
+        i <- ncol(x)
+        while (i >= 1L) {
+            if (x[1L, i] != 0) y[i, 2L] <- x[1L, i] / x[1L, i]
+            i <- i - 1L
+        }
+        list(y, i)
+    })
+    for (n in 8:9) {
+        a1 <- matrix(rep(c(0, 1, 1, 2), length.out = n * 2L), 2L)
+        a2 <- matrix(NA_real_, n, 2L)
+        stopifnot(rows(a1, a2)["simd_elements"] == pairs(n))
+    }
+    selected <- function(x) {
+        for (i in seq_along(x))
+            if (x[i] > 0L) x[i] <- x[i] + 1L
+        x
+    }
+    g <- accelerate(selected)
+    v <- c(1:7, 2147483647L)
+    copy_v <- v + 0L
+    stopifnot(same(g(1:8), selected(1:8)),
+              same(suppressWarnings(g(v)), suppressWarnings(selected(v))),
+              same(v, copy_v), same(g(1:8), selected(1:8)),
+              stats(g)[[1L]]["retries"] == 1)
+    lazy <- accelerate(function(x, y, k) {
+        for (i in seq_along(x)) if (x[i] < 0) y[i] <- x[i] * k
+        function() k
+    })
+    k <- 9
+    deferred <- lazy(1:8, numeric(8L), k)
+    k <- 0
+    stopifnot(identical(deferred(), k))
+
     # An invalid indirect read must discard earlier writes.
     permute <- function(x, ix) {
         y <- numeric(length(ix))

@@ -42,7 +42,8 @@ or logical vectors, \code{seq_along(x)}, \code{seq_len(n)}, ascending and
 descending integer ranges such as \code{2:n} and \code{n:1}, and
 \code{seq(from, to, by)} or \code{seq.int(from, to, by)} with an optional
 step. For example, \code{seq(1, n, by = 2)} visits alternate positions.
-R handles empty sequences, direct iteration over a vector the loop modifies,
+Empty count and element sequences skip the body and set the loop variable
+to \code{NULL}. R handles direct iteration over a vector the loop modifies
 and cases where the compiler cannot reproduce the sequence type or rounding.
 Use local scalars and preallocated, plain double, integer or logical
 vectors and matrices. Subscripts must select one in-bounds element.

@@ -237,9 +237,9 @@ impl Indexed {
             && id != counter
         {
             let effects = Effects::inspect(statements);
-            let (_, term) = super::jam::operands(rhs, "+")?
-                .into_iter()
-                .find(|(x, _)| matches!(x, Expr::Scalar(s) if s == id))?;
+            let ("+" | "-", term) = super::arithmetic::accumulator_term(rhs, *id)? else {
+                return None;
+            };
             if !super::jam::fixed_sequence(sequence, effects)
                 || !super::simd::unchanged(term, effects)
                 || !worker_expr(term, true)

@@ -142,3 +142,75 @@ local({
     stopifnot(dependent(zeros) == 1, stats(dependent)["workers"] == 0,
               stats(dependent)["runs"] == 1)
 })
+
+local({
+    stats <- function(g) accelerate:::loop_stats(g)[[1L]]
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    # Check each traversal individually. The two largest magnitudes tie
+    # in different groups, so the direction and comparison both matter.
+    search <- list(
+        function(x, n) {
+            m <- 1L
+            for (i in n:1L) if (abs(x[i]) > abs(x[m])) m <- i
+            list(m, i)
+        },
+        function(x, n) {
+            m <- 1L
+            for (i in seq.int(n, 1L, by = -2L)) if (abs(x[i]) >= abs(x[m])) m <- i
+            list(m, i)
+        },
+        function(x, n) {
+            m <- 1L
+            i <- 1L
+            while (i <= n) {
+                if (x[m] <= x[i]) m <- i
+                i <- i + 1L
+            }
+            list(m, i)
+        },
+        function(x, n) {
+            m <- 1L
+            i <- n
+            repeat {
+                if (i < 1L) break
+                if (x[i] < x[m]) m <- i
+                i <- i - 1L
+            }
+            list(m, i)
+        }
+    )
+    n <- 65L
+    z <- rep_len(c(0L, 1L, -1L), n)
+    z[c(7L, 47L)] <- c(-9L, 9L)
+    for (f in search) {
+        g <- accelerate(f)
+        for (x in list(z, z > 0, as.double(z))) {
+            before <- stats(g)
+            stopifnot(identical(g(x, n), f(x, n)))
+            delta <- stats(g) - before
+            stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                      (delta["simd_elements"] > 0) == packed)
+            bad <- x
+            bad[17L] <- NA
+            stopifnot(inherits(try(g(bad, n), silent = TRUE), "try-error"),
+                      identical(g(x, n), f(x, n)))
+        }
+    }
+    row <- function(a) {
+        m <- 1L
+        for (i in ncol(a):1L) if (a[2L, i] <= a[2L, m]) m <- i
+        m
+    }
+    a <- rbind(as.double(z), -as.double(z))
+    g <- accelerate(row)
+    stopifnot(identical(g(a), row(a)), (stats(g)["simd_elements"] > 0) == packed)
+    direct <- function(x) {
+        m <- 1
+        for (v in x) if (v <= m) m <- v
+        list(m, v)
+    }
+    g <- accelerate(direct)
+    x <- c(0, rep(1, 14L), -0)
+    stopifnot(identical(g(x), direct(x), num.eq = FALSE),
+              (stats(g)["simd_elements"] > 0) == packed)
+})

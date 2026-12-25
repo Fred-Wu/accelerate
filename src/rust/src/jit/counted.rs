@@ -257,7 +257,8 @@ impl Emitter<'_, '_> {
         if !matches!(self.locals[id].kind, INTEGER | DOUBLE) {
             return Some(false);
         }
-        let nested = Effects::inspect(plan.payload).nested;
+        let effects = Effects::inspect(plan.payload);
+        let nested = effects.nested;
         let jam = self.jam_plan(id, plan.payload);
         let sweep = if nested {
             self.locality_plan(id, plan.payload)
@@ -267,7 +268,13 @@ impl Emitter<'_, '_> {
         if nested && jam.is_none() && sweep.is_none() {
             return Some(false);
         }
-        let mut pairs = self.independent(id, plan.payload);
+        let mut pairs = if effects.transfer && (!plan.leading || plan.after) {
+            None
+        } else {
+            self.independent(id, plan.payload)
+        };
+        let extremum = self.extremum(id, plan.payload, None);
+        let packed = jam.is_some() || pairs.is_some() || sweep.is_some() || extremum.is_some();
         let guarded = !plan.selectors.0.is_empty();
         if guarded && pairs.is_none() {
             return Some(false);
@@ -283,7 +290,7 @@ impl Emitter<'_, '_> {
         let (first, start_ok) = self.counter_value(&Expr::Scalar(id))?;
         // A trailing step exposes the original double on the first
         // iteration. Integer induction would turn -0 into +0.
-        if (jam.is_some() || pairs.is_some() || sweep.is_some()) && !plan.leading {
+        if packed && !plan.leading {
             self.check_counter_zero(id, general);
         }
         let (limit, stop_ok) = self.counter_value(stop)?;
@@ -333,7 +340,7 @@ impl Emitter<'_, '_> {
         } else {
             self.b.create_block()
         };
-        if jam.is_some() || pairs.is_some() || sweep.is_some() {
+        if packed {
             let unit = super::bounds::literal(amount).is_some_and(|n| n.abs() == 1);
             let count = self.b.ins().iadd_imm_s(steps, 1);
             let zero = self.b.ins().iconst(super::I64, 0);
@@ -358,6 +365,8 @@ impl Emitter<'_, '_> {
                 // to the visible counter. Restore it from the number of
                 // completed iterations even when that number is zero.
                 self.jam_prefix(jam, items, zero, count)?
+            } else if let Some(extremum) = extremum {
+                self.extremum_prefix(extremum, items, zero, count)?
             } else if let Some(pairs) = pairs {
                 let processed = self.indexed_prefix(pairs, initial, stride, count, unit)?;
                 self.loop_test(processed, scalar);

@@ -120,6 +120,10 @@ rewrite_statement <- function(expr, state, once = FALSE) {
         }
         ptr <- plan(expr, state$registry, once)
         if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
+        # The same counter can change storage between loops. When the
+        # actual types disagree, compile each child with its own binding.
+        if (isTRUE(attr(ptr, "typed_reuse")))
+            return(loop_call(ptr, expr, rewrite_r_loop(expr, op, state)))
 
         # Leave the original loop as a promise in the caller. R can then
         # byte-compile the fallback along with the surrounding function.
@@ -269,9 +273,12 @@ loop_stats <- function(f) {
                 if (length(other)) return(other)
             }
             names(result) <- if (length(result) == length(helper)) helper else native
-            if (identical(x[[1L]], dispatch_fused) ||
+            # A reused counter can select the whole nest on one call and
+            # separately typed child loops on the next. Report both paths.
+            typed <- identical(x[[1L]], dispatch_loop) && isTRUE(attr(ptr, "typed_reuse"))
+            if (typed || identical(x[[1L]], dispatch_fused) ||
                 (identical(x[[1L]], dispatch_scalar) && length(x) == 4L)) {
-                children <- visit(x[[length(x)]])
+                children <- visit(x[[if (typed) 3L else length(x)]])
                 if (any(vapply(children, `[[`, numeric(1L), "kernels") > 0)) {
                     if (result[["kernels"]] == 0) return(children)
                     return(c(list(result), children))

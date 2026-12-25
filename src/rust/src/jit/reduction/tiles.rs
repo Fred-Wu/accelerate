@@ -12,6 +12,7 @@ pub(in crate::jit) struct Plan<'a> {
     right: usize,
     group: Group<'a>,
     acc: usize,
+    subtract: bool,
     columns: &'a Sequence,
     triangular: bool,
     body: &'a Stmt,
@@ -114,6 +115,7 @@ impl Emitter<'_, '_> {
             right,
             group,
             acc: dots.acc,
+            subtract: dots.subtract,
             columns,
             triangular,
             body: inner,
@@ -129,12 +131,25 @@ impl Emitter<'_, '_> {
         start: Value,
         len: Value,
     ) -> Option<Tiles<'a>> {
-        let rows = self.sequence_len(plan.group.rows)?;
         let width = if plan.triangular {
             len
         } else {
             self.sequence_len(plan.columns)?
         };
+        // No tile exists when either inner loop is empty. Resume at
+        // column zero and keep the evaluation order of the two bounds.
+        let zero = self.b.ins().iconst(I64, 0);
+        let first = if plan.triangular {
+            self.b.ins().iconst(I64, 3)
+        } else {
+            zero
+        };
+        let done = self.b.create_block();
+        let height = super::super::variable(self.b, zero);
+        let covered = super::super::variable(self.b, first);
+        self.loop_test(width, done);
+        let rows = self.sequence_len(plan.group.rows)?;
+        self.loop_test(rows, done);
         let out = plan.group.output.id;
         self.matrix_span(plan.left, rows, width);
         self.matrix_span(plan.right, rows, len);
@@ -142,12 +157,6 @@ impl Emitter<'_, '_> {
 
         // In an upper triangle, columns 4..7 share rows 1..4, columns
         // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
-        let zero = self.b.ins().iconst(I64, 0);
-        let first = if plan.triangular {
-            self.b.ins().iconst(I64, 3)
-        } else {
-            zero
-        };
         let span = self.b.ins().isub(len, first);
         let span = self.b.ins().smax(span, zero);
         let (_, end) = self.full_groups(first, span, 4);
@@ -189,21 +198,15 @@ impl Emitter<'_, '_> {
             }
         }
         let stop = self.b.ins().select(eligible, end, first);
-        let tiles = Tiles {
-            plan,
-            rows,
-            width,
-            first,
-            stop,
-        };
-        let done = self.b.create_block();
+        self.b.def_var(height, rows);
+        self.b.def_var(covered, stop);
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);
         self.loop_test(run, done);
 
         let block = self.b.ins().iconst(I64, HOST.dots);
         self.block_range(zero, rows, block, |this, (begin, end)| {
             this.nonempty_range(first, stop, 4, |this, j| {
-                let count = if tiles.plan.triangular {
+                let count = if plan.triangular {
                     this.b.ins().iadd_imm_s(j, 1)
                 } else {
                     width
@@ -211,14 +214,20 @@ impl Emitter<'_, '_> {
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
                     this.count_one(this.reduction_tiles);
-                    this.dot_tile(&tiles.plan, j, k, begin, end)
+                    this.dot_tile(&plan, j, k, begin, end)
                 })
             })
         })?;
+        self.write(out);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
-        self.write(out);
-        Some(tiles)
+        Some(Tiles {
+            plan,
+            width,
+            first,
+            rows: self.b.use_var(height),
+            stop: self.b.use_var(covered),
+        })
     }
 
     fn four_columns(&mut self, id: usize, column: Value, row: Value) -> [Value; 4] {
@@ -276,7 +285,7 @@ impl Emitter<'_, '_> {
             for (c, value) in b.into_iter().enumerate() {
                 let rhs = this.splat_pair(value);
                 for (p, lhs) in pairs.into_iter().enumerate() {
-                    this.add_product(sums[2 * c + p], lhs, rhs);
+                    this.accumulate_product(sums[2 * c + p], lhs, rhs, plan.subtract);
                 }
             }
             Some(())
@@ -314,7 +323,9 @@ impl Emitter<'_, '_> {
         let full = self.b.create_block();
         let done = self.b.create_block();
         let more = self.b.ins().icmp(I::UnsignedLessThan, skip, count);
-        self.loop_test(more, full);
+        let empty = self.b.ins().icmp_imm_s(I::Equal, count, 0);
+        let resume = self.b.ins().bor(more, empty);
+        self.loop_test(resume, full);
         self.for_from(plan.group.column, plan.columns, plan.body, skip)?;
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(full);

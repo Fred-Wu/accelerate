@@ -13,6 +13,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Instant;
 
+// A loop with no elements sets its counter to NULL. Keep this distinct
+// from both an untouched binding (0) and a numeric assignment (1).
+const NULL_INDEX: i32 = 2;
+
 const UNBOUND: i32 = 0;
 const LOGICAL: i32 = 1;
 const INTEGER: i32 = 2;
@@ -35,6 +39,7 @@ struct Slot {
     object: *mut c_void,
     scalar: f64,
     len: i32,
+    matrix: i32,
     rows: i32,
     cols: i32,
     kind: i32,
@@ -86,7 +91,8 @@ impl Cache {
         program: &syntax::Program,
         call: &mut runtime::Invocation,
     ) -> Result<bool, Robj> {
-        const CAPACITY: usize = 8;
+        // Keep one full grid of three storage types by three numeric modes.
+        const CAPACITY: usize = 9;
         let access = call
             .layout
             .as_mut()
@@ -126,14 +132,20 @@ impl Cache {
                         .any(|mode| matches!(mode, shape::Access::Shared(_)))
                 })
             {
-                self.entries.swap_remove(i);
+                self.entries.remove(i);
             }
         }
         let index = match cached {
+            Some(i) if self.entries.len() == CAPACITY => {
+                // Keep recently used signatures at the end, without
+                // moving the common single-signature entry.
+                self.entries[i..].rotate_left(1);
+                CAPACITY - 1
+            }
             Some(i) => i,
             None => {
                 if self.entries.len() == CAPACITY {
-                    return Ok(false);
+                    self.entries.remove(0);
                 }
                 let start = Instant::now();
                 let kernel = jit::compile(
@@ -236,7 +248,13 @@ fn plan(
     #[extendr(default = ".session$registry")] registry: Environment,
     #[extendr(default = "FALSE")] single_use: bool,
 ) -> Robj {
-    make_plan(syntax::parse(&expr, &registry, false), single_use)
+    let parsed = syntax::parse(&expr, &registry, false);
+    let typed = parsed.as_ref().is_some_and(|p| p.typed_reuse);
+    let mut ptr = make_plan(parsed, single_use);
+    if typed && ptr.set_attrib("typed_reuse", true).is_err() {
+        return ().into();
+    }
+    ptr
 }
 
 #[extendr]

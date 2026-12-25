@@ -11,6 +11,7 @@ pub(in crate::jit) struct Nest<'a> {
     product: Product,
     // Logical output row, output column, reduction index.
     axes: [(usize, &'a Expr); 3],
+    order: [usize; 3],
     acc: Option<usize>,
 }
 
@@ -240,6 +241,15 @@ impl Emitter<'_, '_> {
                 seed: init.map(|x| x.1),
             },
             axes,
+            order: loops.map(|(id, _)| {
+                if id == i {
+                    0
+                } else if id == j {
+                    1
+                } else {
+                    2
+                }
+            }),
             acc,
         })
     }
@@ -250,16 +260,26 @@ impl Emitter<'_, '_> {
         start: Value,
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
-        let Nest { product, axes, acc } = nest;
+        let Nest {
+            product,
+            axes,
+            order,
+            acc,
+        } = nest;
         let ordinary = self.b.create_block();
         let fresh = self.b.ins().icmp_imm_s(I::Equal, start, 0);
         self.loop_test(fresh, ordinary);
         let zero = self.b.ins().iconst(I64, 0);
         let mut sizes = [zero; 3];
-        for (size, (_, limit)) in sizes.iter_mut().zip(axes) {
-            let n = self.expr(limit)?;
-            *size = self.exact_integer(n)?;
-            let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, *size, 0);
+        // An empty middle loop skips evaluation of the innermost bound,
+        // even if the packed traversal would normally visit that axis first.
+        for axis in order {
+            let n = self.expr(axes[axis].1)?;
+            sizes[axis] = self.exact_integer(n)?;
+            let positive = self
+                .b
+                .ins()
+                .icmp_imm_s(I::SignedGreaterThan, sizes[axis], 0);
             self.loop_test(positive, ordinary);
         }
         let [n, m, k] = sizes;

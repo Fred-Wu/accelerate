@@ -4,7 +4,7 @@
 mod extrema;
 mod ordered;
 mod tiles;
-pub(super) use ordered::Fold;
+pub(super) use ordered::{Fold, same_cell};
 
 use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
@@ -34,6 +34,7 @@ struct Group<'a> {
 pub(super) struct Reduction<'a> {
     acc: usize,
     product: bool,
+    subtract: bool,
     contract: bool,
     x: Input,
     y: Option<Input>,
@@ -111,15 +112,13 @@ impl Emitter<'_, '_> {
             Stmt::Block(stmts) if stmts.len() == 1 => &stmts[0],
             _ => update,
         };
-        let Stmt::Set(acc, at, Expr::Binary(op, left, term)) = update else {
+        let Stmt::Set(acc, at, rhs) = update else {
             return None;
         };
-        if !at.is_empty()
-            || !matches!(left.as_ref(), Expr::Scalar(s) if s == acc)
-            || !matches!(op.as_str(), "+" | "*")
-        {
+        if !at.is_empty() {
             return None;
         }
+        let (op, term) = super::arithmetic::accumulator_term(rhs, *acc)?;
         let group = match group {
             Some((s, g)) if s == *acc && matches!(self.locals[s].kind, DOUBLE | UNBOUND) => Some(g),
             None if self.locals[*acc].kind == DOUBLE
@@ -139,7 +138,7 @@ impl Emitter<'_, '_> {
             }
             self.reduction_input(*src, at, row, column, outer)
         };
-        let (x, y) = match term.as_ref() {
+        let (x, y) = match term {
             Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),
             Expr::Call(target, args) => {
                 let x = input(simd::square(target, args)?)?;
@@ -156,6 +155,7 @@ impl Emitter<'_, '_> {
         Some(Reduction {
             acc: *acc,
             product: op == "*",
+            subtract: op == "-",
             contract: super::arithmetic::multiply(term),
             x,
             y,
@@ -216,7 +216,7 @@ impl Emitter<'_, '_> {
         if plan.product {
             self.b.ins().fmul(acc, term)
         } else {
-            self.sum(acc, term, false, [false, plan.contract])
+            self.sum(acc, term, plan.subtract, [false, plan.contract])
         }
     }
 
@@ -231,6 +231,11 @@ impl Emitter<'_, '_> {
         let (packed, mut limit) = self.full_groups(start, count, width);
         let elements = if let Some(group) = &plan.group {
             let rows = self.sequence_len(group.rows)?;
+            // A zero-row fold still stores its seed for each column. Let
+            // the original column loop do that without reading the inputs.
+            let done = self.b.create_block();
+            let processed = super::variable(self.b, start);
+            self.loop_test(rows, done);
             let (out, _) = self.reduction_base(group.output, limit, None)?;
             // A conflicting count must be re-evaluated by the original
             // column loop. No group stores have executed at this point.
@@ -249,6 +254,10 @@ impl Emitter<'_, '_> {
             self.for_range(start, limit, 4, |this, k| {
                 this.reduce_group(&plan, group, rows, k, limit, out)
             })?;
+            self.b.def_var(processed, limit);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            limit = self.b.use_var(processed);
             let columns = self.b.ins().isub(limit, start);
             self.b.ins().imul(rows, columns)
         } else {
@@ -272,7 +281,11 @@ impl Emitter<'_, '_> {
         if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
             let seed = self.b.use_var(scalar);
             let result = self.sum_pairs(start, limit, &[seed], |this, i| {
-                Some(vec![(this.column_term(a, b, i, true), plan.contract)])
+                Some(vec![(
+                    this.column_term(a, b, i, true),
+                    plan.contract,
+                    plan.subtract,
+                )])
             })?[0];
             let result = self.checked(result, DOUBLE);
             return self.assign(acc, &[], result);
@@ -286,7 +299,7 @@ impl Emitter<'_, '_> {
             this.b.def_var(scalar, value);
             Some(())
         })?;
-        // Addition and multiplication propagate every NaN to the result.
+        // These operations propagate every NaN to the result.
         let value = self.b.use_var(scalar);
         let result = self.checked(value, DOUBLE);
         self.assign(acc, &[], result)?;
@@ -346,6 +359,7 @@ impl Emitter<'_, '_> {
                             (
                                 this.column_term(a[j], b.map(|x| x[j]), i, true),
                                 plan.contract,
+                                plan.subtract,
                             )
                         })
                         .collect(),
@@ -361,7 +375,7 @@ impl Emitter<'_, '_> {
             for (j, &sum) in sums.iter().enumerate() {
                 let term = self.column_term(a[j], b.map(|x| x[j]), even, false);
                 let prior = self.b.use_var(sum);
-                let value = self.sum(prior, term, false, [false, plan.contract]);
+                let value = self.combine(prior, term, plan);
                 self.b.def_var(sum, value);
             }
             self.b.ins().jump(done, &[]);

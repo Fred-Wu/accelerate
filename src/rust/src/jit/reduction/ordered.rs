@@ -21,7 +21,7 @@ pub(in crate::jit) struct Fold<'a> {
 pub(in crate::jit) struct Step<'a> {
     pub term: &'a Expr,
     pub(in crate::jit) op: &'a str,
-    reversed: bool,
+    pub(in crate::jit) reversed: bool,
     products: [bool; 2],
     store: bool,
 }
@@ -42,7 +42,7 @@ pub(super) fn same_index(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-pub(super) fn same_cell(at: &[Expr], other: &[Expr]) -> bool {
+pub(in crate::jit) fn same_cell(at: &[Expr], other: &[Expr]) -> bool {
     at.len() == other.len() && at.iter().zip(other).all(|(a, b)| same_index(a, b))
 }
 
@@ -223,14 +223,13 @@ impl Emitter<'_, '_> {
                 return None;
             }
         }
-        // A following store may consume both ordered partial sums.
-        if seed.kind == DOUBLE {
-            let lo = self.b.ins().select(descending, acc.0, first);
-            let hi = self.b.ins().select(descending, first, acc.0);
-            let pair = self.pair(lo, hi);
-            self.locals[fold.id].kind = DOUBLE;
-            self.b.def_var(self.locals[fold.id].scalar, pair);
-        }
+        // Subsequent expressions consume the exact value at each
+        // iteration, including a dependent accumulator or an indexed store.
+        let lo = self.b.ins().select(descending, acc.0, first);
+        let hi = self.b.ins().select(descending, first, acc.0);
+        let pair = self.pair(lo, hi);
+        self.locals[fold.id].kind = seed.kind;
+        self.b.def_var(self.locals[fold.id].scalar, pair);
         let result = match acc.1 {
             INTEGER => self.b.ins().fcvt_to_sint_sat(I64, acc.0),
             DOUBLE | LOGICAL => acc.0,

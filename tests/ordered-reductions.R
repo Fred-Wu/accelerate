@@ -411,9 +411,8 @@ local({
         stopifnot(same(suppressWarnings(g(v)), suppressWarnings(integer_sum(v))))
     }
     stopifnot(stats(g)["runs"] == 2, stats(g)["retries"] == 3)
-    # A dependent sum, an observable prefix and an early exit need the
-    # original scalar updates. Reusing the input as output can be legal
-    # when the next iteration cannot see the previous store.
+    # A second sum consumes both ordered prefixes. The store sees the
+    # original input before the next iteration. An early exit stays scalar.
     dependent <- check(function(x) {
         s <- 0
         t <- 0
@@ -424,7 +423,38 @@ local({
         }
         list(x, s, t)
     })
-    dependent(0L, x)
+    dependent(length(x), x)
+    prefixes <- check(function(a, s, t, n) {
+        for (i in n:1L) {
+            s <- s + a[1L, i]
+            t <- t - s * 2L
+            a[2L, i] <- s * a[1L, i] + t
+        }
+        list(a, s, t, i)
+    })
+    for (n in 8:9)
+        prefixes(n, matrix(seq_len(2L * n), 2L), 0L, 1L, n)
+    flags <- check(function(x, y) {
+        seen <- FALSE
+        for (i in seq_along(x)) {
+            seen <- seen | x[i]
+            y[i] <- seen & !x[i]
+        }
+        list(y, seen, i)
+    })
+    flags(11L, rep(c(FALSE, FALSE, TRUE), length.out = 11L), logical(11L))
+    # An intermediate prefix remains observable. Folding across its use
+    # would instead store the value after both updates.
+    intermediate <- check(function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) {
+            s <- s + x[i]
+            y[i] <- s * 2
+            s <- s - 3
+        }
+        list(y, s, i)
+    })
+    intermediate(0L, x, numeric(length(x)))
     early <- check(function(x) {
         s <- 0
         for (i in seq_along(x)) {
@@ -444,6 +474,38 @@ local({
     })
     alias(0L, x, 1L)
     alias(length(x) - 2L, x, 2L)
+})
+
+# Even without a vector store, the second scalar observes every prefix.
+local({
+    old <- options(accelerate.numeric.mode = "relaxed", accelerate.threads = 2L)
+    on.exit(options(old))
+    sums <- function(x) {
+        s <- 0
+        t <- 0
+        for (i in seq_along(x)) {
+            s <- s + x[i]
+            t <- t + s
+        }
+        c(s, t)
+    }
+    last <- function(x) {
+        s <- 0
+        for (i in length(x):1L) {
+            s <- s + x[i]
+            t <- s * 2
+        }
+        c(s, t)
+    }
+    for (f in list(sums, last)) {
+        g <- accelerate(f)
+        for (x in list(as.double(1:8), c(1e16, 1, -1e16, 1, 1), rep(1, 1048576L)))
+            stopifnot(identical(g(x), f(x)))
+        s <- accelerate:::loop_stats(g)[[1L]]
+        stopifnot(s["workers"] == 0, s["runs"] == 3, s["retries"] == 0)
+        if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+            stopifnot(s["simd_elements"] == 1048588)
+    }
 })
 
 options(old_mode)

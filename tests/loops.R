@@ -137,7 +137,7 @@ stopifnot(identical(fast(x, 0), c(1, 3, 0, 4, 9, 0)),
 stopifnot(identical(fast(numeric(), stop("unused")), numeric()))
 stopifnot(identical(fast(numeric(), 1), numeric()))
 stopifnot(identical(fast(setNames(x, letters[1:6]), 0), threshold(x, 0)))
-stopifnot(counters(fast)["runs"] == 4)
+stopifnot(counters(fast)["runs"] == 5, counters(fast)["retries"] == 0)
 stopifnot(identical(unserialize(serialize(fast, NULL))(x, 0), threshold(x, 0)))
 stopifnot(identical(accelerate(sum), sum), inherits(try(accelerate(1), silent = TRUE), "try-error"))
 
