@@ -37,6 +37,64 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
+### Vector and matrix benchmark — accelerate 0.0.11 (25 December 2026)
+
+We used vectors of 1,000,000 doubles and 1,000 × 1,000 matrices on an Apple M1 Max with R 4.6.1 and Apple’s vecLib BLAS. We accelerated R loops for the dot product and column sums. For the other three operations, we accelerated the base R expressions shown below.
+
+| Operation | Base R expression | Base R median | accelerate first call | accelerate cached median |
+| --- | --- | ---: | ---: | ---: |
+| Vector addition | `x + y` | **0.362 ms** | 2.900 ms | 0.441 ms |
+| Vector multiply-add | `x * y + 1` | 0.741 ms | 28.491 ms | **0.407 ms** |
+| Dot product | `drop(crossprod(x, y))` | 1.680 ms | 24.382 ms | **0.334 ms** |
+| Element-wise matrix multiplication | `a * b` | **0.363 ms** | 1.158 ms | 0.438 ms |
+| Matrix column sums | `colSums(a)` | 0.808 ms | 41.412 ms | **0.128 ms** |
+
+The first call includes `accelerate()` and JIT compilation. Each operation used one thread in the default `"relaxed"` mode. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
+
+<details>
+<summary>R code for the vector and matrix operations</summary>
+
+```r
+library(accelerate)
+set.seed(135L)
+x <- rnorm(1000000L)
+y <- rnorm(1000000L)
+a <- matrix(x, 1000L)
+b <- matrix(y, 1000L)
+
+add <- function(x, y) x + y
+multiply_add <- function(x, y) x * y + 1
+dot <- function(x, y) {
+    s <- 0
+    for (i in seq_along(x)) s <- s + x[i] * y[i]
+    s
+}
+multiply <- function(a, b) a * b
+columns <- function(a) {
+    out <- numeric(ncol(a))
+    for (j in seq_len(ncol(a))) {
+        s <- 0
+        for (i in seq_len(nrow(a))) s <- s + a[i, j]
+        out[j] <- s
+    }
+    out
+}
+
+add_fast <- accelerate(add)
+multiply_add_fast <- accelerate(multiply_add)
+dot_fast <- accelerate(dot)
+multiply_fast <- accelerate(multiply)
+columns_fast <- accelerate(columns)
+
+v1 <- add_fast(x, y)
+v2 <- multiply_add_fast(x, y)
+s <- dot_fast(x, y)
+m <- multiply_fast(a, b)
+totals <- columns_fast(a)
+```
+
+</details>
+
 ### OLS benchmark — accelerate 0.0.11 (25 December 2026)
 
 We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
