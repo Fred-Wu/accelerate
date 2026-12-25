@@ -107,7 +107,7 @@ impl Tuning {
             // Reserve one quarter of L2 for output and one eighth of
             // shared L3 for the pass input. A missing L3 adds no cap.
             columns: (l2 / (32 * panel)).clamp(16, 512),
-            shared_cells: (l3 > l2 && l3 <= 1 << 30).then(|| capacity(l3, 0) / 64),
+            shared_cells: (l3 > l2 && l3 <= 1 << 30).then_some(capacity(l3, 0) / 64),
             // Bound the working set of strided passes over a row pair.
             passes: (l1 / 1024).clamp(8, 32),
             // A full column sweep can reuse a vector in L2.
