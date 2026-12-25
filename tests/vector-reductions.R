@@ -1,7 +1,7 @@
 library(accelerate)
 
 local({
-    saved <- options(accelerate.threads = 2L, accelerate.fastmath = FALSE)
+    saved <- options(accelerate.threads = 2L, accelerate.numeric.mode = "strict")
     on.exit(options(saved))
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     stats <- function(g) Reduce(`+`, accelerate:::loop_stats(g))
@@ -55,11 +55,11 @@ local({
     # are visible independently of the permitted arithmetic ordering.
     v <- rep_len(c(-3, -2, 1, 0), 2097161L)
     ref <- list(11 + sum(abs(v)), length(v))
-    for (mode in list(FALSE, "fma")) {
-        options(accelerate.fastmath = mode)
+    for (mode in c("strict", "ordered")) {
+        options(accelerate.numeric.mode = mode)
         stopifnot(same(g(v, 11), ref), stats(g)["workers"] == 0)
     }
-    options(accelerate.fastmath = TRUE)
+    options(accelerate.numeric.mode = "relaxed")
     # Indexed work and sums can use workers even on scalar-only hosts.
     control <- accelerate(function(x) {
         for (i in seq_along(x)) x[i] <- x[i] + 1

@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     pairs <- function(n) if (paired) n - n %% 2 else 0
@@ -512,3 +515,5 @@ local({
     stopifnot(identical(g(1:4), f(1:4)))
 })
 rm(is.numeric.uninspected)
+
+options(old_mode)

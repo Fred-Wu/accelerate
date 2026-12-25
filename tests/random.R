@@ -20,6 +20,9 @@ check <- function(expr, x = 1:13, retry = FALSE) {
         list(y, last)
     }
     body(f) <- do.call(substitute, list(body(f), list(DRAW = expr)))
+    # Compare the post-draw arithmetic exactly as well as the RNG state.
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     g <- accelerate(f)
     stopifnot(identical(run(f, x), run(g, x)))
     counts <- accelerate:::loop_stats(g)[[1L]]

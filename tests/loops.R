@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 counters <- function(f, i = 1L) accelerate:::loop_stats(f)[[i]]
 
 # The generated wrappers are internal, even when the caller uses their names.
@@ -682,3 +685,5 @@ native(function(x) {
     }
     list(s, k)
 }, c(1, 2, 3, 4))
+
+options(old_mode)

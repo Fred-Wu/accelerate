@@ -60,6 +60,8 @@ local({
         force(n)
         g(a, x, y, n)
     }
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     expected <- update(a, x, y, 8L)
     stopifnot(identical(run(8L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
@@ -151,6 +153,8 @@ local({
         force(n)
         g(a, b, n)
     }
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     expected <- sweep(a, b, 1L)
     for (trial in 1:3) stopifnot(identical(run(1L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
@@ -248,6 +252,8 @@ local({
         force(n)
         g(x, n)
     }
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     expected <- f(x, 4L)
     for (trial in 1:3) stopifnot(identical(run(4L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]

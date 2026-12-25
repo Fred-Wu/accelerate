@@ -4,7 +4,7 @@ library(accelerate)
 local({
     args <- commandArgs(TRUE)
     threads <- if (length(args)) as.integer(args[1L]) else 2L
-    saved <- options(accelerate.threads = threads, accelerate.fastmath = FALSE)
+    saved <- options(accelerate.threads = threads, accelerate.numeric.mode = "strict")
     on.exit(options(saved))
     measure <- function(label, f, reference, ...) {
         g <- accelerate(f)
@@ -22,7 +22,7 @@ local({
             elapsed
         })
         s <- Reduce(`+`, accelerate:::loop_stats(g))
-        data.frame(work = label, mode = getOption("accelerate.fastmath"),
+        data.frame(work = label, mode = getOption("accelerate.numeric.mode"),
                    threads, first_ms = first, jit_ms = 1000 * s[["compile_seconds"]],
                    cached_ms = median(times), max_error = max(abs(value - reference)),
                    retries = s[["retries"]], workers = unname(s["workers"]) / 8,
@@ -128,8 +128,8 @@ local({
     xy <- crossprod(m, l)
     half <- z + product
     half[upper.tri(half)] <- 0
-    for (mode in list(FALSE, "fma", TRUE)) {
-        options(accelerate.fastmath = mode)
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
         print(rbind(
             measure("element-wise", function(x, y) x * y + 1, x * y + 1, x, y),
             measure("indexed", indexed, x * y + 1, x, y),

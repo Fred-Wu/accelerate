@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     pairs <- function(n) if (packed) n - n %% 2L else 0L
@@ -442,3 +445,5 @@ local({
     alias(0L, x, 1L)
     alias(length(x) - 2L, x, 2L)
 })
+
+options(old_mode)

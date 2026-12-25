@@ -43,20 +43,20 @@ We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmad
 
 Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 columns, including the intercept. `ols()` calls a separate QR function, computes Qᵀy and solves the triangular system by back substitution. We compare QR written in R with [RcppArmadillo](https://cran.r-project.org/package=RcppArmadillo)'s `arma::qr_econ()`, supplied through `native=`.
 
-| Method | First fit | Cached median |
-| --- | ---: | ---: |
-| `ols()` with `qr_factor()` | 160.124 s | — |
-| Accelerated `ols()` with `qr_factor()` | 0.957 s | 0.906 s |
-| Accelerated `ols()` with `qr_factor()` and fast math | 0.835 s | 0.695 s |
-| `ols()` with RcppArmadillo QR | 3.058 s | — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | 0.648 s | 0.638 s |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` and fast math | 0.642 s | 0.629 s |
-| Base R `qr.solve()` | 0.860 s | — |
-| `stats::lm.fit()` | 0.855 s | — |
+| Method | Numeric mode | First fit | Cached median |
+| --- | --- | ---: | ---: |
+| `ols()` with `qr_factor()` | — | 161.775 s | — |
+| Accelerated `ols()` with `qr_factor()` | Relaxed (default) | 0.744 s | 0.704 s |
+| Accelerated `ols()` with `qr_factor()` | Strict | 0.972 s | 0.921 s |
+| `ols()` with RcppArmadillo QR | — | 3.173 s | — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) | 0.661 s | 0.646 s |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict | 0.661 s | 0.649 s |
+| Base R `qr.solve()` | — | 0.868 s | — |
+| `stats::lm.fit()` | — | 0.868 s | — |
 
 Each fit recomputes QR. First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Timings exclude data generation and compilation of the Rcpp export.
 
-With default arithmetic, accelerated coefficients matched the corresponding R loops bit for bit. The fast math rows use `options(accelerate.fastmath = TRUE)`, which allows fused operations and changes in summation order. Across all methods, the largest absolute coefficient difference from `lm.fit()` was `4.42e-14`.
+The default `"relaxed"` mode can change rounding and summation order for speed. Use `options(accelerate.numeric.mode = "strict")` to preserve R’s rounding and order. In this benchmark, strict coefficients matched the corresponding R loops bit for bit. Across all methods, the largest absolute coefficient difference from `lm.fit()` was `4.42e-14`.
 
 <details open>
 <summary>R code for both QR implementations and the OLS fits</summary>

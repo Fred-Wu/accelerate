@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
@@ -648,3 +651,5 @@ local({
                   stats(probe)["update_panels"] == as.integer(n > 4096L))
     }
 })
+
+options(old_mode)

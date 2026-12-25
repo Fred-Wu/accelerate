@@ -102,7 +102,7 @@ impl Indexed {
             return None;
         };
         let statements = super::updates::statements(body);
-        // Reassociation is opt-in. Each job must read the accumulator only
+        // Only relaxed sums can be partitioned. Each job reads the accumulator
         // as the running sum, including in all bounds and subscripts.
         if mode == Arithmetic::Relaxed
             && let [Stmt::Set(id, at, rhs)] = statements

@@ -2,6 +2,9 @@
 # Rscript --vanilla tools/benchmark-dependence.R [results.csv]
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 # Repeat inside the compiled loop to separate traversal costs from R calls.
 # Return the updated arrays and final counters so every store is observable.
 cases <- list(
@@ -164,3 +167,5 @@ results <- do.call(rbind, lapply(c(64L, 32768L), function(n)
     do.call(rbind, lapply(names(cases), measure, n = n))))
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)
 print(results, digits = 4L, row.names = FALSE)
+
+options(old_mode)

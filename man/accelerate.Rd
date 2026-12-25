@@ -160,16 +160,23 @@ The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
-The default \code{options(accelerate.fastmath = FALSE)} preserves the
-order and rounding of supported R arithmetic. Setting it to \code{"fma"}
-allows a product and addition or subtraction to round once on hardware
-with fused multiply-add. Setting it to \code{TRUE} also permits independent
-partial sums in eligible double reductions. The setting is read at each
-kernel invocation. Changing it can trigger compilation of a new kernel.
-Rounding differences can grow under cancellation, change a comparison
-or affect a poorly conditioned result. Check the results against a
-reference at a tolerance appropriate to the data. No fixed error bound
-is guaranteed.
+Use \code{options(accelerate.numeric.mode = "strict")} when you need
+the same rounding and summation order as the original R code.
+The three modes are
+\describe{
+  \item{\code{"relaxed"} (default)}{The compiler may split a sum into
+    partial sums and combine them. It may also round a multiplication
+    and the following addition or subtraction just once.}
+  \item{\code{"ordered"}}{The compiler keeps sums in their original order.
+    It may still round a multiplication and addition or subtraction once.}
+  \item{\code{"strict"}}{The compiler keeps the original order and rounds
+    each operation separately.}
+}
+The compiler reads this option on each invocation and caches code separately
+for each mode. In relaxed mode, the result can depend on the thread limit.
+Rounding differences can grow when terms nearly cancel, change a comparison
+or affect a poorly conditioned result. Check results against a reference
+at a tolerance appropriate to the data. No fixed error bound is guaranteed.
 
 \code{options(accelerate.threads = 2L)} sets the default upper limit
 for large independent numerical loops, including the calling thread.

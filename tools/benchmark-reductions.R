@@ -2,6 +2,9 @@
 # Use the same host and inputs for both installed versions.
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 cases <- list(
     single = function(x, v, k) {
         s <- 0
@@ -104,3 +107,5 @@ results <- do.call(rbind, lapply(names(cases), function(name) {
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)
 print(results, digits = 4L, row.names = FALSE)
+
+options(old_mode)

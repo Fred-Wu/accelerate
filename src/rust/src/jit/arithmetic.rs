@@ -1,25 +1,23 @@
-//! Opt-in contraction and reassociation. Only independent sums can be
+//! Numeric modes control contraction and reassociation. Only independent sums can be
 //! split across lanes. Scans and intermediate stores expose prefix values.
 use super::{DOUBLE, Emitter, I64, InstBuilder, Value, simd, variable};
 use cranelift_codegen::ir::{Opcode, ValueDef};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Arithmetic {
-    #[default]
     Strict,
-    Contract,
+    Ordered,
+    #[default]
     Relaxed,
 }
 
 impl Arithmetic {
     pub(crate) fn current() -> Self {
-        let option = crate::runtime::option(c"accelerate.fastmath");
-        if option.as_bool() == Some(true) {
-            Self::Relaxed
-        } else if option.as_str() == Some("fma") {
-            Self::Contract
-        } else {
-            Self::Strict
+        let mode = crate::runtime::option(c"accelerate.numeric.mode");
+        match mode.as_str() {
+            Some("strict") => Self::Strict,
+            Some("ordered") => Self::Ordered,
+            _ => Self::default(),
         }
     }
 

@@ -428,7 +428,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             parallel_map: false,
             map_start: None,
             split_range: false,
-            arithmetic: Arithmetic::Strict,
+            arithmetic: Arithmetic::default(),
             initial_slots: slots,
             base,
             bail,

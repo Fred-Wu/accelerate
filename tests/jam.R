@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
     groups <- function(s) unname(s["jammed_by_2"] + s["jammed_by_4"] + s["jammed_by_8"])
@@ -1433,3 +1436,5 @@ local({
                   s["simd_elements"] == if (paired) 131072L else 0)
     }
 })
+
+options(old_mode)

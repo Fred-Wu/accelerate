@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 # A console call executes once in the caller, including writes to new names.
 x <- c(2, 4, -1, 6)
 y <- numeric(length(x))
@@ -433,3 +436,5 @@ factory <- function() function(x) {
 }
 g <- accelerate({ factory() })
 stopifnot(identical(g(x), sum(x)), accelerate:::loop_stats(g)[[1L]]["runs"] == 1)
+
+options(old_mode)

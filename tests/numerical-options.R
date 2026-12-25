@@ -1,7 +1,7 @@
 library(accelerate)
 
 local({
-    saved <- options(accelerate.fastmath = FALSE, accelerate.threads = 1L)
+    saved <- options(accelerate.numeric.mode = NULL, accelerate.threads = 1L)
     on.exit(options(saved))
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     close <- function(x, y) isTRUE(all.equal(x, y, tolerance = 1e-11))
@@ -17,9 +17,13 @@ local({
     g <- accelerate(dot)
     x <- c(1e16, 1, -1e16, 1, numeric(13L))
     y <- rep(1, length(x))
+    # The unset option and explicit relaxed mode share a kernel.
+    default <- g(x, y)
+    stopifnot(default == if (paired) 2 else 1)
+    options(accelerate.numeric.mode = "strict")
     stopifnot(g(x, y) == 1)
-    options(accelerate.fastmath = TRUE)
-    stopifnot(g(x, y) == if (paired) 2 else 1)
+    options(accelerate.numeric.mode = "relaxed")
+    stopifnot(same(g(x, y), default), stats(g)["kernels"] == 2)
     cell <- function(x, j, n) {
         for (i in seq_len(n)) x[j] <- x[j] + x[i]
         x
@@ -39,7 +43,7 @@ local({
         stopifnot(same(signed_sum(zeros, -0), -0), same(signed_sum(zeros, 0), 0))
     }
     stopifnot(stats(signed_sum)["runs"] == 8, stats(signed_sum)["retries"] == 0)
-    options(accelerate.fastmath = "fma")
+    options(accelerate.numeric.mode = "ordered")
     stopifnot(g(x, y) == 1)
     f <- accelerate(function(x, y, z) z - x * y)
     a <- rep(1 + 2^-27, 17L)
@@ -95,13 +99,18 @@ local({
         }
         x
     })
-    for (mode in list("fma", TRUE)) {
-        options(accelerate.fastmath = mode)
+    for (mode in c("ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
         stopifnot(all(saved_product(a, b) == 0), all(saved_loop(a, b) == 0))
     }
-    options(accelerate.fastmath = FALSE)
+    options(accelerate.numeric.mode = "strict")
     stopifnot(g(x, y) == 1, all(f(a, b, 1) == 0),
               stats(g)["kernels"] == 3, stats(g)["retries"] == 0)
+
+    options(accelerate.numeric.mode = NULL)
+    stopifnot(same(g(x, y), default), same(f(a, b, 1), value),
+              stats(g)["kernels"] == 3, stats(g)["retries"] == 0)
+    options(accelerate.numeric.mode = "strict")
 
     # Dividing work at a non-cycle boundary must preserve recycling, full
     # dimensions, the final odd element and the same cached kernel.
@@ -224,9 +233,9 @@ local({
     stopifnot(same(h(a, bad, y, 3L, 47L), update(a, bad, y, 3L, 47L)),
               stats(h)["packed_panels"] == before["packed_panels"],
               same(h(a, x, y, 3L, 47L), ref))
-    options(accelerate.fastmath = TRUE)
+    options(accelerate.numeric.mode = "relaxed")
     stopifnot(close(h(a, x, y, 3L, 47L), ref))
-    options(accelerate.fastmath = FALSE)
+    options(accelerate.numeric.mode = "strict")
 
     # Empty, mixed and dense pivot columns, including skipped signed zeros
     # and missing coefficients that the R loop never consumes.
@@ -270,7 +279,7 @@ local({
     }
 
     # A scalar saved between terms, a shared vector and an odd column tail.
-    options(accelerate.fastmath = TRUE)
+    options(accelerate.numeric.mode = "relaxed")
     sums <- function(a, x) {
         y <- numeric(ncol(a))
         for (j in seq_len(ncol(a))) {

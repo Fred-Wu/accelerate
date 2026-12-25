@@ -138,7 +138,7 @@ local({
     }
 
     if (!jit_only) {
-        saved <- options(accelerate.fastmath = FALSE)
+        saved <- options(accelerate.numeric.mode = "strict")
         on.exit(options(saved))
         plain <- elapsed(beta_r <- ols(x, y))
     }
@@ -177,7 +177,7 @@ local({
     })
     reuse_arma <- cached(function() ols_arma(x, y), beta_arma)
 
-    options(accelerate.fastmath = TRUE)
+    options(accelerate.numeric.mode = "relaxed")
     relaxed <- elapsed({
         qr_relaxed <- accelerate(qr_factor)
         ols_relaxed <- accelerate(ols)
@@ -189,7 +189,6 @@ local({
         beta_relaxed_arma <- ols_relaxed_arma(x, y)
     })
     reuse_relaxed_arma <- cached(function() ols_relaxed_arma(x, y), beta_relaxed_arma)
-    options(accelerate.fastmath = FALSE)
 
     base <- elapsed(beta_base <- qr.solve(x, y))
     lm <- elapsed(beta_lm <- stats::lm.fit(x, y)$coefficients)
@@ -202,10 +201,10 @@ local({
               all(lengths(estimates) == p), all(errors < tolerance))
 
     print(data.frame(
-        method = c("R + QR written in R", "Accelerated R + QR written in R",
-                   "Accelerated R + QR written in R (fastmath)",
-                   "R + RcppArmadillo QR", "Accelerated R + RcppArmadillo QR",
-                   "Accelerated R + RcppArmadillo QR (fastmath)", "qr.solve", "lm.fit"),
+        method = c("R + QR written in R", "Accelerated R + QR written in R (strict)",
+                   "Accelerated R + QR written in R (relaxed)",
+                   "R + RcppArmadillo QR", "Accelerated R + RcppArmadillo QR (strict)",
+                   "Accelerated R + RcppArmadillo QR (relaxed)", "qr.solve", "lm.fit"),
         first_s = c(plain, first, relaxed, plain_arma, first_arma, relaxed_arma, base, lm),
         jit_s = c(NA, qr_jit, jit(qr_relaxed) + jit(ols_relaxed), NA, jit(ols_arma),
                   jit(ols_relaxed_arma), NA, NA),

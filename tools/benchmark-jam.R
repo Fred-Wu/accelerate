@@ -2,6 +2,9 @@
 # Use separate release installations and identical inputs on the same host.
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 sweep_columns <- function(a, x, passes) {
     for (k in seq_len(passes))
         for (j in 1L:ncol(a))
@@ -327,3 +330,5 @@ results <- if (sweeps) {
                  measure("guarded", guarded), measure("no_reuse", no_reuse), measure("single", single))
 print(results, row.names = FALSE)
 if (length(args) && grepl("\\.csv$", args[1L])) write.csv(results, args[1L], row.names = FALSE)
+
+options(old_mode)

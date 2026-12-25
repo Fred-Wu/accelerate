@@ -1,7 +1,7 @@
 library(accelerate)
 
 local({
-    saved <- options(accelerate.threads = 2L, accelerate.fastmath = FALSE)
+    saved <- options(accelerate.threads = 2L, accelerate.numeric.mode = "strict")
     on.exit(options(saved))
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     close <- function(x, y) isTRUE(all.equal(x, y, tolerance = 1e-11))
@@ -100,8 +100,8 @@ local({
     stopifnot(same(g(diag(7), small), upper(diag(7), small)), stats(g)["packed_panels"] == 0)
     x <- matrix(sin(seq_len(517L * n)), 517L)
     ref <- crossprod(x) - 0.5
-    for (mode in list(FALSE, "fma", TRUE)) {
-        options(accelerate.fastmath = mode, accelerate.threads = 1L)
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode, accelerate.threads = 1L)
         value <- g(a, x)
         options(accelerate.threads = 2L)
         stopifnot(close(value[[1L]], ref), same(value, g(a, x)),
@@ -128,7 +128,7 @@ local({
             }
         a
     }
-    options(accelerate.fastmath = FALSE)
+    options(accelerate.numeric.mode = "strict")
     g <- accelerate(dependent)
     stopifnot(same(g(a / n), dependent(a / n)), stats(g)["packed_panels"] == 0)
 })
