@@ -27,7 +27,10 @@ fused_passes <- function(block, state, once) {
         if (is.call(store) && length(store) == 2L && identical(store[[1L]], quote(`{`)))
             store <- store[[2L]]
         if (!is.call(store) || length(store) != 3L || !identical(store[[1L]], quote(`<-`)) ||
-            !cell(store[[2L]]) || !pure(store[[3L]]) ||
+            !cell(store[[2L]]) || !pure(store[[3L]])) return(NULL)
+        # In-bounds cell writes preserve the length used by seq_along.
+        # They can change the value used by the next seq_len.
+        if (identical(seq[[1L]], quote(seq_len)) &&
             identical(store[[2L]][[2L]], seq[[2L]])) return(NULL)
         store
     }

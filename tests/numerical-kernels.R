@@ -276,6 +276,33 @@ local({
     g <- accelerate(passes)
     stopifnot(same(g(a), passes(a)), length(stats(g)) == 1L,
               stats(g)[[1L]]["simd_elements"] == pairs(length(a)))
+    # Replacing the current cell preserves the next seq_along extent.
+    in_place <- function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] * 2
+        for (i in seq_along(x)) x[i] <- x[i] + 1
+        list(x, i)
+    }
+    g <- accelerate(in_place)
+    for (x in list(seq_len(8L) / 7, seq_len(9L) / 7, a)) {
+        original <- serialize(x, NULL)
+        stopifnot(same(g(x), in_place(x)), identical(original, serialize(x, NULL)))
+    }
+    stopifnot(length(stats(g)) == 1L, stats(g)[[1L]]["runs"] == 3,
+              stats(g)[[1L]]["simd_elements"] == pairs(8) + pairs(9) + pairs(length(a)))
+
+    for (x in list(numeric(), 1:7, c(2, NA_real_, 5))) {
+        stopifnot(same(g(x), in_place(x)))
+    }
+
+    # A changed count must be read again before the second pass.
+    new_count <- function(x) {
+        for (i in seq_len(x)) x[i] <- x[i] + 1L
+        for (i in seq_len(x)) x[i] <- x[i] + 1L
+        list(x, i)
+    }
+    g <- accelerate(new_count)
+    stopifnot(same(g(1L), new_count(1L)))
+
     # When a promise needs evaluation, the original passes can still
     # run natively. Its effects occur once, at the original R read.
     supplied <- function(x, y) {

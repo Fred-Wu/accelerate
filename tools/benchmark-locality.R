@@ -271,6 +271,11 @@ chain <- function(a, b) {
     sq <- d * d
     sq + 1
 }
+in_place <- function(x) {
+    for (i in seq_along(x)) x[i] <- x[i] * 2
+    for (i in seq_along(x)) x[i] <- x[i] + 1
+    x
+}
 two_passes <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- x[i] * 2
@@ -320,6 +325,7 @@ print(rbind(
     measure("cumulative", cumulative, seq_along(v) / length(v), v),
     measure("chain", chain, square, t(square)),
     measure("two passes", two_passes, v),
+    measure("in-place passes", in_place, v),
     measure("integer", scale_shift, sample.int(100L, length(v), replace = TRUE)),
     measure("logical", scale_shift, v > 0),
     measure("recycled", function(a, x) a * x + 1, square, square[, 1L]),
