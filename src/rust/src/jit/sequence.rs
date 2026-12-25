@@ -112,6 +112,11 @@ impl Emitter<'_, '_> {
         items: Items,
     ) -> Option<()> {
         let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
+        if matches!(items, Items::Indices { .. })
+            && let Some(plan) = self.triangle(id, sequence, body)
+        {
+            return self.emit_triangle(plan, start, (len, items), ordinary);
+        }
         let sweep = self.locality_plan(id, std::slice::from_ref(body));
         let exchange = if sweep.is_none() && matches!(items, Items::Indices { .. }) {
             self.exchange_outer(id, sequence, body)

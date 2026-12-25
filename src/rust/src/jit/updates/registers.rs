@@ -17,23 +17,24 @@ impl Update<'_> {
     // Reserve vector registers for the column broadcasts, the live
     // output pairs and any inputs kept across passes. Strided pairs
     // need an extra lane load. Bound duplication of expensive expressions.
-    fn tile_rows(&self) -> i64 {
+    fn tile_rows(&self, width: i64) -> i64 {
+        let width = width as usize;
         let mut shared = 1;
         let mut per_pair = 0;
         for input in self.sources.iter().flatten() {
             match input {
-                Source::Cell => per_pair += COLUMNS as usize,
-                Source::Column | Source::ColumnByPass | Source::PassByColumn => {
-                    shared += COLUMNS as usize
-                }
+                Source::Cell => per_pair += width,
+                Source::Column | Source::ColumnByPass | Source::PassByColumn => shared += width,
                 Source::Row | Source::PassByRow => per_pair += 1,
                 _ => shared += 1,
             }
         }
         let available = registers(cfg!(target_arch = "aarch64")).saturating_sub(shared);
         let pairs = available / per_pair.max(1);
-        let work = self.pairs.operations.max(1) * COLUMNS as usize;
-        2 * pairs.min(48 / work).clamp(1, 5) as i64
+        let work = self.pairs.operations.max(1) * width;
+        2 * pairs
+            .min(48 / work)
+            .clamp(1, if width == 1 { 10 } else { 5 }) as i64
     }
 }
 
@@ -126,26 +127,18 @@ impl Emitter<'_, '_> {
         }
     }
 
-    // Process complete register tiles, then smaller pairs. Return the
-    // first unprocessed row for odd heights and short batches.
+    // Process an even span of rows in complete tiles, then smaller pairs.
     pub(super) fn register_panel(
         &mut self,
         plan: &mut Update,
         pass: Passes,
         column: Value,
         first: Value,
-        end: Value,
-    ) -> Option<Value> {
-        let size = self.b.ins().isub(end, first);
-        let (_, even) = self.full_groups(first, size, 2);
-        let passes = self.b.ins().isub(pass.end, pass.start);
-        let enough =
-            self.b
-                .ins()
-                .icmp_imm_s(I::UnsignedGreaterThanOrEqual, passes, super::PASS_BATCH);
-        let split = self.b.ins().select(enough, even, first);
+        split: Value,
+        width: i64,
+    ) -> Option<()> {
         let mut begin = first;
-        let tile = plan.tile_rows();
+        let tile = plan.tile_rows(width);
         if tile > 2 {
             let span = self.b.ins().isub(split, first);
             let tail = self.b.ins().urem_imm_s(span, tile);
@@ -156,14 +149,13 @@ impl Emitter<'_, '_> {
                     .step_by(2)
                     .map(|i| this.b.ins().iadd_imm_s(row, i))
                     .collect();
-                this.register_group(plan, pass, column, Lanes::Rows, COLUMNS, &rows)
+                this.register_group(plan, pass, column, Lanes::Rows, width, &rows)
             })?;
         }
         self.for_range(begin, split, 2, |this, row| {
             this.count_one(this.reduction_tiles);
-            this.register_group(plan, pass, column, Lanes::Rows, COLUMNS, &[row])
-        })?;
-        Some(split)
+            this.register_group(plan, pass, column, Lanes::Rows, width, &[row])
+        })
     }
 
     fn register_group(

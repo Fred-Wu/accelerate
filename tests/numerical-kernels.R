@@ -106,6 +106,92 @@ local({
     stopifnot(stats(g)[[1L]]["retries"] == 16, same(g(a, b, 1L, 9L), upper(a, b, 1L, 9L)),
               stats(g)[[1L]]["kernels"] == 1)
 
+    # Cross several pivot blocks on the same kernel. A final partial
+    # column group and an odd row must keep the original R indices.
+    n <- 337L
+    a <- diag(n) + 0.0003
+    b <- matrix(sin(seq_len(n * 9L)), n)
+    for (width in c(1L, 3L, 4L, 7L, 8L, 9L)) {
+        before <- stats(g)[[1L]]
+        stopifnot(same(g(a, b, 1L, width), upper(a, b, 1L, width)))
+        delta <- stats(g)[[1L]] - before
+        stopifnot(delta["retries"] == 0, (delta["reduction_tiles"] > 0) == paired)
+    }
+    bad <- a
+    bad[2L, n - 3L] <- NA_real_
+    original <- b[, ]
+    before <- stats(g)[[1L]]
+    stopifnot(same(g(bad, b, 1L, 9L), upper(bad, b, 1L, 9L)), same(b, original),
+              stats(g)[[1L]]["retries"] == before["retries"] + 1,
+              stats(g)[[1L]]["reduction_tiles"] == before["reduction_tiles"],
+              same(g(a, b, 1L, 9L), upper(a, b, 1L, 9L)), stats(g)[[1L]]["kernels"] == 1)
+
+    # A zero pivot skips every read in that row loop, even when later
+    # coefficient columns are absent. Mix dense, partial and empty columns.
+    lower <- check(function(a, b, n) {
+        i <- 0L
+        for (k in seq_len(n - 1L))
+            for (j in seq_len(ncol(b))) {
+                u <- b[k, j]
+                if (u != 0)
+                    for (i in (k + 1L):n) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        list(b, i, j, k, u)
+    })
+    z <- b
+    z[, 3L] <- 0
+    z[1:73, 5L] <- 0
+    for (size in c(51L, 129L, n, 5L, n)) {
+        s <- lower(a, z, size)
+        stopifnot((s["reduction_tiles"] > 0) == (paired && size >= 129L))
+    }
+    zero <- matrix(0, n, 7L)
+    stopifnot(lower(matrix(NA_real_, 1L), zero, n)["simd_elements"] == 0)
+    zero[1L, 1L] <- 1
+    stopifnot(lower(matrix(0, n, 1L), zero, n)["retries"] == 0)
+
+    # The last column can skip every read of its weight.
+    weighted <- check(function(a, b, w, n) {
+        for (k in seq_len(n - 1L))
+            for (j in seq_len(ncol(b))) {
+                u <- b[k, j]
+                if (u != 0)
+                    for (i in (k + 1L):n) b[i, j] <- b[i, j] - a[i, k] * u * w[j]
+            }
+        b
+    })
+    z <- b[, 1:5]
+    z[, 5L] <- 0
+    s <- weighted(a, z, c(1, 2, 3, 4), n)
+    stopifnot((s["reduction_tiles"] > 0) == paired)
+
+    # With columns outside the pivot loop, the last active iteration in
+    # R can belong to an earlier block in the transformed traversal.
+    descending <- check(function(a, b, n) {
+        for (j in seq_len(ncol(b)))
+            for (k in seq.int(n, 2L, by = -1L))
+                if (b[k, j] != 0)
+                    for (i in seq_len(k - 1L)) b[i, j] <- b[i, j] - a[k, i] * b[k, j]
+        list(b, i, j, k)
+    })
+    z <- b
+    z[1:220, 9L] <- 0
+    s <- descending(matrix(0, n, n), z, n)
+    stopifnot((s["reduction_tiles"] > 0) == paired)
+
+    # An in-place coefficient panel must miss every output column.
+    inplace <- check(function(a, n, left) {
+        for (k in 1L:(n - 1L))
+            for (j in left:(left + 4L))
+                for (i in (k + 1L):n) a[i, j] <- a[i, j] - a[i, k] * a[k, j]
+        list(a, i, j, k)
+    })
+    a <- matrix(cos(seq_len(n * (n + 6L))) / n, n)
+    for (left in c(n, n - 1L, n + 1L)) {
+        s <- inplace(a, n, left)
+        stopifnot((s["reduction_tiles"] > 0) == (paired && left >= n))
+    }
+
     # The source may move inside an otherwise independent group on a
     # cached call. A partial group resumes before the first unsafe store.
     project <- function(a, k) {

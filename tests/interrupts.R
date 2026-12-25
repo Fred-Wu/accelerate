@@ -131,6 +131,38 @@ local(for (cols in c(5L, 2L)) {
               identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
 
+# Interrupt a blocked triangular sweep after it has written pivot rows.
+local({
+    sweep <- function(a, b, passes) {
+        for (s in seq_len(passes))
+            for (k in nrow(a):1L)
+                for (j in seq_len(ncol(b))) {
+                    u <- b[k, j] / a[k, k]
+                    b[k, j] <- u
+                    if (k > 1L)
+                        for (i in 1L:(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+                }
+        b
+    }
+    a <- diag(385L) + 0.00001
+    b <- matrix(1, 385L, 5L)
+    g <- accelerate(sweep)
+    run <- function(n) {
+        force(n)
+        g(a, b, n)
+    }
+    expected <- sweep(a, b, 1L)
+    for (trial in 1:3) stopifnot(identical(run(1L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["reduction_tiles"] > 0)
+    result <- limited(run, 10000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(b == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+})
+
 # Interrupt overlapping reads and writes in both a range and a counted
 # loop with a computed limit. Preserve the input and the cached kernel.
 local(for (f in list(

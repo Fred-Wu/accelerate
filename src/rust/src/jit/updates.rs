@@ -2,6 +2,7 @@
 //! a column input across rows, and a matrix input belongs to one cell.
 mod fixed;
 mod registers;
+mod triangle;
 
 use super::sequence::Items;
 use super::simd::{self, Input};
@@ -39,6 +40,7 @@ enum Source {
 
 #[derive(Clone, Copy)]
 struct Passes {
+    reverse: bool,
     id: usize,
     start: Value,
     end: Value,
@@ -52,6 +54,12 @@ struct Repeat<'a> {
     moved: bool,
     inner: usize,
     window: Option<[(usize, &'a Sequence); 3]>,
+}
+
+struct Inputs<'a> {
+    sources: Vec<Option<Source>>,
+    bindings: Vec<usize>,
+    pairs: simd::Plan<'a>,
 }
 
 pub(super) struct Update<'a> {
@@ -384,6 +392,67 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
+        let Inputs {
+            sources,
+            bindings,
+            pairs,
+        } = self.panel_inputs(stmt, [i, j, dst], pass, temp, saved, window)?;
+        if window
+            && (sources[dst] != Some(Source::Cell)
+                || saved.is_some_and(|(t, _, _)| sources[t].is_none())
+                || !sources
+                    .iter()
+                    .any(|s| matches!(s, Some(Source::RowByPass | Source::PassByRow)))
+                || !sources
+                    .iter()
+                    .any(|s| matches!(s, Some(Source::ColumnByPass | Source::PassByColumn))))
+        {
+            return None;
+        }
+        // A single sweep needs a reusable row input. Repeated sweeps
+        // also reuse the output panel when every row gets the same value.
+        if (repeat.is_none() && !sources.contains(&Some(Source::Row)))
+            || (repeat.is_some() && sources[dst].is_some_and(|s| s != Source::Cell))
+        {
+            return None;
+        }
+        // When both inputs already stream along the innermost pass,
+        // keep the grouped dot products instead of gathering x[k, i].
+        if repeat.is_some_and(|r| r.inner == r.id)
+            && sources.contains(&Some(Source::PassByRow))
+            && sources.contains(&Some(Source::PassByColumn))
+            && !sources.contains(&Some(Source::RowByPass))
+            && !sources.contains(&Some(Source::ColumnByPass))
+        {
+            return None;
+        }
+        Some(Update {
+            i,
+            j,
+            dst,
+            rows,
+            selectors,
+            repeat,
+            prefix,
+            store: stmt,
+            sources,
+            bindings,
+            pairs,
+            block_rows,
+        })
+    }
+
+    // Classify the physical inputs once. The traversal proves when the
+    // destination may also supply row or column inputs.
+    fn panel_inputs<'a>(
+        &self,
+        stmt: &'a Stmt,
+        [i, j, dst]: [usize; 3],
+        pass: Option<usize>,
+        temp: Option<usize>,
+        saved: Option<(usize, usize, &[Expr])>,
+        window: bool,
+    ) -> Option<Inputs<'a>> {
         let mut bindings: Vec<_> = (0..self.locals.len()).collect();
         let mut sources = vec![None; self.locals.len()];
         let pairs = simd::Plan::analyze(
@@ -445,48 +514,10 @@ impl Emitter<'_, '_> {
                     .then_some(slot)
             },
         )?;
-        if window
-            && (sources[dst] != Some(Source::Cell)
-                || saved.is_some_and(|(t, _, _)| sources[t].is_none())
-                || !sources
-                    .iter()
-                    .any(|s| matches!(s, Some(Source::RowByPass | Source::PassByRow)))
-                || !sources
-                    .iter()
-                    .any(|s| matches!(s, Some(Source::ColumnByPass | Source::PassByColumn))))
-        {
-            return None;
-        }
-        // A single sweep needs a reusable row input. Repeated sweeps
-        // also reuse the output panel when every row gets the same value.
-        if (repeat.is_none() && !sources.contains(&Some(Source::Row)))
-            || (repeat.is_some() && sources[dst].is_some_and(|s| s != Source::Cell))
-        {
-            return None;
-        }
-        // When both inputs already stream along the innermost pass,
-        // keep the grouped dot products instead of gathering x[k, i].
-        if repeat.is_some_and(|r| r.inner == r.id)
-            && sources.contains(&Some(Source::PassByRow))
-            && sources.contains(&Some(Source::PassByColumn))
-            && !sources.contains(&Some(Source::RowByPass))
-            && !sources.contains(&Some(Source::ColumnByPass))
-        {
-            return None;
-        }
-        Some(Update {
-            i,
-            j,
-            dst,
-            rows,
-            selectors,
-            repeat,
-            prefix,
-            store: stmt,
+        Some(Inputs {
             sources,
             bindings,
             pairs,
-            block_rows,
         })
     }
 
@@ -567,6 +598,7 @@ impl Emitter<'_, '_> {
                 zero,
                 self.update_count(r.columns, overlap)?,
                 Some(Passes {
+                    reverse: false,
                     id: r.id,
                     start,
                     end,
@@ -774,7 +806,12 @@ impl Emitter<'_, '_> {
             let clear = self.b.ins().bor(before, after);
             self.loop_test(clear, ordinary);
         }
-        let pass = Passes { id: k, start, end };
+        let pass = Passes {
+            id: k,
+            start,
+            end,
+            reverse: false,
+        };
         self.update_spans(plan, bottom, right, Some(pass))?;
         self.repeated_blocks(plan, top..bottom, left..right, pass)?;
         let even = self.b.ins().band_imm_s(rows, -2);
@@ -911,7 +948,16 @@ impl Emitter<'_, '_> {
 
             if let Some(pass) = pass {
                 let begin = if width == COLUMNS && plan.sources[plan.dst] == Some(Source::Cell) {
-                    this.register_panel(plan, pass, column, first, end)?
+                    let size = this.b.ins().isub(end, first);
+                    let (_, even) = this.full_groups(first, size, 2);
+                    let passes = this.b.ins().isub(pass.end, pass.start);
+                    let enough =
+                        this.b
+                            .ins()
+                            .icmp_imm_s(I::UnsignedGreaterThanOrEqual, passes, PASS_BATCH);
+                    let split = this.b.ins().select(enough, even, first);
+                    this.register_panel(plan, pass, column, first, split, width)?;
+                    split
                 } else {
                     first
                 };
@@ -935,10 +981,23 @@ impl Emitter<'_, '_> {
         pass: Passes,
         emit: impl FnOnce(&mut Self, Value) -> Option<()>,
     ) -> Option<()> {
-        self.nonempty_loop(pass.start, pass.end, 1, |this, k| {
-            let next = this.b.ins().iadd_imm_s(k, 1);
+        let (start, stop) = if pass.reverse {
+            (pass.end, pass.start)
+        } else {
+            (pass.start, pass.end)
+        };
+        self.nonempty_loop(start, stop, 1, |this, index| {
+            let next = this
+                .b
+                .ins()
+                .iadd_imm_s(index, if pass.reverse { -1 } else { 1 });
+            let (k, one_based) = if pass.reverse {
+                (next, index)
+            } else {
+                (index, next)
+            };
             this.locals[pass.id].index = Some(LoopIndex {
-                one_based: next,
+                one_based,
                 bound: None,
             });
             emit(this, k)?;

@@ -323,6 +323,8 @@ v <- as.vector(square)
 rows <- seq_len(nrow(square))
 factors <- list(diag(nrow(square)) + square / nrow(square), pmax.int(rows, rev(rows)))
 rhs <- square[, 1:8]
+sparse_rhs <- matrix(0, nrow(rhs), ncol(rhs))
+sparse_rhs[cbind(seq.int(1L, nrow(rhs), by = 128L), seq_len(ncol(rhs)))] <- 1
 print(rbind(
     measure("in-place project", project_in_place, tall, 1L),
     measure("eliminate", eliminate, square, 1L),
@@ -330,7 +332,9 @@ print(rbind(
     # Supply the pivot vector lazily, as in a call with an R factorisation.
     measure("row pivots", permute, square, quote(factors[[2L]])),
     measure("forward solve", forward, rhs, factors[[1L]]),
+    measure("sparse RHS", forward, sparse_rhs, factors[[1L]]),
     measure("backward solve", backward, rhs, factors[[1L]]),
+    measure("single RHS", backward, rhs[, 1L, drop = FALSE], factors[[1L]]),
     measure("cumulative", cumulative, seq_along(v) / length(v), v),
     measure("chain", chain, square, t(square)),
     measure("two passes", two_passes, v),
