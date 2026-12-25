@@ -144,9 +144,11 @@ local({
     z <- b
     z[, 3L] <- 0
     z[1:73, 5L] <- 0
-    for (size in c(51L, 129L, n, 5L, n)) {
+    # The first tile needs a pair of rows beyond the host's pivot block.
+    for (size in c(9L, 10L, 17L, 18L, 33L, 34L, 51L, 129L, n, 5L, n)) {
         s <- lower(a, z, size)
-        stopifnot((s["reduction_tiles"] > 0) == (paired && size >= 129L))
+        tiled <- paired && size >= attr(s, "block_rows")$passes + 2L
+        stopifnot((s["reduction_tiles"] > 0) == tiled)
     }
     zero <- matrix(0, n, 7L)
     stopifnot(lower(matrix(NA_real_, 1L), zero, n)["simd_elements"] == 0)

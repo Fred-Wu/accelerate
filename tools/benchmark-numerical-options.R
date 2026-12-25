@@ -108,6 +108,14 @@ local({
                 for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i, k] * y[k, j]
         a
     }
+    block <- function(a, n) {
+        for (j in (n + 1L):ncol(a))
+            for (k in seq_len(n - 1L)) {
+                u <- a[k, j]
+                for (i in (k + 1L):n) a[i, j] <- a[i, j] - a[i, k] * u
+            }
+        a
+    }
     lower <- function(a, b) {
         n <- nrow(a)
         for (j in seq_len(ncol(b)))
@@ -140,6 +148,10 @@ local({
     u <- t(l)
     m <- matrix(rnorm(n * n), n)
     z <- diag(n)
+    d <- 64L
+    panel <- l[seq_len(d), seq_len(d)]
+    rhs <- m[seq_len(d), ]
+    blocks <- cbind(panel, rhs)
     product <- crossprod(m)
     xy <- crossprod(m, l)
     half <- z + product
@@ -159,6 +171,7 @@ local({
             measure("lower update", triangle, half, z, m),
             measure("projection", project, a - v %*% crossprod(v, a), a, v),
             measure("panel", update, z - m %*% l, z, m, l),
+            measure("block row", block, cbind(panel, forwardsolve(panel, rhs)), blocks, d),
             measure("forward solve", lower, forwardsolve(l, z), l, z),
             measure("back solve", upper, backsolve(u, m), u, m)
         ), row.names = FALSE, digits = 5)

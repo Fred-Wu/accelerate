@@ -346,6 +346,66 @@ local({
     norm <- accelerate(normalize)
     stopifnot(same(norm(a, b), normalize(a, b)), stats(norm)["retries"] == 0)
 
+    # The pivot and its diagonal can share one matrix with the output.
+    # Recheck disjointness when a cached call moves into those columns.
+    shared <- function(a, x, left, last) {
+        for (j in left:last)
+            for (k in nrow(a):1L) {
+                u <- a[k, j] / a[k, k]
+                a[k, j] <- u
+                if (k > 1L)
+                    for (i in seq_len(k - 1L)) a[i, j] <- a[i, j] - x[i, k] * u
+            }
+        list(a, i, j, k, u)
+    }
+    g <- accelerate(shared)
+    n <- 97L
+    a <- matrix(cos(seq_len(n * (n + 259L))) / n, n)
+    diag(a) <- 2
+    x <- matrix(sin(seq_len(n * n)) / n, n)
+    last <- ncol(a)
+    for (left in c(n + 1L, n, n + 1L)) {
+        before <- stats(g)["packed_panels"]
+        stopifnot(same(g(a, x, left, last), shared(a, x, left, last)),
+                  (stats(g)["packed_panels"] > before) == (paired && left > n))
+    }
+    stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0)
+
+    # Short panels can finish in the diagonal band, including an odd row.
+    # The last pivot has no update and no matching coefficient column.
+    short <- function(x, b) {
+        n <- nrow(b)
+        for (k in seq_len(n))
+            for (j in seq_len(ncol(b))) {
+                u <- b[k, j]
+                if (k < n)
+                    for (i in (k + 1L):n) b[i, j] <- b[i, j] - x[i, k] * u
+            }
+        list(b, i, j, k, u)
+    }
+    by_column <- function(x, b) {
+        n <- nrow(b)
+        for (j in seq_len(ncol(b)))
+            for (k in seq_len(n)) {
+                u <- b[k, j]
+                if (k < n)
+                    for (i in (k + 1L):n) b[i, j] <- b[i, j] - x[i, k] * u
+            }
+        list(b, i, j, k, u)
+    }
+    for (f in list(short, by_column)) {
+        g <- accelerate(f)
+        for (size in c(8L, 17L, 32L, 33L, 64L)) {
+            rhs <- a[seq_len(size), 1:13]
+            for (width in c(size, size - 1L)) {
+                coeff <- x[seq_len(size), seq_len(width)]
+                stopifnot(same(g(coeff, rhs), f(coeff, rhs)))
+            }
+        }
+        stopifnot(stats(g)["runs"] == 10, stats(g)["retries"] == 0,
+                  (stats(g)["simd_elements"] > 0) == paired)
+    }
+
     # A scalar saved between terms, a shared vector and an odd column tail.
     options(accelerate.numeric.mode = "relaxed")
     sums <- function(a, x) {
