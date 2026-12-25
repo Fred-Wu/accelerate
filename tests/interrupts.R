@@ -219,7 +219,9 @@ local({
     expected <- f(x, 4L)
     for (trial in 1:3) stopifnot(identical(run(4L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
-    result <- limited(run, 500000L)
+    # R can report a short elapsed limit on a later poll. Keep the
+    # bounded workload well beyond that interval on fast SIMD hosts.
+    result <- limited(run, 5000000L)
     panels <- 3 * ceiling(length(x) / attr(before, "block_rows")$panel)
     stopifnot(before["update_panels"] == panels, inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
