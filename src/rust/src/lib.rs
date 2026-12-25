@@ -453,7 +453,18 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_8 as f64,
         ]);
     }
-    counts.into()
+    let mut result = Robj::from(counts);
+    let host = &*jit::HOST;
+    let rows = list!(
+        panel = host.panel as i32,
+        passes = host.passes as i32,
+        stream = host.stream as i32,
+        dots = host.dots as i32,
+        revisit = host.revisit as i32,
+        transpose = host.transpose as i32
+    );
+    let _ = result.set_attrib("block_rows", rows);
+    result
 }
 
 extendr_module! {

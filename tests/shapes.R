@@ -129,7 +129,7 @@ fallback(function(x) x + 1, matrix(x, 2, dimnames = list(c("a", "b"), NULL)))
 fallback(function(x) x + 1, array(x, c(1, 2, 3)))
 fallback(function(x) x + 1, as.Date("2020-01-01") + 1:3)
 fallback(function(x) x + 1L, c(1L, .Machine$integer.max))
-fallback(function(x) x + 1, c(1, 2, NA, NaN))
+native(function(x) x + 1, c(1, 2, NA, NaN))
 fallback(function(x) x + 1L, c(1L, NA_integer_))
 fallback(function(x) sqrt(x), matrix(c(1, 4, 9, -1), 2))
 fallback(function(x) x + sqrt(-1), numeric())
@@ -257,10 +257,14 @@ local({
               counts(fast)["kernels"] == 1, counts(fast)["runs"] == 1,
               counts(fast)["simd_elements"] == if (packed) 6 else 0)
 
-    # Expressions whose semantics require a different traversal continue
-    # through the ordinary scalar emitter.
+    # Paired arithmetic keeps integer and logical results in R storage.
     x <- as.double(1:8)
-    for (fn in list(function(x) sqrt(x + 1), function(x) x > 2,
+    for (fn in list(function(x) x * 2 + 1, function(x) x > 2)) {
+        fast <- accelerate(fn)
+        stopifnot(identical(fast(x), fn(x)), counts(fast)["runs"] == 1,
+                  counts(fast)["simd_elements"] == if (packed) 8 else 0)
+    }
+    for (fn in list(function(x) sqrt(x + 1),
                     function(x) if (length(x) > 3L) x + 1 else x - 1)) {
         fast <- accelerate(fn)
         stopifnot(identical(fast(x), fn(x)), counts(fast)["runs"] == 1,
@@ -269,7 +273,7 @@ local({
     fast <- accelerate(function(x, y) x + y)
     y <- c(1, 2)
     stopifnot(identical(fast(x, y), x + y), identical(fast(1:8, 2L), 1:8 + 2L),
-              counts(fast)["runs"] == 2, counts(fast)["simd_elements"] == 0)
+              counts(fast)["runs"] == 2, counts(fast)["simd_elements"] == if (packed) 16 else 0)
 })
 
 # Reassigning x must leave y intact even when both arguments share storage.

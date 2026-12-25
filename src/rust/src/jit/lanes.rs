@@ -29,6 +29,16 @@ pub(super) struct Accumulator {
     dst: Cells,
 }
 
+// AArch64 FMAX propagates either NaN in one instruction. x86-64
+// uses explicit comparisons and reserves fewer vector registers.
+const USE_MAX: bool = cfg!(target_arch = "aarch64");
+const MASKS: usize = if USE_MAX { 4 } else { 2 };
+
+pub(super) struct Validity {
+    masks: [Variable; MASKS],
+    checks: usize,
+}
+
 impl Emitter<'_, '_> {
     pub(super) fn broadcast(&mut self, x: Value) -> Value {
         if self.lane_mask.is_some() {
@@ -38,12 +48,19 @@ impl Emitter<'_, '_> {
         }
     }
 
-    // Fold both validity bits across iterations.
+    // Only the validity check uses the maximum. Store the original
+    // result, preserving signed zeros and infinities.
     pub(super) fn check_lanes(&mut self, x: Value) {
-        if let Some(mask) = self.lane_mask {
+        if let Some(state) = &mut self.lane_mask {
+            let mask = state.masks[state.checks % MASKS];
+            state.checks += 1;
             let previous = self.b.use_var(mask);
-            let valid = self.b.ins().fcmp(F::Equal, x, x);
-            let combined = self.b.ins().band(previous, valid);
+            let combined = if USE_MAX {
+                self.b.ins().fmax(previous, x)
+            } else {
+                let valid = self.b.ins().fcmp(F::Equal, x, x);
+                self.b.ins().band(previous, valid)
+            };
             self.b.def_var(mask, combined);
         }
     }
@@ -52,15 +69,38 @@ impl Emitter<'_, '_> {
     // overwrites that value. Keep the mask local to this traversal.
     pub(super) fn with_pairs(&mut self, emit: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
         debug_assert!(self.lane_mask.is_none());
-        let ones = self.b.ins().iconst(I64, -1);
-        let initial = self.b.ins().splat(I64X2, ones);
-        let mask = variable(self.b, initial);
-        self.lane_mask = Some(mask);
+        let initial = if USE_MAX {
+            let zero = self.b.ins().f64const(0.);
+            self.splat_pair(zero)
+        } else {
+            let ones = self.b.ins().iconst(I64, -1);
+            self.b.ins().splat(I64X2, ones)
+        };
+        self.lane_mask = Some(Validity {
+            masks: std::array::from_fn(|_| variable(self.b, initial)),
+            checks: 0,
+        });
         let result = emit(self);
-        self.lane_mask = None;
+        let state = self.lane_mask.take()?;
         result?;
 
-        let valid = self.b.use_var(mask);
+        // The count is determined at emission time. Every executed check,
+        // including a partial unrolled tail, contributes to the final guard.
+        if state.checks == 0 {
+            return Some(());
+        }
+        let mut valid = self.b.use_var(state.masks[0]);
+        for &mask in state.masks.iter().take(state.checks).skip(1) {
+            let next = self.b.use_var(mask);
+            valid = if USE_MAX {
+                self.b.ins().fmax(valid, next)
+            } else {
+                self.b.ins().band(valid, next)
+            };
+        }
+        if USE_MAX {
+            valid = self.b.ins().fcmp(F::Equal, valid, valid);
+        }
         let ok = self.b.ins().vall_true(valid);
         self.guard(ok);
         Some(())

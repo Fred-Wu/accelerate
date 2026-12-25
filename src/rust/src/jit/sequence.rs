@@ -83,11 +83,39 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
-        let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
-        if let Items::Indices { stride, .. } = items
+        let traversal =
+            |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
+        if matches!(items, Items::Indices { .. })
             && let Some(plan) = self.update_plan(id, sequence, body)
         {
-            return self.emit_updates(plan, start, len, stride, ordinary);
+            // A window may be descending or overlap on a later call.
+            // Keep the original alternatives for that traversal.
+            let window = plan.has_window();
+            return self.emit_updates(plan, start, len, items, |this| {
+                if window {
+                    traversal(this)
+                } else {
+                    this.emit_iterations(id, body, start, len, items)
+                }
+            });
+        }
+        traversal(self)
+    }
+
+    fn emit_traversal(
+        &mut self,
+        id: usize,
+        sequence: &Sequence,
+        body: &Stmt,
+        start: Value,
+        len: Value,
+        items: Items,
+    ) -> Option<()> {
+        let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
+        if matches!(items, Items::Indices { .. })
+            && let Some(plan) = self.triangle(id, sequence, body)
+        {
+            return self.emit_triangle(plan, start, (len, items), ordinary);
         }
         let sweep = self.locality_plan(id, std::slice::from_ref(body));
         let exchange = if sweep.is_none() && matches!(items, Items::Indices { .. }) {

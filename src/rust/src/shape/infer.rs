@@ -6,9 +6,10 @@ use crate::functions::{Adjustment, Target};
 use crate::native_registry::Kind;
 use crate::syntax::{Expr, Program, Stmt};
 
-struct Inference<'a> {
-    inputs: &'a [Shape],
+struct Inference {
+    inputs: Vec<Shape>,
     used: u64,
+    fuse: bool,
     // An empty output skips the entire kernel. Scalar calculations might
     // still signal a condition, e.g. numeric(0) + sqrt(-1).
     can_skip: bool,
@@ -17,8 +18,9 @@ struct Inference<'a> {
 impl Layout {
     pub fn infer(program: &Program, inputs: &[Shape]) -> Option<Self> {
         let mut state = Inference {
-            inputs,
+            inputs: inputs.to_vec(),
             used: 0,
+            fuse: program.scalar.as_ref()?.has_assignments,
             can_skip: true,
         };
         let output = state.output(&program.body)?;
@@ -34,14 +36,38 @@ impl Layout {
     }
 }
 
-impl Inference<'_> {
-    // A map may contain braces or a final conditional. Assignments belong
-    // to separate statements, each with its own inputs and output shape.
+impl Inference {
+    // A straight-line chain can keep single-definition private arrays
+    // in registers. Validate every intermediate before fusing any work.
     fn output(&mut self, stmt: &Stmt) -> Option<Shape> {
         match stmt {
             Stmt::Output(expr) => self.expr(expr),
-            Stmt::Block(body) if body.len() == 1 => self.output(&body[0]),
-            Stmt::If(test, yes, Some(no)) => {
+            Stmt::Block(body) => {
+                let (last, prefix) = body.split_last()?;
+                if !prefix.is_empty() && !matches!(last, Stmt::Output(_)) {
+                    return None;
+                }
+                let first = self.inputs.len();
+                for assignment in prefix {
+                    let Stmt::Set(id, at, expr) = assignment else {
+                        return None;
+                    };
+                    if *id != self.inputs.len() || !at.is_empty() {
+                        return None;
+                    }
+                    let shape = self.expr(expr)?;
+                    self.inputs.push(shape);
+                }
+                let output = self.output(last)?;
+                if self.inputs[first..]
+                    .iter()
+                    .any(|shape| *shape != Shape::Scalar && *shape != output)
+                {
+                    return None;
+                }
+                Some(output)
+            }
+            Stmt::If(test, yes, Some(no)) if !self.fuse => {
                 // R's if selects one branch for the entire call.
                 if self.expr(test)? != Shape::Scalar {
                     return None;
@@ -67,8 +93,16 @@ impl Inference<'_> {
                 }
                 return Some(Shape::Scalar);
             }
+            // Only combine straight-line element-wise operators. Function
+            // calls and short circuits retain their statement boundaries.
+            Expr::Unary(op, _) if self.fuse && !matches!(op.as_str(), "+" | "-" | "!") => {
+                return None;
+            }
             Expr::Unary(_, arg) => self.expr(arg)?,
             Expr::Binary(op, a, b) => {
+                if self.fuse && matches!(op.as_str(), "min" | "max" | "&&" | "||") {
+                    return None;
+                }
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 if matches!(op.as_str(), "min" | "max" | "&&" | "||")
                     && (a != Shape::Scalar || b != Shape::Scalar)
@@ -77,8 +111,8 @@ impl Inference<'_> {
                 }
                 a.combine(b)?
             }
-            Expr::Call(target, args) => self.call(target, args)?,
-            Expr::Element(..) | Expr::Helper(..) | Expr::Stat(_) => return None,
+            Expr::Call(target, args) if !self.fuse => self.call(target, args)?,
+            _ => return None,
         };
         self.can_skip &= shape.len() == 0;
         Some(shape)

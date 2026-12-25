@@ -60,17 +60,18 @@ local({
         force(n)
         g(a, x, y, n)
     }
-    expected <- update(a, x, y, 2L)
-    stopifnot(identical(run(2L), expected))
+    expected <- update(a, x, y, 8L)
+    stopifnot(identical(run(8L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
-        stopifnot(before["simd_elements"] == 1024 * 7 * 2)
+        stopifnot(before["simd_elements"] == 1024 * 7 * 8,
+                  before["reduction_tiles"] == if (R.version$arch == "x86_64") 512 else 128)
     result <- limited(run, 200000L)
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               all(a == 1), before["runs"] == 1,
               identical(accelerate:::loop_stats(g)[[1L]], before),
-              identical(run(2L), expected))
+              identical(run(8L), expected))
     after <- accelerate:::loop_stats(g)[[1L]]
     stopifnot(after["runs"] == 2, after["kernels"] == 1, after["retries"] == 0)
 
@@ -127,6 +128,38 @@ local(for (cols in c(5L, 2L)) {
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               all(a == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
+              identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
+})
+
+# Interrupt a blocked triangular sweep after it has written pivot rows.
+local({
+    sweep <- function(a, b, passes) {
+        for (s in seq_len(passes))
+            for (k in nrow(a):1L)
+                for (j in seq_len(ncol(b))) {
+                    u <- b[k, j] / a[k, k]
+                    b[k, j] <- u
+                    if (k > 1L)
+                        for (i in 1L:(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+                }
+        b
+    }
+    a <- diag(385L) + 0.00001
+    b <- matrix(1, 385L, 5L)
+    g <- accelerate(sweep)
+    run <- function(n) {
+        force(n)
+        g(a, b, n)
+    }
+    expected <- sweep(a, b, 1L)
+    for (trial in 1:3) stopifnot(identical(run(1L), expected))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
+        stopifnot(before["reduction_tiles"] > 0)
+    result <- limited(run, 10000L)
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              all(b == 1), identical(accelerate:::loop_stats(g)[[1L]], before),
               identical(run(1L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
 
@@ -218,8 +251,11 @@ local({
     expected <- f(x, 4L)
     for (trial in 1:3) stopifnot(identical(run(4L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
-    result <- limited(run, 500000L)
-    stopifnot(before["update_panels"] == 9, inherits(result, "error"),
+    # R can report a short elapsed limit on a later poll. Keep the
+    # bounded workload well beyond that interval on fast SIMD hosts.
+    result <- limited(run, 5000000L)
+    panels <- 3 * ceiling(length(x) / attr(before, "block_rows")$panel)
+    stopifnot(before["update_panels"] == panels, inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               identical(x, numeric(1025L)), identical(before, accelerate:::loop_stats(g)[[1L]]),
               identical(run(4L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)

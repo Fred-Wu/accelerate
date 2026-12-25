@@ -353,6 +353,29 @@ fn kind(x: &Robj) -> Option<i32> {
     })
 }
 
+// A factorisation can supply several arguments from one list. Only
+// inspect an existing plain list and a literal, in-range position.
+fn list_element(arg: &Robj, index: &Robj, env: Environment, frame: &Environment) -> Option<Robj> {
+    let name = arg.as_symbol()?;
+    if name.as_str().starts_with("..") {
+        return None;
+    }
+    let (n, INTEGER | DOUBLE) = literal(index)? else {
+        return None;
+    };
+    let x = direct_value(&name, env, frame)?;
+    if x.is_object() || x.is_s4() || x.is_altrep() {
+        return None;
+    }
+    let list = x.as_list()?;
+    if n < 1. || n > list.len() as f64 || n.fract() != 0. {
+        return None;
+    }
+    let item = list.elt(n as usize - 1).ok()?;
+    plain_kind(&item)?;
+    Some(item)
+}
+
 // Only inspect literals and ordinary values in a different frame. A branch
 // that never reads a variable must leave its promise unevaluated.
 fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
@@ -362,15 +385,25 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
     }
     let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) }
         .as_environment()?;
-    // R parses a negative literal such as -2L as a call to unary minus.
-    // Inspect only a single plain constant under the base operator. Leave
-    // forcing the promise to commit, just as for an unsigned literal.
     if let Some(call) = expr.as_language() {
         let mut args = call.iter();
         let op = args.next()?.1.as_symbol()?;
         let (tag, arg) = args.next()?;
-        if !tag.is_empty() || args.next().is_some() || op.as_str() != "-" || !unmasked(&[op], &env)
+        if !tag.is_empty()
+            || !matches!(op.as_str(), "-" | "[[")
+            || !unmasked(std::slice::from_ref(&op), &env)
         {
+            return None;
+        }
+        if op.as_str() == "[[" {
+            let (tag, index) = args.next()?;
+            if !tag.is_empty() || args.next().is_some() {
+                return None;
+            }
+            return list_element(&arg, &index, env, frame);
+        }
+        // R parses a negative literal such as -2L as a call to unary minus.
+        if args.next().is_some() {
             return None;
         }
         let (number, kind) = literal(&arg)?;

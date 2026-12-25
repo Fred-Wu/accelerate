@@ -3,6 +3,8 @@ mod call;
 mod counted;
 mod dependence;
 mod emit_stats;
+mod hardware;
+pub(super) use hardware::HOST;
 mod helper;
 mod integer;
 mod interrupt;
@@ -302,7 +304,7 @@ struct Emitter<'a, 'b> {
     drawing: Variable,
     uses_rng: bool,
     counts: Option<[Variable; 2]>,
-    lane_mask: Option<Variable>,
+    lane_mask: Option<lanes::Validity>,
     packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,
@@ -750,6 +752,39 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(self.logical(test))
     }
 
+    // One double stream transformed by finite literal offsets and
+    // nonzero scales has no ambiguous NA/NaN precedence or warning.
+    // Keep the ordinary checks for indices, predicates and reductions.
+    fn propagates(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Element(id, _) | Expr::Scalar(id) =>
+                self.locals[*id].kind == DOUBLE && self.locals[*id].buffer.is_some(),
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*") => {
+                [(a, b), (b, a)].iter().any(|(value, constant)| {
+                    matches!(constant.as_ref(), Expr::Literal(n, _) if n.is_finite() && (op != "*" || *n != 0.))
+                        && self.propagates(value)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn map_value(&mut self, x: &Expr) -> Option<Number> {
+        if let Expr::Binary(op, a, b) = x {
+            let a = self.map_value(a)?.0;
+            let b = self.map_value(b)?.0;
+            let value = match op.as_str() {
+                "+" => self.b.ins().fadd(a, b),
+                "-" => self.b.ins().fsub(a, b),
+                "*" => self.b.ins().fmul(a, b),
+                _ => return None,
+            };
+            Some(Number(value, DOUBLE))
+        } else {
+            self.expr_value(x, true)
+        }
+    }
+
     fn expr(&mut self, expr: &Expr) -> Option<Number> {
         self.expr_value(expr, false)
     }
@@ -773,7 +808,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 self.read(*id);
                 let number = Number(self.scalar_value(local), local.kind);
-                if !allow_missing && local.may_be_missing() {
+                if !allow_missing && local.may_be_missing() && self.lane_mask.is_none() {
                     self.require_value(number);
                 }
                 number
@@ -782,7 +817,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.read(*id);
                 if self.locals[*id].buffer.is_none() {
                     // Scalar calls, including helpers inlined in explicit loops.
-                    return (op == "length").then(|| Number(self.b.ins().f64const(1.), INTEGER));
+                    return (op == "length").then(|| {
+                        let one = self.b.ins().f64const(1.);
+                        Number(self.broadcast(one), INTEGER)
+                    });
                 }
                 let offset = size_offset(op)?;
                 let n = self.dim(*id, offset);
@@ -1041,13 +1079,25 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         match stmt {
             Stmt::Output(expr) => {
-                let result = self.expr(expr)?;
+                let result = if self.propagates(expr) {
+                    self.map_value(expr)?
+                } else {
+                    self.expr(expr)?
+                };
                 self.assign(self.locals.len() - 1, &[], result)?;
             }
             Stmt::Block(stmts) => return self.block(stmts, targets),
             Stmt::Set(id, indices, expr) if indices.is_empty() && self.integer_expr(expr) => {
                 let value = self.integer_value(expr)?;
                 self.assign_integer(*id, value)?;
+            }
+            Stmt::Set(id, indices, expr)
+                if !indices.is_empty()
+                    && self.locals[*id].kind == DOUBLE
+                    && self.propagates(expr) =>
+            {
+                let value = self.map_value(expr)?;
+                self.assign(*id, indices, value)?;
             }
             Stmt::Set(id, indices, expr) => {
                 if !indices.is_empty() && self.update(*id, indices, expr)? {

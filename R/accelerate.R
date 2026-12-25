@@ -22,7 +22,7 @@ accelerate <- function(f, native = NULL) {
         if (!is.null(ptr)) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
-            # Array inputs evaluate assignments in the function's own frame.
+            # Preserve separate statements when the array chain cannot be fused.
             if (isTRUE(attr(ptr, "has_assignments")))
                 rewritten[[4L]] <- partial_body(original, bindings$registry)
         }
@@ -125,6 +125,7 @@ rewrite_statement <- function(expr, state, once = FALSE) {
         # byte-compile the fallback along with the surrounding function.
         return(loop_call(ptr, expr))
     }
+    if (op == "{" && length(expr) > 2L) expr <- fused_passes(expr, state, once)
     if (op %in% c("{", "if")) {
         start <- if (op == "{") 2L else 3L
         if (length(expr) >= start) {
@@ -251,7 +252,7 @@ loop_stats <- function(f) {
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
         operands <- identical(x[[1L]], dispatch_operands)
-        if (operands || identical(x[[1L]], dispatch_loop) ||
+        if (operands || identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
             identical(x[[1L]], dispatch_scalar) || identical(x[[1L]], advance_scan)) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {
@@ -268,8 +269,9 @@ loop_stats <- function(f) {
                 if (length(other)) return(other)
             }
             names(result) <- if (length(result) == length(helper)) helper else native
-            if (identical(x[[1L]], dispatch_scalar) && length(x) == 4L) {
-                children <- visit(x[[4L]])
+            if (identical(x[[1L]], dispatch_fused) ||
+                (identical(x[[1L]], dispatch_scalar) && length(x) == 4L)) {
+                children <- visit(x[[length(x)]])
                 if (any(vapply(children, `[[`, numeric(1L), "kernels") > 0)) {
                     if (result[["kernels"]] == 0) return(children)
                     return(c(list(result), children))
@@ -282,7 +284,7 @@ loop_stats <- function(f) {
             return(list(result))
         }
         if (!is.symbol(x[[1L]]) && !is.call(x[[1L]]) &&
-            !identical(x[[1L]], base::`if`)) return(NULL)
+            !identical(x[[1L]], base::`if`) && !identical(x[[1L]], base::`{`)) return(NULL)
         unlist(lapply(as.list(x)[-1L], visit), recursive = FALSE)
     }
     visit(body(f))

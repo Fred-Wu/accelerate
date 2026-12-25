@@ -1,7 +1,7 @@
 //! The same cached function can see different extents on later calls.
 //! Keep small groups in registers for the general arithmetic emitter.
 use super::{COLUMNS, Emitter, I, I64, Input, InstBuilder, Passes, Slot, Source, Update, Value};
-use crate::jit::lanes::Cells;
+use crate::jit::{lanes::Cells, range::registers};
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -11,6 +11,31 @@ enum Lanes {
     // One remaining column. The upper lane addresses the last logical row,
     // which duplicates the lower lane when there is just one row.
     Tail(Value),
+}
+
+impl Update<'_> {
+    // Reserve vector registers for the column broadcasts, the live
+    // output pairs and any inputs kept across passes. Strided pairs
+    // need an extra lane load. Bound duplication of expensive expressions.
+    fn tile_rows(&self, width: i64) -> i64 {
+        let width = width as usize;
+        let mut shared = 1;
+        let mut per_pair = 0;
+        for input in self.sources.iter().flatten() {
+            match input {
+                Source::Cell => per_pair += width,
+                Source::Column | Source::ColumnByPass | Source::PassByColumn => shared += width,
+                Source::Row | Source::PassByRow => per_pair += 1,
+                _ => shared += 1,
+            }
+        }
+        let available = registers(cfg!(target_arch = "aarch64")).saturating_sub(shared);
+        let pairs = available / per_pair.max(1);
+        let work = self.pairs.operations.max(1) * width;
+        2 * pairs
+            .min(48 / work)
+            .clamp(1, if width == 1 { 10 } else { 5 }) as i64
+    }
 }
 
 impl Emitter<'_, '_> {
@@ -90,7 +115,46 @@ impl Emitter<'_, '_> {
         };
         let zero = self.b.ins().iconst(I64, 0);
         self.nonempty_range(start, stop, width, |this, first| {
-            this.register_group(plan, pass, first, lanes, width, zero)
+            this.register_group(plan, pass, first, lanes, width, &[zero])
+        })
+    }
+
+    fn group_cells(&mut self, id: usize, row: Value, j: Value, lanes: Lanes) -> Cells {
+        let base = self.matrix_address(id, row, j);
+        match lanes {
+            Lanes::Rows => Cells::Pair(base, 0),
+            _ => Cells::Strided(base, self.lane_stride(id, lanes)),
+        }
+    }
+
+    // Process an even span of rows in complete tiles, then smaller pairs.
+    pub(super) fn register_panel(
+        &mut self,
+        plan: &mut Update,
+        pass: Passes,
+        column: Value,
+        first: Value,
+        split: Value,
+        width: i64,
+    ) -> Option<()> {
+        let mut begin = first;
+        let tile = plan.tile_rows(width);
+        if tile > 2 {
+            let span = self.b.ins().isub(split, first);
+            let tail = self.b.ins().urem_imm_s(span, tile);
+            begin = self.b.ins().isub(split, tail);
+            self.for_range(first, begin, tile, |this, row| {
+                this.count_one(this.reduction_tiles);
+                let rows: Vec<_> = (0..tile)
+                    .step_by(2)
+                    .map(|i| this.b.ins().iadd_imm_s(row, i))
+                    .collect();
+                this.register_group(plan, pass, column, Lanes::Rows, width, &rows)
+            })?;
+        }
+        self.for_range(begin, split, 2, |this, row| {
+            this.count_one(this.reduction_tiles);
+            this.register_group(plan, pass, column, Lanes::Rows, width, &[row])
         })
     }
 
@@ -101,76 +165,65 @@ impl Emitter<'_, '_> {
         first: Value,
         lanes: Lanes,
         width: i64,
-        zero: Value,
+        rows: &[Value],
     ) -> Option<()> {
         let step = if matches!(lanes, Lanes::Columns) {
             2
         } else {
             1
         };
-        let stride = self.lane_stride(plan.dst, lanes);
-        let mut groups = Vec::new();
-        for c in (0..width).step_by(step) {
-            let j = self.b.ins().iadd_imm_s(first, c);
-            let dst = self.column_base(plan.dst, j);
-            let acc = self.accumulator(Cells::Strided(dst, stride));
-            self.resume_accumulator(acc);
-            // Capture pass-invariant inputs separately for each accumulator.
-            let mut fixed = Vec::new();
-            for (id, src) in plan.sources.iter().copied().enumerate() {
-                let value = match src {
-                    Some(Source::Cell) if id != plan.dst => {
-                        let base = self.column_base(id, j);
-                        let bytes = self.lane_stride(id, lanes);
-                        self.load_cells(Cells::Strided(base, bytes))
-                    }
-                    Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
-                        let addr = self.element_address(id, j);
-                        self.load_cells(Cells::Pair(addr, 0))
-                    }
-                    Some(s @ (Source::Column | Source::Scalar)) => {
-                        self.column_value(s, id, j, None)?
-                    }
-                    Some(Source::Row) => {
-                        let addr = self.element_address(id, zero);
-                        self.shared_rows(addr, lanes)
-                    }
-                    _ => continue,
-                };
-                fixed.push((id, value));
+        let zero = self.b.ins().iconst(I64, 0);
+        let columns: Vec<_> = (0..width)
+            .step_by(step)
+            .map(|c| self.b.ins().iadd_imm_s(first, c))
+            .collect();
+        let mut tile = Vec::new();
+        for &row in rows {
+            let mut groups = Vec::new();
+            for &j in &columns {
+                let dst = self.group_cells(plan.dst, row, j, lanes);
+                let acc = self.accumulator(dst);
+                self.resume_accumulator(acc);
+                // Capture pass-invariant inputs separately for each accumulator.
+                let mut fixed = Vec::new();
+                for (slot, src) in plan.sources.iter().copied().enumerate() {
+                    let id = plan.bindings[slot];
+                    let value = match src {
+                        Some(Source::Cell) if id != plan.dst => {
+                            let cells = self.group_cells(id, row, j, lanes);
+                            self.load_cells(cells)
+                        }
+                        Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
+                            let addr = self.element_address(id, j);
+                            self.load_cells(Cells::Pair(addr, 0))
+                        }
+                        Some(s @ (Source::Column | Source::Scalar)) => {
+                            self.column_value(s, id, j, None)?
+                        }
+                        Some(Source::Row) => {
+                            let addr = self.element_address(id, row);
+                            self.shared_rows(addr, lanes)
+                        }
+                        _ => continue,
+                    };
+                    fixed.push((slot, value));
+                }
+                groups.push((acc, fixed));
             }
-            groups.push((j, acc, fixed));
+            tile.push((row, groups));
         }
 
+        // update_plan admits only NaN-propagating double arithmetic.
+        // If each pass consumes the preceding cell, the final guard
+        // covers every pass. A blind store can erase an earlier NaN.
+        let recurrence = plan.sources[plan.dst] == Some(Source::Cell);
         let update = |this: &mut Self, k| {
-            for (id, src) in plan.sources.iter().copied().enumerate() {
-                let row = match src {
-                    Some(Source::Pass) => this.column_value(Source::Pass, id, zero, Some(k))?,
-                    Some(Source::RowByPass) => {
-                        let addr = this.column_base(id, k);
-                        this.shared_rows(addr, lanes)
-                    }
-                    Some(Source::PassByRow) => {
-                        let addr = this.element_address(id, k);
-                        // The second row of x[k, i] is one input column away.
-                        let pitch = this.dim(id, offset_of!(Slot, rows));
-                        let stride = match lanes {
-                            Lanes::Columns => zero,
-                            Lanes::Rows => this.b.ins().imul_imm_s(pitch, 8),
-                            Lanes::Tail(bytes) => this.b.ins().imul(pitch, bytes),
-                        };
-                        this.load_cells(Cells::Strided(addr, stride))
-                    }
-                    _ => continue,
-                };
-                plan.pairs.inputs[id] = Input::Packed(row);
-            }
-            for &(j, acc, ref fixed) in &groups {
-                for &(id, value) in fixed {
-                    plan.pairs.inputs[id] = Input::Packed(value);
-                }
-                plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc.value));
-                for (id, src) in plan.sources.iter().copied().enumerate() {
+            // Load each pass-dependent column once for the entire tile.
+            let mut broadcasts = Vec::new();
+            for &j in &columns {
+                let mut shared = Vec::new();
+                for (slot, src) in plan.sources.iter().copied().enumerate() {
+                    let id = plan.bindings[slot];
                     let value = match src {
                         Some(Source::ColumnByPass) if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, j, k);
@@ -186,17 +239,53 @@ impl Emitter<'_, '_> {
                         }
                         _ => continue,
                     };
-                    plan.pairs.inputs[id] = Input::Packed(value);
+                    shared.push((slot, value));
                 }
-                let values = this.packed_values(&plan.pairs, zero)?;
-                let result = this.scalar_value(values[plan.dst]);
-                this.b.def_var(acc.value, result);
+                broadcasts.push(shared);
+            }
+            for &(row, ref groups) in &tile {
+                for (slot, src) in plan.sources.iter().copied().enumerate() {
+                    let id = plan.bindings[slot];
+                    let input = match src {
+                        Some(Source::Pass) => this.column_value(Source::Pass, id, zero, Some(k))?,
+                        Some(Source::RowByPass) => {
+                            let addr = this.matrix_address(id, row, k);
+                            this.shared_rows(addr, lanes)
+                        }
+                        Some(Source::PassByRow) => {
+                            let addr = this.matrix_address(id, k, row);
+                            // The second row of x[k, i] is one input column away.
+                            let pitch = this.dim(id, offset_of!(Slot, rows));
+                            let stride = match lanes {
+                                Lanes::Columns => zero,
+                                Lanes::Rows => this.b.ins().imul_imm_s(pitch, 8),
+                                Lanes::Tail(bytes) => this.b.ins().imul(pitch, bytes),
+                            };
+                            this.load_cells(Cells::Strided(addr, stride))
+                        }
+                        _ => continue,
+                    };
+                    plan.pairs.inputs[slot] = Input::Packed(input);
+                }
+                for ((acc, fixed), shared) in groups.iter().zip(&broadcasts) {
+                    for &(id, value) in fixed.iter().chain(shared) {
+                        plan.pairs.inputs[id] = Input::Packed(value);
+                    }
+                    plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc.value));
+                    let values = this.packed_body(&plan.pairs, zero, None, recurrence)?;
+                    let result = this.scalar_value(values[plan.dst]);
+                    this.b.def_var(acc.value, result);
+                }
             }
             Some(())
         };
         self.with_pairs(|this| this.each_pass(pass, update))?;
-        for (_, acc, _) in groups {
-            self.store_prechecked(acc);
+        for (acc, _) in tile.into_iter().flat_map(|(_, groups)| groups) {
+            if recurrence {
+                self.store_reduction(acc);
+            } else {
+                self.store_prechecked(acc);
+            }
         }
         Some(())
     }

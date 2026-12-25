@@ -1,6 +1,6 @@
 [package]
 name = "accelerate"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -21,6 +21,9 @@ cranelift-codegen = { version = "0.138.2", default-features = false, features = 
 cranelift-frontend = "0.138.2"
 cranelift-jit = "0.138.2"
 cranelift-module = "0.138.2"
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug"] }

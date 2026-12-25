@@ -6,6 +6,7 @@ use super::{
     literal, peek, value,
 };
 use crate::shape::Access;
+use crate::syntax::Stmt;
 use crate::{DOUBLE, INTEGER, LOGICAL};
 use extendr_api::prelude::*;
 use extendr_ffi::SEXPTYPE;
@@ -13,6 +14,31 @@ use extendr_ffi::SEXPTYPE;
 pub enum FunctionCall {
     Compiled(Invocation),
     Statements,
+}
+
+fn argument(
+    name: &Symbol,
+    frame: &Environment,
+    saved: Option<&Robj>,
+) -> Option<(Slot, Robj, Shape)> {
+    let mut slot = Slot::default();
+    let x = if let Some(saved) = saved {
+        saved.clone()
+    } else {
+        match binding(name, frame) {
+            DELAYED => {
+                slot.delayed = true;
+                peek(name, frame)?
+            }
+            VALUE | FORCED => value(name, frame),
+            _ => return None,
+        }
+    };
+    let shape = slot.describe(&x)?;
+    if shape == Shape::Scalar {
+        slot.scalar = literal(&x)?.0;
+    }
+    Some((slot, x, shape))
 }
 
 impl Invocation {
@@ -31,29 +57,26 @@ impl Invocation {
         {
             return None;
         }
+        // An already forced argument could have exposed this function's
+        // frame. Leave observable bindings and control flow to R.
+        let fuse = scalar.has_assignments
+            && matches!(&program.body, Stmt::Block(body) if matches!(body.last(), Some(Stmt::Output(_))))
+            && program.vars[..arity]
+                .iter()
+                .all(|name| matches!(binding(name, frame), DELAYED | VALUE));
         let mut slots = Vec::with_capacity(program.roles.len());
         let mut roots = Vec::with_capacity(arity + 1);
         let mut shapes = Vec::with_capacity(arity);
         // Saved eager operands occupy the leading parameter slots. All
         // other inputs and operator bindings belong to the original frame.
         for (i, name) in program.vars[..arity].iter().enumerate() {
-            let mut slot = Slot::default();
-            let x = if let Some(saved) = operands.get(i) {
-                saved.clone()
-            } else {
-                match binding(name, frame) {
-                    DELAYED => {
-                        slot.delayed = true;
-                        peek(name, frame)?
-                    }
-                    VALUE | FORCED => value(name, frame),
-                    _ => return None,
-                }
+            let Some((slot, x, shape)) = argument(name, frame, operands.get(i)) else {
+                // A later promise can require R even when the first array
+                // expression can run natively on its own.
+                return (scalar.has_assignments && shapes.iter().any(|&s| s != Shape::Scalar))
+                    .then_some(FunctionCall::Statements);
             };
-            let shape = slot.describe(&x)?;
-            if shape == Shape::Scalar {
-                slot.scalar = literal(&x)?.0;
-            } else if scalar.has_assignments {
+            if shape != Shape::Scalar && scalar.has_assignments && !fuse {
                 // R binds each array result before the next expression.
                 // Later arguments need only be inspected if they are read.
                 return Some(FunctionCall::Statements);
@@ -67,7 +90,11 @@ impl Invocation {
         let layout = if shapes.iter().all(|&s| s == Shape::Scalar) {
             None
         } else {
-            let mut layout = Layout::infer(program, &shapes)?;
+            let mut layout = match Layout::infer(program, &shapes) {
+                Some(layout) => layout,
+                None if fuse => return Some(FunctionCall::Statements),
+                None => return None,
+            };
             for (i, x) in roots.iter().enumerate() {
                 let access = layout.inputs[i];
                 if !matches!(access, Access::Linear | Access::Recycle) {

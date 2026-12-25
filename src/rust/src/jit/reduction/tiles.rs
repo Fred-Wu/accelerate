@@ -5,7 +5,7 @@ use super::{
     Stmt, Value, offset_of,
 };
 
-const BLOCK_ROWS: i64 = 1024;
+use super::super::hardware::HOST;
 
 pub(in crate::jit) struct Plan<'a> {
     left: usize,
@@ -200,7 +200,7 @@ impl Emitter<'_, '_> {
         let run = self.b.ins().icmp(I::UnsignedLessThan, first, stop);
         self.loop_test(run, done);
 
-        let block = self.b.ins().iconst(I64, BLOCK_ROWS);
+        let block = self.b.ins().iconst(I64, HOST.dots);
         self.block_range(zero, rows, block, |this, (begin, end)| {
             this.nonempty_range(first, stop, 4, |this, j| {
                 let count = if tiles.plan.triangular {

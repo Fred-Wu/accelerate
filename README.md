@@ -37,7 +37,7 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-### OLS benchmark — accelerate 0.0.9 (24 December 2026)
+### OLS benchmark — accelerate 0.0.10 (25 December 2026)
 
 We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
 
@@ -45,12 +45,12 @@ Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 column
 
 | Method                                              | First fit | Cached median |
 | --------------------------------------------------- | --------: | ------------: |
-| `ols()` with `qr_factor()`                          | 157.614 s |            — |
-| Accelerated `ols()` with `qr_factor()`              |   1.162 s |       1.110 s |
-| `ols()` with RcppArmadillo QR                       |   3.055 s |            — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` |   0.652 s |       0.642 s |
-| Base R `qr.solve()`                               |   0.843 s |            — |
-| `stats::lm.fit()`                                 |   0.863 s |            — |
+| `ols()` with `qr_factor()`                          | 158.548 s |            — |
+| Accelerated `ols()` with `qr_factor()`              |   0.971 s |       0.909 s |
+| `ols()` with RcppArmadillo QR                       |   3.102 s |            — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` |   0.651 s |       0.640 s |
+| Base R `qr.solve()`                               |   0.862 s |            — |
+| `stats::lm.fit()`                                 |   0.861 s |            — |
 
 First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Each fit recomputes QR. Timings exclude data generation and compilation of the Rcpp export.
 

@@ -1,0 +1,534 @@
+//! Split a triangular update into a narrow dependency band and a
+//! rectangle whose cells consume the completed pivots in source order.
+use super::{
+    COLUMNS, DOUBLE, Effects, Emitter, Expr, HOST, I, I64, Inputs, InstBuilder, Items, Passes,
+    Selectors, Sequence, Source, Stmt, UNBOUND, Update, Value, cell, simd, statements,
+};
+use crate::jit::{
+    F, INTEGER, Variable,
+    bounds::{literal, shifted, split_shift},
+    jam::fixed_sequence,
+    variable,
+};
+
+pub(in crate::jit) struct Triangle<'a> {
+    update: Update<'a>,
+    second: &'a Sequence,
+    column_first: bool,
+    k: usize,
+    edge: &'a Expr,
+    upper: bool,
+    setup: &'a [Stmt],
+    test: Option<&'a Expr>,
+    sparse: bool,
+}
+
+fn same_bound(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
+        (Expr::Size(f, i), Expr::Size(g, j)) => f == g && i == j,
+        _ => literal(a).is_some() && literal(a) == literal(b),
+    }
+}
+
+impl Emitter<'_, '_> {
+    // Explicit seq() steps can return double counters. Restrict them
+    // to integer endpoints and a literal unit step.
+    fn triangle_axis(&self, seq: &Sequence) -> bool {
+        match seq {
+            Sequence::Range(..) | Sequence::Count(_) | Sequence::Seq { by: None, .. } => true,
+            Sequence::Seq {
+                from,
+                to,
+                by: Some(step),
+                ..
+            } => {
+                let unit = match step {
+                    Expr::Literal(1., INTEGER) => true,
+                    Expr::Unary(op, x) => op == "-" && matches!(&**x, Expr::Literal(1., INTEGER)),
+                    _ => false,
+                };
+                unit && [from, to]
+                    .iter()
+                    .all(|x| self.integer_expr(x) || matches!(x, Expr::Size(..)))
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::jit) fn triangle<'a>(
+        &self,
+        outer: usize,
+        seq: &Sequence,
+        body: &'a Stmt,
+    ) -> Option<Triangle<'a>> {
+        if self.prefer_indexed()
+            || self.checked_path
+            || self.counts.is_some()
+            || !self.triangle_axis(seq)
+        {
+            return None;
+        }
+        let [Stmt::For(mid, second, inner)] = statements(body) else {
+            return None;
+        };
+        let effects = Effects::inspect(statements(body)).with_counter(outer);
+        if !self.triangle_axis(second) || !fixed_sequence(second, effects) {
+            return None;
+        }
+        let (last, setup) = statements(inner).split_last()?;
+        let (test, rows) = match last {
+            Stmt::If(test, yes, None) => (Some(test), yes.as_ref()),
+            _ => (None, last),
+        };
+        let [Stmt::For(i, range, body)] = statements(rows) else {
+            return None;
+        };
+        let i = *i;
+        let [store @ Stmt::Set(dst, at, _)] = statements(body) else {
+            return None;
+        };
+        let dst = *dst;
+        let column_first = matches!(at.as_slice(), [_, Expr::Scalar(c)] if *c == outer);
+        let (k, j, passes) = if column_first {
+            (*mid, outer, second)
+        } else {
+            (outer, *mid, seq)
+        };
+        if !cell(at, i, j)
+            || i == j
+            || i == k
+            || k == j
+            || [i, j, k].contains(&dst)
+            || self.locals[dst].kind != DOUBLE
+        {
+            return None;
+        }
+        // The variable endpoint must be adjacent to the current pivot.
+        const ONE: Expr = Expr::Literal(1., INTEGER);
+        let integer_endpoint = |x: &Expr| {
+            if let Expr::Binary(_, a, b) = x
+                && shifted(x).is_some_and(|(counter, _)| counter == k)
+            {
+                return matches!(&**a, Expr::Literal(_, INTEGER))
+                    || matches!(&**b, Expr::Literal(_, INTEGER));
+            }
+            self.integer_expr(x) || matches!(x, Expr::Size(..))
+        };
+        let (from, to) = match range {
+            Sequence::Range(a, b)
+            | Sequence::Seq {
+                from: a,
+                to: b,
+                by: None,
+                ..
+            } => (a, b),
+            Sequence::Count(limit) => (&ONE, limit),
+            Sequence::Seq {
+                from,
+                to,
+                by: Some(Expr::Literal(1., INTEGER)),
+                ..
+            } if integer_endpoint(from) && integer_endpoint(to) => (from, to),
+            _ => return None,
+        };
+        let (upper, edge) = if shifted(from) == Some((k, 1)) {
+            (false, to)
+        } else if shifted(to) == Some((k, -1)) {
+            (true, from)
+        } else {
+            return None;
+        };
+        if !effects.invariant(edge) {
+            return None;
+        }
+        // Either use b[k,j] directly or save it, optionally normalising
+        // it first. The stored value must be the one used in every row.
+        let pivot = |v: &Expr| matches!(v, Expr::Element(id, at) if *id == dst && cell(at, k, j));
+        let normalize = |x: &Expr| {
+            simd::arithmetic_cost(x, &mut |src, at| {
+                src == dst && cell(at, k, j)
+                    || src != dst
+                        && !effects.writes(src)
+                        && self.locals[src].kind == DOUBLE
+                        && (cell(at, k, k) || matches!(at, [Expr::Scalar(r)] if *r == k))
+            })
+        };
+        let saved = match setup {
+            [] => None,
+            [Stmt::Set(id, at, x)] if *id == dst && cell(at, k, j) => {
+                normalize(x)?;
+                None
+            }
+            [Stmt::Set(t, out, x), rest @ ..]
+                if out.is_empty()
+                    && ![dst, i, j, k].contains(t)
+                    && matches!(self.locals[*t].kind, UNBOUND | DOUBLE)
+                    && self.locals[*t].index.is_none() =>
+            {
+                match rest {
+                    [] if pivot(x) => (),
+                    [Stmt::Set(id, at, Expr::Scalar(value))]
+                        if *id == dst && cell(at, k, j) && t == value =>
+                    {
+                        normalize(x)?;
+                    }
+                    _ => return None,
+                }
+                Some(*t)
+            }
+            _ => return None,
+        };
+        let sparse = match test {
+            None => false,
+            Some(Expr::Binary(op, a, b))
+                if op == "!="
+                    && literal(b) == Some(0)
+                    && (matches!(&**a, Expr::Scalar(t) if Some(*t) == saved) || pivot(a)) =>
+            {
+                true
+            }
+            Some(Expr::Binary(op, a, b))
+                if op == if upper { ">" } else { "<" }
+                    && matches!(&**a, Expr::Scalar(r) if *r == k)
+                    && same_bound(b, edge) =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        // A skipped update must not force a new bound. Accept bounds
+        // that were already read to construct the pass range.
+        if sparse && literal(edge).is_none() && !matches!(edge, Expr::Size(_, id) if *id == dst) {
+            let limit = match passes {
+                Sequence::Count(n) | Sequence::Range(_, n) | Sequence::Seq { to: n, .. } => n,
+                _ => return None,
+            };
+            if !same_bound(edge, split_shift(limit).0) {
+                return None;
+            }
+        }
+        let at = [Expr::Scalar(k), Expr::Scalar(j)];
+        let input = saved.map(|t| (t, dst, at.as_slice()));
+        let Inputs {
+            sources,
+            bindings,
+            pairs,
+        } = self.panel_inputs(store, [i, j, dst], Some(k), None, input, true)?;
+        if sources[dst] != Some(Source::Cell)
+            || !sources
+                .iter()
+                .zip(&bindings)
+                .any(|(s, &id)| id == dst && *s == Some(Source::PassByColumn))
+            || !sources
+                .iter()
+                .any(|s| matches!(s, Some(Source::RowByPass | Source::PassByRow)))
+            || sources[j] == Some(Source::ColumnByPass)
+        {
+            return None;
+        }
+        let update = Update {
+            i,
+            j,
+            dst,
+            rows: range,
+            selectors: Selectors::default(),
+            repeat: None,
+            prefix: &[],
+            store,
+            sources,
+            bindings,
+            pairs,
+            block_rows: true,
+        };
+        Some(Triangle {
+            update,
+            k,
+            second,
+            column_first,
+            edge,
+            upper,
+            setup,
+            test,
+            sparse,
+        })
+    }
+
+    pub(in crate::jit) fn emit_triangle(
+        &mut self,
+        mut triangle: Triangle,
+        start: Value,
+        outer: (Value, Items),
+        fallback: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let Triangle {
+            update: ref mut plan,
+            k,
+            second,
+            column_first,
+            upper,
+            edge,
+            setup,
+            test,
+            sparse,
+        } = triangle;
+        let ordinary = self.b.create_block();
+        let zero = self.b.ins().iconst(I64, 0);
+        let full = self.b.ins().icmp(I::Equal, start, zero);
+        self.loop_test(full, ordinary);
+        let inner = self.sequence(second)?;
+        let (passes, columns) = if column_first {
+            (inner, outer)
+        } else {
+            (outer, inner)
+        };
+        let (len, Items::Indices { first, stride, .. }) = passes else {
+            return None;
+        };
+        // Grouped column sweeps already handle short upper triangles
+        // efficiently. The crossover is earlier for guarded columns.
+        let minimum = if upper && !sparse { 320 } else { 128 };
+        let enough = self
+            .b
+            .ins()
+            .icmp_imm_s(I::UnsignedGreaterThanOrEqual, len, minimum);
+        self.loop_test(enough, ordinary);
+        let direction = self
+            .b
+            .ins()
+            .icmp_imm_s(I::Equal, stride, if upper { -1 } else { 1 });
+        self.loop_test(direction, ordinary);
+        let (
+            cols,
+            Items::Indices {
+                first: left,
+                stride,
+                ..
+            },
+        ) = columns
+        else {
+            return None;
+        };
+        let forward = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
+        self.loop_test(forward, ordinary);
+        let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, left, 0);
+        self.loop_test(positive, ordinary);
+        let left = self.b.ins().iadd_imm_s(left, -1);
+        let right = self.b.ins().iadd(left, cols);
+        let edge = self.expr(edge)?;
+        let edge = self.exact_integer(edge)?;
+        let valid = self.b.ins().icmp_imm_s(I::SignedGreaterThan, edge, 0);
+        self.loop_test(valid, ordinary);
+        let (lo, hi) = if upper {
+            (self.b.ins().isub(first, len), first)
+        } else {
+            let lo = self.b.ins().iadd_imm_s(first, -1);
+            (lo, self.b.ins().iadd(lo, len))
+        };
+        let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThanOrEqual, lo, 0);
+        self.loop_test(positive, ordinary);
+        let allow_empty = test.is_some() && !sparse;
+        let fits = if upper {
+            let limit = if allow_empty {
+                self.b.ins().iadd_imm_s(edge, -1)
+            } else {
+                edge
+            };
+            self.b.ins().icmp(I::UnsignedGreaterThanOrEqual, lo, limit)
+        } else {
+            self.b.ins().icmp(
+                if allow_empty {
+                    I::UnsignedLessThanOrEqual
+                } else {
+                    I::UnsignedLessThan
+                },
+                hi,
+                edge,
+            )
+        };
+        self.loop_test(fits, ordinary);
+        let outer = if upper {
+            self.b.ins().iadd_imm_s(edge, -1)
+        } else {
+            edge
+        };
+        // A panel of the same matrix is safe only if none of its
+        // coefficient columns can be changed by the pivot or row writes.
+        let extent = if upper { hi } else { edge };
+        if matches!(
+            plan.sources[plan.i],
+            Some(Source::RowByPass | Source::PassByRow)
+        ) {
+            let (first, last) = if plan.sources[plan.i] == Some(Source::RowByPass) {
+                (lo, hi)
+            } else if upper {
+                (outer, hi)
+            } else {
+                (lo, extent)
+            };
+            let before = self.b.ins().icmp(I::UnsignedLessThanOrEqual, last, left);
+            let after = self.b.ins().icmp(I::UnsignedLessThanOrEqual, right, first);
+            let separate = self.b.ins().bor(before, after);
+            self.loop_test(separate, ordinary);
+        }
+        self.matrix_span(plan.dst, hi, right);
+        let step = self.b.ins().iconst(I64, HOST.passes);
+        let last_position = variable(self.b, zero);
+        self.block_range(zero, len, step, |this, (from, to)| {
+            let (start, end) = if upper {
+                (this.b.ins().isub(hi, to), this.b.ins().isub(hi, from))
+            } else {
+                (this.b.ins().iadd(lo, from), this.b.ins().iadd(lo, to))
+            };
+            let pass = Passes {
+                id: k,
+                start,
+                end,
+                reverse: upper,
+            };
+            // Include the odd row in the band, so every remaining row
+            // can be paired without recomputing a saved scalar.
+            let (bottom, top) = if upper { (start, outer) } else { (outer, end) };
+            let size = this.b.ins().isub(bottom, top);
+            let even = this.b.ins().band_imm_s(size, -2);
+            let (top_row, bottom_row) = if upper {
+                (outer, this.b.ins().iadd(outer, even))
+            } else {
+                (this.b.ins().isub(outer, even), outer)
+            };
+            let pending = variable(this.b, left);
+            this.nonempty_range(left, right, 1, |this, j| {
+                let active = variable(this.b, zero);
+                this.each_pass(pass, |this, pivot| {
+                    let col = this.b.ins().iadd_imm_s(j, 1);
+                    this.assign_integer(plan.j, col)?;
+                    this.block(setup, None)?;
+                    let skip = this.b.create_block();
+                    if let Some(test) = test {
+                        let yes = this.condition(test)?;
+                        this.loop_test(yes, skip);
+                    }
+                    // Guard only rows and coefficients actually consumed.
+                    // A skipped pivot need not have a coefficient column.
+                    let rows = if upper { pivot } else { edge };
+                    let end = this.b.ins().iadd_imm_s(pivot, 1);
+                    this.update_spans(plan, rows, col, Some(Passes { end, ..pass }))?;
+                    this.count_one(active);
+                    let (first, last) = if upper {
+                        (bottom_row, pivot)
+                    } else {
+                        (this.b.ins().iadd_imm_s(pivot, 1), top_row)
+                    };
+                    this.update_panel(plan, first, last, j, 1, Some(pivot))?;
+                    let n = this.b.ins().isub(last, first);
+                    let count = this.b.ins().band_imm_s(n, -2);
+                    this.add_count(this.simd_elements, count);
+                    this.write(plan.dst);
+                    if upper && sparse {
+                        // The last executed row loop can belong to an earlier
+                        // column. Compare positions in the original R order.
+                        let prior = this.b.use_var(last_position);
+                        let rank = this.b.ins().isub(hi, pivot);
+                        let pos = if column_first {
+                            let col = this.b.ins().imul(j, len);
+                            this.b.ins().iadd(col, rank)
+                        } else {
+                            rank
+                        };
+                        let later = this.b.ins().icmp(I::UnsignedGreaterThanOrEqual, pos, prior);
+                        this.loop_test(later, skip);
+                        this.b.def_var(last_position, pos);
+                    }
+                    this.assign_integer(plan.i, if upper { pivot } else { edge })?;
+                    this.b.ins().jump(skip, &[]);
+                    this.b.switch_to_block(skip);
+                    Some(())
+                })?;
+                let done = this.b.create_block();
+                let count = this.b.use_var(active);
+                this.loop_test(even, done);
+                let total = this.b.ins().imul(even, count);
+                this.add_count(this.simd_elements, total);
+                this.finish_triangle_columns(
+                    plan,
+                    pass,
+                    (top_row, bottom_row),
+                    (j, right),
+                    pending,
+                    sparse.then_some(count),
+                )?;
+                this.b.ins().jump(done, &[]);
+                this.b.switch_to_block(done);
+                Some(())
+            })
+        })?;
+        let last = if upper {
+            self.b.ins().iadd_imm_s(lo, 1)
+        } else {
+            hi
+        };
+        self.assign_integer(k, last)?;
+        self.update_fallback(ordinary, fallback)
+    }
+
+    // Defer consecutive complete columns until four can share the same
+    // row input. A skipped pivot ends the group.
+    fn finish_triangle_columns(
+        &mut self,
+        plan: &mut Update,
+        pass: Passes,
+        (top, bottom): (Value, Value),
+        (j, right): (Value, Value),
+        pending: Variable,
+        active: Option<Value>,
+    ) -> Option<()> {
+        let done = self.b.create_block();
+        let passes = self.b.ins().isub(pass.end, pass.start);
+        let count = active.unwrap_or(passes);
+        let j0 = self.b.use_var(pending);
+        let next = self.b.ins().iadd_imm_s(j, 1);
+        let dense = self.b.ins().icmp(I::Equal, count, passes);
+        let width = self.b.ins().isub(next, j0);
+        let four = self.b.ins().icmp_imm_s(I::Equal, width, COLUMNS);
+        let full = self.b.ins().band(dense, four);
+        let partial = self.b.create_block();
+        self.loop_test(full, partial);
+        self.count_one(self.blocked_panels);
+        self.register_panel(plan, pass, j0, top, bottom, COLUMNS)?;
+        self.b.def_var(pending, next);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(partial);
+        let more = self.b.ins().icmp(I::UnsignedLessThan, next, right);
+        let defer = self.b.ins().band(dense, more);
+        let partial_branch = self.b.create_block();
+        self.b.ins().brif(defer, done, &[], partial_branch, &[]);
+        self.b.switch_to_block(partial_branch);
+        self.b.def_var(pending, next);
+        let stop = self.b.ins().select(dense, next, j);
+        self.for_range(j0, stop, 1, |this, column| {
+            this.count_one(this.blocked_panels);
+            this.register_panel(plan, pass, column, top, bottom, 1)?;
+            Some(())
+        })?;
+        if active.is_some() {
+            self.loop_test(count, done);
+            let mixed = self.b.ins().icmp(I::NotEqual, count, passes);
+            self.loop_test(mixed, done);
+            self.each_pass(pass, |this, pivot| {
+                let skip = this.b.create_block();
+                let addr = this.matrix_address(plan.dst, pivot, j);
+                let u = this.load_element(plan.dst, addr);
+                let z = this.b.ins().f64const(0.);
+                let nonzero = this.b.ins().fcmp(F::NotEqual, u.0, z);
+                this.loop_test(nonzero, skip);
+                this.update_panel(plan, top, bottom, j, 1, Some(pivot))?;
+                this.b.ins().jump(skip, &[]);
+                this.b.switch_to_block(skip);
+                Some(())
+            })?;
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        Some(())
+    }
+}

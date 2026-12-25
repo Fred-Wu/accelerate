@@ -136,8 +136,10 @@ local({
     g <- accelerate(update)
     total <- 0
     # Rows, columns, expected panels. Without a pivot the last case uses
-    # three panels in each of two row blocks.
-    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, 6L))) {
+    # three panels per row block.
+    blocks <- attr(counts(g), "block_rows")
+    streamed <- as.integer(3 * ceiling(32769 / blocks$stream))
+    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, streamed))) {
         n <- dims[1L]
         p <- dims[2L]
         x <- rep(c(-0, 1.25, 0, -2.5), length.out = n)
@@ -189,6 +191,20 @@ local({
                   counts(g)["update_panels"] - before == if (packed) 4 else 0)
     }
     stopifnot(counts(g)["runs"] == 2, counts(g)["simd_elements"] == 14 * paired(9))
+
+    # Every column's validity bits must survive the following row pairs.
+    # A failed panel must also discard the earlier writes to the pivot row.
+    for (j in seq_len(4L)) for (i in 3:4) {
+        bad <- a
+        bad[i, j] <- if (i == 3L) NA_real_ else NaN
+        original <- bad + 0
+        before <- counts(g)
+        stopifnot(equal(g(bad, x, 1L), saved(bad, x, 1L)), equal(bad, original))
+        delta <- counts(g) - before
+        stopifnot(delta["retries"] == 1, delta["runs"] == 0,
+                  delta["simd_elements"] == 0, delta["update_panels"] == 0)
+    }
+    stopifnot(equal(g(a, x, 1L), saved(a, x, 1L)), counts(g)["kernels"] == 1)
 
     # Reading the pivot, with or without a subsequent store, requires one
     # full-height row block. Five columns use one group and one remainder.
@@ -272,9 +288,11 @@ local({
     # Rows, columns, passes, expected panels.
     sizes <- list(c(1L, 3L, 17L, 3L), c(2L, 2L, 9L, 2L), c(3L, 3L, 9L, 6L),
                   c(1L, 8L, 17L, 8L), c(2L, 5L, 17L, 5L), c(3L, 7L, 9L, 8L),
-                  c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, 2L),
-                  c(512L, 3L, 9L, 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
-                  c(513L, 4L, 9L, 2L), c(9L, 7L, 2L, 4L))
+                  c(128L, 5L, 16L, 4L),
+                  c(129L, 5L, 17L, as.integer(2 * ceiling(129 / blocks$panel) * ceiling(17 / blocks$passes))),
+                  c(512L, 3L, 9L, if (blocks$panel < 512) 27L else 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
+                  c(513L, 4L, 9L, as.integer(ceiling(513 / blocks$panel) * ceiling(9 / blocks$passes))),
+                  c(9L, 7L, 2L, 4L))
     for (dims in sizes) {
         n <- dims[1L]
         p <- dims[2L]
@@ -326,6 +344,80 @@ local({
               equal(a, matrix(seq_len(12L) / 3, 3L)), before["runs"] == 2,
               counts(g)["retries"] == 1, counts(g)["update_panels"] == before["update_panels"],
               counts(g)["register_columns"] == before["register_columns"])
+
+    # Revisit a padded output across pass batches. A partial batch, odd
+    # row and final column all use the same kernel as complete tiles.
+    repeat_cells <- function(a, b, x, y, n, m) {
+        for (k in seq_len(m))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(n))
+                    a[i, j] <- a[i, j] - x[i, k] * y[k, j] + b[i, j]
+        list(a, b, i, j, k)
+    }
+    g <- accelerate(repeat_cells)
+    a <- matrix(seq_len(60L) / 11, 12L)
+    m <- 2L * blocks$passes + 1L
+    x <- matrix(seq_len(65L * m) / 13, 65L)
+    y <- matrix(seq_len((m + 1L) * 5L) / 9, m + 1L)
+    y[blocks$passes + 0:1, ] <- c(1e16, -1e16)
+    for (passes in c(7L, 8L, m)) {
+        before <- counts(g)
+        stopifnot(equal(g(a, a, x, y, 11L, passes), repeat_cells(a, a, x, y, 11L, passes)))
+        delta <- counts(g) - before
+        # Holding the second matrix across passes leaves room for four
+        # rows on Arm and two on x86. The final pair runs separately.
+        per_batch <- if (R.version$arch %in% c("aarch64", "arm64")) 3L else 5L
+        tiles <- per_batch * (if (passes < 8L) 0 else if (passes == m) 2 else 1)
+        stopifnot(delta["reduction_tiles"] == if (packed) tiles else 0,
+                  delta["runs"] == 1, delta["retries"] == 0)
+    }
+    bad <- x
+    bad[10L, m - 2L] <- NA_real_
+    before <- counts(g)
+    stopifnot(equal(g(a, a, bad, y, 11L, m), repeat_cells(a, a, bad, y, 11L, m)),
+              equal(a, matrix(seq_len(60L) / 11, 12L)), counts(g)["retries"] == 1,
+              counts(g)["reduction_tiles"] == before["reduction_tiles"],
+              equal(g(a, a, x, y, 11L, m), repeat_cells(a, a, x, y, 11L, m)),
+              counts(g)["kernels"] == 1)
+
+    # A short input pitch keeps every pass in one batch. Cross a column
+    # block boundary with full tiles, a row pair, and scalar remainders.
+    product <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a)))
+                    a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+        a
+    }
+    g <- accelerate(product)
+    for (n in c(13L, 10L, 9L)) {
+        z <- matrix(0, n, 69L)
+        lhs <- matrix(sin(seq_len(n * 513L)), n)
+        rhs <- matrix(cos(seq_len(513L * 69L)), 513L)
+        before <- counts(g)
+        stopifnot(equal(g(z, lhs, rhs), product(z, lhs, rhs)))
+        delta <- counts(g) - before
+        height <- if (R.version$arch == "x86_64") 4L else 10L
+        groups <- n %/% height + (n %% height) %/% 2L
+        stopifnot(delta["reduction_tiles"] == if (packed) groups * 17L else 0,
+                  delta["runs"] == 1, delta["retries"] == 0, counts(g)["kernels"] == 1)
+    }
+
+    # A later overwrite can erase an earlier NaN. Check each assignment.
+    overwrite <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) a[i, j] <- x[i, k] * y[k, j]
+        a
+    }
+    g <- accelerate(overwrite)
+    for (n in c(2L, 11L)) {
+        z <- a[seq_len(n), ]
+        bad <- x
+        bad[n, 2L] <- NaN
+        stopifnot(equal(g(z, bad, y), overwrite(z, bad, y)))
+    }
+    stopifnot(counts(g)["retries"] == 2, counts(g)["reduction_tiles"] == 0)
 
     # A cached kernel must recheck each matrix dimension independently.
     # Transposing any operand preserves its storage type and length.
@@ -422,8 +514,7 @@ local({
                   counts(g)["simd_elements"] == 0)
     }
 
-    # Dependence, calls, control flow and integer input
-    # stay on the checked scalar path. Require actual native completion.
+    # Prefix sums preserve order. Calls and early exits stay scalar.
     x <- as.double(1:9)
     for (f in list(
         function(x) {
@@ -437,7 +528,13 @@ local({
                 x[i] <- s
             }
             x
-        },
+        }
+    )) {
+        g <- accelerate(f)
+        stopifnot(equal(g(x), f(x)), counts(g)["runs"] == 1,
+                  counts(g)["simd_elements"] == paired(length(x)))
+    }
+    for (f in list(
         function(x) {
             for (i in seq_along(x)) x[i] <- sqrt(x[i])
             x
@@ -457,7 +554,7 @@ local({
     g <- accelerate(linear)
     x <- 1:8
     stopifnot(equal(g(x, 2), linear(x, 2)), counts(g)["runs"] == 1,
-              counts(g)["simd_elements"] == 0)
+              counts(g)["simd_elements"] == paired(length(x)))
 
     # Direct console loops share the same compiler and caller assignments.
     x <- as.double(1:8)

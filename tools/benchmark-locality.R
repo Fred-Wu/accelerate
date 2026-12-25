@@ -24,7 +24,7 @@ measure <- function(label, f, a, ...) {
         stopifnot(exact(result))
         time
     })
-    s <- accelerate:::loop_stats(g)[[1L]]
+    s <- Reduce(`+`, accelerate:::loop_stats(g))
     data.frame(case = label, rows = NROW(a), cols = NCOL(a),
                first_ms = first * 1000, jit_ms = unname(s["compile_seconds"]) * 1000,
                cached_ms = median(elapsed) * 1000, iqr_ms = IQR(elapsed) * 1000,
@@ -129,6 +129,15 @@ kj <- function(a, x, y) {
     a
 }
 
+update_panel <- function(a, lo, hi) {
+    for (k in lo:hi)
+        for (j in (hi + 1L):ncol(a)) {
+            u <- a[k, j]
+            for (i in (hi + 1L):nrow(a)) a[i, j] <- a[i, j] - a[i, k] * u
+        }
+    a
+}
+
 ki <- function(a, x, y) {
     for (i in seq_len(nrow(a)))
         for (k in seq_len(nrow(x)))
@@ -160,6 +169,147 @@ dots <- function(a, x, y) {
     a
 }
 
+project_in_place <- function(a, k) {
+    for (j in 2L:ncol(a)) {
+        s <- 0
+        for (r in seq_len(nrow(a))) s <- s + a[r, k] * a[r, j]
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - a[i, k] * s
+    }
+    a
+}
+eliminate <- function(a, k) {
+    for (j in (k + 1L):ncol(a)) {
+        u <- a[k, j]
+        for (i in (k + 1L):nrow(a)) a[i, j] <- a[i, j] - a[i, k] * u
+    }
+    a
+}
+# Each pivot reads the result of the previous sweep. The reference
+# uses the same R operations, including row and column swaps.
+solve_r <- function(a) {
+    n <- nrow(a)
+    v <- numeric(n)
+    swaps <- integer(n)
+    for (k in seq_len(n)) {
+        p <- k
+        for (r in k:n) {
+            if (abs(a[r, k]) > abs(a[p, k])) p <- r
+        }
+        pivot <- a[p, k]
+        if (pivot == 0) break
+        swaps[k] <- p
+        if (p != k) {
+            for (h in seq_len(n)) {
+                tmp <- a[k, h]
+                a[k, h] <- a[p, h]
+                a[p, h] <- tmp
+            }
+        }
+        for (q in seq_len(n)) {
+            v[q] <- a[q, k] / pivot
+            a[q, k] <- 0
+        }
+        v[k] <- 0
+        a[k, k] <- 1
+        for (j in seq_len(n)) {
+            u <- a[k, j]
+            a[k, j] <- u / pivot
+            for (i in seq_len(n)) {
+                a[i, j] <- a[i, j] - v[i] * u
+            }
+        }
+    }
+    if (pivot == 0) stop("Singular matrix.")
+    for (k in n:1L) {
+        p <- swaps[k]
+        if (p != k) {
+            for (i in seq_len(n)) {
+                tmp <- a[i, k]
+                a[i, k] <- a[i, p]
+                a[i, p] <- tmp
+            }
+        }
+    }
+    a
+}
+permute <- function(b, piv) {
+    for (j in seq_len(ncol(b))) {
+        for (k in seq_len(nrow(b))) {
+            p <- piv[k]
+            if (p != k) {
+                tmp <- b[k, j]
+                b[k, j] <- b[p, j]
+                b[p, j] <- tmp
+            }
+        }
+    }
+    b
+}
+forward <- function(b, a) {
+    n <- nrow(a)
+    for (k in 1L:(n - 1L)) {
+        for (j in seq_len(ncol(b))) {
+            u <- b[k, j]
+            if (u != 0) {
+                for (i in (k + 1L):n) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        }
+    }
+    b
+}
+backward <- function(b, a) {
+    for (k in nrow(a):1L) {
+        for (j in seq_len(ncol(b))) {
+            u <- b[k, j] / a[k, k]
+            b[k, j] <- u
+            if (k > 1L) {
+                for (i in 1L:(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        }
+    }
+    b
+}
+cumulative <- function(x, y) {
+    z <- numeric(length(x))
+    for (i in 2L:length(x))
+        z[i] <- z[i - 1L] + (x[i] - x[i - 1L]) * (y[i] + y[i - 1L]) / 2
+    z
+}
+chain <- function(a, b) {
+    d <- a - b
+    sq <- d * d
+    sq + 1
+}
+in_place <- function(x) {
+    for (i in seq_along(x)) x[i] <- x[i] * 2
+    for (i in seq_along(x)) x[i] <- x[i] + 1
+    x
+}
+two_passes <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) y[i] <- x[i] * 2
+    for (i in seq_along(x)) y[i] <- y[i] + 1
+    y
+}
+select <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+    y
+}
+branch <- function(x, flag) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) {
+        if (flag) y[i] <- x[i] * 2 + 1 else y[i] <- x[i] - 2
+    }
+    y
+}
+gather <- function(x, ix) {
+    y <- numeric(length(ix))
+    for (i in seq_along(ix)) y[i] <- x[ix[i]]
+    y
+}
+scale_shift <- function(x) x * 2 + 1
+
 square <- matrix(rnorm(1024L^2), 1024L)
 tall <- matrix(rnorm(131073L * 8L), 131073L)
 wide <- matrix(rnorm(33L * 32768L), 33L)
@@ -169,7 +319,33 @@ y <- matrix(rnorm(17L * 256L), 17L)
 panel <- square[1:512, 1:512]
 input <- square[1:32, 1:512]
 transposed <- matrix(runif(2049L * 4095L), 2049L)
+v <- as.vector(square)
+rows <- seq_len(nrow(square))
+factors <- list(diag(nrow(square)) + square / nrow(square), pmax.int(rows, rev(rows)))
+rhs <- square[, 1:8]
+sparse_rhs <- matrix(0, nrow(rhs), ncol(rhs))
+sparse_rhs[cbind(seq.int(1L, nrow(rhs), by = 128L), seq_len(ncol(rhs)))] <- 1
 print(rbind(
+    measure("in-place project", project_in_place, tall, 1L),
+    measure("eliminate", eliminate, square, 1L),
+    measure("pivoted inverse", solve_r, square[1:192, 1:192]),
+    # Supply the pivot vector lazily, as in a call with an R factorisation.
+    measure("row pivots", permute, square, quote(factors[[2L]])),
+    measure("forward solve", forward, rhs, factors[[1L]]),
+    measure("sparse RHS", forward, sparse_rhs, factors[[1L]]),
+    measure("backward solve", backward, rhs, factors[[1L]]),
+    measure("single RHS", backward, rhs[, 1L, drop = FALSE], factors[[1L]]),
+    measure("cumulative", cumulative, seq_along(v) / length(v), v),
+    measure("chain", chain, square, t(square)),
+    measure("two passes", two_passes, v),
+    measure("in-place passes", in_place, v),
+    measure("integer", scale_shift, sample.int(100L, length(v), replace = TRUE)),
+    measure("logical", scale_shift, v > 0),
+    measure("recycled", function(a, x) a * x + 1, square, square[, 1L]),
+    measure("missing", scale_shift, replace(v, length(v) - 1L, NA_real_)),
+    measure("select", select, v),
+    measure("branch", branch, v, TRUE),
+    measure("gather", gather, v, sample.int(length(v))),
     measure("rows first", rows_first, square, square[, 1L]),
     measure("rows first", rows_first, tall, tall[, 1L]),
     measure("rows first", rows_first, wide, wide[, 1L]),
@@ -192,6 +368,8 @@ print(rbind(
     measure("project", project, tall, tall[, 1L]),
     measure("y[j, k]", jk, a, x, y),
     measure("y[k, j]", kj, a, x, t(y)),
+    measure("square product", kj, panel, t(input), input),
+    measure("in-place panel", update_panel, panel, 1L, 32L),
     measure("x[k, i]", ki, a, t(x), t(y)),
     measure("broadcast", broadcast, panel, input),
     measure("descending", descending, panel, t(input), input),

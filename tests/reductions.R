@@ -192,8 +192,9 @@ local({
         }), NULL, environment())
         eval(body(probe), envir = environment())
         stats <- accelerate:::loop_stats(probe)[[1L]]
-        stopifnot(all(out == n), all(z == nrow(y)), stats["runs"] == 1,
-                  stats["retries"] == 0, stats["reduction_tiles"] == lanes(if (n == 4L) 0 else 64),
+        rows <- attr(stats, "block_rows")$dots
+        stopifnot(rows %in% 2^(8:11), all(out == n), all(z == nrow(y)), stats["runs"] == 1,
+                  stats["retries"] == 0, stats["reduction_tiles"] == lanes(if (n == 4L) 0 else 4 * ceiling(n / rows)),
                   stats["simd_elements"] == lanes(if (n == 4L) 131072 else 1048576))
     }
 })
