@@ -20,6 +20,44 @@ local({
         }
     }
 
+    # Back substitution updates a shrinking prefix across independent columns.
+    upper <- function(a, b, first, last) {
+        n <- nrow(a)
+        for (k in n:1L) {
+            for (j in first:last) {
+                u <- b[k, j] / a[k, k]
+                b[k, j] <- u
+                if (k > 1L) {
+                    for (i in 1L:(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+                }
+            }
+        }
+        list(b, u, i, j, k)
+    }
+    g <- accelerate(upper)
+    for (n in c(7L, 16L, 17L, 65L)) {
+        a <- diag(n) + 0.03
+        b <- matrix(seq_len(n * 9L) / 7, n)
+        for (last in c(1L, 4L, 7L, 8L, 9L)) {
+            stopifnot(same(g(a, b, 1L, last), upper(a, b, 1L, last)),
+                      same(g(a, b, last, 1L), upper(a, b, last, 1L)))
+        }
+    }
+    s <- stats(g)[[1L]]
+    stopifnot(s["runs"] == 40, s["kernels"] == 1, s["retries"] == 0)
+    if (R.version$arch %in% c("aarch64", "arm64")) {
+        stopifnot(s["jammed_by_4"] > 0, s["unrolled_by_2"] > 0)
+    }
+    # A failed lane in either pair discards the group's earlier writes.
+    for (j in 5:8) for (i in 1:4) {
+        bad <- b
+        bad[i, j] <- if (i <= 2L) NA_real_ else NaN
+        original <- bad[, ]
+        stopifnot(same(g(a, bad, 1L, 9L), upper(a, bad, 1L, 9L)), same(bad, original))
+    }
+    stopifnot(stats(g)[[1L]]["retries"] == 16, same(g(a, b, 1L, 9L), upper(a, b, 1L, 9L)),
+              stats(g)[[1L]]["kernels"] == 1)
+
     # The source may move inside an otherwise independent group on a
     # cached call. A partial group resumes before the first unsafe store.
     project <- function(a, k) {

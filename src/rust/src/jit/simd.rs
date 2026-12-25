@@ -195,8 +195,8 @@ impl<'a> Plan<'a> {
     }
 
     fn cost(&self) -> LoopCost {
-        // Each assignment compares both lanes and combines the validity
-        // bits with a running mask. Scalar broadcasts live across copies.
+        // Budget for a comparison and mask update per assignment.
+        // Scalar broadcasts live across copies.
         LoopCost {
             operations: self.operations
                 + self.outputs.len()
@@ -222,6 +222,32 @@ impl<'a> Plan<'a> {
                     .filter(|i| matches!(i, Input::Scalar | Input::Packed(_)))
                     .count(),
         }
+    }
+
+    fn unroll_factor(&self) -> i64 {
+        let ordered = !self.folds.is_empty() || self.scan.is_some();
+        let cost = self.cost();
+        let factor = cost.factor(ordered);
+        // AArch64 can cover a second pair across contiguous streams.
+        // Allow for three additional validity chains and avoid duplicating
+        // a chain of assignments to the same destination.
+        if cfg!(target_arch = "aarch64")
+            && factor == 1
+            && !ordered
+            && self.forwards.is_empty()
+            && cost.operations + cost.loads <= 32
+            && cost.live + 2 * cost.loads + 3 <= super::range::registers(true)
+            && self.statements.len() == self.outputs.len()
+            && self
+                .outputs
+                .iter()
+                .filter(|(_, _, out)| matches!(out, Output::Buffer(Stream { pitch: None, .. })))
+                .count()
+                >= 2
+        {
+            return 2;
+        }
+        factor
     }
 
     pub(super) fn scan(
@@ -500,9 +526,7 @@ impl Emitter<'_, '_> {
                 plan.outputs.as_slice(),
                 [(_, _, Output::Map(_) | Output::Buffer(_))]
             );
-        let factor = plan
-            .cost()
-            .factor(!plan.folds.is_empty() || plan.scan.is_some());
+        let factor = plan.unroll_factor();
         let emit = |this: &mut Self, k| {
             let delta = this.b.ins().imul(k, direction);
             let packed = this.packed_body(&plan, delta, Some(descending), propagate)?;

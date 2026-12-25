@@ -138,7 +138,7 @@ pub(super) struct LoopCost {
 }
 
 impl LoopCost {
-    pub(super) fn factor(self, ordered: bool) -> i64 {
+    pub(super) fn factor(&self, ordered: bool) -> i64 {
         // A compact body can hide loop control. Larger copies tend to
         // spill registers or add compilation work for little benefit.
         // Ordered folds update the same sums in source order. Two pairs

@@ -322,6 +322,68 @@ failure <- tryCatch(sum_loop(stop("sequence failed")), error = conditionMessage)
 stopifnot(identical(failure, "sequence failed"),
           identical(sum_loop(1:10), 55), counters(sum_loop)["runs"] == 2)
 
+# A list element supplied as a lazy argument can use the cached loop.
+local({
+    permute <- function(b, piv) {
+        for (j in seq_len(ncol(b))) {
+            for (k in seq_len(nrow(b))) {
+                p <- piv[k]
+                if (p != k) {
+                    tmp <- b[k, j]
+                    b[k, j] <- b[p, j]
+                    b[p, j] <- tmp
+                }
+            }
+        }
+        b
+    }
+    g <- accelerate(permute)
+    b <- matrix(as.double(1:20), 4L)
+    parts <- list(b, c(3L, 4L, 3L, 4L))
+    stopifnot(identical(g(parts[[1L]], parts[[2L]]), permute(b, parts[[2L]])))
+    parts[[2L]] <- c(4L, 3L, 3L, 4L)
+    stopifnot(identical(g(parts[[1]], parts[[2]]), permute(b, parts[[2L]])),
+              identical(parts[[1L]], matrix(as.double(1:20), 4L)),
+              counters(g)["runs"] == 2, counters(g)["kernels"] == 1,
+              counters(g)["retries"] == 0)
+
+    # Skipped reads keep the promise lazy. A real read captures its value.
+    capture <- accelerate(function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] > 0) s <- s + y[i]
+        function() y
+    })
+    x <- c(-1, -2)
+    skipped <- capture(x, parts[[2L]])
+    x[2L] <- 1
+    used <- capture(x, parts[[2L]])
+    old <- parts[[2L]]
+    parts[[2L]] <- c(1L, 2L)
+    stopifnot(identical(skipped(), parts[[2L]]), identical(used(), old),
+              counters(capture)["runs"] == 2)
+
+    # A skipped invalid subscript must stay unevaluated.
+    x[2L] <- -1
+    invalid <- capture(x, parts[[3L]])
+    stopifnot(inherits(try(invalid(), silent = TRUE), "try-error"))
+
+    # Resolve masks and active bindings in the caller, once per promise.
+    calls <- 0L
+    local({
+        `[[` <- function(x, i) {
+            calls <<- calls + 1L
+            old
+        }
+        stopifnot(identical(g(b, parts[[2L]]), permute(b, old)))
+    })
+    makeActiveBinding("active", function() {
+        calls <<- calls + 1L
+        list(old)
+    }, environment())
+    stopifnot(identical(g(b, active[[1L]]), permute(b, old)),
+              calls == 2L, counters(g)["runs"] == 2)
+})
+
 # Lookup precedes argument evaluation. Only the outer calls on the path
 # to x have been resolved when its promise changes the enclosing bindings.
 lookup <- function(sequence, value, fast) {

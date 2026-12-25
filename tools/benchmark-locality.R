@@ -223,6 +223,43 @@ solve_r <- function(a) {
     }
     a
 }
+permute <- function(b, piv) {
+    for (j in seq_len(ncol(b))) {
+        for (k in seq_len(nrow(b))) {
+            p <- piv[k]
+            if (p != k) {
+                tmp <- b[k, j]
+                b[k, j] <- b[p, j]
+                b[p, j] <- tmp
+            }
+        }
+    }
+    b
+}
+forward <- function(b, a) {
+    n <- nrow(a)
+    for (k in 1L:(n - 1L)) {
+        for (j in seq_len(ncol(b))) {
+            u <- b[k, j]
+            if (u != 0) {
+                for (i in (k + 1L):n) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        }
+    }
+    b
+}
+backward <- function(b, a) {
+    for (k in nrow(a):1L) {
+        for (j in seq_len(ncol(b))) {
+            u <- b[k, j] / a[k, k]
+            b[k, j] <- u
+            if (k > 1L) {
+                for (i in 1L:(k - 1L)) b[i, j] <- b[i, j] - a[i, k] * u
+            }
+        }
+    }
+    b
+}
 cumulative <- function(x, y) {
     z <- numeric(length(x))
     for (i in 2L:length(x))
@@ -269,10 +306,17 @@ panel <- square[1:512, 1:512]
 input <- square[1:32, 1:512]
 transposed <- matrix(runif(2049L * 4095L), 2049L)
 v <- as.vector(square)
+rows <- seq_len(nrow(square))
+factors <- list(diag(nrow(square)) + square / nrow(square), pmax.int(rows, rev(rows)))
+rhs <- square[, 1:8]
 print(rbind(
     measure("in-place project", project_in_place, tall, 1L),
     measure("eliminate", eliminate, square, 1L),
     measure("pivoted inverse", solve_r, square[1:192, 1:192]),
+    # Supply the pivot vector lazily, as in a call with an R factorisation.
+    measure("row pivots", permute, square, quote(factors[[2L]])),
+    measure("forward solve", forward, rhs, factors[[1L]]),
+    measure("backward solve", backward, rhs, factors[[1L]]),
     measure("cumulative", cumulative, seq_along(v) / length(v), v),
     measure("chain", chain, square, t(square)),
     measure("two passes", two_passes, v),
