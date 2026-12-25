@@ -10,6 +10,8 @@ pub(super) enum Input {
     Scalar,
     Buffer(Stream),
     Narrow(Stream, i32),
+    Gather(Stream, usize),
+    Recycle(super::Variable),
     Steps(super::sequence::Items, Value),
     Row {
         first: Value,
@@ -45,6 +47,7 @@ impl Stream {
 #[derive(Clone, Copy)]
 pub(super) enum Output {
     Buffer(Stream),
+    Map(Value),
     Last,
 }
 
@@ -73,8 +76,18 @@ impl Alias {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Arm {
+    Input,
+    Literal(f64),
+    Keep,
+}
+
 pub(super) struct Plan<'a> {
+    pub selection: Option<(Arm, Arm)>,
     pub sizes: u64,
+    propagate: bool,
+    pub scan: Option<(super::Variable, &'a str, bool)>,
     pub folds: Vec<super::reduction::Fold<'a>>,
     pub forwards: Vec<(usize, usize, Alias)>,
     pub inputs: Vec<Input>,
@@ -119,7 +132,7 @@ pub(super) fn tests_values(op: &str) -> bool {
     )
 }
 
-fn arithmetic(
+pub(super) fn arithmetic(
     expr: &Expr,
     mut sizes: Option<&mut u64>,
     access: &mut impl FnMut(usize, &[Expr]) -> bool,
@@ -169,7 +182,10 @@ impl<'a> Plan<'a> {
             return None;
         }
         Some(Self {
+            selection: None,
             sizes: 0,
+            propagate: false,
+            scan: None,
             folds: Vec::new(),
             forwards: Vec::new(),
             inputs: vec![Input::Fresh; slots],
@@ -191,7 +207,9 @@ impl<'a> Plan<'a> {
                 .inputs
                 .iter()
                 .map(|i| match i {
-                    Input::Narrow(..)
+                    Input::Gather(..) => 4,
+                    Input::Recycle(_)
+                    | Input::Narrow(..)
                     | Input::Row { .. }
                     | Input::Buffer(Stream { pitch: Some(_), .. }) => 2,
                     Input::Buffer(_) => 1,
@@ -224,7 +242,7 @@ impl<'a> Plan<'a> {
                 Stmt::Output(rhs) => (output?, &[][..], rhs),
                 _ => return None,
             };
-            self.scan_value(id, indices, rhs, access)?;
+            self.scan_value(id, indices, rhs, output.is_some(), access)?;
         }
         Some(())
     }
@@ -234,6 +252,7 @@ impl<'a> Plan<'a> {
         id: usize,
         indices: &[Expr],
         rhs: &'a Expr,
+        typed: bool,
         access: &mut impl FnMut(usize, &[Expr], bool) -> Option<usize>,
     ) -> Option<()> {
         // Visit elements in the same order as expr(), including a
@@ -252,11 +271,7 @@ impl<'a> Plan<'a> {
                 self.operations += 1 + arithmetic(step.term, Some(&mut self.sizes), &mut read)?;
             }
         } else {
-            self.operations += arithmetic(
-                rhs,
-                (!self.folds.is_empty()).then_some(&mut self.sizes),
-                &mut read,
-            )?;
+            self.operations += arithmetic(rhs, typed.then_some(&mut self.sizes), &mut read)?;
         }
         self.statements.push((access(id, indices, true)?, rhs));
         Some(())
@@ -284,9 +299,7 @@ impl Emitter<'_, '_> {
                 Input::Fresh => self.broadcast(empty),
                 Input::Scalar => {
                     let local = self.locals[id];
-                    if !plan.folds.is_empty() {
-                        kind = local.kind;
-                    }
+                    kind = local.kind;
                     let scalar = if let Some(index) = local.index {
                         kind = INTEGER;
                         self.b.ins().fcvt_from_sint(F64, index.one_based)
@@ -315,6 +328,30 @@ impl Emitter<'_, '_> {
                     let b = self.step_value(items, hi);
                     self.pair(a, b)
                 }
+                Input::Gather(stream, source) => {
+                    kind = self.locals[source].kind;
+                    let Cells::Strided(lo, step) = stream.cells(self, delta) else {
+                        return None;
+                    };
+                    let hi = self.b.ins().iadd(lo, step);
+                    let length = self.locals[source].buffer?.1;
+                    let mut load = |address| {
+                        let raw = self.b.ins().load(I32, super::MEM, address, 0);
+                        let index = self.b.ins().uextend(I64, raw);
+                        let index = self.b.ins().iadd_imm_s(index, -1);
+                        let valid = self.b.ins().icmp(I::UnsignedLessThan, index, length);
+                        self.guard(valid);
+                        let address = self.element_address(source, index);
+                        let item = self.load_element(source, address);
+                        if kind != DOUBLE {
+                            self.require_value(item);
+                        }
+                        item.0
+                    };
+                    let a = load(lo);
+                    let b = load(hi);
+                    self.pair(a, b)
+                }
                 Input::Narrow(stream, ty) => {
                     kind = ty;
                     let Cells::Strided(lo, step) = stream.cells(self, delta) else {
@@ -323,16 +360,41 @@ impl Emitter<'_, '_> {
                     let hi = self.b.ins().iadd(lo, step);
                     let mut load = |address| {
                         let x = self.b.ins().load(I32, super::MEM, address, 0);
-                        let valid = self.b.ins().icmp_imm_s(I::NotEqual, x, i32::MIN as i64);
-                        self.guard(valid);
+                        // A skipped cell is copied unchanged, including the
+                        // integer NA sentinel. The predicate still checks it
+                        // when it also supplies the comparison input.
+                        if !matches!(plan.selection, Some((_, Arm::Keep))) || plan.reads[0] == id {
+                            let valid = self.b.ins().icmp_imm_s(I::NotEqual, x, i32::MIN as i64);
+                            self.guard(valid);
+                        }
                         self.b.ins().fcvt_from_sint(F64, x)
                     };
                     let a = load(lo);
                     let b = load(hi);
                     self.pair(a, b)
                 }
+                Input::Recycle(cursor) => {
+                    kind = self.locals[id].kind;
+                    let len = self.locals[id].buffer?.1;
+                    let zero = self.b.ins().iconst(I64, 0);
+                    let mut next = || {
+                        let pos = self.recycle_index(cursor, len, zero);
+                        let address = self.element_address(id, pos);
+                        let item = self.load_element(id, address);
+                        if kind != DOUBLE {
+                            self.require_value(item);
+                        }
+                        item.0
+                    };
+                    let lo = next();
+                    let hi = next();
+                    self.pair(lo, hi)
+                }
                 Input::Packed(value) => value,
-                Input::Shared(owner) => self.scalar_value(packed[owner]),
+                Input::Shared(owner) => {
+                    kind = self.locals[owner].kind;
+                    self.scalar_value(packed[owner])
+                }
                 Input::Buffer(stream) => {
                     let cells = stream.cells(self, delta);
                     self.load_cells(cells)
@@ -347,6 +409,11 @@ impl Emitter<'_, '_> {
             }
             packed.push(local);
         }
+        for &(reg, id, output) in &plan.outputs {
+            if matches!(output, Output::Buffer(_)) {
+                packed[reg].kind = self.locals[id].kind;
+            }
+        }
         let original = std::mem::replace(&mut self.locals, packed);
         self.packed_reads.extend(plan.reads.iter().rev());
         for &(id, rhs) in &plan.statements {
@@ -354,12 +421,58 @@ impl Emitter<'_, '_> {
                 self.fold_pair(fold, original[id], descending?)?;
                 continue;
             }
-            let result = self.expr(rhs)?;
-            self.check_lanes(result.0);
+            let mut result = self.expr(rhs)?;
+            if let Some((yes, no)) = plan.selection {
+                let mut arm = |choice| match choice {
+                    Arm::Keep => self.scalar_value(self.locals[id]),
+                    Arm::Input => self.scalar_value(self.locals[plan.reads[0]]),
+                    Arm::Literal(n) => {
+                        let n = self.b.ins().f64const(n);
+                        self.splat_pair(n)
+                    }
+                };
+                let left = arm(yes);
+                let right = arm(no);
+                let test = self.truth(result.0);
+                if matches!(no, Arm::Keep) {
+                    let selected = self.b.ins().vany_true(test);
+                    let dirty = self.b.ins().uextend(I32, selected);
+                    self.b.def_var(self.locals[id].dirty, dirty);
+                }
+                result = Number(self.select_pair(test, left, right), self.locals[id].kind);
+            }
+            if let Some((sum, op, reversed)) = plan.scan {
+                let [a, b] = self.unpack_pair(result.0);
+                let reverse = descending?;
+                let first = self.b.ins().select(reverse, b, a);
+                let second = self.b.ins().select(reverse, a, b);
+                let mut acc = self.b.use_var(sum);
+                let mut step = |x| {
+                    let (s, t) = (Number(acc, DOUBLE), Number(x, result.1));
+                    acc = if reversed {
+                        self.binary(op, t, s)?
+                    } else {
+                        self.binary(op, s, t)?
+                    }
+                    .0;
+                    Some(acc)
+                };
+                let first = step(first)?;
+                let second = step(second)?;
+                self.b.def_var(sum, second);
+                let lo = self.b.ins().select(reverse, second, first);
+                let hi = self.b.ins().select(reverse, first, second);
+                result = Number(self.pair(lo, hi), DOUBLE);
+            }
+            if plan.selection.is_none() && (plan.scan.is_some() || !plan.propagate) {
+                self.check_lanes(result.0);
+            }
             // A store into a double buffer promotes integer data. Only
             // temporary scalar bindings retain the expression's type.
             if id < original.len() {
                 self.locals[id].kind = result.1;
+            } else {
+                result = result.for_cell(self.locals[id].kind)?;
             }
             self.b.def_var(self.locals[id].scalar, result.0);
             for (src, dst, alias) in &plan.forwards {
@@ -378,7 +491,7 @@ impl Emitter<'_, '_> {
     // The original scalar loop handles an odd tail and failed proofs.
     pub(super) fn simd_prefix(
         &mut self,
-        plan: Plan,
+        mut plan: Plan,
         count: Value,
         direction: Value,
         revisit: bool,
@@ -386,17 +499,27 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         let limit = self.b.ins().band_imm_s(count, -2);
         let descending = self.b.ins().icmp_imm_s(I::SignedLessThan, direction, 0);
-        let factor = plan.cost().factor(!plan.folds.is_empty());
+        plan.propagate = matches!(plan.statements.as_slice(), [(_, x)] if self.propagates(x))
+            && plan.folds.is_empty()
+            && matches!(
+                plan.outputs.as_slice(),
+                [(_, _, Output::Map(_) | Output::Buffer(_))]
+            );
+        let factor = plan
+            .cost()
+            .factor(!plan.folds.is_empty() || plan.scan.is_some());
         let emit = |this: &mut Self, k| {
             let delta = this.b.ins().imul(k, direction);
             let packed = this.packed_body(&plan, delta, Some(descending))?;
             for &(register, id, output) in &plan.outputs {
                 let value = this.scalar_value(packed[register]);
-                match output {
-                    Output::Buffer(stream) => {
-                        let cells = stream.cells(this, delta);
-                        this.store_cells(cells, value);
-                    }
+                let kind = packed[register].kind;
+                let stream = match output {
+                    Output::Buffer(stream) => stream,
+                    Output::Map(base) => Stream {
+                        base,
+                        pitch: (kind != DOUBLE).then(|| this.b.ins().iconst(I64, 4)),
+                    },
                     Output::Last => {
                         let [lo, hi] = this.unpack_pair(value);
                         let last = this.b.ins().select(descending, lo, hi);
@@ -405,8 +528,30 @@ impl Emitter<'_, '_> {
                         this.lane_mask = mask;
                         continue;
                     }
+                };
+                let cells = stream.cells(this, delta);
+                if kind == DOUBLE {
+                    this.store_cells(cells, value);
+                } else {
+                    let Cells::Strided(lo, step) = cells else {
+                        return None;
+                    };
+                    let hi = this.b.ins().iadd(lo, step);
+                    let [a, b] = this.unpack_pair(value);
+                    this.store(lo, kind, a);
+                    this.store(hi, kind, b);
                 }
-                this.write(id);
+                if matches!(plan.selection, Some((_, Arm::Keep))) {
+                    this.offsets.invalidate(id);
+                    let selected = this.b.use_var(packed[register].dirty);
+                    for flag in [this.locals[id].read, this.locals[id].dirty] {
+                        let prior = this.b.use_var(flag);
+                        let changed = this.b.ins().bor(prior, selected);
+                        this.b.def_var(flag, changed);
+                    }
+                } else {
+                    this.write(id);
+                }
             }
             Some(())
         };
@@ -414,10 +559,10 @@ impl Emitter<'_, '_> {
             // Visit the recently read end of a panel first. Each tile
             // streams forward. Keep the last tile (including the last
             // pair) in place for scalar outputs and the odd tail.
-            const ROWS: i64 = 8192;
-            let step = self.b.ins().iconst(I64, ROWS);
+            let rows = super::hardware::HOST.revisit;
+            let step = self.b.ins().iconst(I64, rows);
             let prev = self.b.ins().iadd_imm_s(limit, -1);
-            let full = self.b.ins().band_imm_s(prev, -ROWS);
+            let full = self.b.ins().band_imm_s(prev, -rows);
             self.block_range(zero, limit, step, |this, (a, b)| {
                 this.count_one(this.blocked_panels);
                 let tail = this.b.ins().icmp(I::Equal, b, limit);

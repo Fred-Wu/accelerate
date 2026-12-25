@@ -24,7 +24,7 @@ measure <- function(label, f, a, ...) {
         stopifnot(exact(result))
         time
     })
-    s <- accelerate:::loop_stats(g)[[1L]]
+    s <- Reduce(`+`, accelerate:::loop_stats(g))
     data.frame(case = label, rows = NROW(a), cols = NCOL(a),
                first_ms = first * 1000, jit_ms = unname(s["compile_seconds"]) * 1000,
                cached_ms = median(elapsed) * 1000, iqr_ms = IQR(elapsed) * 1000,
@@ -160,6 +160,57 @@ dots <- function(a, x, y) {
     a
 }
 
+project_in_place <- function(a, k) {
+    for (j in 2L:ncol(a)) {
+        s <- 0
+        for (r in seq_len(nrow(a))) s <- s + a[r, k] * a[r, j]
+        for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - a[i, k] * s
+    }
+    a
+}
+eliminate <- function(a, k) {
+    for (j in (k + 1L):ncol(a)) {
+        u <- a[k, j]
+        for (i in (k + 1L):nrow(a)) a[i, j] <- a[i, j] - a[i, k] * u
+    }
+    a
+}
+cumulative <- function(x, y) {
+    z <- numeric(length(x))
+    for (i in 2L:length(x))
+        z[i] <- z[i - 1L] + (x[i] - x[i - 1L]) * (y[i] + y[i - 1L]) / 2
+    z
+}
+chain <- function(a, b) {
+    d <- a - b
+    sq <- d * d
+    sq + 1
+}
+two_passes <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) y[i] <- x[i] * 2
+    for (i in seq_along(x)) y[i] <- y[i] + 1
+    y
+}
+select <- function(x) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+    y
+}
+branch <- function(x, flag) {
+    y <- numeric(length(x))
+    for (i in seq_along(x)) {
+        if (flag) y[i] <- x[i] * 2 + 1 else y[i] <- x[i] - 2
+    }
+    y
+}
+gather <- function(x, ix) {
+    y <- numeric(length(ix))
+    for (i in seq_along(ix)) y[i] <- x[ix[i]]
+    y
+}
+scale_shift <- function(x) x * 2 + 1
+
 square <- matrix(rnorm(1024L^2), 1024L)
 tall <- matrix(rnorm(131073L * 8L), 131073L)
 wide <- matrix(rnorm(33L * 32768L), 33L)
@@ -169,7 +220,20 @@ y <- matrix(rnorm(17L * 256L), 17L)
 panel <- square[1:512, 1:512]
 input <- square[1:32, 1:512]
 transposed <- matrix(runif(2049L * 4095L), 2049L)
+v <- as.vector(square)
 print(rbind(
+    measure("in-place project", project_in_place, tall, 1L),
+    measure("eliminate", eliminate, square, 1L),
+    measure("cumulative", cumulative, seq_along(v) / length(v), v),
+    measure("chain", chain, square, t(square)),
+    measure("two passes", two_passes, v),
+    measure("integer", scale_shift, sample.int(100L, length(v), replace = TRUE)),
+    measure("logical", scale_shift, v > 0),
+    measure("recycled", function(a, x) a * x + 1, square, square[, 1L]),
+    measure("missing", scale_shift, replace(v, length(v) - 1L, NA_real_)),
+    measure("select", select, v),
+    measure("branch", branch, v, TRUE),
+    measure("gather", gather, v, sample.int(length(v))),
     measure("rows first", rows_first, square, square[, 1L]),
     measure("rows first", rows_first, tall, tall[, 1L]),
     measure("rows first", rows_first, wide, wide[, 1L]),

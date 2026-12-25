@@ -187,8 +187,10 @@ impl Emitter<'_, '_> {
             let second = self.b.ins().select(descending, lo, hi);
             terms.push(([first, second], kind));
         }
+        let mut first = acc.0;
         for lane in 0..2 {
             if lane == 1 {
+                first = acc.0;
                 self.save_fold(fold, 0, acc);
             }
             for (n, (step, &(values, kind))) in fold.steps.iter().zip(&terms).enumerate() {
@@ -215,6 +217,14 @@ impl Emitter<'_, '_> {
             if acc.1 != seed.kind {
                 return None;
             }
+        }
+        // A following store may consume both ordered partial sums.
+        if seed.kind == DOUBLE {
+            let lo = self.b.ins().select(descending, acc.0, first);
+            let hi = self.b.ins().select(descending, first, acc.0);
+            let pair = self.pair(lo, hi);
+            self.locals[fold.id].kind = DOUBLE;
+            self.b.def_var(self.locals[fold.id].scalar, pair);
         }
         let result = match acc.1 {
             INTEGER => self.b.ins().fcvt_to_sint_sat(I64, acc.0),

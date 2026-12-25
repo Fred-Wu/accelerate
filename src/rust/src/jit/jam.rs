@@ -60,6 +60,7 @@ pub(super) struct Plan<'a> {
     phases: Vec<(&'a Stmt, Phase<'a>)>,
     nested: Vec<(&'a Stmt, *const Stmt)>,
     partitions: Vec<Partition>,
+    excluded: Vec<(Extent, i64)>,
     sweep: Option<(usize, Rows, &'a [Stmt])>,
     varying_limits: Vec<(usize, &'a [Stmt])>,
     slots: usize,
@@ -222,6 +223,9 @@ struct Builder<'a> {
     // Every access to a writable binding must select the same partition
     // (linear index, row or column, including the same stable offset).
     partitions: [Vec<Partition>; 64],
+    // A stable source slice may share storage with the destinations.
+    // Resolve its axis after all stores have selected their partition.
+    sources: Vec<(usize, Vec<Option<Extent>>)>,
     // A varying range supplies its actual span at the traversal guard.
     block: Option<(usize, Option<Rows>)>,
     defined: u64,
@@ -399,6 +403,22 @@ impl<'a> Builder<'a> {
             // A diagonal element belongs to both a row and a column.
             // Keep every partition consistent with all accesses so far.
             let keys = self.partitions(at);
+            if !write && keys.is_empty() {
+                let source = (
+                    id,
+                    at.iter().map(|e| self.stable_extent(e)).collect::<Vec<_>>(),
+                );
+                if source.1.iter().all(Option::is_none) {
+                    return None;
+                }
+                if !self.sources.contains(&source) {
+                    self.sources.push(source);
+                }
+                self.reuse |= self
+                    .group
+                    .is_some_and(|s| at.iter().all(|e| s.invariant(e)));
+                return Some(());
+            }
             let prior = &mut self.partitions[id];
             if prior.is_empty() {
                 *prior = keys;
@@ -1021,7 +1041,26 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
+        let mut excluded = vec![];
+        for (id, source) in self.sources {
+            let &Partition::Axis {
+                rank,
+                axis,
+                scale: Extent::Literal(1),
+                before_scale,
+                offset: None,
+                shift,
+            } = self.partitions[id].first()?
+            else {
+                return None;
+            };
+            if source.len() != rank {
+                return None;
+            }
+            excluded.push((source[axis]?, before_scale + shift));
+        }
         let plan = Plan {
+            excluded,
             counters: self.names.iter().map(|names| names[self.outer]).collect(),
             guards,
             phases,
@@ -1077,6 +1116,7 @@ impl Emitter<'_, '_> {
                 row_setup: false,
                 effects: effects.with_counter(id),
                 defined: 0,
+                sources: vec![],
                 partitions: std::array::from_fn(|_| Vec::new()),
                 block: None,
                 names: vec![std::array::from_fn(|i| i); width],
@@ -1243,6 +1283,16 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+        // Check every copy before any store. An overlap resumes the
+        // original loop at this group, including a non-monotone sequence.
+        let excluded: Vec<_> = plan
+            .excluded
+            .into_iter()
+            .map(|(source, shift)| {
+                let value = self.extent_value(source, done);
+                self.b.ins().iadd_imm_s(value, -shift)
+            })
+            .collect();
         let mut seen = Vec::new();
         for (lane, &id) in plan.counters.iter().enumerate() {
             let index = self.b.ins().iadd_imm_s(k, lane as i64);
@@ -1255,8 +1305,15 @@ impl Emitter<'_, '_> {
             }
             // Vector iteration can repeat a subscript. A floating step can
             // round or clip at its endpoint. Resume before the first store.
-            if !matches!(items, Items::Indices { .. }) || !pitches.is_empty() {
+            if !matches!(items, Items::Indices { .. })
+                || !pitches.is_empty()
+                || !excluded.is_empty()
+            {
                 let n = self.extent_value(Extent::Count(id, 0), done);
+                for &source in &excluded {
+                    let separate = self.b.ins().icmp(I::NotEqual, n, source);
+                    self.loop_test(separate, done);
+                }
                 for &other in &seen {
                     let distinct = self.b.ins().icmp(I::NotEqual, n, other);
                     self.loop_test(distinct, done);

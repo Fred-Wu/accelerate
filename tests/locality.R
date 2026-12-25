@@ -3,6 +3,10 @@ library(accelerate)
 local({
     paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
+    blocks <- attr(stats(accelerate(function(x) x + 1)), "block_rows")
+    strips <- function(n, minimum = 2L) {
+        if (n < minimum * blocks$transpose) 0 else ceiling(n / blocks$transpose)
+    }
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     # Keep the same compiled kernel as the bounds and the profitable order change.
     check <- function(f) {
@@ -29,7 +33,7 @@ local({
     })
     for (n in c(1L, 15L, 16L, 32767L, 32768L, 32769L, 31L)) {
         x <- seq_len(n) / 7
-        rows(if (n < 16L) 0 else ceiling(n / 32768), values(n, 3L), x)
+        rows(if (n < 16L) 0 else ceiling(n / blocks$stream), values(n, 3L), x)
         rows(0, values(n, 1L), x)
     }
     transpose <- check(function(a, b) {
@@ -39,21 +43,21 @@ local({
     })
     for (n in c(31L, 32L, 33L, 63L, 64L, 65L, 1L)) {
         a <- values(n, 9L)
-        transpose(if (n < 64L) 0 else ceiling(n / 32), a, values(256L, n))
+        transpose(strips(n), a, values(256L, n))
         transpose(0, a, values(257L, n))
     }
     # The physical pitch depends on the storage type. Competing inputs
     # retain strips even when neither pitch is aligned.
-    transpose(3, values(65L, 9L), values(64L, 65L))
+    transpose(strips(65L), values(65L, 9L), values(64L, 65L))
     transpose(0, values(65L, 9L), matrix(seq_len(64L * 65L), 64L))
-    transpose(3, values(65L, 9L), matrix(seq_len(128L * 65L), 128L))
+    transpose(strips(65L), values(65L, 9L), matrix(seq_len(128L * 65L), 128L))
     product <- check(function(a, b, x) {
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + b[j, i] * x[j, i]
         a
     })
     for (n in c(63L, 64L, 768L))
-        product(if (n < 64L) 0 else ceiling(n / 32), values(n, 9L), values(129L, n), values(131L, n))
+        product(strips(n), values(n, 9L), values(129L, n), values(131L, n))
     # Distinguish shifted reads from reuse of the very same cell.
     for (other in list(quote(b[j, i]), quote(b[j + 1L, i]), quote(b[j, i + 1L]),
                        quote(b[j + offset, i]), quote(b[j, i + offset]))) {
@@ -63,7 +67,7 @@ local({
                 for (i in seq_len(nrow(a))) a[i, j] <- b[j, i] * Y
             a
         }, list(Y = other))
-        check(f)(if (identical(other, quote(b[j, i]))) 0 else 3, values(65L, 9L), values(129L, 66L), 1L)
+        check(f)(if (identical(other, quote(b[j, i]))) 0 else strips(65L), values(65L, 9L), values(129L, 66L), 1L)
     }
     # Unsplit columns can share x[i]. Switch between grouping and tiling
     # on the same kernel, including an odd final column and row.
@@ -93,7 +97,7 @@ local({
     )) {
         shared <- check(f)
         for (n in c(2L, 65L, 3L, 1025L, 1L)) {
-            panels <- if (n < 64L) 0 else ceiling(n / 32)
+            panels <- strips(n)
             s <- shared(panels, values(n, 9L), values(256L, n), seq_len(n) / 7)
             stopifnot((sum(s[c("jammed_by_2", "jammed_by_4")]) > 0) == (panels == 0))
         }
@@ -106,9 +110,9 @@ local({
         list(a, i, j)
     }
     g <- accelerate(f)
-    for (shape in list(c(2L, 257L, 0L), c(257L, 4097L, 0L), c(256L, 256L, 8L),
-                       c(1024L, 17L, 0L), c(1025L, 17L, 33L),
-                       c(2047L, 1025L, 64L), c(65L, 65L, 0L))) {
+    for (shape in list(c(2L, 257L, 0L), c(257L, 4097L, 0L), c(256L, 256L, strips(256L)),
+                       c(1024L, 17L, 0L), c(1025L, 17L, strips(1025L)),
+                       c(2047L, 1025L, strips(2047L)), c(65L, 65L, 0L))) {
         a <- values(shape[1L], shape[2L])
         b <- t(a)
         before <- stats(g)
@@ -124,7 +128,7 @@ local({
         list(a, i, j)
     })
     for (n in c(63L, 64L, 257L, 2047L))
-        accumulate(if (n < 64L) 0 else ceiling(n / 32), numeric(n), values(257L, n))
+        accumulate(strips(n), numeric(n), values(257L, n))
     # The original native test handles exits that cannot be precomputed.
     counted_columns <- check(function(a, b, limit) {
         j <- 1
@@ -135,7 +139,7 @@ local({
         list(a, i, j)
     })
     for (limit in c(3, 3.5, 3))
-        counted_columns(if (limit == 3) 3 else 0, values(65L, 3L), values(256L, 65L), limit)
+        counted_columns(if (limit == 3) strips(65L) else 0, values(65L, 3L), values(256L, 65L), limit)
     counted_columns(0, values(2L, 9L), values(9L, 2L), 9)
     across <- check(function(a, b) {
         for (i in seq_len(nrow(a)))
@@ -143,7 +147,7 @@ local({
         a
     })
     for (n in c(16L, 31L, 32L, 33L))
-        across(if (n < 32L) 0 else ceiling(n / 32), values(n, 65L), values(65L, n))
+        across(strips(n, 1L), values(n, 65L), values(65L, n))
     # Each row sees all the original passes in order, including cancellation.
     passes <- check(function(a, x) {
         for (k in seq_along(x))
@@ -151,7 +155,7 @@ local({
         list(a, i, k)
     })
     for (n in 511:513)
-        passes(if (n > 512L) 2 else 0, seq_len(n) / 7, c(1e20, -1e20, 1, -0.0))
+        passes(if (n > blocks$panel) ceiling(n / blocks$panel) else 0, seq_len(n) / 7, c(1e20, -1e20, 1, -0.0))
 
     # Preserve per-row dependences, private cell variables and storage types.
     check(function(a, x) {
@@ -233,7 +237,7 @@ local({
         for (i in nrow(a):1L)
             for (j in seq_len(i)) a[i, j] <- a[i, j] - b[j, i]
         list(a, i, j)
-    })(3, values(65L, 65L), values(65L, 65L))
+    })(strips(65L), values(65L, 65L), values(65L, 65L))
     check(function(a) {
         for (i in 2L:(nrow(a) - 1L))
             for (j in (i + 1L):(i - 1L)) a[i, j] <- a[i, j] + i - j
@@ -312,7 +316,7 @@ local({
         list(a, i, j)
     })
     for (p in c(129L, 130L, 91L))
-        band(if (p < 129L) 0 else 3, values(65L, p), values(p, 65L))
+        band(if (p < 129L) 0 else strips(65L), values(65L, p), values(p, 65L))
 
     # A row setup stays outside the column loop, once per original row.
     s <- check(function(a, x) {
@@ -446,11 +450,11 @@ local({
             keep <- (transposed || n < 16L) && endsWith(order, "k")
             # Without paired arithmetic the inner loops can interchange
             # i/j or tile repeated writes to one column across passes.
-            strips <- ((order %in% c("kij", "ikj") || (!transposed && endsWith(order, "k"))) &&
+            tiled <- ((order %in% c("kij", "ikj") || (!transposed && endsWith(order, "k"))) &&
                        n >= 16L) ||
-                      (order == "jki" && transposed && n >= 64L)
+                      (order == "jki" && transposed && n >= 2L * blocks$transpose)
             stopifnot(delta["runs"] == 1, delta["retries"] == 0,
-                      (delta["update_panels"] > 0) == (if (paired) !keep else strips))
+                      (delta["update_panels"] > 0) == (if (paired) !keep else tiled))
         }
     }
 
@@ -471,8 +475,8 @@ local({
         list(a, i, j, k)
     })
     for (n in c(1L, 2L, 33L, 513L)) {
-        panels <- if (n <= 2L) 5 else 2 * ceiling(n / 512)
-        if (!paired) panels <- if (n < 16L) 0 else 3 * ceiling(n / 512)
+        panels <- if (n <= 2L) 5 else 2 * ceiling(n / blocks$panel)
+        if (!paired) panels <- if (n < 16L) 0 else 3 * ceiling(n / blocks$panel)
         broadcast(panels, values(n, 5L), values(3L, 5L), c(1e16, -1e16, 1))
     }
 
@@ -542,7 +546,7 @@ local({
             }
             list(a, i, j, k)
         }
-    )) check(f)(18, values(513L, 7L), values(513L, 9L), values(9L, 7L))
+    )) check(f)(9 * ceiling(513 / blocks$panel), values(513L, 7L), values(513L, 9L), values(9L, 7L))
 
     # A row-first rectangle of seeded dot products can use the same
     # tiles as a column-first rectangle, including both leftover edges.
@@ -612,7 +616,7 @@ local({
     })
     revisit <- Sys.info()[["sysname"]] == "Darwin" && R.version$arch %in% c("aarch64", "arm64")
     for (n in c(8191L, 8192L, 8193L, 24578L, 24579L)) {
-        s <- project(if (revisit) ceiling((n - n %% 2L) / 8192) else 0,
+        s <- project(if (revisit) ceiling((n - n %% 2L) / blocks$revisit) else 0,
                      values(n, 2L), seq_len(n) / n)
         if (paired) stopifnot(s["simd_elements"] == 4 * (n - n %% 2L))
     }
@@ -620,7 +624,7 @@ local({
     # A late invalid result rolls back earlier tiles and keeps the cached kernel.
     f <- function(a) {
         for (i in seq_len(nrow(a)))
-            for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] * 2
+            for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] / 2
         a
     }
     g <- accelerate(f)

@@ -291,6 +291,17 @@ impl Location {
         self.row.unit && self.column.is_none_or(|c| c.fixed)
     }
 
+    // Only a unit step towards the output makes this neighbour the
+    // previous result. In the other direction it remains an ordinary read.
+    pub(super) fn scan_step(&self, other: &Self) -> Option<i64> {
+        let step = if self.row == other.row && self.row.fixed {
+            self.column?.shift? - other.column?.shift?
+        } else {
+            self.distance(other)?
+        };
+        (step.abs() == 1).then_some(step)
+    }
+
     pub(super) fn distance(&self, other: &Self) -> Option<i64> {
         if self.column == other.column && self.unit() {
             let distance = self.row.shift? - other.row.shift?;

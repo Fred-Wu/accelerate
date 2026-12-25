@@ -6,15 +6,14 @@ use super::{
     bounds::shifted,
     counted,
     dependence::Effects,
+    hardware::HOST,
     jam::{Extent, extent, fixed_sequence, operands},
     sequence::Items,
-    updates::{self, statements},
+    updates::statements,
 };
 use crate::syntax::Sequence;
 use std::{borrow::Cow, mem::offset_of};
 
-// A transposed read touches a different cache line for each row.
-const TRANSPOSE_ROWS: i64 = 32;
 // One short strip must amortise entering the packed row loop.
 pub(super) const MIN_ROWS: i64 = 16;
 
@@ -398,11 +397,11 @@ impl Emitter<'_, '_> {
                 return None;
             }
             let height = if proof.transpose.is_some() {
-                TRANSPOSE_ROWS
+                HOST.transpose
             } else if proof.repeated || pass.is_some() {
-                updates::PANEL_ROWS
+                HOST.panel
             } else if swap {
-                updates::BLOCK_ROWS
+                HOST.stream
             } else {
                 return None;
             };
@@ -631,8 +630,8 @@ impl Emitter<'_, '_> {
         // Strided input loads need a full strip to amortise the
         // interchange. Splitting an existing column traversal needs two.
         let min = match (plan.height, plan.swap || plan.pass.is_some()) {
-            (TRANSPOSE_ROWS, true) => TRANSPOSE_ROWS,
-            (TRANSPOSE_ROWS, false) => 2 * TRANSPOSE_ROWS,
+            (n, true) if n == HOST.transpose => HOST.transpose,
+            (n, false) if n == HOST.transpose => 2 * HOST.transpose,
             (_, true) => MIN_ROWS,
             (_, false) => plan.height + 1,
         };

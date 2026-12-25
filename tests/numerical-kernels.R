@@ -1,0 +1,300 @@
+library(accelerate)
+
+local({
+    paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    pairs <- function(n) if (paired) n - n %% 2 else 0
+    same <- function(a, b) identical(a, b, num.eq = FALSE, single.NA = FALSE)
+    stats <- function(g) accelerate:::loop_stats(g)
+    groups <- function(s) sum(s[c("jammed_by_2", "jammed_by_4", "jammed_by_8")])
+    check <- function(f) {
+        g <- accelerate(f)
+        function(...) {
+            args <- list(...)
+            before <- stats(g)
+            expected <- do.call(f, args)
+            actual <- do.call(g, args)
+            stopifnot(same(actual, expected))
+            changes <- Map(`-`, stats(g), before)
+            stopifnot(all(vapply(changes, function(s) s["retries"] == 0, logical(1L))))
+            Reduce(`+`, changes)
+        }
+    }
+
+    # The source may move inside an otherwise independent group on a
+    # cached call. A partial group resumes before the first unsafe store.
+    project <- function(a, k) {
+        for (j in 2L:ncol(a)) {
+            s <- 0
+            for (r in seq_len(nrow(a))) s <- s + a[r, k] * a[r, j]
+            for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - a[i, k] * s
+        }
+        list(a, s, i, j)
+    }
+    a <- matrix(seq_len(117L) / 123, 13L)
+    projection <- check(project)
+    for (k in c(1L, 2L, 5L, 8L, 9L, 1L)) {
+        s <- projection(a, k)
+        stopifnot(s["runs"] == 1)
+        if (k == 1L) stopifnot(groups(s) > 0)
+    }
+    rows <- check(function(a, k) {
+        for (i in 2L:nrow(a))
+            for (j in seq_len(ncol(a))) a[i, j] <- a[i, j] - a[k, j] * 0.75
+        list(a, i, j)
+    })
+    for (k in c(1L, 4L, 9L, 1L)) rows(a, k)
+
+    # Running totals keep their exact order, even across the odd tail.
+    x <- rep(c(1e16, 1, -1e16, 1, -0, 0.25, -0.5), 5L)
+    integral <- check(function(x, y) {
+        z <- numeric(length(x))
+        for (i in 2L:length(x))
+            z[i] <- z[i - 1L] + (x[i] - x[i - 1L]) * (y[i] + y[i - 1L]) / 2
+        list(z, i)
+    })
+    for (n in c(16L, 2L, 3L, 35L, 10L)) {
+        s <- integral(seq_len(n) / n, x[seq_len(n)])
+        stopifnot(s["simd_elements"] == pairs(n - 1L))
+    }
+    reverse <- check(function(y) {
+        i <- length(y) - 1L
+        while (i > 0L) {
+            y[i] <- y[i] - y[i + 1L]
+            i <- i - 1L
+        }
+        list(y, i)
+    })
+    s <- reverse(x)
+    stopifnot(s["simd_elements"] == pairs(length(x) - 1L))
+    scan <- check(function(a) {
+        j <- 2L
+        repeat {
+            a[2L, j] <- a[2L, j - 1L] + a[1L, j]
+            j <- j + 1L
+            if (j > ncol(a)) break
+        }
+        list(a, j)
+    })
+    stopifnot(scan(a)["simd_elements"] == pairs(ncol(a) - 1L))
+    rowscan <- check(function(a, k) {
+        for (j in 2L:ncol(a)) a[2L, j] <- a[2L, j - 1L] + a[k, j - 1L]
+        a
+    })
+    for (k in c(1L, 2L, 3L))
+        stopifnot(rowscan(a, k)["simd_elements"] == if (k == 2L) 0 else pairs(ncol(a) - 1L))
+
+    # Direction determines which neighbour carries the running result.
+    # Lookahead and non-unit steps keep the independent paired traversal.
+    both <- check(function(x, first, last, by) {
+        for (i in seq.int(first, last, by = by)) x[i] <- x[i + 1L] + x[i - 1L]
+        x
+    })
+    for (by in c(1L, -1L, 2L, -2L)) {
+        ends <- c(2L, length(x) - 1L)
+        if (by < 0L) ends <- rev(ends)
+        n <- length(seq.int(ends[1L], ends[2L], by = by))
+        stopifnot(both(x, ends[1L], ends[2L], by)["simd_elements"] == pairs(n))
+    }
+
+    # Selected and skipped values must match on the same cached kernel.
+    branch <- check(function(x, flag) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) {
+            if (flag) y[i] <- x[i] * 2 + 1 else y[i] <- x[i] - 2
+        }
+        list(y, i)
+    })
+    for (flag in c(TRUE, FALSE, TRUE))
+        stopifnot(branch(x, flag)["simd_elements"] == pairs(length(x)))
+    # Counted loops evaluate the invariant choice after the entry test.
+    # Keep integer and logical output types through the packed prefix.
+    counted <- check(function(x, flag) {
+        y <- integer(length(x))
+        i <- 1L
+        while (i <= length(x)) {
+            if (flag) y[i] <- x[i] * 2L else y[i] <- x[i] - 1L
+            i <- i + 1L
+        }
+        list(y, i)
+    })
+    post <- check(function(x, flag) {
+        y <- logical(length(x))
+        i <- 1L
+        repeat {
+            if (flag) y[i] <- x[i] > 2L else y[i] <- x[i] == 1L
+            i <- i + 1L
+            if (i > length(x)) break
+        }
+        list(y, i)
+    })
+    for (flag in c(TRUE, FALSE)) for (n in 10:11) {
+        stopifnot(counted(seq_len(n), flag)["simd_elements"] == pairs(n),
+                  post(seq_len(n), flag)["simd_elements"] == pairs(n))
+    }
+
+    # The first store can change a counted loop's bound. Every choice,
+    # including the lookahead inside the second branch, must check it.
+    changing <- check(function(x, flag) {
+        i <- 1L
+        while (i <= x[1L]) {
+            if (flag) x[i] <- 0 else x[i] <- x[i + 1L] + 1
+            i <- i + 1L
+        }
+        list(x, i)
+    })
+    for (flag in c(FALSE, TRUE, FALSE)) {
+        s <- changing(c(8, numeric(8L)), flag)
+        stopifnot(s["runs"] == 1, s["simd_elements"] == 0)
+    }
+
+    select <- check(function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+        y
+    })
+    stopifnot(select(x)["simd_elements"] == pairs(length(x)))
+    lazy <- accelerate(function(x, y) {
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+        function() y
+    })
+    src <- c(1, 2)
+    result <- lazy(c(-1, -2), src)
+    src <- c(3, 4)
+    stopifnot(identical(result(), src))
+
+    # A forced promise still carries its original expression until an
+    # assignment actually occurs. The last odd cell can be the only write.
+    selected <- function(x, y) {
+        force(y)
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+        substitute(y)
+    }
+    g <- accelerate(selected)
+    for (values in list(c(-1, -2), c(1, -2), c(-1, 2), c(-1, -2, -3), c(-1, -2, 3))) {
+        z <- numeric(length(values))
+        stopifnot(same(g(values, z), selected(values, z)))
+    }
+    stopifnot(stats(g)[[1L]]["runs"] == 5, stats(g)[[1L]]["simd_elements"] == pairs(2L) * 5)
+
+    copy <- check(function(x, y) {
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- x[i]
+        y
+    })
+    for (x1 in list(c(-2, 3), c(-2L, 3L), c(2L, 3L))) {
+        y <- if (is.integer(x1)) rep(NA_integer_, 2L) else rep(NA_real_, 2L)
+        stopifnot(copy(x1, y)["simd_elements"] == pairs(2L))
+    }
+
+    # An invalid indirect read must discard earlier writes.
+    permute <- function(x, ix) {
+        y <- numeric(length(ix))
+        for (i in seq_along(ix)) y[i] <- x[ix[i]]
+        y
+    }
+    g <- accelerate(permute)
+    for (ix in list(c(4L, 2L, 2L, 1L), c(1L, 2L, 3L, 99L), 5:1))
+        stopifnot(same(g(x, ix), permute(x, ix)))
+    stopifnot(stats(g)[[1L]]["retries"] == 1, stats(g)[[1L]]["simd_elements"] == pairs(4L) * 2)
+
+    for (input in list(1:8, (1:8) > 4L))
+        stopifnot(check(permute)(input, c(4L, 3L, 2L, 2L, 6L))["simd_elements"] == pairs(5L))
+
+    # Only the final matrix escapes the frame. Repeated uses of a private
+    # temporary do not require another traversal or a second result array.
+    chain <- function(x, y) {
+        d <- x - y
+        sq <- d * d
+        sq + 1
+    }
+    g <- accelerate(chain)
+    for (n in c(3L, 4L, 5L)) {
+        x <- matrix(seq_len(3L * n) / 7, n)
+        y <- seq_len(n)
+        stopifnot(same(g(x, y), chain(x, y)))
+    }
+    stopifnot(length(stats(g)) == 1L, stats(g)[[1L]]["runs"] == 3,
+              stats(g)[[1L]]["simd_elements"] == pairs(9) + pairs(12) + pairs(15))
+    passes <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- x[i] * 2
+        for (i in seq_along(x)) y[i] <- y[i] + 1
+        list(y, i)
+    }
+    g <- accelerate(passes)
+    stopifnot(same(g(a), passes(a)), length(stats(g)) == 1L,
+              stats(g)[[1L]]["simd_elements"] == pairs(length(a)))
+    # When a promise needs evaluation, the original passes can still
+    # run natively. Its effects occur once, at the original R read.
+    supplied <- function(x, y) {
+        for (i in seq_along(x)) y[i] <- x[i] * 2
+        for (i in seq_along(x)) y[i] <- y[i] + 1
+        y
+    }
+    g <- accelerate(supplied)
+    y <- numeric(16L)
+    calls <- 0L
+    answer <- g({ calls <- calls + 1L; rep(2, 16L) }, y)
+    stopifnot(same(answer, rep(5, 16L)), calls == 1L, length(stats(g)) == 2L,
+              all(vapply(stats(g), function(s) s["runs"] == 1, logical(1L))))
+    g <- accelerate(function(x, y) {
+        d <- x * 2
+        d + y
+    })
+    stopifnot(same(g(y, rep(2, 16L)), rep(2, 16L)), stats(g)[[1L]]["runs"] == 1)
+
+    changed <- function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + 1
+        for (i in seq_along(x)) x[i] <- x[1L] + x[i]
+        x
+    }
+    g <- accelerate(changed)
+    stopifnot(same(g(a), changed(a)), length(stats(g)) == 2L)
+
+    # An NA or NaN in a data stream may be copied or scaled. It still
+    # triggers recovery as an index, predicate or invalid arithmetic result.
+    scaled <- check(function(x) {
+        y <- matrix(0, nrow(x), ncol(x))
+        for (j in seq_len(ncol(x)))
+            for (i in seq_len(nrow(x))) y[i, j] <- x[i, j] * 2 + 1
+        y
+    })
+    for (v in list(NA_real_, NaN, 0.5)) {
+        a[c(1L, 4L, length(a))] <- v
+        stopifnot(scaled(a)["runs"] == 1)
+    }
+
+    typed <- check(function(x) {
+        y <- integer(length(x))
+        for (i in seq_along(x)) {
+            w <- x[i] + 1L
+            y[i] <- w * 2L
+        }
+        list(y, w)
+    })
+    stopifnot(typed(1:11)["simd_elements"] == pairs(11L))
+    dims <- check(function(x, a) x + nrow(a) + ncol(a) + length(a))
+    for (x in list(1:8, as.double(1:8))) {
+        stopifnot(dims(x, a)["simd_elements"] == pairs(8L))
+        for (f in list(function(x) x + length(x), function(x) x == length(x))) {
+            s <- check(f)(x)
+            stopifnot(s["runs"] == 1, s["simd_elements"] == pairs(8L))
+        }
+        s <- check(function(a, x) x + length(a))(1, x)
+        stopifnot(s["runs"] == 1, s["simd_elements"] == pairs(8L))
+    }
+})
+
+# Inspecting a loop body must not dispatch methods on embedded constants.
+is.numeric.uninspected <- function(x) stop("unexpected method call")
+local({
+    k <- structure(1, class = "uninspected")
+    f <- function(x) NULL
+    body(f) <- bquote({
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- .(k)
+        y
+    })
+    g <- accelerate(f)
+    stopifnot(identical(g(1:4), f(1:4)))
+})
+rm(is.numeric.uninspected)

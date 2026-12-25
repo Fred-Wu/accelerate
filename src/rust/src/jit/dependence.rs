@@ -39,6 +39,7 @@ struct Access {
     location: Location,
     partition: Option<(usize, usize)>,
     usage: Usage,
+    gather: Option<usize>,
 }
 
 impl Access {
@@ -49,25 +50,36 @@ impl Access {
     }
 }
 
+enum Choice<'a> {
+    Condition(&'a Expr),
+    ScanStep(i64),
+}
+
 pub(super) struct Loop<'a> {
     plan: Plan<'a>,
+    alternatives: Vec<(Choice<'a>, Loop<'a>)>,
     addresses: Vec<Access>,
     cells: Vec<(usize, Location)>,
     terms: Terms,
     counter: usize,
     pub(super) values: Option<(Items, Value)>,
     selectors: Vec<&'a Stmt>,
+    scan: Option<(usize, Location, &'a str, bool)>,
 }
 
 impl Loop<'_> {
     pub(super) fn cheap_contiguous(&self) -> bool {
-        self.plan.folds.is_empty()
+        self.alternatives.is_empty()
+            && self.plan.folds.is_empty()
             && self.plan.operations <= 2
             && self.addresses.iter().all(|a| a.location.unit())
     }
 
     pub(super) fn observe(&mut self, id: usize, position: Value) {
         self.terms.selectors.push((id, position));
+        for (_, other) in &mut self.alternatives {
+            other.observe(id, position);
+        }
     }
 }
 
@@ -84,6 +96,25 @@ fn assignments<'a>(body: &'a [Stmt], statements: &mut Vec<&'a Stmt>) -> Option<(
 
 impl Emitter<'_, '_> {
     pub(super) fn independent<'a>(&self, counter: usize, body: &'a [Stmt]) -> Option<Loop<'a>> {
+        // Both branches must be eligible on their own. Test only after
+        // the loop has entered, before inspecting either branch's data.
+        let mut single = body;
+        while let [Stmt::Block(stmts)] = single {
+            single = stmts;
+        }
+        if let [Stmt::If(test, yes, Some(no))] = single
+            && Effects::inspect(body).with_counter(counter).invariant(test)
+            && let [Stmt::Set(a, at, _)] = super::updates::statements(yes)
+            && let [Stmt::Set(b, bt, _)] = super::updates::statements(no)
+            && a == b
+            && !at.is_empty()
+            && !bt.is_empty()
+        {
+            let mut left = self.paired_body(counter, std::slice::from_ref(yes), None)?;
+            let right = self.paired_body(counter, std::slice::from_ref(no), None)?;
+            left.alternatives.push((Choice::Condition(test), right));
+            return Some(left);
+        }
         self.paired_body(counter, body, None)
     }
 
@@ -92,6 +123,16 @@ impl Emitter<'_, '_> {
         counter: usize,
         body: &'a [Stmt],
         values: Option<(Items, Value)>,
+    ) -> Option<Loop<'a>> {
+        self.analyze_pairs(counter, body, values, 0)
+    }
+
+    fn analyze_pairs<'a>(
+        &self,
+        counter: usize,
+        body: &'a [Stmt],
+        values: Option<(Items, Value)>,
+        skip: usize,
     ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
             return None;
@@ -103,7 +144,74 @@ impl Emitter<'_, '_> {
         let mut pos = 0;
         let mut plan = Plan::new(slots)?;
         let mut statements = Vec::new();
-        assignments(body, &mut statements)?;
+        // A masked copy reads only the stream already required by its
+        // comparison. An omitted else preserves the initialized destination.
+        let mut single = body;
+        while let [Stmt::Block(stmts)] = single {
+            single = stmts;
+        }
+        let mut condition = None;
+        if let [Stmt::If(test, yes, no)] = single {
+            let [yes @ Stmt::Set(dst, out, rhs)] = super::updates::statements(yes) else {
+                return None;
+            };
+            let Expr::Binary(op, a, b) = test else {
+                return None;
+            };
+            if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=")
+                || !matches!(b.as_ref(), Expr::Literal(..))
+                || out.is_empty()
+                || !out.iter().all(|x| {
+                    matches!(x, Expr::Scalar(i) if *i == counter || self.locals[*i].index.is_some())
+                })
+            {
+                return None;
+            }
+            let Expr::Element(src, at) = a.as_ref() else {
+                return None;
+            };
+            let same = |xs: &[Expr]| {
+                out.len() == xs.len()
+                    && out
+                        .iter()
+                        .zip(xs)
+                        .all(|(x, y)| matches!((x,y),(Expr::Scalar(i),Expr::Scalar(j)) if i==j))
+            };
+            if !same(at) {
+                return None;
+            }
+            let arm = |expr: &Expr| match expr {
+                Expr::Element(i, indices)
+                    if i == src
+                        && same(indices)
+                        && self.locals[*i].kind <= self.locals[*dst].kind =>
+                {
+                    Some(super::simd::Arm::Input)
+                }
+                Expr::Literal(n, k) if *k <= self.locals[*dst].kind => {
+                    Some(super::simd::Arm::Literal(*n))
+                }
+                _ => None,
+            };
+            let other = match no {
+                Some(stmt) => {
+                    let [Stmt::Set(id, indices, x)] = super::updates::statements(stmt) else {
+                        return None;
+                    };
+                    if id != dst || !same(indices) {
+                        return None;
+                    }
+                    arm(x)?
+                }
+                None if self.locals[*dst].role & crate::FILLS == 0 => super::simd::Arm::Keep,
+                None => return None,
+            };
+            plan.selection = Some((arm(rhs)?, other));
+            condition = Some(test);
+            statements.push(yes);
+        } else {
+            assignments(body, &mut statements)?;
+        }
         // An element value is data, never an affine index.
         let mut terms = Terms::new(
             values.is_none().then_some(counter),
@@ -184,6 +292,9 @@ impl Emitter<'_, '_> {
         let mut index_only = 0u64;
         let mut replay = false;
         let registers = slots + cells.len();
+        let mut scan = None;
+        let mut alternatives = Vec::new();
+        let mut completed = 0u64;
         for (id, stmt) in updates.into_iter().flatten() {
             let Stmt::Set(_, indices, rhs) = stmt else {
                 return None;
@@ -195,14 +306,15 @@ impl Emitter<'_, '_> {
                 return None;
             }
             if indices.is_empty() && !reduction {
-                // Track the definition reaching each subscript. A double
+                // Track the definition reaching each subscript. A numeric
                 // temporary may also be used as ordinary packed data.
                 let packed = ordered
-                    || super::simd::arithmetic_cost(rhs, &mut |i, _| {
+                    || super::simd::arithmetic(rhs, Some(&mut 0), &mut |i, _| {
                         i != counter
                             && self.locals[i].index.is_none()
                             && index_only & (1 << i) == 0
-                            && (self.locals[i].kind == DOUBLE || scalars[i].first_write.is_some())
+                            && (matches!(self.locals[i].kind, DOUBLE | INTEGER | LOGICAL)
+                                || scalars[i].first_write.is_some())
                     })
                     .is_some();
                 if terms.define(self, id, rhs, packed)? {
@@ -214,7 +326,47 @@ impl Emitter<'_, '_> {
                     continue;
                 }
             }
-            plan.scan_value(id, indices, rhs, &mut |id, at, write| {
+            // In a cumulative update, the old value comes from exactly
+            // one preceding cell. Check the physical relation at run time.
+            let mut rhs = condition.unwrap_or(rhs);
+            if !reduction
+                && statements.len() == 1
+                && !indices.is_empty()
+                && self.locals[id].kind == DOUBLE
+                && let Expr::Binary(op, a, b) = rhs
+                && matches!(op.as_str(), "+" | "-" | "*" | "/")
+            {
+                let output = terms.location(self, indices)?;
+                for (n, (previous, term)) in [(a, b), (b, a)].into_iter().enumerate().skip(skip) {
+                    if let Expr::Element(src, at) = previous.as_ref()
+                        && *src == id
+                        && let Some(input) = terms.location(self, at)
+                        && let Some(step) = output.scan_step(&input)
+                    {
+                        // At most two neighbours can be candidates. Keep the
+                        // independent plan for lookahead and non-unit steps.
+                        let other = self.analyze_pairs(counter, body, values, n + 1)?;
+                        alternatives.push((Choice::ScanStep(step), other));
+                        scan = Some((id, input, op.as_str(), n == 1));
+                        rhs = term;
+                        break;
+                    }
+                }
+            }
+            let prefix = if let Expr::Scalar(src) = rhs
+                && !indices.is_empty()
+                && !reduction
+                && completed & (1 << src) != 0
+                && self.locals[*src].kind == DOUBLE
+            {
+                Some(*src)
+            } else {
+                None
+            };
+            plan.scan_value(id, indices, rhs, true, &mut |id, at, write| {
+                if !write && prefix == Some(id) {
+                    return Some(id);
+                }
                 if id >= slots {
                     return write.then_some(id);
                 }
@@ -240,27 +392,38 @@ impl Emitter<'_, '_> {
                         || (usage.input && effects.writes(id))
                         || !(local.kind == DOUBLE
                             || (local.kind == UNBOUND && !usage.input)
-                            || (ordered && matches!(local.kind, INTEGER | LOGICAL)))
+                            || matches!(local.kind, INTEGER | LOGICAL))
                     {
                         return None;
                     }
                     return Some(id);
                 }
-                if (local.kind != DOUBLE
-                    && !(ordered && !write && matches!(local.kind, INTEGER | LOGICAL)))
-                    || local.buffer.is_none()
-                {
+                if !matches!(local.kind, DOUBLE | INTEGER | LOGICAL) || local.buffer.is_none() {
                     return None;
                 }
-                let location = terms.location(self, at)?;
+                // A read-only index vector may repeat or permute positions.
+                // The stream proof below covers the indices. Check the two
+                // indirect positions individually before each load.
+                let (id, location, gather) = if let [Expr::Element(ix, indices)] = at
+                    && !write
+                    && !effects.writes(id)
+                    && !effects.writes(*ix)
+                    && self.locals[*ix].kind == INTEGER
+                    && self.locals[*ix].buffer.is_some()
+                {
+                    (*ix, terms.location(self, indices)?, Some(id))
+                } else {
+                    (id, terms.location(self, at)?, None)
+                };
                 if write && location.fixed() {
                     return None;
                 }
                 let register = addresses
                     .iter()
-                    .position(|a| a.id == id && a.location == location)
+                    .position(|a| a.id == id && a.location == location && a.gather == gather)
                     .unwrap_or_else(|| {
                         addresses.push(Access {
+                            gather,
                             partition: self.panel.partition(at),
                             id,
                             location,
@@ -271,6 +434,16 @@ impl Emitter<'_, '_> {
                 addresses[register].usage.record(pos, write);
                 Some(registers + register)
             })?;
+            if matches!(plan.selection, Some((_, super::simd::Arm::Keep))) {
+                addresses
+                    .iter_mut()
+                    .find(|a| a.usage.first_write.is_some())?
+                    .usage
+                    .input = true;
+            }
+            if reduction && id < slots {
+                completed |= 1 << id;
+            }
         }
         // In "for (v in x)" a read of v also consumes one input stream.
         // Computed sequence values and unused counters have no such load.
@@ -297,6 +470,7 @@ impl Emitter<'_, '_> {
             setup.clear();
         }
         Some(Loop {
+            alternatives,
             plan,
             addresses,
             cells,
@@ -304,6 +478,7 @@ impl Emitter<'_, '_> {
             counter,
             values,
             selectors: setup,
+            scan,
         })
     }
 
@@ -392,7 +567,32 @@ impl Emitter<'_, '_> {
 
     pub(super) fn indexed_prefix(
         &mut self,
-        Loop {
+        mut traversal: Loop,
+        first: Value,
+        stride: Value,
+        count: Value,
+        unit: bool,
+    ) -> Option<Value> {
+        if let Some((choice, mut other)) = traversal.alternatives.pop() {
+            other.values = traversal.values;
+            let condition = match choice {
+                Choice::Condition(test) => self.condition(test)?,
+                Choice::ScanStep(step) => self.b.ins().icmp_imm_s(I::Equal, stride, step),
+            };
+            let left = self.b.create_block();
+            let right = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.append_block_param(done, I64);
+            self.b.ins().brif(condition, left, &[], right, &[]);
+            for (block, arm) in [(left, traversal), (right, other)] {
+                self.b.switch_to_block(block);
+                let n = self.indexed_prefix(arm, first, stride, count, unit)?;
+                self.b.ins().jump(done, &[n.into()]);
+            }
+            self.b.switch_to_block(done);
+            return Some(self.b.block_params(done)[0]);
+        }
+        let Loop {
             mut plan,
             addresses,
             cells,
@@ -400,12 +600,9 @@ impl Emitter<'_, '_> {
             counter,
             values,
             selectors,
-        }: Loop,
-        first: Value,
-        stride: Value,
-        count: Value,
-        unit: bool,
-    ) -> Option<Value> {
+            scan,
+            ..
+        } = traversal;
         for (id, input) in plan.inputs.iter().take(self.locals.len()).enumerate() {
             let local = self.locals[id];
             if plan.sizes & (1 << id) != 0 {
@@ -442,10 +639,31 @@ impl Emitter<'_, '_> {
         let spans: Vec<_> = addresses
             .iter()
             .map(|a| {
-                self.read(a.id);
+                // Reading a private copy to preserve a skipped cell must
+                // not force or replace the destination promise.
+                if a.usage.last_read.is_some()
+                    || !matches!(plan.selection, Some((_, super::simd::Arm::Keep)))
+                {
+                    self.read(a.id);
+                }
                 terms.span(a.location, self, index, a.id, tail)
             })
             .collect();
+        if let Some((id, from, op, reversed)) = scan {
+            let dest = addresses
+                .iter()
+                .position(|a| a.id == id && a.usage.first_write.is_some())?;
+            let output = spans[dest];
+            let input = terms.span(from, self, index, id, tail);
+            let next = self.b.ins().iadd(input.first, input.step);
+            for (a, b) in [(output.first, next), (output.step, input.step)] {
+                let equal = self.b.ins().icmp(I::Equal, a, b);
+                self.loop_test(equal, tail);
+            }
+            let addr = self.element_address(id, input.first);
+            let seed = self.load_element(id, addr);
+            plan.scan = Some((variable(self.b, seed.0), op, reversed));
+        }
         let real = self.locals.len();
         let mut fixed = Vec::new();
         for (id, location) in cells {
@@ -540,7 +758,16 @@ impl Emitter<'_, '_> {
                 let start = self.b.ins().iadd(span.first, adjustment);
                 let base = self.element_address(id, start);
                 let pitch = Some(self.b.ins().imul_imm_s(step, 4));
-                plan.inputs[reg] = Input::Narrow(Stream { base, pitch }, self.locals[id].kind);
+                let stream = Stream { base, pitch };
+                if let Some(source) = a.gather {
+                    self.read(source);
+                    plan.inputs[reg] = Input::Gather(stream, source);
+                } else if a.usage.input {
+                    plan.inputs[reg] = Input::Narrow(stream, self.locals[id].kind);
+                }
+                if a.usage.first_write.is_some() {
+                    plan.outputs.push((reg, id, Output::Buffer(stream)));
+                }
                 continue;
             }
             if a.location.fixed()
@@ -614,6 +841,7 @@ impl Emitter<'_, '_> {
             && self.panel.revisit
             && unit
             && plan.folds.is_empty()
+            && plan.scan.is_none()
             && addresses.iter().enumerate().all(|(i, a)| {
                 a.usage.first_write.is_none()
                     || (a.location.unit()

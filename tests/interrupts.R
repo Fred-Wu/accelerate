@@ -219,7 +219,8 @@ local({
     for (trial in 1:3) stopifnot(identical(run(4L), expected))
     before <- accelerate:::loop_stats(g)[[1L]]
     result <- limited(run, 500000L)
-    stopifnot(before["update_panels"] == 9, inherits(result, "error"),
+    panels <- 3 * ceiling(length(x) / attr(before, "block_rows")$panel)
+    stopifnot(before["update_panels"] == panels, inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
               identical(x, numeric(1025L)), identical(before, accelerate:::loop_stats(g)[[1L]]),
               identical(run(4L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)

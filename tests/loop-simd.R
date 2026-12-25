@@ -136,8 +136,10 @@ local({
     g <- accelerate(update)
     total <- 0
     # Rows, columns, expected panels. Without a pivot the last case uses
-    # three panels in each of two row blocks.
-    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, 6L))) {
+    # three panels per row block.
+    blocks <- attr(counts(g), "block_rows")
+    streamed <- as.integer(3 * ceiling(32769 / blocks$stream))
+    for (dims in list(c(1L, 4L, 1L), c(2L, 3L, 3L), c(5L, 6L, 3L), c(32769L, 9L, streamed))) {
         n <- dims[1L]
         p <- dims[2L]
         x <- rep(c(-0, 1.25, 0, -2.5), length.out = n)
@@ -272,9 +274,9 @@ local({
     # Rows, columns, passes, expected panels.
     sizes <- list(c(1L, 3L, 17L, 3L), c(2L, 2L, 9L, 2L), c(3L, 3L, 9L, 6L),
                   c(1L, 8L, 17L, 8L), c(2L, 5L, 17L, 5L), c(3L, 7L, 9L, 8L),
-                  c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, 2L),
-                  c(512L, 3L, 9L, 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
-                  c(513L, 4L, 9L, 2L), c(9L, 7L, 2L, 4L))
+                  c(128L, 5L, 16L, 4L), c(129L, 5L, 17L, as.integer(2 * ceiling(129 / blocks$panel))),
+                  c(512L, 3L, 9L, if (blocks$panel < 512) 27L else 3L), c(513L, 1L, 3L, 3L), c(513L, 3L, 9L, 27L),
+                  c(513L, 4L, 9L, as.integer(ceiling(513 / blocks$panel))), c(9L, 7L, 2L, 4L))
     for (dims in sizes) {
         n <- dims[1L]
         p <- dims[2L]
@@ -422,8 +424,7 @@ local({
                   counts(g)["simd_elements"] == 0)
     }
 
-    # Dependence, calls, control flow and integer input
-    # stay on the checked scalar path. Require actual native completion.
+    # Prefix sums preserve order. Calls and early exits stay scalar.
     x <- as.double(1:9)
     for (f in list(
         function(x) {
@@ -437,7 +438,13 @@ local({
                 x[i] <- s
             }
             x
-        },
+        }
+    )) {
+        g <- accelerate(f)
+        stopifnot(equal(g(x), f(x)), counts(g)["runs"] == 1,
+                  counts(g)["simd_elements"] == paired(length(x)))
+    }
+    for (f in list(
         function(x) {
             for (i in seq_along(x)) x[i] <- sqrt(x[i])
             x
@@ -457,7 +464,7 @@ local({
     g <- accelerate(linear)
     x <- 1:8
     stopifnot(equal(g(x, 2), linear(x, 2)), counts(g)["runs"] == 1,
-              counts(g)["simd_elements"] == 0)
+              counts(g)["simd_elements"] == paired(length(x)))
 
     # Direct console loops share the same compiler and caller assignments.
     x <- as.double(1:8)

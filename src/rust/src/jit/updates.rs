@@ -13,10 +13,7 @@ use crate::jit::{
 use crate::syntax::Sequence;
 use std::mem::offset_of;
 
-// A 4-column panel of 512 doubles per column occupies 16 KiB. For a
-// single sweep only a row input is reused, so keep longer contiguous runs.
-pub(super) const PANEL_ROWS: i64 = 512;
-pub(super) const BLOCK_ROWS: i64 = 32_768;
+use super::hardware::HOST;
 const COLUMNS: i64 = 4;
 const REGISTER_ROWS: i64 = 2;
 // Bound the size of the straight-line code. Wider y[j,k] also benefits
@@ -577,7 +574,7 @@ impl Emitter<'_, '_> {
             self.b.switch_to_block(done);
         } else {
             let height = if plan.block_rows {
-                self.b.ins().iconst(I64, BLOCK_ROWS)
+                self.b.ins().iconst(I64, HOST.stream)
             } else {
                 rows
             };
@@ -620,7 +617,7 @@ impl Emitter<'_, '_> {
         let strip = if plan.sources.contains(&Some(Source::PassByRow)) {
             SHORT_ROWS
         } else {
-            PANEL_ROWS
+            HOST.panel
         };
         let mut height = self.b.ins().iconst(I64, strip);
         let mut step = passes;

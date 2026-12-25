@@ -584,7 +584,7 @@ local({
         }
         x
     })
-    running(0L, x)
+    running(length(x), x)
 
     # A late guard failure must restore both buffers. Confirm the path
     # with a clean run at each distance before introducing a missing value.

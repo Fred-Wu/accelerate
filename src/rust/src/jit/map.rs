@@ -1,12 +1,16 @@
-//! Emit one column-major pass for a single element-wise expression.
-//! Assignments between expressions are evaluated in the R frame.
+//! Emit a column-major pass for compatible element-wise expressions.
 use super::simd::{Input, Output, Plan, Stream};
 use super::{
     Access, DOUBLE, Emitter, I, I32, I64, InstBuilder, Local, Number, Stmt, Value, Variable,
 };
 
 impl Emitter<'_, '_> {
-    fn map_plan<'a>(&self, body: &'a Stmt, access: &[Access]) -> Option<Plan<'a>> {
+    fn map_plan<'a>(
+        &mut self,
+        body: &'a Stmt,
+        access: &[Access],
+        cursors: &[Option<Variable>],
+    ) -> Option<Plan<'a>> {
         if !access.contains(&Access::Linear) {
             return None;
         }
@@ -19,27 +23,27 @@ impl Emitter<'_, '_> {
         )?;
         for (id, mode) in access.iter().enumerate() {
             let local = self.locals[id];
-            if local.kind != DOUBLE {
-                return None;
-            }
+
             plan.inputs[id] = match mode {
+                Access::Recycle => Input::Recycle(cursors[id]?),
+                Access::Linear if local.kind != DOUBLE => Input::Narrow(
+                    Stream {
+                        base: local.buffer?.0,
+                        pitch: Some(self.b.ins().iconst(I64, 4)),
+                    },
+                    local.kind,
+                ),
                 Access::Linear => Input::Buffer(Stream {
                     base: local.buffer?.0,
                     pitch: None,
                 }),
                 Access::Scalar => Input::Scalar,
                 Access::Shared(owner) => Input::Shared(usize::from(*owner)),
-                _ => return None,
+                Access::Dimensions => Input::Fresh,
             };
         }
-        plan.outputs.push((
-            output,
-            output,
-            Output::Buffer(Stream {
-                base: self.locals[output].buffer?.0,
-                pitch: None,
-            }),
-        ));
+        plan.outputs
+            .push((output, output, Output::Map(self.locals[output].buffer?.0)));
         Some(plan)
     }
 
@@ -47,18 +51,18 @@ impl Emitter<'_, '_> {
         let output = self.locals.len() - 1;
         let (_, len) = self.locals[output].buffer?;
         let zero = self.b.ins().iconst(I64, 0);
-        // Every linear input has the output length.
-        let start = if let Some(plan) = self.map_plan(body, access) {
-            let one = self.b.ins().iconst(I64, 1);
-            self.simd_prefix(plan, len, one, false)?
-        } else {
-            zero
-        };
         let recycled: Vec<_> = access
             .iter()
             .map(|mode| (*mode == Access::Recycle).then(|| super::variable(self.b, zero)))
             .collect();
 
+        // Every linear input has the output length.
+        let start = if let Some(plan) = self.map_plan(body, access, &recycled) {
+            let one = self.b.ins().iconst(I64, 1);
+            self.simd_prefix(plan, len, one, false)?
+        } else {
+            zero
+        };
         self.for_range(start, len, 1, |this, i| {
             let mut locals = Vec::with_capacity(this.locals.len());
             let clean = this.b.ins().iconst(I32, 0);
@@ -98,7 +102,7 @@ impl Emitter<'_, '_> {
     }
 
     // Exact recycling uses a wrapping cursor instead of a division per item.
-    fn recycle_index(&mut self, cursor: Variable, len: Value, zero: Value) -> Value {
+    pub(super) fn recycle_index(&mut self, cursor: Variable, len: Value, zero: Value) -> Value {
         let index = self.b.use_var(cursor);
         let next = self.b.ins().iadd_imm_s(index, 1);
         let wrap = self.b.ins().icmp(I::Equal, next, len);
