@@ -43,6 +43,11 @@
         .registry[[name]] <- record
         .registry[[paste0("stats::", name)]] <- record
     }
+
+    if (is.null(getOption("accelerate.numeric.mode")))
+        options(accelerate.numeric.mode = "relaxed")
+    if (is.null(getOption("accelerate.threads")))
+        options(accelerate.threads = 2L)
 }
 
 # Rcpp and extendr produce a .Call expression with a literal address, a

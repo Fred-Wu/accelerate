@@ -1,7 +1,10 @@
 library(accelerate)
 
+stopifnot(identical(getOption("accelerate.numeric.mode"), "relaxed"),
+          identical(getOption("accelerate.threads"), 2L))
+
 local({
-    saved <- options(accelerate.numeric.mode = NULL, accelerate.threads = 1L)
+    saved <- options(accelerate.threads = 1L)
     on.exit(options(saved))
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     close <- function(x, y) isTRUE(all.equal(x, y, tolerance = 1e-11))
@@ -17,7 +20,7 @@ local({
     g <- accelerate(dot)
     x <- c(1e16, 1, -1e16, 1, numeric(13L))
     y <- rep(1, length(x))
-    # The unset option and explicit relaxed mode share a kernel.
+    # The default, explicit relaxed mode and a later reset share a kernel.
     default <- g(x, y)
     stopifnot(default == if (paired) 2 else 1)
     options(accelerate.numeric.mode = "strict")

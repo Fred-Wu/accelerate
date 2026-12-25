@@ -160,6 +160,11 @@ The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
+When the package loads, it sets \code{accelerate.numeric.mode} to
+\code{"relaxed"} and \code{accelerate.threads} to \code{2L} unless you
+have already set them. Use \code{getOption("accelerate.numeric.mode")}
+or \code{getOption("accelerate.threads")} to inspect the settings.
+
 Use \code{options(accelerate.numeric.mode = "strict")} when you need
 the same rounding and summation order as the original R code.
 The three modes are
