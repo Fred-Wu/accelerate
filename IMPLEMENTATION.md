@@ -1,4 +1,4 @@
-# accelerate 0.0.9
+# accelerate 0.0.10
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
@@ -19,7 +19,7 @@ Run these commands from the package root.
 ```sh
 R CMD INSTALL .
 R CMD build .
-R CMD check accelerate_0.0.9.tar.gz
+R CMD check accelerate_0.0.10.tar.gz
 ```
 
 ```r
