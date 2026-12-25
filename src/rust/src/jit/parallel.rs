@@ -1,6 +1,6 @@
 //! Bounded, synchronous jobs on already validated numerical storage.
 //! Only R's calling thread checks options, handles conditions or polls R.
-use super::{Entry, Expr, Run, Slot, Stmt};
+use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt, dependence::Effects};
 use crate::syntax::Sequence;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{ops::Range, sync::LazyLock, thread};
@@ -23,27 +23,29 @@ pub(super) fn split(
     range: Range<usize>,
     threads: usize,
     cost: usize,
-    job: impl Fn(Range<usize>) -> bool + Sync,
+    job: impl Fn(usize, Range<usize>) -> bool + Sync,
 ) -> (bool, usize) {
     let n = threads.min(range.len()).min(cost / (1 << 19));
     if n < 2 {
-        return (job(range), 0);
+        return (job(0, range), 0);
     }
     let size = range.len().div_ceil(n);
     thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut ok = true;
         let mut first = range.start;
+        let mut index = 0;
         let work = &job;
         while first + size < range.end {
             let end = first + size;
-            match thread::Builder::new().spawn_scoped(scope, move || work(first..end)) {
+            match thread::Builder::new().spawn_scoped(scope, move || work(index, first..end)) {
                 Ok(handle) => handles.push(handle),
-                Err(_) => ok &= work(first..end),
+                Err(_) => ok &= work(index, first..end),
             }
             first = end;
+            index += 1;
         }
-        ok &= job(first..range.end);
+        ok &= job(index, first..range.end);
         let workers = handles.len();
         for handle in handles {
             ok &= handle.join().unwrap_or(false);
@@ -53,10 +55,24 @@ pub(super) fn split(
 }
 
 fn pure(x: &Expr) -> bool {
+    worker_expr(x, false)
+}
+
+// Inspect the whole expression, including selectors and scalar tails.
+// In particular is.nan(double) calls R_IsNaN on the R thread.
+fn worker_expr(x: &Expr, indexed: bool) -> bool {
+    let allowed = |x| worker_expr(x, indexed);
     match x {
         Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
-        Expr::Unary(_, x) => pure(x),
-        Expr::Binary(op, a, b) => !matches!(op.as_str(), "&&" | "||") && pure(a) && pure(b),
+        Expr::Unary(op, x) => {
+            matches!(
+                op.as_str(),
+                "+" | "-" | "!" | "abs" | "is.na" | "is.finite" | "is.infinite"
+            ) && allowed(x)
+        }
+        Expr::Binary(op, a, b) => !matches!(op.as_str(), "&&" | "||") && allowed(a) && allowed(b),
+        Expr::Call(target, args) => super::simd::square(target, args).is_some_and(allowed),
+        Expr::Element(_, at) => indexed && at.iter().all(pure),
         _ => false,
     }
 }
@@ -77,13 +93,39 @@ pub(super) fn independent(body: &Stmt) -> bool {
 pub(super) struct Indexed {
     counter: usize,
     sequence: Sequence,
+    sum: Option<usize>,
 }
 
 impl Indexed {
-    pub(super) fn inspect(stmt: &Stmt) -> Option<Self> {
+    pub(super) fn inspect(stmt: &Stmt, mode: Arithmetic, slots: &[Slot]) -> Option<Self> {
         let Stmt::For(counter, sequence, body) = stmt else {
             return None;
         };
+        let statements = super::updates::statements(body);
+        // Reassociation is opt-in. Each job must read the accumulator only
+        // as the running sum, including in all bounds and subscripts.
+        if mode == Arithmetic::Relaxed
+            && let [Stmt::Set(id, at, rhs)] = statements
+            && at.is_empty()
+            && slots[*id].kind == DOUBLE
+            && id != counter
+        {
+            let effects = Effects::inspect(statements);
+            let (_, term) = super::jam::operands(rhs, "+")?
+                .into_iter()
+                .find(|(x, _)| matches!(x, Expr::Scalar(s) if s == id))?;
+            if !super::jam::fixed_sequence(sequence, effects)
+                || !super::simd::unchanged(term, effects)
+                || !worker_expr(term, true)
+            {
+                return None;
+            }
+            return Some(Self {
+                counter: *counter,
+                sequence: sequence.clone(),
+                sum: Some(*id),
+            });
+        }
         if matches!(sequence, Sequence::Elements(_)) {
             return None;
         }
@@ -100,7 +142,7 @@ impl Indexed {
             axes[id].replace(axis).is_none_or(|old| old == axis)
         };
         let mut work = 0;
-        for stmt in super::updates::statements(body) {
+        for stmt in statements {
             let Stmt::Set(id, at, rhs) = stmt else {
                 return None;
             };
@@ -110,14 +152,14 @@ impl Indexed {
             work += super::simd::arithmetic(rhs, Some(&mut 0), &mut |src, at| {
                 at.is_empty() || access(src, at)
             })?;
-            // The packed square can have an R provider on its scalar tail.
-            if !call_free(rhs) {
+            if !worker_expr(rhs, true) {
                 return None;
             }
         }
         (work > 0).then(|| Self {
             counter: *counter,
             sequence: sequence.clone(),
+            sum: None,
         })
     }
 
@@ -146,18 +188,9 @@ impl Indexed {
                     (b - a).abs() + 1
                 }
             }
-            Sequence::Elements(_) => return None,
+            Sequence::Elements(src) => i64::from(slots[*src].len),
         };
         (1..=i32::MAX as i64).contains(&n).then_some(n as usize)
-    }
-}
-
-fn call_free(x: &Expr) -> bool {
-    match x {
-        Expr::Unary(_, x) => call_free(x),
-        Expr::Binary(_, a, b) => call_free(a) && call_free(b),
-        Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
-        _ => false,
     }
 }
 
@@ -173,6 +206,7 @@ impl Run {
 
     pub(super) fn chunks(&mut self, entry: Entry, indexed: Option<&Indexed>, slots_len: usize) {
         let counter = indexed.map(|plan| plan.counter);
+        let sum = indexed.and_then(|plan| plan.sum);
         let slots = self.slots as usize;
         let nil = self.condition as usize;
         // For an indexed loop, leave the final one or two iterations
@@ -186,11 +220,15 @@ impl Run {
         let step = self.threads * (1 << 20);
         for start in (0..len).step_by(step) {
             let end = (start + step).min(len);
+            // At most 32 chunks, in sequence order regardless of the OS
+            // scheduling order. Negative zero is the additive identity
+            // even for a sequence consisting entirely of negative zeros.
+            let partial = [const { AtomicU64::new((-0f64).to_bits()) }; 32];
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
                 end - start,
-                |pairs| {
+                |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
                         slots: slots as *mut _,
@@ -203,11 +241,14 @@ impl Run {
                     };
                     // SAFETY: the original slots are immutable until all
                     // jobs join. An explicit loop writes its own copy.
-                    let mut private;
+                    let mut private = Vec::new();
                     if let Some(id) = counter {
                         private =
                             unsafe { std::slice::from_raw_parts(part.slots, slots_len) }.to_vec();
                         private[id].start = first as i32;
+                        if let Some(acc) = sum {
+                            private[acc].scalar = -0.;
+                        }
                         part.slots = private.as_mut_ptr();
                         part.map_len += first;
                     }
@@ -216,6 +257,9 @@ impl Run {
                     unsafe {
                         entry((&raw mut part).cast());
                     }
+                    if let Some(acc) = sum {
+                        partial[index].store(private[acc].scalar.to_bits(), Ordering::Relaxed);
+                    }
                     simd.fetch_add(part.counts.simd_elements, Ordering::Relaxed);
                     part.completed != 0
                 },
@@ -223,6 +267,17 @@ impl Run {
             self.counts.workers += workers as u64;
             if !ok || !self.poll() {
                 return;
+            }
+            if let Some(acc) = sum {
+                // SAFETY: workers have joined. The original seed is used
+                // once and the scalar tail publishes the final bindings.
+                let total = unsafe { &mut (*self.slots.add(acc)).scalar };
+                for part in partial {
+                    *total += f64::from_bits(part.into_inner());
+                }
+                if total.is_nan() {
+                    return;
+                }
             }
         }
         if let Some(id) = counter {
@@ -248,7 +303,7 @@ mod tests {
     #[test]
     fn jobs_cover_disjoint_ranges_and_join_after_guard_failure() {
         let visits = [const { AtomicU64::new(0) }; 11];
-        let (ok, workers) = split(0..visits.len(), 2, 1 << 20, |range| {
+        let (ok, workers) = split(0..visits.len(), 2, 1 << 20, |_, range| {
             let accepted = !range.contains(&1);
             for i in range {
                 visits[i].fetch_add(1, Ordering::Relaxed);
@@ -258,6 +313,6 @@ mod tests {
         assert!(!ok);
         assert_eq!(workers, 1);
         assert!(visits.into_iter().all(|n| n.into_inner() == 1));
-        assert_eq!(split(0..11, 2, 100, |_| true), (true, 0));
+        assert_eq!(split(0..11, 2, 100, |_, _| true), (true, 0));
     }
 }

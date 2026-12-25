@@ -245,6 +245,8 @@ impl<'a> Parser<'a> {
             }
             let mut function = functions::resolve(record)?;
             let args = function.arguments(x)?;
+            let magnitude = matches!(function.binding, functions::Binding::Base)
+                && function.name.as_str() == "abs";
             self.nodes += args.len();
             if depth > 64 || self.nodes > 512 {
                 return None;
@@ -272,7 +274,7 @@ impl<'a> Parser<'a> {
                 functions::Binding::Base if !function.qualified => self.operator(function.name),
                 _ => {}
             }
-            let args = args
+            let mut args: Vec<Expr> = args
                 .into_iter()
                 .map(|arg| match arg {
                     functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
@@ -281,6 +283,11 @@ impl<'a> Parser<'a> {
                     }
                 })
                 .collect::<Option<_>>()?;
+            // Keep the usual operator and argument checks. Only the base
+            // primitive can use the same sign-bit operation as SIMD.
+            if magnitude && args.len() == 1 {
+                return Some(Expr::Unary("abs".into(), Box::new(args.pop()?)));
+            }
             return Some(Expr::Call(Box::new(function.target), args));
         }
         if let Some((name, qualified, args)) = functions::intrinsic(x) {

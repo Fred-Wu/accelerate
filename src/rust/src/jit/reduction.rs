@@ -1,6 +1,7 @@
 //! Ordered reductions over contiguous double inputs. Two adjacent rows can
 //! share loads and products, but their contributions must enter the running
 //! total in order. With independent columns each lane owns a whole result.
+mod extrema;
 mod ordered;
 mod tiles;
 pub(super) use ordered::Fold;

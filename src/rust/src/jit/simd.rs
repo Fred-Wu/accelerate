@@ -146,7 +146,7 @@ pub(super) fn arithmetic(
         Expr::Element(id, at) => access(*id, at).then_some(0),
         Expr::Call(target, args) => Some(1 + arithmetic(square(target, args)?, sizes, access)?),
         Expr::Unary(op, x)
-            if matches!(op.as_str(), "+" | "-") || (sizes.is_some() && op == "!") =>
+            if matches!(op.as_str(), "+" | "-" | "abs") || (sizes.is_some() && op == "!") =>
         {
             Some(1 + arithmetic(x, sizes.as_deref_mut(), access)?)
         }

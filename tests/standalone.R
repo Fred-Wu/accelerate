@@ -214,8 +214,8 @@ local({
                   c(2L, 4L, 262144L, 196608L, 4L), c(3L, 2L, 349525L, 262144L, 2L),
                   c(4L, 128L, 4096L, 3072L, 32L), c(8L, 2L, 262144L, 163840L, 2L),
                   c(32768L, 2L, 64L, 40L, if (x86) 82L else 130L),
-                  c(32L, 1024L, 96L, 56L, as.integer(ceiling((if (x86) 57 else 97) / blocks$passes))),
-                  c(512L, 256L, 24L, 14L, as.integer(ceiling((if (x86) 15 else 25) / blocks$passes))))
+                  c(32L, 1024L, 96L, 56L, as.integer(ceiling((if (x86) 57 else 97) / blocks$depth))),
+                  c(512L, 256L, 24L, 14L, as.integer(ceiling((if (x86) 15 else 25) / blocks$depth))))
     for (dims in cases) {
         n <- dims[1L]
         p <- dims[2L]

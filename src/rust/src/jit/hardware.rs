@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 pub(crate) struct Tuning {
     pub panel: i64,
     pub passes: i64,
+    pub depth: i64,
     pub columns: i64,
     pub shared_cells: Option<i64>,
     pub stream: i64,
@@ -110,6 +111,9 @@ impl Tuning {
             shared_cells: (l3 > l2 && l3 <= 1 << 30).then_some(capacity(l3, 0) / 64),
             // Bound the working set of strided passes over a row pair.
             passes: (l1 / 1024).clamp(8, 32),
+            // An 8 by 4 tile consumes 96 bytes per pass. Keep its two
+            // input strips below half L1 and each packed panel below half L2.
+            depth: (l1 / 256).min(l2 / 1024).clamp(32, 256),
             // A full column sweep can reuse a vector in L2.
             stream: (l2 / 8).clamp(4096, 32768),
             // A 4 x 4 dot tile streams eight columns.

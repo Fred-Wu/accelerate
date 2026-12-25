@@ -419,7 +419,9 @@ impl Emitter<'_, '_> {
         }
         // When both inputs already stream along the innermost pass,
         // keep the grouped dot products instead of gathering x[k, i].
-        if repeat.is_some_and(|r| r.inner == r.id)
+        // Offset windows use the checked spans and packed product below.
+        if !window
+            && repeat.is_some_and(|r| r.inner == r.id)
             && sources.contains(&Some(Source::PassByRow))
             && sources.contains(&Some(Source::PassByColumn))
             && !sources.contains(&Some(Source::RowByPass))

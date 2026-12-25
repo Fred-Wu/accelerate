@@ -37,7 +37,9 @@ if (mode == "--test") {
     run("test", flags)
     # The development rlib contains this crate and its Rcpp bridge. The
     # staticlib also includes Rust's own runtime and dependency objects.
-    run("build", "--lib", "--frozen", "-j", "2", "--manifest-path", "rust/Cargo.toml")
+    listing <- file.path(target, "accelerate.ll")
+    run("rustc", "--lib", "--frozen", "-j", "2", "--manifest-path", "rust/Cargo.toml",
+        "--", "-Ccodegen-units=1", shQuote(paste0("--emit=llvm-ir=", listing)))
     archive <- file.path(target, "debug", "libaccelerate.rlib")
     symbols <- system2("nm", c("-g", shQuote(archive)), stdout = TRUE, stderr = TRUE)
     stopifnot(is.null(attr(symbols, "status")),
@@ -45,6 +47,22 @@ if (mode == "--test") {
               any(grepl(" T _?accelerate_register_rcpp$", symbols)))
     fatal <- grep("[[:space:]](__imp_)?_?(abort|exit|_exit|_Exit|quick_exit)$|3std7process(5abort|4exit)",
                   symbols, value = TRUE)
+    # Rust instantiates the standard thread destructor in the calling crate.
+    # nm cannot identify the caller. Accept only a direct abort in that
+    # destructor, failing closed on other calls or address references.
+    if (any(grepl("3std7process5abort", fatal, fixed = TRUE))) {
+        ir <- readLines(listing, warn = FALSE)
+        refs <- grep("3std7process5abort", ir, fixed = TRUE)
+        refs <- refs[!startsWith(ir[refs], "declare ")]
+        functions <- grep("^define ", ir)
+        owners <- findInterval(refs, functions)
+        if (length(refs) && all(owners > 0L) &&
+            all(grepl("^ +(call|invoke) void @[^ ]+3std7process5abort[(][)]", ir[refs])) &&
+            all(grepl("3std6thread(9lifecycle|6scoped).*6PacketbE.*4Drop4dropC",
+                      ir[functions[owners]]))) {
+            fatal <- fatal[!grepl("3std7process5abort", fatal, fixed = TRUE)]
+        }
+    }
     if (length(fatal))
         stop("Process termination in package code\n", paste(fatal, collapse = "\n"))
 } else {

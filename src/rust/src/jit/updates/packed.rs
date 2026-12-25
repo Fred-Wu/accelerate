@@ -1,6 +1,8 @@
 //! A checked rank-k update, including the rectangular part of a triangular
 //! sweep. Pack strided inputs once, then reuse them across output columns.
 //! The generated loop retains the bounds, dependence and exit-state proofs.
+mod products;
+
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
 use crate::jit::{AbiParam, Run, parallel};
 use cranelift_codegen::ir::Signature;
@@ -16,6 +18,11 @@ const SKIP_ZERO: usize = 4;
 const TRANSPOSE_X: usize = 8;
 const TRANSPOSE_Y: usize = 16;
 const FUSE: usize = 32;
+const UPPER: usize = 64;
+const LOWER: usize = 128;
+const MIRROR: usize = 256;
+const RESET: usize = 512;
+const SYMMETRIC: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -23,6 +30,7 @@ pub(super) struct Product {
     x: usize,
     y: usize,
     flags: usize,
+    seed: Option<f64>,
 }
 
 impl Update<'_> {
@@ -74,6 +82,7 @@ impl Update<'_> {
             x: x?,
             y: y?,
             flags,
+            seed: None,
         })
     }
 }
@@ -153,11 +162,18 @@ impl Emitter<'_, '_> {
         if self.arithmetic.fuse() {
             flags |= FUSE;
         }
+        if product.seed.is_some() {
+            flags |= RESET;
+        }
+        let seed = self
+            .b
+            .ins()
+            .iconst(I64, product.seed.unwrap_or_default().to_bits() as i64);
         let [dst, x, y, flags] =
             [product.dst, product.x, product.y, flags].map(|v| self.b.ins().iconst(I64, v as i64));
         let args = [
             self.run, dst, x, y, flags, rows.start, rows.end, cols.start, cols.end, pass.start,
-            pass.end,
+            pass.end, seed,
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -189,34 +205,80 @@ impl Matrix {
     }
 }
 
-struct Panel {
-    tiles: AtomicU64,
+#[derive(Clone, Copy)]
+struct Panel<'a> {
+    tiles: &'a AtomicU64,
     dst: Matrix,
     x: Matrix,
     y: Matrix,
     flags: usize,
+    seed: Option<f64>,
 }
 
 const ROWS: usize = 8;
 const COLS: usize = 4;
-const DEPTH: usize = 32;
 
-impl Panel {
+impl Panel<'_> {
+    // Compile the same register loop at the native vector width. The
+    // scalar remainder and guarded columns keep the same zero checks.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "fma")]
-    unsafe fn fused_chunk(
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn avx2<const N: usize, const FMA: bool>(
         &self,
-        rows: Range<usize>,
-        cols: Range<usize>,
-        passes: Range<usize>,
-    ) -> bool {
-        self.chunk(rows, cols, passes)
+        sums: [[f64; ROWS]; N],
+        a: &[[f64; ROWS]],
+        b: &[[f64; N]],
+    ) -> [[f64; ROWS]; N] {
+        self.accumulate::<N, FMA>(sums, a, b)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn avx512<const N: usize, const FMA: bool>(
+        &self,
+        sums: [[f64; ROWS]; N],
+        a: &[[f64; ROWS]],
+        b: &[[f64; N]],
+    ) -> [[f64; ROWS]; N] {
+        self.accumulate::<N, FMA>(sums, a, b)
+    }
+
+    #[inline(always)]
+    fn kernel<const N: usize, const FMA: bool>(
+        &self,
+        sums: [[f64; ROWS]; N],
+        a: &[[f64; ROWS]],
+        b: &[[f64; N]],
+    ) -> [[f64; ROWS]; N] {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: each check includes OS support for the register state.
+        unsafe {
+            if std::is_x86_feature_detected!("avx512f") {
+                return self.avx512::<N, FMA>(sums, a, b);
+            }
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                return self.avx2::<N, FMA>(sums, a, b);
+            }
+        }
+        self.accumulate::<N, FMA>(sums, a, b)
     }
 
     #[inline(always)]
     fn chunk(&self, rows: Range<usize>, cols: Range<usize>, passes: Range<usize>) -> bool {
-        let k = passes.len();
-        let index = |p| {
+        let rows = if self.flags & UPPER != 0 {
+            rows.start..rows.end.min(cols.end)
+        } else if self.flags & LOWER != 0 {
+            rows.start.max(cols.start)..rows.end
+        } else {
+            rows
+        };
+        if rows.is_empty() {
+            return true;
+        }
+        let symmetric = self.flags & SYMMETRIC != 0;
+        let k = passes.len() << usize::from(symmetric);
+        let index = |p: usize| {
+            let p = p >> usize::from(symmetric);
             if self.flags & REVERSE != 0 {
                 passes.end - 1 - p
             } else {
@@ -226,8 +288,13 @@ impl Panel {
         // Keep dense columns together even when skipped pivots separate
         // them. A mixed column visits only its nonzero passes in R order.
         let mut full = Vec::with_capacity(cols.len() / COLS);
+        let mut packed = Vec::with_capacity(cols.len() / COLS * k);
         let signed = |p, j| {
-            let value = self.y.get(index(p), j);
+            let value = if symmetric && p % 2 == 1 {
+                self.x.get(j, index(p))
+            } else {
+                self.y.get(index(p), j)
+            };
             if self.flags & SUB != 0 { -value } else { value }
         };
         let mut mixed = Vec::new();
@@ -247,11 +314,8 @@ impl Panel {
             group[width] = j;
             width += 1;
             if width == COLS {
-                let mut b = [[0.; COLS]; DEPTH];
-                for (p, row) in b.iter_mut().take(k).enumerate() {
-                    *row = group.map(|j| signed(p, j));
-                }
-                full.push((group, b));
+                packed.extend((0..k).map(|p| group.map(|j| signed(p, j))));
+                full.push(group);
                 width = 0;
             }
         }
@@ -259,44 +323,62 @@ impl Panel {
         if full.is_empty() && mixed.is_empty() {
             return true;
         }
-        self.tiles.fetch_add(
-            (rows.len().div_ceil(ROWS) * (full.len() + mixed.len())) as u64,
-            Ordering::Relaxed,
-        );
-        let mut a = [[0.; ROWS]; DEPTH];
+        let mut a = vec![[0.; ROWS]; k];
+        let singles: Vec<_> = mixed
+            .iter()
+            .map(|&j| {
+                let b: Vec<_> = (0..k).map(|p| [signed(p, j)]).collect();
+                (j, b)
+            })
+            .collect();
+        let mut tiles = 0;
         for i in (rows.clone()).step_by(ROWS) {
             let take = (rows.end - i).min(ROWS);
-            for (p, row) in a.iter_mut().take(k).enumerate() {
+            for (p, row) in a.iter_mut().enumerate() {
                 let pivot = index(p);
                 for (r, v) in row.iter_mut().take(take).enumerate() {
-                    *v = self.x.get(i + r, pivot);
+                    *v = if symmetric && p % 2 == 1 {
+                        self.y.get(pivot, i + r)
+                    } else {
+                        self.x.get(i + r, pivot)
+                    };
                 }
             }
-            for (columns, b) in &full {
-                let ok = if take == ROWS {
-                    self.tile(i, ROWS, *columns, &a[..k], &b[..k])
+            for (&columns, b) in full.iter().zip(packed.chunks_exact(k)) {
+                if self.flags & UPPER != 0 && i > columns[COLS - 1]
+                    || self.flags & LOWER != 0 && i + take <= columns[0]
+                {
+                    continue;
+                }
+                tiles += 1;
+                let whole = take == ROWS
+                    && (self.flags & UPPER == 0 || i + ROWS <= columns[0] + 1)
+                    && (self.flags & LOWER == 0 || i >= columns[COLS - 1]);
+                let ok = if whole {
+                    self.tile::<COLS, true>(i, ROWS, columns, &a, b)
                 } else {
-                    self.tile(i, take, *columns, &a[..k], &b[..k])
+                    self.tile::<COLS, false>(i, take, columns, &a, b)
                 };
                 if !ok {
                     return false;
                 }
             }
-            for &j in &mixed {
-                let mut b = [[0.]; DEPTH];
-                for (p, row) in b.iter_mut().take(k).enumerate() {
-                    row[0] = signed(p, j);
+            for (j, b) in &singles {
+                if self.flags & UPPER != 0 && i > *j || self.flags & LOWER != 0 && i + take <= *j {
+                    continue;
                 }
-                if !self.tile(i, take, [j], &a[..k], &b[..k]) {
+                tiles += 1;
+                if !self.tile::<1, false>(i, take, [*j], &a, b) {
                     return false;
                 }
             }
         }
+        self.tiles.fetch_add(tiles, Ordering::Relaxed);
         true
     }
 
     #[inline(always)]
-    fn tile<const N: usize>(
+    fn tile<const N: usize, const WHOLE: bool>(
         &self,
         i: usize,
         take: usize,
@@ -304,26 +386,55 @@ impl Panel {
         a: &[[f64; ROWS]],
         b: &[[f64; N]],
     ) -> bool {
-        let mut sums = [[0.; ROWS]; N];
-        for (sum, j) in sums.iter_mut().zip(cols) {
-            // SAFETY: each job owns distinct columns and copies only
-            // the valid rows, including the partial tile at the edge.
-            unsafe {
-                std::ptr::copy_nonoverlapping(self.dst.at(i, j), sum.as_mut_ptr(), take);
+        // A mirrored store belongs to the job that owns the original cell.
+        // Never read or write the other half as an independent destination.
+        let ranges = cols.map(|j| {
+            if WHOLE {
+                0..ROWS
+            } else if self.flags & UPPER != 0 {
+                0..take.min((j + 1).saturating_sub(i))
+            } else if self.flags & LOWER != 0 {
+                take.min(j.saturating_sub(i))..take
+            } else {
+                0..take
+            }
+        });
+        let mut sums = [[self.seed.unwrap_or_default(); ROWS]; N];
+        if self.seed.is_none() {
+            for ((sum, j), r) in sums.iter_mut().zip(cols).zip(&ranges) {
+                if !r.is_empty() {
+                    // SAFETY: only the checked portion owned by this job.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.dst.at(i + r.start, j),
+                            sum[r.clone()].as_mut_ptr(),
+                            r.len(),
+                        );
+                    }
+                }
             }
         }
         let sums = if self.flags & FUSE != 0 {
-            self.accumulate::<N, true>(sums, a, b)
+            self.kernel::<N, true>(sums, a, b)
         } else {
-            self.accumulate::<N, false>(sums, a, b)
+            self.kernel::<N, false>(sums, a, b)
         };
-        for (sum, j) in sums.iter().zip(cols) {
-            if sum[..take].iter().fold(false, |bad, x| bad | x.is_nan()) {
+        for ((sum, j), r) in sums.iter().zip(cols).zip(ranges) {
+            if r.is_empty() {
+                continue;
+            }
+            let sum = &sum[r.clone()];
+            if sum.iter().fold(false, |bad, x| bad | x.is_nan()) {
                 return false;
             }
             // SAFETY: same exclusive rectangle as the initial load.
             unsafe {
-                std::ptr::copy_nonoverlapping(sum.as_ptr(), self.dst.at(i, j), take);
+                std::ptr::copy_nonoverlapping(sum.as_ptr(), self.dst.at(i + r.start, j), r.len());
+                if self.flags & MIRROR != 0 {
+                    for (row, &value) in r.zip(sum) {
+                        self.dst.at(j, i + row).write(value);
+                    }
+                }
             }
         }
         true
@@ -370,6 +481,7 @@ unsafe extern "C" fn apply(
     right: usize,
     start: usize,
     end: usize,
+    seed: u64,
 ) -> usize {
     let matrix = |id, transpose| {
         let slot = unsafe { &*run.slots.add(id) };
@@ -383,47 +495,72 @@ unsafe extern "C" fn apply(
             col: strides[1],
         }
     };
+    let tiles = AtomicU64::new(0);
     let panel = Panel {
-        tiles: AtomicU64::new(0),
+        seed: None,
+        tiles: &tiles,
         flags,
         dst: matrix(dst, false),
         x: matrix(x, flags & TRANSPOSE_X != 0),
         y: matrix(y, flags & TRANSPOSE_Y != 0),
     };
     let width = HOST.columns.clamp(64, 256) as usize;
-    let depth = HOST.passes as usize;
-    for p in (start..end).step_by(depth) {
-        let limit = (p + depth).min(end);
-        let passes = if flags & REVERSE != 0 {
-            (end - (limit - start))..(end - (p - start))
-        } else {
-            p..limit
-        };
-        let columns = 1024.max(width * run.threads);
-        for first in (left..right).step_by(columns) {
-            let last = (first + columns).min(right);
-            for i in (top..bottom).step_by(2048) {
-                let stop = (i + 2048).min(bottom);
-                let cost = (stop - i) * (last - first) * passes.len();
-                let (ok, workers) = parallel::split(first..last, run.threads, cost, |cols| {
-                    (cols.clone()).step_by(width).all(|j| {
-                        let range = j..(j + width).min(cols.end);
-                        #[cfg(target_arch = "x86_64")]
-                        if flags & FUSE != 0 {
-                            // SAFETY: Arithmetic::fuse checks CPU and OS support.
-                            return unsafe { panel.fused_chunk(i..stop, range, passes.clone()) };
+    let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
+    let depth = HOST.depth as usize / terms;
+    let columns = 1024.max(width * run.threads);
+    let triangular = flags & (UPPER | LOWER) != 0;
+    for first in (left..right).step_by(columns) {
+        let last = (first + columns).min(right);
+        // Bound the interval between polls. Reuse the same scoped workers
+        // across depth panels when the whole batch fits the work budget.
+        let budget = 64 * 1024 * 1024 * run.threads / (last - first) / terms;
+        let height = (budget / depth.min(end - start)).clamp(64, 2048);
+        for i in (top..bottom).step_by(height) {
+            let stop = (i + height).min(bottom);
+            let batch = (budget / (stop - i) / depth).max(1) * depth;
+            for base in (start..end).step_by(batch) {
+                let finish = (base + batch).min(end);
+                let cost = (stop - i) * (last - first) * (finish - base) * terms;
+                let centre = if triangular {
+                    first + (last - first).div_ceil(2)
+                } else {
+                    last
+                };
+                let (ok, workers) = parallel::split(first..centre, run.threads, cost, |_, cols| {
+                    // A short column and its long counterpart have roughly
+                    // the same combined cost everywhere in a triangle.
+                    let opposite =
+                        (first + last - cols.end).max(centre)..(first + last - cols.start);
+                    let mut panel = panel;
+                    for p in (base..finish).step_by(depth) {
+                        let limit = (p + depth).min(finish);
+                        let passes = if flags & REVERSE != 0 {
+                            (end - (limit - start))..(end - (p - start))
+                        } else {
+                            p..limit
+                        };
+                        panel.seed =
+                            (p == start && flags & RESET != 0).then_some(f64::from_bits(seed));
+                        panel.flags = if limit == end { flags } else { flags & !MIRROR };
+                        for span in [cols.clone(), opposite.clone()] {
+                            for j in (span.clone()).step_by(width) {
+                                let range = j..(j + width).min(span.end);
+                                if !panel.chunk(i..stop, range, passes.clone()) {
+                                    return false;
+                                }
+                            }
                         }
-                        panel.chunk(i..stop, range, passes.clone())
-                    })
+                    }
+                    true
                 });
                 run.counts.workers += workers as u64;
-                run.counts.packed_panels += 1;
+                run.counts.packed_panels += (finish - base).div_ceil(depth) as u64;
                 if !ok || !run.poll() {
                     return 0;
                 }
             }
         }
     }
-    run.counts.packed_tiles += panel.tiles.into_inner();
+    run.counts.packed_tiles += tiles.into_inner();
     1
 }

@@ -64,7 +64,14 @@ impl Emitter<'_, '_> {
         // once lets the body dominate normal exits, including its writes.
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
-        let emit = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
+        let emit = |this: &mut Self| {
+            let ordinary = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
+            if let Some(nest) = this.product_nest(id, sequence, body) {
+                this.run_product(nest, start, ordinary)
+            } else {
+                ordinary(this)
+            }
+        };
         let body = std::slice::from_ref(body);
         match items {
             Items::Indices {
@@ -174,6 +181,10 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
+        } else if let Items::Indices { first, stride, .. } = items
+            && let Some(plan) = self.extremum(id, body)
+        {
+            Some(self.extremum_prefix(plan, first, stride, start, len)?)
         } else if !matches!(items, Items::Indices { .. })
             && let Some(pairs) =
                 self.paired_body(id, std::slice::from_ref(body), Some((items, start)))

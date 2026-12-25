@@ -1,0 +1,112 @@
+library(accelerate)
+
+local({
+    saved <- options(accelerate.threads = 2L, accelerate.fastmath = FALSE)
+    on.exit(options(saved))
+    same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
+    stats <- function(g) Reduce(`+`, accelerate:::loop_stats(g))
+    paired <- R.version$arch %in% c("aarch64", "arm64", "x86_64")
+    magnitude <- function(x, s) {
+        for (i in seq_along(x)) s <- s + abs(x[i])
+        list(s, i)
+    }
+    g <- accelerate(magnitude)
+    x <- c(-0, -1.5, 0.25, 1e16, rep(0.5, 29L))
+    stopifnot(same(g(x, -1), magnitude(x, -1)), (stats(g)["simd_elements"] > 0) == paired)
+    f <- accelerate(function(x) abs(x))
+    for (v in list(c(-1L, 0L, 2L), c(TRUE, FALSE), c(0, -0, -Inf, Inf), c(NA, -1, NaN)))
+        stopifnot(same(f(v), abs(v)))
+    masked <- local({
+        abs <- function(x) x + 1
+        accelerate(function(x) {
+            s <- 0
+            for (i in seq_along(x)) s <- s + abs(x[i])
+            s
+        })
+    })
+    stopifnot(masked(rep(-3, 17L)) == -34)
+
+    maximum <- function(x, j, a, b) {
+        for (i in a:b) if (abs(x[i]) > abs(x[j])) j <- i
+        list(j, i)
+    }
+    peak <- accelerate(maximum)
+    z <- c(1, -2, 3, rep(1, 9L), -9, 9, rep(3, 20L), -10)
+    for (a in c(1L, 3L, 15L, 34L))
+        for (b in c(2L, 17L, 32L, 35L))
+            for (j in c(1L, 14L, 35L))
+                stopifnot(same(peak(z, j, a, b), maximum(z, j, a, b)))
+    stopifnot(stats(peak)["retries"] == 0, (stats(peak)["simd_elements"] > 0) == paired)
+    bad <- z
+    bad[8L] <- NA_real_
+    stopifnot(inherits(try(peak(bad, 1L, 1L, 32L), silent = TRUE), "try-error"),
+              same(peak(z, 1L, 1L, 32L), list(13L, 32L)))
+    minimum <- function(x, k) {
+        p <- k
+        for (i in k:nrow(x)) if (x[p, k] > x[i, k]) p <- i
+        list(p, i)
+    }
+    low <- accelerate(minimum)
+    m <- unname(cbind(z, -z))
+    for (k in 1:2) stopifnot(same(low(m, k), minimum(m, k)))
+    stopifnot(stats(low)["retries"] == 0, (stats(low)["simd_elements"] > 0) == paired)
+
+    # Use exact sums so changes to the seed, partition ends and counter
+    # are visible independently of the permitted arithmetic ordering.
+    v <- rep_len(c(-3, -2, 1, 0), 2097161L)
+    ref <- list(11 + sum(abs(v)), length(v))
+    for (mode in list(FALSE, "fma")) {
+        options(accelerate.fastmath = mode)
+        stopifnot(same(g(v, 11), ref), stats(g)["workers"] == 0)
+    }
+    options(accelerate.fastmath = TRUE)
+    # Indexed work and sums can use workers even on scalar-only hosts.
+    control <- accelerate(function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + 1
+        x
+    })
+    invisible(control(v))
+    parallel <- stats(control)["workers"] > 0
+    stopifnot(same(g(v, 11), ref), (stats(g)["workers"] > 0) == parallel,
+              stats(g)["retries"] == 0)
+    square <- accelerate(function(x) {
+        s <- 5
+        for (v in x) s <- v^2 + s
+        list(s, v)
+    })
+    stopifnot(same(square(v), list(5 + sum(v^2), v[length(v)])),
+              (stats(square)["workers"] > 0) == parallel, stats(square)["retries"] == 0)
+    signed <- accelerate(function(x) {
+        s <- -0
+        for (i in length(x):1L) s <- s + x[i]
+        list(s, i)
+    })
+    stopifnot(same(signed(rep(-0, length(v))), list(-0, 1L)))
+    v[100L] <- NA_real_
+    stopifnot(same(g(v, 11), magnitude(v, 11)), stats(g)["retries"] == 1)
+    v[100L] <- 0
+    stopifnot(same(g(v, 11), ref))
+    # is.nan on a double calls R even when nested inside a selector.
+    select <- accelerate(function(x, v, n) {
+        s <- 0
+        for (i in seq_len(n)) s <- s + x[is.nan(v) + 1L]
+        s
+    })
+    store <- accelerate(function(x, v) {
+        for (i in seq_len(nrow(x))) x[i, is.nan(v) + 1L] <- x[i, is.nan(v) + 1L] + 1
+        x
+    })
+    n <- 1048581L
+    values <- c(1, 2)
+    stopifnot(select(values, 1, n) == n, stats(select)["workers"] == 0,
+              all(store(matrix(0, n, 2L), 1)[, 1L] == 1), stats(store)["workers"] == 0,
+              stats(select)["runs"] == 1, stats(store)["runs"] == 1)
+    dependent <- accelerate(function(x) {
+        s <- 1
+        for (i in seq_along(x)) s <- s + x[s]
+        s
+    })
+    zeros <- numeric(length(v))
+    stopifnot(dependent(zeros) == 1, stats(dependent)["workers"] == 0,
+              stats(dependent)["runs"] == 1)
+})

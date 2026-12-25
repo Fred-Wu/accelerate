@@ -33,6 +33,62 @@ local({
         for (i in seq_along(x)) y[i] <- x[i] * y[i] + 1
         y
     }
+    absolute <- function(x) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + abs(x[i])
+        s
+    }
+    dot <- function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i] * y[i]
+        s
+    }
+    peak <- function(x) {
+        j <- 1L
+        for (i in seq_along(x)) if (abs(x[i]) > abs(x[j])) j <- i
+        j
+    }
+    norm <- function(x) {
+        scale <- 0
+        ssq <- 1
+        for (i in seq_along(x)) {
+            v <- abs(x[i])
+            if (v != 0) {
+                if (scale < v) {
+                    ssq <- 1 + ssq * (scale / v)^2
+                    scale <- v
+                } else ssq <- ssq + (v / scale)^2
+            }
+        }
+        scale * sqrt(ssq)
+    }
+    gram <- function(a, x) {
+        for (j in seq_len(ncol(x)))
+            for (i in seq_len(j)) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[k, i] * x[k, j]
+                a[i, j] <- s
+                a[j, i] <- s
+            }
+        a
+    }
+    symmetric <- function(a, x, y) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(j)) {
+                s <- 0
+                for (k in seq_len(nrow(x)))
+                    s <- s + x[k, i] * y[k, j] + y[k, i] * x[k, j]
+                a[i, j] <- s
+                a[j, i] <- s
+            }
+        a
+    }
+    triangle <- function(a, x) {
+        for (k in seq_len(nrow(x)))
+            for (j in seq_len(ncol(x)))
+                for (i in j:ncol(x)) a[i, j] <- a[i, j] + x[k, i] * x[k, j]
+        a
+    }
     project <- function(a, x) {
         for (j in seq_len(ncol(a))) {
             s <- 0
@@ -68,11 +124,22 @@ local({
     l[lower.tri(l)] <- rnorm(n * (n - 1L) / 2L) / n
     m <- matrix(rnorm(n * n), n)
     z <- diag(n)
+    product <- crossprod(m)
+    xy <- crossprod(m, l)
+    half <- z + product
+    half[upper.tri(half)] <- 0
     for (mode in list(FALSE, "fma", TRUE)) {
         options(accelerate.fastmath = mode)
         print(rbind(
             measure("element-wise", function(x, y) x * y + 1, x * y + 1, x, y),
             measure("indexed", indexed, x * y + 1, x, y),
+            measure("absolute sum", absolute, sum(abs(x)), x),
+            measure("dot product", dot, sum(x * y), x, y),
+            measure("max index", peak, which.max(abs(x)), x),
+            measure("scaled norm", norm, sqrt(sum(x * x)), x),
+            measure("Gram matrix", gram, product, z, m),
+            measure("symmetric sum", symmetric, xy + t(xy), z, m, l),
+            measure("lower update", triangle, half, z, m),
             measure("projection", project, a - v %*% crossprod(v, a), a, v),
             measure("panel", update, z - m %*% l, z, m, l),
             measure("triangular", lower, forwardsolve(l, z), l, z)

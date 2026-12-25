@@ -199,7 +199,7 @@ pub fn compile(
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
-    let indexed = parallel::Indexed::inspect(&program.body);
+    let indexed = parallel::Indexed::inspect(&program.body, arithmetic, slots);
     emitter.split_range = indexed.is_some();
     let output_kind = if access.is_empty() {
         emitter.statement(&program.body, None)?;
@@ -886,12 +886,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 number
             }
-            Expr::Call(target, args) if self.lane_mask.is_some() => {
+            Expr::Call(target, args) if simd::square(target, args).is_some() => {
                 // Base R_pow(x, 2) multiplies the base by itself.
                 let base = self.expr(simd::square(target, args)?)?;
                 self.binary("*", Number(base.0, DOUBLE), base)?
             }
-            Expr::Call(target, args) => self.call(target, args)?,
+            Expr::Call(target, args) if self.lane_mask.is_none() => self.call(target, args)?,
+            Expr::Call(..) => return None,
             Expr::Stat(call) => self.stat(call)?,
             Expr::Helper(id, args) => self.helper(*id, args, allow_missing)?,
             Expr::Unary(op, arg) if op.starts_with("is.") => self.predicate(op, arg)?,
@@ -900,6 +901,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let k = kind.max(INTEGER);
                 match op.as_str() {
                     "+" => Number(x, k),
+                    "abs" => {
+                        let v = self.b.ins().fabs(x);
+                        self.checked(v, k)
+                    }
                     "-" => {
                         let v = self.b.ins().fneg(x);
                         self.checked(v, k)
