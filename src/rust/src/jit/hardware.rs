@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 pub(crate) struct Tuning {
     pub panel: i64,
     pub passes: i64,
+    pub columns: i64,
+    pub shared_cells: Option<i64>,
     pub stream: i64,
     pub dots: i64,
     pub revisit: i64,
@@ -12,16 +14,82 @@ pub(crate) struct Tuning {
 }
 
 pub(crate) static HOST: LazyLock<Tuning> = LazyLock::new(|| {
-    unsafe extern "C" {
-        fn accelerate_cache_bytes(level: i32) -> i64;
-    }
-    // SAFETY: the C shim returns byte counts only and never calls R.
-    let (l1, l2) = unsafe { (accelerate_cache_bytes(1), accelerate_cache_bytes(2)) };
-    Tuning::new(l1, l2)
+    let [l1, l2, l3] = cache_sizes();
+    Tuning::new(l1, l2, l3)
 });
 
+#[cfg(target_os = "macos")]
+fn cache_sizes() -> [i64; 3] {
+    [c"hw.l1dcachesize", c"hw.l2cachesize", c"hw.l3cachesize"].map(|key| {
+        let mut bytes = 0u64;
+        let mut size = size_of::<u64>();
+        // SAFETY: the key is NUL terminated and the output buffer has
+        // the supplied capacity. A null new value makes this a read.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                key.as_ptr(),
+                (&raw mut bytes).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 { bytes as i64 } else { 0 }
+    })
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn cache_sizes() -> [i64; 3] {
+    [
+        libc::_SC_LEVEL1_DCACHE_SIZE,
+        libc::_SC_LEVEL2_CACHE_SIZE,
+        libc::_SC_LEVEL3_CACHE_SIZE,
+    ]
+    // SAFETY: sysconf takes only a platform-defined integer selector.
+    .map(|key| unsafe { libc::sysconf(key) })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn cache_sizes() -> [i64; 3] {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    let mut sizes = [0; 3];
+    // Use the extended deterministic cache leaf on AMD.
+    let leaf = if __cpuid(0x8000_0000).eax >= 0x8000_001d {
+        0x8000_001d
+    } else if __cpuid(0).eax >= 4 {
+        4
+    } else {
+        return sizes;
+    };
+    for index in 0..32 {
+        let info = __cpuid_count(leaf, index);
+        let level = (info.eax >> 5) & 7;
+        match info.eax & 31 {
+            0 => break,
+            1 | 3 if (1..=3).contains(&level) && info.ecx < 1 << 20 => {
+                let line = (info.ebx & 4095) + 1;
+                let partitions = ((info.ebx >> 12) & 1023) + 1;
+                let ways = (info.ebx >> 22) + 1;
+                sizes[level as usize - 1] =
+                    i64::from(line * partitions) * i64::from(ways) * i64::from(info.ecx + 1);
+            }
+            _ => {}
+        }
+    }
+    sizes
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu"),
+    all(windows, target_arch = "x86_64")
+)))]
+fn cache_sizes() -> [i64; 3] {
+    [0; 3]
+}
+
 impl Tuning {
-    fn new(l1: i64, l2: i64) -> Self {
+    fn new(l1: i64, l2: i64, l3: i64) -> Self {
         // Reduce irregular or shared cache reports to conservative powers
         // of two. Unknown sizes preserve the portable traversal.
         let capacity = |bytes: i64, default: i64| {
@@ -33,9 +101,13 @@ impl Tuning {
         };
         let l1 = capacity(l1, 65536);
         let l2 = capacity(l2, 1 << 20);
+        let panel = (l1 / 64).clamp(128, 512);
         Self {
-            // Four destination columns and room for the inputs.
-            panel: (l1 / 64).clamp(128, 512),
+            panel,
+            // Reserve one quarter of L2 for output and one eighth of
+            // shared L3 for the pass input. A missing L3 adds no cap.
+            columns: (l2 / (32 * panel)).clamp(16, 512),
+            shared_cells: (l3 > l2 && l3 <= 1 << 30).then(|| capacity(l3, 0) / 64),
             // Bound the working set of strided passes over a row pair.
             passes: (l1 / 1024).clamp(8, 32),
             // A full column sweep can reuse a vector in L2.
@@ -54,8 +126,13 @@ mod tests {
     use super::*;
     #[test]
     fn cache_budgets() {
-        let small = Tuning::new(16384, 131072);
+        let small = Tuning::new(16384, 131072, 0);
         assert_eq!(small.passes, 16);
+        assert_eq!((small.columns, small.shared_cells), (16, None));
+        let shared = Tuning::new(32768, 1 << 20, 12 << 20);
+        assert_eq!((shared.columns, shared.shared_cells), (64, Some(131072)));
+        assert_eq!(Tuning::new(32768, 1 << 20, 1 << 20).shared_cells, None);
+        assert_eq!(Tuning::new(8192, 1 << 28, i64::MAX).columns, 512);
         assert_eq!(
             (
                 small.panel,
@@ -66,10 +143,11 @@ mod tests {
             ),
             (256, 16384, 256, 1024, 16)
         );
-        assert_eq!(Tuning::new(49152, 0).dots, 512);
-        assert_eq!(Tuning::new(131072, 1 << 24).dots, 2048);
-        let unknown = Tuning::new(-1, i64::MAX);
+        assert_eq!(Tuning::new(49152, 0, 0).dots, 512);
+        assert_eq!(Tuning::new(131072, 1 << 24, 0).dots, 2048);
+        let unknown = Tuning::new(-1, i64::MAX, i64::MAX);
         assert_eq!(unknown.passes, 32);
+        assert_eq!((unknown.columns, unknown.shared_cells), (64, None));
         assert_eq!(
             (
                 unknown.panel,

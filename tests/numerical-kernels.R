@@ -20,6 +20,54 @@ local({
         }
     }
 
+    # Reuse one kernel across disjoint and overlapping panels of one matrix.
+    # The final saved element and all three counters remain visible in R.
+    panel <- function(a, lo, hi, top, left, right) {
+        for (k in lo:hi)
+            for (j in left:right) {
+                u <- a[k, j]
+                for (i in top:nrow(a)) a[i, j] <- a[i, j] - a[i, k] * u
+            }
+        list(a, u, i, j, k)
+    }
+    a <- matrix(sin(seq_len(65L^2)) / 7, 65L)
+    saved <- a[, ]
+    g <- accelerate(panel)
+    for (bounds in list(c(2L, 9L, 10L, 10L, 18L), c(2L, 9L, 9L, 10L, 18L),
+                        c(2L, 9L, 10L, 9L, 18L), c(9L, 2L, 10L, 10L, 18L),
+                        c(2L, 9L, 10L, 18L, 10L), c(2L, 8L, 10L, 10L, 18L),
+                        c(3L, 43L, 45L, 46L, 64L))) {
+        args <- c(list(a), as.list(bounds))
+        before <- stats(g)[[1L]]
+        stopifnot(same(do.call(g, args), do.call(panel, args)), same(a, saved))
+        delta <- stats(g)[[1L]] - before
+        tiled <- bounds[2L] - bounds[1L] >= 7L && bounds[5L] > bounds[4L] &&
+            min(bounds[3:4]) > bounds[2L]
+        stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                  (delta["reduction_tiles"] > 0) == (paired && tiled))
+    }
+    bad <- a
+    bad[63L, 41L] <- NA_real_
+    before <- stats(g)[[1L]]
+    stopifnot(same(g(bad, 3L, 43L, 45L, 46L, 64L), panel(bad, 3L, 43L, 45L, 46L, 64L)),
+              stats(g)[[1L]]["retries"] == 1,
+              stats(g)[[1L]]["reduction_tiles"] == before["reduction_tiles"],
+              same(g(a, 3L, 43L, 45L, 46L, 64L), panel(a, 3L, 43L, 45L, 46L, 64L)),
+              stats(g)[[1L]]["kernels"] == 1)
+
+    # Both transposed inputs share the destination. The pass interval
+    # lies above the output indices. Columns end in a partial group.
+    transposed <- check(function(a, start) {
+        for (i in 2:20)
+            for (k in seq.int(start, 40L, by = 1L))
+                for (j in 4:18) a[i, j] <- a[i, j] + a[k, i] * a[j, k]
+        list(a, i, j, k)
+    })
+    for (start in c(21L, 20L, 22L)) {
+        s <- transposed(a, start)
+        stopifnot((s["reduction_tiles"] > 0) == (paired && start > 20L))
+    }
+
     # Back substitution updates a shrinking prefix across independent columns.
     upper <- function(a, b, first, last) {
         n <- nrow(a)

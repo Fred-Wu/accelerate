@@ -65,7 +65,7 @@ local({
     before <- accelerate:::loop_stats(g)[[1L]]
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
         stopifnot(before["simd_elements"] == 1024 * 7 * 8,
-                  before["reduction_tiles"] == 512)
+                  before["reduction_tiles"] == if (R.version$arch == "x86_64") 512 else 128)
     result <- limited(run, 200000L)
     stopifnot(inherits(result, "error"),
               conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),

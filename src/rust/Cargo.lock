@@ -13,6 +13,7 @@ dependencies = [
  "cranelift-module",
  "extendr-api",
  "extendr-ffi",
+ "libc",
  "windows-sys 0.61.2",
 ]
 

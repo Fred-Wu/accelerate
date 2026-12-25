@@ -5,7 +5,6 @@ fn main() {
         println!("cargo:rerun-if-env-changed={var}");
     }
     println!("cargo:rerun-if-changed=src/rcpp.cpp");
-    println!("cargo:rerun-if-changed=src/cache.cpp");
     let rscript = std::env::var_os("R_HOME")
         .map(|home| std::path::PathBuf::from(home).join("bin").join("Rscript"))
         .unwrap_or_else(|| "Rscript".into());
@@ -45,8 +44,7 @@ fn main() {
         .include(r)
         .flag("-isystem")
         .flag(rcpp)
-        .file("src/rcpp.cpp")
-        .file("src/cache.cpp");
+        .file("src/rcpp.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         // cc defaults to the installed SDK version, which can exceed the
         // deployment target of both the Rust archive and R's linker.

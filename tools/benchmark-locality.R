@@ -129,6 +129,15 @@ kj <- function(a, x, y) {
     a
 }
 
+update_panel <- function(a, lo, hi) {
+    for (k in lo:hi)
+        for (j in (hi + 1L):ncol(a)) {
+            u <- a[k, j]
+            for (i in (hi + 1L):nrow(a)) a[i, j] <- a[i, j] - a[i, k] * u
+        }
+    a
+}
+
 ki <- function(a, x, y) {
     for (i in seq_len(nrow(a)))
         for (k in seq_len(nrow(x)))
@@ -355,6 +364,8 @@ print(rbind(
     measure("project", project, tall, tall[, 1L]),
     measure("y[j, k]", jk, a, x, y),
     measure("y[k, j]", kj, a, x, t(y)),
+    measure("square product", kj, panel, t(input), input),
+    measure("in-place panel", update_panel, panel, 1L, 32L),
     measure("x[k, i]", ki, a, t(x), t(y)),
     measure("broadcast", broadcast, panel, input),
     measure("descending", descending, panel, t(input), input),

@@ -364,7 +364,10 @@ local({
         before <- counts(g)
         stopifnot(equal(g(a, a, x, y, 11L, passes), repeat_cells(a, a, x, y, 11L, passes)))
         delta <- counts(g) - before
-        tiles <- if (passes < 8L) 0 else if (passes == m) 10 else 5
+        # Holding the second matrix across passes leaves room for four
+        # rows on Arm and two on x86. The final pair runs separately.
+        per_batch <- if (R.version$arch %in% c("aarch64", "arm64")) 3L else 5L
+        tiles <- per_batch * (if (passes < 8L) 0 else if (passes == m) 2 else 1)
         stopifnot(delta["reduction_tiles"] == if (packed) tiles else 0,
                   delta["runs"] == 1, delta["retries"] == 0)
     }
@@ -376,6 +379,29 @@ local({
               counts(g)["reduction_tiles"] == before["reduction_tiles"],
               equal(g(a, a, x, y, 11L, m), repeat_cells(a, a, x, y, 11L, m)),
               counts(g)["kernels"] == 1)
+
+    # A short input pitch keeps every pass in one batch. Cross a column
+    # block boundary with full tiles, a row pair, and scalar remainders.
+    product <- function(a, x, y) {
+        for (k in seq_len(ncol(x)))
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a)))
+                    a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+        a
+    }
+    g <- accelerate(product)
+    for (n in c(13L, 10L, 9L)) {
+        z <- matrix(0, n, 69L)
+        lhs <- matrix(sin(seq_len(n * 513L)), n)
+        rhs <- matrix(cos(seq_len(513L * 69L)), 513L)
+        before <- counts(g)
+        stopifnot(equal(g(z, lhs, rhs), product(z, lhs, rhs)))
+        delta <- counts(g) - before
+        height <- if (R.version$arch == "x86_64") 4L else 10L
+        groups <- n %/% height + (n %% height) %/% 2L
+        stopifnot(delta["reduction_tiles"] == if (packed) groups * 17L else 0,
+                  delta["runs"] == 1, delta["retries"] == 0, counts(g)["kernels"] == 1)
+    }
 
     # A later overwrite can erase an earlier NaN. Check each assignment.
     overwrite <- function(a, x, y) {
