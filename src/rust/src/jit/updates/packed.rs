@@ -1,7 +1,10 @@
 //! A checked rank-k update, including the rectangular part of a triangular
 //! sweep. Pack strided inputs once, then reuse them across output columns.
 //! The generated loop retains the bounds, dependence and exit-state proofs.
+mod band;
 mod products;
+
+use band::Band;
 
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
 use crate::jit::{AbiParam, Run};
@@ -19,6 +22,10 @@ const LOWER: usize = 128;
 const MIRROR: usize = 256;
 const RESET: usize = 512;
 const SYMMETRIC: usize = 1024;
+const BAND: usize = 2048;
+const DIVIDE: usize = 4096;
+const MULTIPLY: usize = 8192;
+const VECTOR: usize = 16384;
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -147,8 +154,27 @@ impl Emitter<'_, '_> {
         cols: Range<Value>,
         pass: Passes,
         sparse: bool,
+        band: Option<Band>,
     ) {
         let mut flags = product.flags;
+        let mut diagonal = 0;
+        if let Some(band) = band {
+            flags |= BAND;
+            if let Band::Scale { id, divide, vector } = band {
+                flags |= if divide { DIVIDE } else { MULTIPLY };
+                diagonal = id;
+                if vector {
+                    flags |= VECTOR;
+                    self.read(id);
+                    let len = self.dim(id, offset_of!(Slot, len));
+                    let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, pass.end, len);
+                    self.guard(fits);
+                } else {
+                    self.matrix_span(id, pass.end, pass.end);
+                }
+            }
+        }
+        let diagonal = self.b.ins().iconst(I64, diagonal as i64);
         if sparse {
             flags |= SKIP_ZERO;
         }
@@ -169,7 +195,7 @@ impl Emitter<'_, '_> {
             [product.dst, product.x, product.y, flags].map(|v| self.b.ins().iconst(I64, v as i64));
         let args = [
             self.run, dst, x, y, flags, rows.start, rows.end, cols.start, cols.end, pass.start,
-            pass.end, seed,
+            pass.end, seed, diagonal,
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -179,6 +205,10 @@ impl Emitter<'_, '_> {
         let call = self.b.ins().call_indirect(sig, addr, &args);
         let ok = self.b.inst_results(call)[0];
         self.guard(ok);
+        if band.is_some() {
+            let extra = self.b.ins().iadd_imm_s(ok, -1);
+            self.add_count(self.simd_elements, extra);
+        }
     }
 }
 
@@ -196,7 +226,7 @@ impl Matrix {
     }
     fn get(self, i: usize, j: usize) -> f64 {
         // SAFETY: spans have been checked before this job. Inputs are
-        // immutable for the duration of all workers in the panel.
+        // either read-only or owned exclusively by the calling worker.
         unsafe { self.at(i, j).read() }
     }
 }
@@ -213,6 +243,7 @@ struct Panel {
 
 const ROWS: usize = 8;
 const COLS: usize = 4;
+pub(super) const BAND_COLUMNS: usize = 2 * COLS;
 
 impl Panel {
     // Compile the same register loop at the native vector width. The
@@ -505,6 +536,7 @@ unsafe extern "C" fn apply(
     start: usize,
     end: usize,
     seed: u64,
+    diagonal: usize,
 ) -> usize {
     let matrix = |id, transpose| {
         let slot = unsafe { &*run.slots.add(id) };
@@ -526,6 +558,16 @@ unsafe extern "C" fn apply(
         x: matrix(x, flags & TRANSPOSE_X != 0),
         y: matrix(y, flags & TRANSPOSE_Y != 0),
     };
+    // Keep a whole group of pivot columns on one worker. The checked
+    // tail has already published the final R bindings and pivot values.
+    let prepare = flags & BAND != 0;
+    let grain = if prepare { BAND_COLUMNS } else { 1 };
+    let band_end = if prepare {
+        left + (right - left - 1) / BAND_COLUMNS * BAND_COLUMNS
+    } else {
+        left
+    };
+    let diagonal = (flags & (DIVIDE | MULTIPLY) != 0).then(|| matrix(diagonal, false));
     let width = HOST.columns.clamp(64, 256) as usize;
     let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
     let depth = HOST.depth as usize / terms;
@@ -548,35 +590,47 @@ unsafe extern "C" fn apply(
                 } else {
                     last
                 };
-                let (tiles, workers) =
-                    run.panels
-                        .run(first..centre, run.threads, cost, move |cols| {
-                            // A short column and its long counterpart have roughly
-                            // the same combined cost everywhere in a triangle.
-                            let opposite =
-                                (first + last - cols.end).max(centre)..(first + last - cols.start);
-                            let mut panel = panel;
-                            for p in (base..finish).step_by(depth) {
-                                let limit = (p + depth).min(finish);
-                                let passes = if flags & REVERSE != 0 {
-                                    (end - (limit - start))..(end - (p - start))
-                                } else {
-                                    p..limit
-                                };
-                                panel.seed = (p == start && flags & RESET != 0)
-                                    .then_some(f64::from_bits(seed));
-                                panel.flags = if limit == end { flags } else { flags & !MIRROR };
-                                for span in [cols.clone(), opposite.clone()] {
-                                    for j in (span.clone()).step_by(width) {
-                                        let range = j..(j + width).min(span.end);
-                                        if !panel.chunk(i..stop, range, passes.clone()) {
-                                            return None;
-                                        }
-                                    }
+                let work = 0..(centre - first).div_ceil(grain);
+                let (tiles, workers) = run.panels.run(work, run.threads, cost, move |groups| {
+                    let cols =
+                        first + groups.start * grain..(first + groups.end * grain).min(centre);
+                    // A tall rectangle can span several batches. Finish
+                    // its dependent rows only once, before the first read.
+                    if prepare && i == top && base == start && cols.start < band_end {
+                        let edge = if flags & REVERSE != 0 { bottom } else { top };
+                        panel.prepare_band(
+                            cols.start..cols.end.min(band_end),
+                            start..end,
+                            edge,
+                            diagonal,
+                        )?;
+                    }
+                    // A short column and its long counterpart have roughly
+                    // the same combined cost everywhere in a triangle.
+                    let opposite =
+                        (first + last - cols.end).max(centre)..(first + last - cols.start);
+                    let mut panel = panel;
+                    for p in (base..finish).step_by(depth) {
+                        let limit = (p + depth).min(finish);
+                        let passes = if flags & REVERSE != 0 {
+                            (end - (limit - start))..(end - (p - start))
+                        } else {
+                            p..limit
+                        };
+                        panel.seed =
+                            (p == start && flags & RESET != 0).then_some(f64::from_bits(seed));
+                        panel.flags = if limit == end { flags } else { flags & !MIRROR };
+                        for span in [cols.clone(), opposite.clone()] {
+                            for j in (span.clone()).step_by(width) {
+                                let range = j..(j + width).min(span.end);
+                                if !panel.chunk(i..stop, range, passes.clone()) {
+                                    return None;
                                 }
                             }
-                            Some(panel.tiles)
-                        });
+                        }
+                    }
+                    Some(panel.tiles)
+                });
                 run.counts.workers += workers as u64;
                 run.counts.packed_panels += (finish - base).div_ceil(depth) as u64;
                 let Some(tiles) = tiles else {
@@ -588,6 +642,21 @@ unsafe extern "C" fn apply(
                 }
             }
         }
+    }
+    // Zero signals failure. Return one plus the paired row count
+    // previously recorded by the generated loop for the deferred columns.
+    if prepare {
+        let extra = (start..end)
+            .map(|p| {
+                if flags & REVERSE != 0 {
+                    p - top
+                } else {
+                    bottom - p - 1
+                }
+            })
+            .map(|n| n & !1)
+            .sum::<usize>();
+        return 1 + (band_end - left) * extra;
     }
     1
 }

@@ -842,7 +842,7 @@ impl Emitter<'_, '_> {
             let done = self.b.create_block();
             let ok = self.packable(product, rows.clone(), columns.clone(), pass, false);
             self.loop_test(ok, small);
-            self.packed_update(product, rows.clone(), columns.clone(), pass, false);
+            self.packed_update(product, rows.clone(), columns.clone(), pass, false, None);
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(small);
             Some(done)

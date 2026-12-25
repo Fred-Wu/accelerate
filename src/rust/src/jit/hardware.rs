@@ -2,6 +2,8 @@
 //! powers of two and are independent of the bounds checks in generated code.
 use std::sync::LazyLock;
 
+pub(super) const MAX_PASSES: i64 = 32;
+
 pub(crate) struct Tuning {
     pub panel: i64,
     pub passes: i64,
@@ -110,7 +112,7 @@ impl Tuning {
             columns: (l2 / (32 * panel)).clamp(16, 512),
             shared_cells: (l3 > l2 && l3 <= 1 << 30).then_some(capacity(l3, 0) / 64),
             // Bound the working set of strided passes over a row pair.
-            passes: (l1 / 1024).clamp(8, 32),
+            passes: (l1 / 1024).clamp(8, MAX_PASSES),
             // An 8 by 4 tile consumes 96 bytes per pass. Keep its two
             // input strips below half L1 and each packed panel below half L2.
             depth: (l1 / 256).min(l2 / 1024).clamp(32, 256),

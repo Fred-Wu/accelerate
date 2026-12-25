@@ -287,7 +287,7 @@ impl Emitter<'_, '_> {
                 self.matrix_span(id, r, c)
             }
         }
-        self.packed_update(product, zero..n, zero..m, passes, false);
+        self.packed_update(product, zero..n, zero..m, passes, false, None);
         self.write(product.dst);
         for ((id, _), size) in axes.into_iter().zip(sizes) {
             self.assign_integer(id, size)?;

@@ -281,7 +281,7 @@ local({
         }
     }
 
-    # Four columns share the diagonal band. Each odd row uses its own
+    # Columns share the diagonal band. Each odd row uses its own
     # normalised pivot, and the final column publishes the saved value.
     backward <- function(a, b) {
         n <- nrow(a)
@@ -313,6 +313,45 @@ local({
     stopifnot(close(answer[[1L]], backsolve(a, wide)),
               delta["workers"] == as.integer(paired && parallel),
               delta["retries"] == 0)
+
+    # Start at an offset and cross a column batch. The last few columns
+    # still have to publish the same loop counters as the first group.
+    scaled <- function(x, b, w) {
+        n <- nrow(b)
+        for (k in seq_len(16L))
+            for (j in 4L:ncol(b)) {
+                b[k, j] <- w[k] * b[k, j]
+                for (i in (k + 1L):n)
+                    b[i, j] <- b[i, j] + x[k, i] * b[k, j]
+            }
+        list(b, i, j, k)
+    }
+    scaled_fast <- accelerate(scaled)
+    x <- matrix(sin(seq_len(16L * 173L)) / 173, 16L)
+    rhs <- matrix(cos(seq_len(173L * 1046L)), 173L)
+    w <- cos(seq_len(16L))
+    ref <- scaled(x, rhs, w)
+    pairs <- sum((nrow(rhs) - seq_len(16L)) %/% 2L) * (ncol(rhs) - 3L)
+    for (threads in c(1L, 2L)) {
+        options(accelerate.threads = threads)
+        before <- stats(scaled_fast)
+        stopifnot(same(scaled_fast(x, rhs, w), ref))
+        delta <- stats(scaled_fast) - before
+        stopifnot((delta["packed_panels"] > 0) == paired, delta["retries"] == 0,
+                  !paired || delta["simd_elements"] == 2 * pairs,
+                  (delta["workers"] > 0) == (paired && parallel && threads == 2L))
+    }
+    # Failure inside the first worker's pivot group rolls back the entire
+    # update, including other columns that may already have completed.
+    bad <- rhs
+    bad[2L, 5L] <- NA_real_
+    original <- bad[, ]
+    before <- stats(scaled_fast)
+    stopifnot(same(scaled_fast(x, bad, w), scaled(x, original, w)), same(bad, original))
+    delta <- stats(scaled_fast) - before
+    stopifnot(delta["retries"] == 1, delta["packed_panels"] == 0,
+              delta["workers"] == 0, same(scaled_fast(x, rhs, w), ref),
+              stats(scaled_fast)["kernels"] == before["kernels"])
 
     # A skipped strip must preserve signed zeros, the last saved pivot
     # and the counter of the last row update that actually ran.

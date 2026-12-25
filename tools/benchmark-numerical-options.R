@@ -136,6 +136,16 @@ local({
             }
         b
     }
+    transposed <- function(a, b, scale) {
+        n <- nrow(a)
+        for (k in seq_len(n))
+            for (j in seq_len(ncol(b))) {
+                b[k, j] <- b[k, j] * scale[k]
+                if (k < n)
+                    for (i in (k + 1L):n) b[i, j] <- b[i, j] - a[k, i] * b[k, j]
+            }
+        b
+    }
 
     set.seed(135L)
     x <- rnorm(3000001L)
@@ -146,6 +156,9 @@ local({
     l <- diag(n)
     l[lower.tri(l)] <- rnorm(n * (n - 1L) / 2L) / n
     u <- t(l)
+    scaled <- u
+    diag(scaled) <- seq(1, 2, length.out = n)
+    scale <- 1 / diag(scaled)
     m <- matrix(rnorm(n * n), n)
     z <- diag(n)
     d <- 64L
@@ -173,6 +186,8 @@ local({
             measure("panel", update, z - m %*% l, z, m, l),
             measure("block row", block, cbind(panel, forwardsolve(panel, rhs)), blocks, d),
             measure("forward solve", lower, forwardsolve(l, z), l, z),
+            measure("transpose solve", transposed, backsolve(scaled, m, transpose = TRUE),
+                    scaled, m, scale),
             measure("back solve", upper, backsolve(u, m), u, m)
         ), row.names = FALSE, digits = 5)
     }

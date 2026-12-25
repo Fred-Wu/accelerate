@@ -296,6 +296,9 @@ impl Emitter<'_, '_> {
         // A product can share coefficients even when its entire
         // triangle fits in a single pivot block.
         let product = plan.packed_product();
+        let band = product
+            .filter(|_| !sparse)
+            .and_then(|p| p.band_setup(k, plan.j, setup));
         let minimum = if product.is_some() {
             super::PASS_BATCH
         } else if upper && !sparse {
@@ -417,12 +420,19 @@ impl Emitter<'_, '_> {
             // of a sparse solve. Divide just the active range among jobs.
             let span = (sparse && bulk.is_some())
                 .then(|| (variable(this.b, right), variable(this.b, left)));
-            // Share coefficients across four columns if the remaining
-            // rectangle is packed or this band covers all remaining rows.
-            // The last one to four columns publish the R loop bindings.
+            // Keep the final group in the checked loop to publish R
+            // bindings. Workers can prepare whole dense groups when
+            // they also own the corresponding rectangular update.
             let begin = if !sparse && let Some((_, defer)) = bulk {
                 let count = this.b.ins().iadd_imm_s(cols, -1);
                 let (_, split) = this.full_groups(left, count, COLUMNS);
+                let begin = if band.is_some() {
+                    let (_, aligned) =
+                        this.full_groups(left, count, super::packed::BAND_COLUMNS as i64);
+                    this.b.ins().select(defer, aligned, split)
+                } else {
+                    split
+                };
                 let ready = this.b.create_block();
                 let band_only = this.b.ins().icmp_imm_s(I::Equal, even, 0);
                 let grouped = this.b.ins().bor(defer, band_only);
@@ -441,6 +451,11 @@ impl Emitter<'_, '_> {
                     end
                 };
                 this.update_spans(plan, rows, right, Some(Passes { end: limit, ..pass }))?;
+                if band.is_some() {
+                    let local = this.b.create_block();
+                    this.b.ins().brif(defer, ready, &[], local, &[]);
+                    this.b.switch_to_block(local);
+                }
                 this.for_range(left, split, COLUMNS, |this, j| {
                     this.each_pass(pass, |this, pivot| {
                         let (first, last) = if upper {
@@ -459,7 +474,7 @@ impl Emitter<'_, '_> {
                 })?;
                 this.b.ins().jump(ready, &[]);
                 this.b.switch_to_block(ready);
-                this.b.ins().select(grouped, split, left)
+                this.b.ins().select(grouped, begin, left)
             } else {
                 left
             };
@@ -575,7 +590,7 @@ impl Emitter<'_, '_> {
                 } else {
                     left..right
                 };
-                this.packed_update(product, top_row..bottom_row, cols, pass, sparse);
+                this.packed_update(product, top_row..bottom_row, cols, pass, sparse, band);
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
             }
