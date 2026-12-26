@@ -30,17 +30,32 @@ accelerate <- function(f, native = NULL) {
     if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
     if (!identical(original, rewritten)) {
         attrs <- attributes(f)
-        if (!inherits(f, "accelerated_function"))
-            attrs$class <- c("accelerated_function", class(f))
         body(f) <- rewritten
         attrs$srcref <- NULL
         attributes(f) <- attrs
+        if (!is.object(f)) {
+            f <- accelerated_function(f)
+        } else if (!inherits(f, "accelerated_function")) {
+            # Retain application-specific S3 classes and their methods.
+            class(f) <- c("accelerated_function", class(f))
+        }
     }
     # Keep ordinary calls in their original frame. R's byte compiler
     # preserves promises, function lookup and non-local control flow.
     if (state$r_loop) return(compiler::cmpfun(f))
     f
 }
+
+# A single subclass lets methods dispatch on function and trace() construct
+# a traced copy. Register the trace subclass before the namespace is locked.
+#' @importFrom methods new setClass setMethod show
+#' @importClassesFrom methods traceable
+#' @exportClass accelerated_function
+accelerated_function <- setClass("accelerated_function", contains = "function")
+setClass("accelerated_functionWithTrace", contains = c("accelerated_function", "traceable"))
+
+#' @exportMethod show
+setMethod("show", "accelerated_function", function(object) print(object))
 
 # Let R print the signature and quote argument names on a display-only copy.
 # A mapped or accelerated default can itself contain a whole function body.

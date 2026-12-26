@@ -25,6 +25,16 @@ stopifnot(!identical(address(copy), address(g)),
           identical(trimws(capture.output(copy)), expected(copy)),
           identical(copy(1), 43))
 
+# Function dispatch and tracing must continue to work on the displayed object.
+stopifnot(methods::is(g, "function"), identical(methods::as(g, "function")(1), 43),
+          identical(capture.output(methods::show(g)), out))
+traced <- g
+called <- FALSE
+trace(traced, quote(called <<- TRUE), print = FALSE)
+stopifnot(identical(traced(1), 43), called)
+untrace(traced)
+stopifnot(identical(traced, g), identical(capture.output(traced), out))
+
 # R quotes names, preserves defaults and leaves promises alone.
 odd <- accelerate(function(`a b`, y = stop("unused"), ...) `a b` + 1)
 stopifnot(identical(trimws(capture.output(odd)),
@@ -66,9 +76,12 @@ helper <- accelerate(twice)
 counts <- function() accelerate:::loop_stats(each)[[1L]]
 x <- c(1, 2, 3)
 stopifnot(identical(each(x, helper), 2 * x), counts()["inlined"] == length(x))
+custom <- accelerate(structure(twice, class = "custom"))
 class(twice) <- class(helper)
-class(helper) <- c(class(helper), "custom")
-stopifnot(identical(each(x, twice), 2 * x), identical(each(x, helper), 2 * x),
+stopifnot(identical(each(x, twice), 2 * x), inherits(custom, "custom"),
+          identical(each(x, custom), 2 * x), counts()["runs"] == 1)
+class(twice) <- iconv("caf\u00e9", from = "UTF-8", to = "latin1")
+stopifnot(identical(each(x, twice), 2 * x),
           counts()["runs"] == 1)
 
 plain <- function(x) sum(x)

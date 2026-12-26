@@ -55,12 +55,23 @@ impl Site {
         if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP {
             return None;
         }
-        // Only the package's print class can accompany an inlined plan.
-        // The dispatcher and plan still have to match below.
+        // Rstr equality compares interned R strings without interpreting
+        // arbitrary class names as UTF-8. Only our own function class can
+        // proceed to the dispatcher and plan checks below.
         if fun.is_object() {
-            let classes = fun.as_robj().class()?;
-            if fun.is_s4() || !classes.eq(["accelerated_function", "function"]) {
+            if !fun.is_s4() {
                 return None;
+            }
+            let class = fun.as_robj().get_attrib("class")?;
+            let package = class.get_attrib("package")?;
+            for (attr, expected) in [
+                (class, Rstr::from("accelerated_function")),
+                (package, Rstr::from("accelerate")),
+            ] {
+                let names = Strings::try_from(attr).ok()?;
+                if names.len() != 1 || names.elt(0) != expected {
+                    return None;
+                }
             }
         }
         let formals = fun.formals()?;

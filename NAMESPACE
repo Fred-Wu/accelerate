@@ -4,4 +4,13 @@ S3method(print,accelerated_function)
 export(accelerate)
 export(native_register)
 export(native_unregister)
+exportClasses(accelerated_function)
+exportMethods(show)
+importClassesFrom(methods,traceable)
+importFrom(methods,
+  new,
+  setClass,
+  setMethod,
+  show
+)
 useDynLib(accelerate, .registration = TRUE)
