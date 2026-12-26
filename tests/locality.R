@@ -312,6 +312,33 @@ local({
         check(f)(1, values(33L, 33L))
     }
 
+    # When both bounds move together, every column can have an empty
+    # intersection even though the strip itself spans many columns.
+    rising <- check(function(a, offset) {
+        for (i in seq_len(nrow(a))) {
+            j <- i
+            while (j < i + offset) {
+                a[i, j] <- i
+                j <- j + 1L
+            }
+        }
+        list(a, i, j)
+    })
+    falling <- check(function(a, offset) {
+        for (i in nrow(a):2L) {
+            j <- i
+            while (j >= i + offset) {
+                j <- j - 1L
+                a[i, j] <- i
+            }
+        }
+        list(a, i, j)
+    })
+    for (offset in c(0L, 1L, 0L)) {
+        rising(1, values(64L, 64L), offset)
+        falling(1, values(65L, 64L), 1L - offset)
+    }
+
     # Both endpoints move, including a partial strip at the centre.
     band <- check(function(a, x) {
         for (i in seq_len(nrow(a)))

@@ -917,6 +917,11 @@ impl Emitter<'_, '_> {
                     let next = this.b.ins().iadd_imm_s(max, 1);
                     to = this.b.ins().smin(b, next);
                 }
+                // Two moving bounds can enclose a strip even when no
+                // row visits this column. emit_iterations needs a first row.
+                let skip = this.b.create_block();
+                let active = this.b.ins().icmp(I::SignedLessThan, from, to);
+                this.loop_test(active, skip);
                 let j = this.b.ins().imul(col, dir);
                 if col_kind == DOUBLE {
                     let value = this.b.ins().fcvt_from_sint(F64, j);
@@ -929,6 +934,8 @@ impl Emitter<'_, '_> {
                 }
                 this.emit_iterations(plan.outer, &plan.body, from, to, rows)?;
                 this.locals[plan.inner].index = None;
+                this.b.ins().jump(skip, &[]);
+                this.b.switch_to_block(skip);
                 Some(())
             })?;
             this.b.ins().jump(done, &[]);
