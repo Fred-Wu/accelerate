@@ -561,4 +561,40 @@ local({
     check_bound(tile, matrix(1, 4L, 5L), matrix(2, 4L, 4L), "reduction_tiles")
     check_bound(extra, matrix(2, 4L, 6L), matrix(1, 4L, 4L), "reduction_tiles")
     check_bound(panel, matrix(3, 8L, 5L), rep(1, 8L), "update_panels")
+
+    # Fusing u * u - z changes the lower triangle's last row from 16 to 17
+    # and the upper triangle's first row from 1 to 2.
+    triangle <- function(b, a, u, z, divisor) {
+        for (k in seq_len((16L + (u * u - z)) / divisor))
+            for (j in seq_len(ncol(b)))
+                for (i in (k + 1L):(16L + (u * u - z)))
+                    b[i, j] <- b[i, j] + a[i, k] * b[k, j]
+        list(b, i, j, k)
+    }
+    reverse_triangle <- function(b, a, u, z, divisor) {
+        for (j in seq_len(ncol(b)))
+            for (k in 16L:(17L - 16L / divisor))
+                for (i in seq.int(1L + (u * u - z), k - 1L))
+                    b[i, j] <- b[i, j] + a[i, k] * b[k, j]
+        list(b, i, j, k)
+    }
+    u <- 2^27 + 1
+    z <- u * u
+    b <- matrix(1, 17L, 16L)
+    a <- matrix(1, 17L, 16L)
+    for (f in list(triangle, reverse_triangle)) {
+        g <- accelerate(f)
+        for (mode in c("strict", "ordered", "relaxed")) {
+            options(accelerate.numeric.mode = mode)
+            # Cross the eight-pivot threshold in both directions on one kernel.
+            for (divisor in c(4L, 2L, 4L)) {
+                expected <- f(b, a, u, z, divisor)
+                before <- stats(g)
+                stopifnot(same(g(b, a, u, z, divisor), expected))
+                delta <- stats(g) - before
+                stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                          (delta["packed_panels"] > 0) == (paired && divisor == 2L))
+            }
+        }
+    }
 })

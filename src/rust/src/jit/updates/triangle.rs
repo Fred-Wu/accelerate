@@ -336,7 +336,7 @@ impl Emitter<'_, '_> {
         self.loop_test(positive, ordinary);
         let left = self.b.ins().iadd_imm_s(left, -1);
         let right = self.b.ins().iadd(left, cols);
-        let edge = self.expr(edge)?;
+        let edge = self.sequence_value(edge)?;
         let edge = self.exact_integer(edge)?;
         let valid = self.b.ins().icmp_imm_s(I::SignedGreaterThan, edge, 0);
         self.loop_test(valid, ordinary);
