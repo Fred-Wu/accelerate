@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     counts <- function(g) accelerate:::loop_stats(g)[[1L]]
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
@@ -22,8 +25,8 @@ local({
         total <- total + paired(n)
         stopifnot(counts(g)["simd_elements"] == total)
     }
-    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 18,
-              counts(g)["retries"] == 1, counts(g)["unrolled_by_2"] == 0,
+    stopifnot(counts(g)["kernels"] == 1, counts(g)["runs"] == 19,
+              counts(g)["retries"] == 0, counts(g)["unrolled_by_2"] == 0,
               counts(g)["unrolled_by_4"] == as.integer(packed))
 
     # The additional assignment limits this loop to two copies. Descending
@@ -562,3 +565,5 @@ local({
     accelerate(for (i in seq_along(x)) y[i] <- x[i] * 2 + 1)
     stopifnot(equal(y, x * 2 + 1), identical(i, length(x)))
 })
+
+options(old_mode)

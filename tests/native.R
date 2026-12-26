@@ -117,6 +117,8 @@ local({
 # A tiny final input must not restart a vector expression in R. Check the
 # delegated result directly, since rounding can disappear in the final sum.
 local({
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     z <- c(1, 0.2, 0, 1e-8)
     e <- accelerate(function(x) exp(-x))
     g <- accelerate(function(x) sqrt(x) * pnorm(x) + exp(-x))

@@ -35,6 +35,12 @@ pub enum Sequence {
     },
 }
 
+impl Sequence {
+    pub(crate) fn can_be_empty(&self) -> bool {
+        matches!(self, Self::Count(_) | Self::Elements(_))
+    }
+}
+
 #[derive(Clone)]
 pub enum Stmt {
     Block(Vec<Stmt>),
@@ -57,6 +63,7 @@ pub struct Program {
     pub helper: Option<closure::Site>,
     pub scalar: Option<Scalar>,
     pub roles: Vec<u8>,
+    pub typed_reuse: bool,
 }
 
 impl Program {
@@ -79,6 +86,9 @@ struct Parser<'a> {
     nodes: usize,
     formals: usize,
     measured: u64,
+    active_indices: u64,
+    reused_indices: u64,
+    typed_indices: u64,
 }
 
 const SCALAR: u8 = 64;
@@ -89,6 +99,9 @@ impl<'a> Parser<'a> {
             nodes: 1,
             formals: 0,
             measured: 0,
+            active_indices: 0,
+            reused_indices: 0,
+            typed_indices: 0,
             registry,
             vars: Vec::new(),
             ops: Vec::new(),
@@ -111,6 +124,7 @@ impl<'a> Parser<'a> {
             body,
             vars: self.vars,
             roles: self.roles,
+            typed_reuse: self.reused_indices & self.typed_indices != 0,
             ops: self.ops,
             stats: self.stats,
             rmath: self.rmath,
@@ -209,11 +223,14 @@ impl<'a> Parser<'a> {
         };
         let prev = &mut self.roles[id];
         if ((*prev | role) & CALLABLE != 0 && *prev != 0 && *prev != role)
-            || (role & INDEX != 0 && *prev != 0)
-            || (*prev & INDEX != 0 && role != SCALAR)
+            || (role & INDEX != 0 && *prev != 0 && *prev & INDEX == 0)
+            || (*prev & INDEX != 0 && role != SCALAR && role & INDEX == 0)
             || ((*prev | role) & SCALAR != 0 && (*prev | role) & VECTOR != 0)
         {
             return None;
+        }
+        if *prev & role & INDEX != 0 {
+            self.reused_indices |= 1 << id;
         }
         *prev |= role;
         Some(id)
@@ -245,6 +262,8 @@ impl<'a> Parser<'a> {
             }
             let mut function = functions::resolve(record)?;
             let args = function.arguments(x)?;
+            let magnitude = matches!(function.binding, functions::Binding::Base)
+                && function.name.as_str() == "abs";
             self.nodes += args.len();
             if depth > 64 || self.nodes > 512 {
                 return None;
@@ -272,7 +291,7 @@ impl<'a> Parser<'a> {
                 functions::Binding::Base if !function.qualified => self.operator(function.name),
                 _ => {}
             }
-            let args = args
+            let mut args: Vec<Expr> = args
                 .into_iter()
                 .map(|arg| match arg {
                     functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
@@ -281,6 +300,11 @@ impl<'a> Parser<'a> {
                     }
                 })
                 .collect::<Option<_>>()?;
+            // Keep the usual operator and argument checks. Only the base
+            // primitive can use the same sign-bit operation as SIMD.
+            if magnitude && args.len() == 1 {
+                return Some(Expr::Unary("abs".into(), Box::new(args.pop()?)));
+            }
             return Some(Expr::Call(Box::new(function.target), args));
         }
         if let Some((name, qualified, args)) = functions::intrinsic(x) {
@@ -389,11 +413,23 @@ impl<'a> Parser<'a> {
             ),
             ("for", [index, seq, body]) => {
                 let id = self.var(index, INDEX | SCALAR | WRITE)?;
-                Stmt::For(
-                    id,
-                    self.sequence(seq, depth)?,
-                    Box::new(self.statement(body, depth)?),
-                )
+                // Successive loops can define the same R binding. A nested
+                // redefinition would invalidate the active induction variable.
+                let bit = 1 << id;
+                if self.active_indices & bit != 0 {
+                    return None;
+                }
+                self.active_indices |= bit;
+                let seq = self.sequence(seq, depth)?;
+                if matches!(
+                    seq,
+                    Sequence::Elements(_) | Sequence::Seq { by: Some(_), .. }
+                ) {
+                    self.typed_indices |= bit;
+                }
+                let body = self.statement(body, depth)?;
+                self.active_indices &= !bit;
+                Stmt::For(id, seq, Box::new(body))
             }
             ("while", [test, body]) => Stmt::While(
                 Some(self.expr(test, depth)?),

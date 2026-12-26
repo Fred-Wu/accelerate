@@ -261,7 +261,11 @@ impl Scan<'_> {
                     }
                     Sequence::Elements(_) => {}
                 }
+                // An empty inner sequence skips even an unconditional
+                // access through the enclosing loop's counter.
+                let before = self.accesses.len();
                 self.statement(body);
+                self.optional |= sequence.can_be_empty() && self.accesses.len() != before;
             }
             Stmt::While(test, body) => {
                 self.optional = true;

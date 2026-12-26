@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     stats <- function(f) accelerate:::loop_stats(f)[[1L]]
@@ -174,3 +177,5 @@ local({
     if (R.version$arch %in% c("x86_64", "aarch64", "arm64"))
         stopifnot(counts["register_columns"] == 14)
 })
+
+options(old_mode)

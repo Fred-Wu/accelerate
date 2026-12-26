@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 # A console call executes once in the caller, including writes to new names.
 x <- c(2, 4, -1, 6)
 y <- numeric(length(x))
@@ -205,6 +208,7 @@ local({
     }
     # Rows, columns, last compact pass count on ARM64 and x86-64, then
     # panels one pass later. The tall case streams two columns per pass.
+    # The last two shapes pack the entire rectangle in each batch.
     x86 <- R.version$arch == "x86_64"
     blocks <- attr(accelerate:::loop_stats(accelerate(function(x) x + 1))[[1L]], "block_rows")
     cases <- list(c(1L, 1L, 786432L, 786432L, 1L), c(2L, 1L, 524288L, 524288L, 1L),
@@ -213,9 +217,8 @@ local({
                   c(2L, 4L, 262144L, 196608L, 4L), c(3L, 2L, 349525L, 262144L, 2L),
                   c(4L, 128L, 4096L, 3072L, 32L), c(8L, 2L, 262144L, 163840L, 2L),
                   c(32768L, 2L, 64L, 40L, if (x86) 82L else 130L),
-                  c(32L, 1024L, 96L, 56L, 256L),
-                  c(512L, 256L, 24L, 14L, as.integer(64 * ceiling(512 / blocks$panel) *
-                      ceiling((if (x86) 15 else 25) / blocks$passes))))
+                  c(32L, 1024L, 96L, 56L, as.integer(ceiling((if (x86) 57 else 97) / blocks$depth))),
+                  c(512L, 256L, 24L, 14L, as.integer(ceiling((if (x86) 15 else 25) / blocks$depth))))
     for (dims in cases) {
         n <- dims[1L]
         p <- dims[2L]
@@ -228,7 +231,9 @@ local({
             stopifnot(all(a == 6 * passes), identical(c(i, j, k), c(n, p, passes)),
                       stats["runs"] == 1, stats["retries"] == 0,
                       stats["compact_kernels"] == as.integer(packed && passes == limit),
-                      stats["update_panels"] == if (packed && passes > limit) dims[5L] else 0)
+                      stats["update_panels"] == if (packed && passes > limit) dims[5L] else 0,
+                      stats["packed_panels"] == if (packed && passes > limit && n >= 32L && p >= 16L)
+                          dims[5L] else 0)
         }
     }
 
@@ -431,3 +436,5 @@ factory <- function() function(x) {
 }
 g <- accelerate({ factory() })
 stopifnot(identical(g(x), sum(x)), accelerate:::loop_stats(g)[[1L]]["runs"] == 1)
+
+options(old_mode)

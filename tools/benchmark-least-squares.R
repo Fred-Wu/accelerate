@@ -137,7 +137,11 @@ local({
         }))
     }
 
-    if (!jit_only) plain <- elapsed(beta_r <- ols(x, y))
+    if (!jit_only) {
+        saved <- options(accelerate.numeric.mode = "strict")
+        on.exit(options(saved))
+        plain <- elapsed(beta_r <- ols(x, y))
+    }
     first <- elapsed({
         qr_fast <- accelerate(qr_factor)
         ols_fast <- accelerate(ols)
@@ -173,22 +177,38 @@ local({
     })
     reuse_arma <- cached(function() ols_arma(x, y), beta_arma)
 
+    options(accelerate.numeric.mode = "relaxed")
+    relaxed <- elapsed({
+        qr_relaxed <- accelerate(qr_factor)
+        ols_relaxed <- accelerate(ols)
+        beta_relaxed <- ols_relaxed(x, y, qr_relaxed)
+    })
+    reuse_relaxed <- cached(function() ols_relaxed(x, y, qr_relaxed), beta_relaxed)
+    relaxed_arma <- elapsed({
+        ols_relaxed_arma <- accelerate(ols, native = list(factorise = qr_arma))
+        beta_relaxed_arma <- ols_relaxed_arma(x, y)
+    })
+    reuse_relaxed_arma <- cached(function() ols_relaxed_arma(x, y), beta_relaxed_arma)
+
     base <- elapsed(beta_base <- qr.solve(x, y))
     lm <- elapsed(beta_lm <- stats::lm.fit(x, y)$coefficients)
 
-    estimates <- list(beta_r, beta_fast, beta_r_arma, beta_arma, beta_base, beta_lm)
+    estimates <- list(beta_r, beta_fast, beta_relaxed, beta_r_arma, beta_arma,
+                      beta_relaxed_arma, beta_base, beta_lm)
     errors <- vapply(estimates, function(b) max(abs(b - beta_lm)), numeric(1L))
     stopifnot(identical(beta_r, beta_fast, num.eq = FALSE),
               identical(beta_r_arma, beta_arma, num.eq = FALSE),
               all(lengths(estimates) == p), all(errors < tolerance))
 
     print(data.frame(
-        method = c("R + QR written in R", "Accelerated R + QR written in R",
-                   "R + RcppArmadillo QR", "Accelerated R + RcppArmadillo QR",
-                   "qr.solve", "lm.fit"),
-        first_s = c(plain, first, plain_arma, first_arma, base, lm),
-        jit_s = c(NA, qr_jit, NA, jit(ols_arma), NA, NA),
-        cached_median_s = c(NA, reuse, NA, reuse_arma, NA, NA),
+        method = c("R + QR written in R", "Accelerated R + QR written in R (strict)",
+                   "Accelerated R + QR written in R (relaxed)",
+                   "R + RcppArmadillo QR", "Accelerated R + RcppArmadillo QR (strict)",
+                   "Accelerated R + RcppArmadillo QR (relaxed)", "qr.solve", "lm.fit"),
+        first_s = c(plain, first, relaxed, plain_arma, first_arma, relaxed_arma, base, lm),
+        jit_s = c(NA, qr_jit, jit(qr_relaxed) + jit(ols_relaxed), NA, jit(ols_arma),
+                  jit(ols_relaxed_arma), NA, NA),
+        cached_median_s = c(NA, reuse, reuse_relaxed, NA, reuse_arma, reuse_relaxed_arma, NA, NA),
         max_abs_diff_vs_lm = errors
     ), row.names = FALSE)
 })

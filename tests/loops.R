@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 counters <- function(f, i = 1L) accelerate:::loop_stats(f)[[i]]
 
 # The generated wrappers are internal, even when the caller uses their names.
@@ -134,7 +137,7 @@ stopifnot(identical(fast(x, 0), c(1, 3, 0, 4, 9, 0)),
 stopifnot(identical(fast(numeric(), stop("unused")), numeric()))
 stopifnot(identical(fast(numeric(), 1), numeric()))
 stopifnot(identical(fast(setNames(x, letters[1:6]), 0), threshold(x, 0)))
-stopifnot(counters(fast)["runs"] == 4)
+stopifnot(counters(fast)["runs"] == 5, counters(fast)["retries"] == 0)
 stopifnot(identical(unserialize(serialize(fast, NULL))(x, 0), threshold(x, 0)))
 stopifnot(identical(accelerate(sum), sum), inherits(try(accelerate(1), silent = TRUE), "try-error"))
 
@@ -682,3 +685,5 @@ native(function(x) {
     }
     list(s, k)
 }, c(1, 2, 3, 4))
+
+options(old_mode)

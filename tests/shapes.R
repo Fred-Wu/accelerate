@@ -231,6 +231,8 @@ local({
     values <- c(0, -0, .Machine$double.xmin, -.Machine$double.xmin, 0.5)
     stopifnot(identical(fast(values, 2), h(values, 2), num.eq = FALSE),
               counts(fast)["simd_elements"] == if (packed) 4 else 0)
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     h <- function(x, a) x * a - 1
     fast <- accelerate(h)
     values <- rep(c(1 + 2^-27, 1 - 2^-27), length.out = 15L)

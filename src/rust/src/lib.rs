@@ -13,6 +13,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Instant;
 
+// A loop with no elements sets its counter to NULL. Keep this distinct
+// from both an untouched binding (0) and a numeric assignment (1).
+const NULL_INDEX: i32 = 2;
+
 const UNBOUND: i32 = 0;
 const LOGICAL: i32 = 1;
 const INTEGER: i32 = 2;
@@ -29,12 +33,13 @@ const CALLABLE: u8 = 128;
 // The generated code accesses these fields by offset. Each invocation keeps
 // its own R objects alive for as long as their data addresses are in use.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Slot {
     data: *mut c_void,
     object: *mut c_void,
     scalar: f64,
     len: i32,
+    matrix: i32,
     rows: i32,
     cols: i32,
     kind: i32,
@@ -46,6 +51,7 @@ struct Slot {
 }
 
 struct Entry {
+    arithmetic: jit::Arithmetic,
     types: Vec<i32>,
     access: Vec<shape::Access>,
     helper: Option<Rc<syntax::Program>>,
@@ -54,6 +60,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
+    workers: u64,
+    packed_panels: u64,
     entries: Vec<Entry>,
     single_use: bool,
     runs: u64,
@@ -83,7 +91,8 @@ impl Cache {
         program: &syntax::Program,
         call: &mut runtime::Invocation,
     ) -> Result<bool, Robj> {
-        const CAPACITY: usize = 8;
+        // Keep one full grid of three storage types by three numeric modes.
+        const CAPACITY: usize = 9;
         let access = call
             .layout
             .as_mut()
@@ -92,9 +101,11 @@ impl Cache {
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
         let key: Vec<_> = slots.iter().map(|s| s.kind).collect();
+        let arithmetic = jit::Arithmetic::current();
         let find = |modes: &[shape::Access]| {
             self.entries.iter().position(|entry| {
-                entry.types == key
+                entry.arithmetic == arithmetic
+                    && entry.types == key
                     && entry.access == modes
                     && match (&entry.helper, helper) {
                         (None, None) => true,
@@ -121,19 +132,33 @@ impl Cache {
                         .any(|mode| matches!(mode, shape::Access::Shared(_)))
                 })
             {
-                self.entries.swap_remove(i);
+                self.entries.remove(i);
             }
         }
         let index = match cached {
+            Some(i) if self.entries.len() == CAPACITY => {
+                // Keep recently used signatures at the end, without
+                // moving the common single-signature entry.
+                self.entries[i..].rotate_left(1);
+                CAPACITY - 1
+            }
             Some(i) => i,
             None => {
                 if self.entries.len() == CAPACITY {
-                    return Ok(false);
+                    self.entries.remove(0);
                 }
                 let start = Instant::now();
-                let kernel = jit::compile(program, slots, helper.clone(), access, self.single_use);
+                let kernel = jit::compile(
+                    program,
+                    slots,
+                    helper.clone(),
+                    access,
+                    self.single_use,
+                    arithmetic,
+                );
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
+                    arithmetic,
                     types: key,
                     access: access.to_vec(),
                     helper: helper.clone(),
@@ -157,12 +182,15 @@ impl Cache {
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;
+            self.workers += counts.workers;
+            self.packed_panels += counts.packed_panels;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
-            self.update_panels += counts.blocked_panels + counts.register_columns;
+            self.update_panels +=
+                counts.blocked_panels + counts.register_columns + counts.packed_panels;
             self.register_columns += counts.register_columns;
             self.fixed_updates += counts.fixed_updates;
-            self.reduction_tiles += counts.reduction_tiles;
+            self.reduction_tiles += counts.reduction_tiles + counts.packed_tiles;
             self.jammed_by_2 += counts.jammed_by_2;
             self.jammed_by_4 += counts.jammed_by_4;
             self.jammed_by_8 += counts.jammed_by_8;
@@ -220,7 +248,13 @@ fn plan(
     #[extendr(default = ".session$registry")] registry: Environment,
     #[extendr(default = "FALSE")] single_use: bool,
 ) -> Robj {
-    make_plan(syntax::parse(&expr, &registry, false), single_use)
+    let parsed = syntax::parse(&expr, &registry, false);
+    let typed = parsed.as_ref().is_some_and(|p| p.typed_reuse);
+    let mut ptr = make_plan(parsed, single_use);
+    if typed && ptr.set_attrib("typed_reuse", true).is_err() {
+        return ().into();
+    }
+    ptr
 }
 
 #[extendr]
@@ -451,6 +485,8 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_2 as f64,
             cache.jammed_by_4 as f64,
             cache.jammed_by_8 as f64,
+            cache.workers as f64,
+            cache.packed_panels as f64,
         ]);
     }
     let mut result = Robj::from(counts);
@@ -458,6 +494,7 @@ fn stats(ptr: Robj) -> Robj {
     let rows = list!(
         panel = host.panel as i32,
         passes = host.passes as i32,
+        depth = host.depth as i32,
         stream = host.stream as i32,
         dots = host.dots as i32,
         revisit = host.revisit as i32,

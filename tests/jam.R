@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
     groups <- function(s) unname(s["jammed_by_2"] + s["jammed_by_4"] + s["jammed_by_8"])
@@ -577,6 +580,33 @@ local({
         stopifnot(exact(g(a, x, n), exit_value(a, x, n)), groups(stats(g) - before) > 0)
     }
     stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0, stats(g)["kernels"] == 1)
+
+    # A skipped second traversal leaves each column's own counter intact.
+    for (f in list(
+        function(a, x, n) {
+            for (j in seq_len(ncol(a))) {
+                for (i in seq_len(j)) a[i, j] <- a[i, j] + x[i]
+                if (n > 0L)
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i]
+                a[1L, j] <- i
+            }
+            list(a, i, j)
+        },
+        function(a, x, n) {
+            for (j in seq_len(ncol(a))) {
+                for (i in seq_len(j)) a[i, j] <- a[i, j] + x[i]
+                for (h in seq_len(n))
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i]
+                a[1L, j] <- i
+            }
+            list(a, i, j, h)
+        }
+    )) {
+        g <- accelerate(f)
+        for (n in c(1L, 0L, 1L))
+            stopifnot(exact(g(a, x, n), f(a, x, n)))
+        stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0, stats(g)["kernels"] == 1)
+    }
 
     # Before processing private rows, verify entry and step alignment.
     start_at <- function(a, x, starts, by) {
@@ -1433,3 +1463,5 @@ local({
                   s["simd_elements"] == if (paired) 131072L else 0)
     }
 })
+
+options(old_mode)

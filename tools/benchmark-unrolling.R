@@ -3,6 +3,9 @@
 # updates, including spans shorter than a full unrolled group.
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 updates <- list(
     forward = function(x, y, scale, passes) {
         for (k in seq_len(passes))
@@ -78,3 +81,5 @@ results <- rbind(
 )
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)
 print(results, digits = 4L, row.names = FALSE)
+
+options(old_mode)

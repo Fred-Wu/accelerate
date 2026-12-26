@@ -14,12 +14,12 @@ R handles operations that **accelerate** does not compile, such as matrix multip
 
 ### Requirements
 
-| Component | Version | Required for |
-| --- | --- | --- |
-| [R](https://cloud.r-project.org/) | $\geq$ 4.6.0, 64-bit | **accelerate** uses the [binding API](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Working-with-variable-bindings) introduced in R 4.6.0 to inspect function arguments without evaluating them prematurely. The `compiler` package ships with R. |
-| R package [`Rcpp`](https://cran.r-project.org/package=Rcpp) | $\geq$ 1.1.1-1.1 | Headers for the source build and the Rcpp example below |
-| [Cargo and rustc](https://www.rust-lang.org/tools/install) | Both $\geq$ 1.97 | Building from source |
-| [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support | Compiling and linking the package and the Rcpp example |
+| Component                                                                     | Version                | Required for                                                                                                                                                                                                                                                            |
+| ----------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [R](https://cloud.r-project.org/)                                              | $\geq$ 4.6.0, 64-bit | **accelerate** uses the [binding API](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Working-with-variable-bindings) introduced in R 4.6.0 to inspect function arguments without evaluating them prematurely. The `compiler` package ships with R. |
+| R package [`Rcpp`](https://cran.r-project.org/package=Rcpp)                  | $\geq$ 1.1.1-1.1     | Headers for the source build and the Rcpp example below                                                                                                                                                                                                                 |
+| [Cargo and rustc](https://www.rust-lang.org/tools/install)                     | Both $\geq$ 1.97     | Building from source                                                                                                                                                                                                                                                    |
+| [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support          | Compiling and linking the package and the Rcpp example                                                                                                                                                                                                                  |
 
 The package bundles its Rust dependencies.
 
@@ -37,24 +37,101 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-### OLS benchmark — accelerate 0.0.10 (25 December 2026)
+### Vector and matrix benchmark — accelerate 0.0.11 (26 December 2026)
+
+We used vectors of 1,000,000 doubles and 1,000 × 1,000 matrices on an Apple M1 Max with R 4.6.1 and Apple’s vecLib BLAS. We accelerated R loops for the dot product, column sums and Cholesky factorisation. The other three operations use the base R expressions shown below.
+
+| Operation                          | Base R expression         |      Base R median | accelerate first call | accelerate cached median |
+| ---------------------------------- | ------------------------- | -----------------: | --------------------: | -----------------------: |
+| Vector addition                    | `x + y`                 | **0.359 ms** |              3.068 ms |                 0.444 ms |
+| Vector multiply-add                | `x * y + 1`             |           0.739 ms |              1.249 ms |       **0.417 ms** |
+| Dot product                        | `drop(crossprod(x, y))` |           1.683 ms |              3.062 ms |       **0.327 ms** |
+| Element-wise matrix multiplication | `a * b`                 | **0.363 ms** |              1.208 ms |                 0.437 ms |
+| Matrix column sums                 | `colSums(a)`            |           0.809 ms |              4.095 ms |       **0.131 ms** |
+| Cholesky factorisation             | `chol(spd)`             | **2.765 ms** |             19.814 ms |                 8.652 ms |
+
+The first call includes `accelerate()` and JIT compilation. In the default `"relaxed"` mode, **accelerate** used two threads for Cholesky and one for each other operation. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
+
+<details>
+<summary>R code for the vector and matrix operations</summary>
+
+```r
+library(accelerate)
+set.seed(135L)
+x <- rnorm(1000000L)
+y <- rnorm(1000000L)
+a <- matrix(x, 1000L)
+b <- matrix(y, 1000L)
+spd <- crossprod(a) / nrow(a) + diag(nrow(a))
+
+add <- function(x, y) x + y
+multiply_add <- function(x, y) x * y + 1
+dot <- function(x, y) {
+    s <- 0
+    for (i in seq_along(x)) s <- s + x[i] * y[i]
+    s
+}
+multiply <- function(a, b) a * b
+columns <- function(a) {
+    out <- numeric(ncol(a))
+    for (j in seq_len(ncol(a))) {
+        s <- 0
+        for (i in seq_len(nrow(a))) s <- s + a[i, j]
+        out[j] <- s
+    }
+    out
+}
+cholesky <- function(a) {
+    n <- nrow(a)
+    for (j in seq_len(n)) {
+        for (k in seq_len(j)) {
+            s <- a[k, j]
+            for (i in seq_len(k - 1L)) s <- s - a[i, k] * a[i, j]
+            if (k < j) a[k, j] <- s / a[k, k]
+            else a[j, j] <- sqrt(s)
+        }
+        if (j < n) for (i in (j + 1L):n) a[i, j] <- 0
+    }
+    a
+}
+
+add_fast <- accelerate(add)
+multiply_add_fast <- accelerate(multiply_add)
+dot_fast <- accelerate(dot)
+multiply_fast <- accelerate(multiply)
+columns_fast <- accelerate(columns)
+cholesky_fast <- accelerate(cholesky)
+
+v1 <- add_fast(x, y)
+v2 <- multiply_add_fast(x, y)
+s <- dot_fast(x, y)
+m <- multiply_fast(a, b)
+totals <- columns_fast(a)
+upper <- cholesky_fast(spd)
+```
+
+</details>
+
+### OLS benchmark — accelerate 0.0.11 (26 December 2026)
 
 We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
 
 Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 columns, including the intercept. `ols()` calls a separate QR function, computes Qᵀy and solves the triangular system by back substitution. We compare QR written in R with [RcppArmadillo](https://cran.r-project.org/package=RcppArmadillo)'s `arma::qr_econ()`, supplied through `native=`.
 
-| Method                                              | First fit | Cached median |
-| --------------------------------------------------- | --------: | ------------: |
-| `ols()` with `qr_factor()`                          | 158.548 s |            — |
-| Accelerated `ols()` with `qr_factor()`              |   0.971 s |       0.909 s |
-| `ols()` with RcppArmadillo QR                       |   3.102 s |            — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` |   0.651 s |       0.640 s |
-| Base R `qr.solve()`                               |   0.862 s |            — |
-| `stats::lm.fit()`                                 |   0.861 s |            — |
+| Method                                                      | Numeric mode      | First fit | Cached median |
+| ----------------------------------------------------------- | ----------------- | --------: | ------------: |
+| `ols()` with `qr_factor()`                              | —                | 159.089 s |            — |
+| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.742 s |       0.693 s |
+| Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.965 s |       0.910 s |
+| `ols()` with RcppArmadillo QR                             | —                |   3.070 s |            — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.655 s |       0.629 s |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.690 s |       0.639 s |
+| Base R `qr.solve()`                                       | —                |   0.857 s |            — |
+| `stats::lm.fit()`                                         | —                |   0.908 s |            — |
 
-First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Each fit recomputes QR. Timings exclude data generation and compilation of the Rcpp export.
+Each fit recomputes QR. First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Timings exclude data generation and compilation of the Rcpp export.
 
-For each QR implementation, the accelerated and original R loops returned bitwise identical coefficients. The largest absolute difference from `lm.fit()` was about `4.42e-14`.
+The default `"relaxed"` mode can change rounding and summation order for speed. Use `options(accelerate.numeric.mode = "strict")` to preserve R’s rounding and order. In this benchmark, strict coefficients matched the corresponding R loops bit for bit. Across all methods, the largest absolute coefficient difference from `lm.fit()` was `4.42e-14`.
 
 <details open>
 <summary>R code for both QR implementations and the OLS fits</summary>

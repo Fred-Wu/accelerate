@@ -49,29 +49,101 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (len, items) = self.sequence(sequence)?;
-        // Empty sequences already use R. Checking the initial position
-        // once lets the body dominate normal exits, including its writes.
+        let len = if self.split_range {
+            let stop = self.b.ins().load(
+                I64,
+                super::LAYOUT,
+                self.run,
+                offset_of!(super::Run, map_len) as i32,
+            );
+            self.b.ins().umin(len, stop)
+        } else {
+            len
+        };
+        // R binds the counter even when there is no first iteration.
+        // Branch before body bounds, speculative reads or any stores.
+        let mut done = if sequence.can_be_empty() {
+            let done = self.b.create_block();
+            let empty = self.b.create_block();
+            let enter = self.b.create_block();
+            self.b.ins().brif(len, enter, &[], empty, &[]);
+            self.b.switch_to_block(empty);
+            self.empty_index(id);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(enter);
+            Some(done)
+        } else {
+            None
+        };
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
-        let emit = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
-        let body = std::slice::from_ref(body);
+        let start = if let Some(plan) = self.dot_prefix(id, sequence, body) {
+            let consumed = self.run_dot_prefix(plan, start, len, items)?;
+            let more = self.b.ins().icmp(I::UnsignedLessThan, consumed, len);
+            let end = *done.get_or_insert_with(|| self.b.create_block());
+            self.loop_test(more, end);
+            consumed
+        } else {
+            start
+        };
+        let emit = |this: &mut Self| {
+            let ordinary = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
+            if let Some(nest) = this.product_nest(id, sequence, body) {
+                this.run_product(nest, start, ordinary)
+            } else {
+                ordinary(this)
+            }
+        };
+        let block = std::slice::from_ref(body);
         match items {
             Items::Indices {
                 first, last, bound, ..
             } => {
                 let limits = last.map_or(Limits::Count(len), |end| Limits::Range(first, end));
-                self.bounded_loop(id, body, bound, limits, emit)
+                // The triangular sweep checks only active coefficient spans.
+                // A whole-loop bound would also require the unused column
+                // of a final pivot whose row update is empty.
+                if let Some(plan) = self.triangle(id, sequence, body) {
+                    self.emit_triangle(plan, start, (len, items), |this| {
+                        this.bounded_loop(id, block, bound, limits, |this| {
+                            this.emit_iterations(id, body, start, len, items)
+                        })
+                    })
+                } else {
+                    self.bounded_loop(id, block, bound, limits, emit)
+                }
             }
             // Fractional values can be paired as data. Only address
             // calculations require the integral step proof below.
-            Items::Steps { .. } if self.paired_body(id, body, Some((items, start))).is_some() => {
+            Items::Steps { .. } if self.paired_body(id, block, Some((items, start))).is_some() => {
                 emit(self)
             }
             Items::Steps { from, to, by, .. } => {
-                self.bounded_loop(id, body, None, Limits::Steps { from, to, by, len }, emit)
+                self.bounded_loop(id, block, None, Limits::Steps { from, to, by, len }, emit)
             }
             Items::Elements(_) => emit(self),
+        }?;
+        if let Some(done) = done {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
         }
+        Some(())
+    }
+
+    // A transformed count loop can end at an empty triangular boundary.
+    pub(super) fn finish_count(&mut self, id: usize, n: Value) -> Option<()> {
+        self.assign_integer(id, n)?;
+        let null = self.b.ins().iconst(I32, crate::NULL_INDEX as i64);
+        let number = self.b.ins().iconst(I32, 1);
+        let tag = self.b.ins().select(n, number, null);
+        self.b.def_var(self.locals[id].dirty, tag);
+        Some(())
+    }
+
+    fn empty_index(&mut self, id: usize) {
+        self.offsets.invalidate(id);
+        let null = self.b.ins().iconst(I32, crate::NULL_INDEX as i64);
+        self.b.def_var(self.locals[id].dirty, null);
     }
 
     fn emit_for(
@@ -112,11 +184,6 @@ impl Emitter<'_, '_> {
         items: Items,
     ) -> Option<()> {
         let ordinary = |this: &mut Self| this.emit_iterations(id, body, start, len, items);
-        if matches!(items, Items::Indices { .. })
-            && let Some(plan) = self.triangle(id, sequence, body)
-        {
-            return self.emit_triangle(plan, start, (len, items), ordinary);
-        }
         let sweep = self.locality_plan(id, std::slice::from_ref(body));
         let exchange = if sweep.is_none() && matches!(items, Items::Indices { .. }) {
             self.exchange_outer(id, sequence, body)
@@ -135,6 +202,7 @@ impl Emitter<'_, '_> {
             let full = self.b.ins().icmp(I::Equal, start, zero);
             self.loop_test(full, fallback);
             let (n, passes) = self.sequence(seq)?;
+            self.loop_test(n, fallback);
             self.emit_iterations(k, &swapped, zero, n, passes)?;
         }
         self.b.ins().jump(done, &[]);
@@ -161,8 +229,19 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
+        let elements = match items {
+            Items::Elements(source) => Some(source),
+            _ => None,
+        };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
+        } else if let Some(plan) = self.extremum(id, super::updates::statements(body), elements) {
+            let tail = self.extremum_prefix(plan, items, start, len)?;
+            if !matches!(items, Items::Indices { .. }) {
+                let last = self.b.ins().iadd_imm_s(len, -1);
+                self.bind_item(id, items, last)?;
+            }
+            Some(tail)
         } else if !matches!(items, Items::Indices { .. })
             && let Some(pairs) =
                 self.paired_body(id, std::slice::from_ref(body), Some((items, start)))
@@ -308,7 +387,7 @@ impl Emitter<'_, '_> {
                 let (n, bound) = if let Expr::Size(op, source) = limit {
                     self.read(*source);
                     let offset = size_offset(op)?;
-                    (self.dim(*source, offset), Some((*source, offset)))
+                    (self.size(*source, offset), Some((*source, offset)))
                 } else {
                     let count = self.expr(limit)?;
                     (self.exact_integer(count)?, None)
@@ -386,9 +465,7 @@ impl Emitter<'_, '_> {
                 }
             }
         };
-        // R assigns NULL to the variable of an empty loop. Keep the original
-        // loop for that case and for long sequences outside the slot layout.
-        self.guard(n);
+        // The unsigned comparison also rejects negative counts.
         let fits = self
             .b
             .ins()

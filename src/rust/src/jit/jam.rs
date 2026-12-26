@@ -521,13 +521,18 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn fixed_rows(&mut self, id: usize, inner: &'a Stmt) -> Option<Vec<Stmt>> {
+    fn fixed_rows(&mut self, id: usize, seq: &Sequence, inner: &'a Stmt) -> Option<Vec<Stmt>> {
+        // A previous traversal may have given each copy its own counter.
+        // This traversal binds a single shared counter for the entire group.
+        for names in &mut self.names {
+            names[id] = id;
+        }
         self.defined |= 1 << id;
         let before = self.defined;
         let rows = self.assignments(list(inner), Some(self.effects.without_counter(id)))?;
         // A transfer can bypass every assignment after it. Only bindings
         // defined on entry are guaranteed to exist when the loop exits.
-        if Effects::inspect(list(inner)).transfer {
+        if seq.can_be_empty() || Effects::inspect(list(inner)).transfer {
             self.defined = before;
         }
         Some(rows)
@@ -590,11 +595,14 @@ impl<'a> Builder<'a> {
             }
             if let Stmt::For(id, seq, inner) = stmt {
                 let enclosing = stable?;
-                if !fixed_sequence(seq, enclosing) {
+                // A nested traversal can be skipped by a branch, an
+                // empty enclosing loop or a transfer. Only an unconditional
+                // phase can replace private counters with one shared value.
+                if self.names[0][*id] != *id || !fixed_sequence(seq, enclosing) {
                     return None;
                 }
                 let saved = std::mem::replace(&mut self.effects, enclosing);
-                let rows = self.fixed_rows(*id, inner)?;
+                let rows = self.fixed_rows(*id, seq, inner)?;
                 self.effects = saved;
                 let body = Box::new(Stmt::Block(rows));
                 self.nested.push((stmt, &*body));
@@ -896,7 +904,7 @@ impl<'a> Builder<'a> {
                         self.reuse |= matches!(seq, Sequence::Elements(_));
                         self.block = Rows::sequence(seq, &self).map(|rows| (*id, Some(rows)));
                         payload = Some(list(inner));
-                        let rows = self.fixed_rows(*id, inner)?;
+                        let rows = self.fixed_rows(*id, seq, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
                         let part = match seq {
@@ -931,10 +939,21 @@ impl<'a> Builder<'a> {
                             .map(|lane| self.sequence(seq, lane))
                             .collect::<Option<Vec<_>>>()?;
                         self.block = can_resume.then_some((*id, None));
+                        // Each lane needs a fresh common counter even after
+                        // earlier loops with the same R variable.
+                        for names in &mut self.names {
+                            names[*id] = *id;
+                        }
                         self.defined |= 1 << id;
+                        let entered = self.defined;
                         let common = Stmt::Block(
                             self.assignments(list(inner), Some(self.effects.without_counter(*id)))?,
                         );
+                        // A skipped copy must not hide the last write of
+                        // a preceding lane to an unseeded scalar.
+                        if seq.can_be_empty() && self.defined != entered && !can_resume {
+                            return None;
+                        }
                         self.private(*id)?;
                         let width = self.names.len();
                         let mut edges = Vec::new();
@@ -1586,6 +1605,11 @@ impl Emitter<'_, '_> {
         let mut bounds = None;
         for (id, seq, body) in edges {
             let (n, items) = self.sequence(&seq)?;
+            if seq.can_be_empty()
+                && let Some(resume) = resume
+            {
+                self.loop_test(n, resume);
+            }
             if blocks.is_some() {
                 let (start, end) = match items {
                     Items::Indices { first, last, .. } => (first, last.unwrap_or(n)),
@@ -1735,12 +1759,22 @@ impl Emitter<'_, '_> {
                 Some(())
             })?;
         } else {
+            // When a count is zero, the other copies still own their
+            // private tails but there is no common body to execute.
+            let done = self.b.create_block();
+            self.loop_test(len, done);
             self.emit_iterations(row, common, start, stop, items)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
         }
         if part != SharedRows::Suffix {
             edges(self, false)?;
         }
         for (id, n, items, _, _) in rows {
+            if matches!(items, Items::Indices { last: None, .. }) {
+                self.finish_count(id, n)?;
+                continue;
+            }
             let last = self.b.ins().iadd_imm_s(n, -1);
             self.bind_item(id, items, last)?;
             if let Some(item) = self.locals[id].index.take() {

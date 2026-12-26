@@ -1,6 +1,9 @@
 # Rscript --vanilla tools/benchmark-locality.R [cached trials]
 # Run in each package installation with the same arguments.
 library(accelerate)
+
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
 args <- commandArgs(trailingOnly = TRUE)
 trials <- if (length(args)) as.integer(args[[1L]]) else 11L
 set.seed(123L)
@@ -375,3 +378,5 @@ print(rbind(
     measure("descending", descending, panel, t(input), input),
     measure("dot products", dots, panel, input, input)
 ), digits = 4, row.names = FALSE)
+
+options(old_mode)

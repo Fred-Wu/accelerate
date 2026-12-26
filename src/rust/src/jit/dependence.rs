@@ -6,7 +6,7 @@ mod effects;
 
 use super::reduction::Fold;
 use super::sequence::Items;
-use super::simd::{Alias, Input, Output, Plan, Stream};
+use super::simd::{Alias, Indirect, Input, Output, Plan, Selector, Stream};
 use super::{
     Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
 };
@@ -39,10 +39,14 @@ struct Access {
     location: Location,
     partition: Option<(usize, super::jam::Slice)>,
     usage: Usage,
-    gather: Option<usize>,
+    indices: affine::Indices,
 }
 
 impl Access {
+    fn indirect(&self) -> bool {
+        self.indices != [None; 2]
+    }
+
     fn separate(&self, other: &Self) -> bool {
         self.id != other.id
             || matches!((&self.partition, &other.partition),
@@ -72,7 +76,10 @@ impl Loop<'_> {
         self.alternatives.is_empty()
             && self.plan.folds.is_empty()
             && self.plan.operations <= 2
-            && self.addresses.iter().all(|a| a.location.unit())
+            && self
+                .addresses
+                .iter()
+                .all(|a| !a.indirect() && a.location.unit())
     }
 
     pub(super) fn observe(&mut self, id: usize, position: Value) {
@@ -144,69 +151,62 @@ impl Emitter<'_, '_> {
         let mut pos = 0;
         let mut plan = Plan::new(slots)?;
         let mut statements = Vec::new();
-        // A masked copy reads only the stream already required by its
-        // comparison. An omitted else preserves the initialized destination.
+        // Both branches can reuse the value already loaded by the test.
+        // A skipped store must not evaluate an extra subscript or argument.
         let mut single = body;
         while let [Stmt::Block(stmts)] = single {
             single = stmts;
         }
+        // For the whole body, a next that skips one store is the
+        // complement of a conditional store. Counted loops rule out a
+        // transfer that could skip a step or an exit test.
+        let skips_store = |stmt: &Stmt| matches!(super::updates::statements(stmt), [Stmt::Next]);
+        let selection = match single {
+            [Stmt::If(test, yes, None), store] if skips_store(yes) => {
+                Some((test, store, None, true))
+            }
+            [Stmt::If(test, yes, Some(no))] if skips_store(yes) => {
+                Some((test, no.as_ref(), None, true))
+            }
+            [Stmt::If(test, yes, no)] => Some((
+                test,
+                yes.as_ref(),
+                no.as_deref().filter(|s| !skips_store(s)),
+                false,
+            )),
+            _ => None,
+        };
         let mut condition = None;
-        if let [Stmt::If(test, yes, no)] = single {
+        if let Some((test, yes, no, invert)) = selection {
             let [yes @ Stmt::Set(dst, out, rhs)] = super::updates::statements(yes) else {
                 return None;
             };
-            let Expr::Binary(op, a, b) = test else {
-                return None;
-            };
-            if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=")
-                || !matches!(b.as_ref(), Expr::Literal(..))
-                || out.is_empty()
-                || !out.iter().all(|x| {
-                    matches!(x, Expr::Scalar(i) if *i == counter || self.locals[*i].index.is_some())
-                })
-            {
-                return None;
-            }
-            let Expr::Element(src, at) = a.as_ref() else {
-                return None;
-            };
-            let same = |xs: &[Expr]| {
-                out.len() == xs.len()
-                    && out
-                        .iter()
-                        .zip(xs)
-                        .all(|(x, y)| matches!((x,y),(Expr::Scalar(i),Expr::Scalar(j)) if i==j))
-            };
-            if !same(at) {
+            let mut already_indexed = false;
+            super::simd::arithmetic(test, Some(&mut 0), &mut |_, at| {
+                already_indexed |= super::reduction::same_cell(out, at);
+                true
+            })?;
+            if out.is_empty() || !(already_indexed || out.iter().all(|x| {
+                matches!(x, Expr::Literal(..)) ||
+                matches!(x, Expr::Scalar(i) if *i == counter || self.locals[*i].index.is_some())
+            })) {
                 return None;
             }
-            let arm = |expr: &Expr| match expr {
-                Expr::Element(i, indices)
-                    if i == src
-                        && same(indices)
-                        && self.locals[*i].kind <= self.locals[*dst].kind =>
-                {
-                    Some(super::simd::Arm::Input)
-                }
-                Expr::Literal(n, k) if *k <= self.locals[*dst].kind => {
-                    Some(super::simd::Arm::Literal(*n))
-                }
-                _ => None,
-            };
             let other = match no {
                 Some(stmt) => {
                     let [Stmt::Set(id, indices, x)] = super::updates::statements(stmt) else {
                         return None;
                     };
-                    if id != dst || !same(indices) {
+                    if id != dst || !super::reduction::same_cell(out, indices) {
                         return None;
                     }
-                    arm(x)?
+                    Some(x)
                 }
-                None if self.locals[*dst].role & crate::FILLS == 0 => super::simd::Arm::Keep,
+                None if self.locals[*dst].role & crate::FILLS == 0 => None,
                 None => return None,
             };
-            plan.selection = Some((arm(rhs)?, other));
+            plan.selection = Some((rhs, other));
+            plan.invert = invert;
             condition = Some(test);
             statements.push(yes);
         } else {
@@ -234,7 +234,8 @@ impl Emitter<'_, '_> {
                 return None;
             };
             let candidate = Fold::chain(&statements[i..]).filter(|f| {
-                f.id != counter
+                condition.is_none()
+                    && f.id != counter
                     && matches!(self.locals[f.id].kind, DOUBLE | INTEGER | LOGICAL)
                     && if f.at.is_empty() {
                         assigned & (1 << f.id) == 0
@@ -330,13 +331,14 @@ impl Emitter<'_, '_> {
             // one preceding cell. Check the physical relation at run time.
             let mut rhs = condition.unwrap_or(rhs);
             if !reduction
+                && condition.is_none()
                 && statements.len() == 1
                 && !indices.is_empty()
                 && self.locals[id].kind == DOUBLE
                 && let Expr::Binary(op, a, b) = rhs
                 && matches!(op.as_str(), "+" | "-" | "*" | "/")
+                && let Some(output) = terms.location(self, indices)
             {
-                let output = terms.location(self, indices)?;
                 for (n, (previous, term)) in [(a, b), (b, a)].into_iter().enumerate().skip(skip) {
                     if let Expr::Element(src, at) = previous.as_ref()
                         && *src == id
@@ -353,18 +355,12 @@ impl Emitter<'_, '_> {
                     }
                 }
             }
-            let prefix = if let Expr::Scalar(src) = rhs
-                && !indices.is_empty()
-                && !reduction
-                && completed & (1 << src) != 0
-                && self.locals[*src].kind == DOUBLE
-            {
-                Some(*src)
-            } else {
-                None
-            };
+            let mut uses_prefix = false;
             plan.scan_value(id, indices, rhs, true, &mut |id, at, write| {
-                if !write && prefix == Some(id) {
+                // Only completed recurrences expose an ordered value per
+                // lane. Other terms and all subscripts keep the usual checks.
+                if !write && at.is_empty() && completed & (1 << id) != 0 {
+                    uses_prefix = true;
                     return Some(id);
                 }
                 if id >= slots {
@@ -401,29 +397,16 @@ impl Emitter<'_, '_> {
                 if !matches!(local.kind, DOUBLE | INTEGER | LOGICAL) || local.buffer.is_none() {
                     return None;
                 }
-                // A read-only index vector may repeat or permute positions.
-                // The stream proof below covers the indices. Check the two
-                // indirect positions individually before each load.
-                let (id, location, gather) = if let [Expr::Element(ix, indices)] = at
-                    && !write
-                    && !effects.writes(id)
-                    && !effects.writes(*ix)
-                    && self.locals[*ix].kind == INTEGER
-                    && self.locals[*ix].buffer.is_some()
-                {
-                    (*ix, terms.location(self, indices)?, Some(id))
-                } else {
-                    (id, terms.location(self, at)?, None)
-                };
-                if write && location.fixed() {
+                let (location, indices) = terms.indexed(self, at)?;
+                if write && location.fixed() && indices == [None; 2] {
                     return None;
                 }
                 let register = addresses
                     .iter()
-                    .position(|a| a.id == id && a.location == location && a.gather == gather)
+                    .position(|a| a.id == id && a.location == location && a.indices == indices)
                     .unwrap_or_else(|| {
                         addresses.push(Access {
-                            gather,
+                            indices,
                             partition: self.panel.partition(at),
                             id,
                             location,
@@ -434,7 +417,8 @@ impl Emitter<'_, '_> {
                 addresses[register].usage.record(pos, write);
                 Some(registers + register)
             })?;
-            if matches!(plan.selection, Some((_, super::simd::Arm::Keep))) {
+            plan.uses_prefix |= uses_prefix;
+            if matches!(plan.selection, Some((_, None))) {
                 addresses
                     .iter_mut()
                     .find(|a| a.usage.first_write.is_some())?
@@ -443,6 +427,20 @@ impl Emitter<'_, '_> {
             }
             if reduction && id < slots {
                 completed |= 1 << id;
+            }
+        }
+        // Within an indirect destination, only identical views may share
+        // a register. Distinct bindings have separate private storage.
+        for a in addresses
+            .iter()
+            .filter(|a| a.indirect() && effects.writes(a.id))
+        {
+            if a.usage.first_write.is_none()
+                || plan.selection.is_some()
+                || addresses.iter().filter(|b| b.id == a.id).count() != 1
+                || cells.iter().any(|&(id, _)| id == a.id)
+            {
+                return None;
             }
         }
         // In "for (v in x)" a read of v also consumes one input stream.
@@ -511,6 +509,10 @@ impl Emitter<'_, '_> {
             let Some(write) = a.usage.first_write else {
                 continue;
             };
+            if a.indirect() {
+                // Check the actual pair just before its first access.
+                continue;
+            }
             let x = spans[i];
             let distinct = self.b.ins().icmp_imm_s(I::NotEqual, x.step, 0);
             safe = self.b.ins().band(safe, distinct);
@@ -641,9 +643,7 @@ impl Emitter<'_, '_> {
             .map(|a| {
                 // Reading a private copy to preserve a skipped cell must
                 // not force or replace the destination promise.
-                if a.usage.last_read.is_some()
-                    || !matches!(plan.selection, Some((_, super::simd::Arm::Keep)))
-                {
+                if a.usage.last_read.is_some() || !matches!(plan.selection, Some((_, None))) {
                     self.read(a.id);
                 }
                 terms.span(a.location, self, index, a.id, tail)
@@ -687,6 +687,68 @@ impl Emitter<'_, '_> {
             let address = self.element_address(id, pos);
             fixed.push((id, pos, address));
         }
+        // Set up each independent index stream once. Validate the
+        // matrix row and column separately before forming a flat offset.
+        let direction = if unit {
+            stride
+        } else {
+            self.b.ins().iconst(I64, 1)
+        };
+        let lower = self.b.ins().smin(direction, zero);
+        let stream = |e: &mut Self, id, span: Span| {
+            let step = e.b.ins().imul(span.step, direction);
+            let adjustment = e.b.ins().imul(step, lower);
+            let start = e.b.ins().iadd(span.first, adjustment);
+            let base = e.element_address(id, start);
+            let width = if e.locals[id].kind == DOUBLE { 8 } else { 4 };
+            let pitch = Some(e.b.ins().imul_imm_s(step, width));
+            Stream { base, pitch }
+        };
+        for (r, (a, &span)) in addresses
+            .iter()
+            .zip(&spans)
+            .enumerate()
+            .filter(|(_, (a, _))| a.indirect())
+        {
+            let mut axes = Vec::new();
+            for (d, &axis) in a.indices.iter().enumerate() {
+                let Some((id, location)) = axis else { continue };
+                self.read(id);
+                let indices = terms.span(location, self, index, id, tail);
+                let limit = self.dim(a.id, a.location.dimension(d));
+                let width = if self.locals[a.id].kind == DOUBLE {
+                    8
+                } else {
+                    4
+                };
+                let scale = if d == 0 {
+                    self.b.ins().iconst(I64, width)
+                } else {
+                    let rows = self.dim(a.id, a.location.dimension(0));
+                    self.b.ins().imul_imm_s(rows, width)
+                };
+                axes.push(Selector {
+                    stream: stream(self, id, indices),
+                    double: self.locals[id].kind == DOUBLE,
+                    limit,
+                    scale,
+                });
+            }
+            let pos = plan.indirect.len();
+            let reg = real + fixed.len() + r;
+            plan.indirect.push(Indirect {
+                id: a.id,
+                base: stream(self, a.id, span),
+                axes,
+                destination: None,
+            });
+            if a.usage.input {
+                plan.inputs[reg] = Input::Gather(pos);
+            }
+            if a.usage.first_write.is_some() {
+                plan.outputs.push((reg, a.id, Output::Scatter(pos)));
+            }
+        }
         // A selector must survive the entire traversal, including the
         // scalar tail. It can alias a write through either indexing form.
         for (id, position) in terms.selectors {
@@ -698,20 +760,17 @@ impl Emitter<'_, '_> {
             }
             for (a, span) in addresses.iter().zip(&spans) {
                 if a.id == id && a.usage.first_write.is_some() {
+                    if a.indirect() {
+                        self.b.ins().jump(tail, &[]);
+                        self.b.switch_to_block(tail);
+                        return Some(self.b.use_var(processed));
+                    }
                     let delta = self.b.ins().isub(span.first, position);
                     let clear = self.disjoint(delta, span.step, count);
                     self.loop_test(clear, tail);
                 }
             }
         }
-        // For descending unit strides, use the lower physical address and
-        // reverse both lanes together, even in a mixed-layout expression.
-        let direction = if unit {
-            stride
-        } else {
-            self.b.ins().iconst(I64, 1)
-        };
-        let lower = self.b.ins().smin(direction, zero);
         let clean = self.b.ins().iconst(super::I32, 0);
         for &(id, _, address) in &fixed {
             let seed = self.load_element(id, address);
@@ -752,17 +811,12 @@ impl Emitter<'_, '_> {
         for (r, (a, span)) in addresses.iter().zip(spans).enumerate() {
             let reg = self.locals.len() + r;
             let id = a.id;
+            if a.indirect() {
+                continue;
+            }
             if self.locals[id].kind != DOUBLE {
-                let step = self.b.ins().imul(span.step, direction);
-                let adjustment = self.b.ins().imul(step, lower);
-                let start = self.b.ins().iadd(span.first, adjustment);
-                let base = self.element_address(id, start);
-                let pitch = Some(self.b.ins().imul_imm_s(step, 4));
-                let stream = Stream { base, pitch };
-                if let Some(source) = a.gather {
-                    self.read(source);
-                    plan.inputs[reg] = Input::Gather(stream, source);
-                } else if a.usage.input {
+                let stream = stream(self, id, span);
+                if a.usage.input {
                     plan.inputs[reg] = Input::Narrow(stream, self.locals[id].kind);
                 }
                 if a.usage.first_write.is_some() {
@@ -787,15 +841,7 @@ impl Emitter<'_, '_> {
                     pitch: None,
                 }
             } else {
-                let step = self.b.ins().imul(span.step, direction);
-                let adjustment = self.b.ins().imul(step, lower);
-                let start = self.b.ins().iadd(span.first, adjustment);
-                let base = self.element_address(id, start);
-                let pitch = self.b.ins().imul_imm_s(step, 8);
-                Stream {
-                    base,
-                    pitch: Some(pitch),
-                }
+                stream(self, id, span)
             };
             if a.usage.input {
                 plan.inputs[reg] = Input::Buffer(stream);
@@ -839,6 +885,7 @@ impl Emitter<'_, '_> {
         // Keep a single forward stream on other hosts, including x86-64.
         let revisit = cfg!(all(target_arch = "aarch64", target_vendor = "apple"))
             && self.panel.revisit
+            && plan.indirect.is_empty()
             && unit
             && plan.folds.is_empty()
             && plan.scan.is_none()

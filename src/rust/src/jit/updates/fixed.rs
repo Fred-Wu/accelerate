@@ -1,8 +1,7 @@
 //! Emit one guarded specialization for the first short rectangle. Each lane
 //! owns one complete ordered sum. The number of passes remains dynamic.
 use super::{
-    Emitter, Expr, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Source, Stmt, Update,
-    Value, prepared_count,
+    Emitter, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Update, Value, prepared_count,
 };
 use crate::jit::{
     Block,
@@ -15,36 +14,18 @@ struct Product {
     dst: usize,
     x: usize,
     y: usize,
+    x_by_column: bool,
     by_column: bool,
+    subtract: bool,
     height: i64,
     width: i64,
 }
 
 impl Update<'_> {
-    // update_plan has already proven that each slot has a single access
-    // pattern. Match the exact expression, including the operand order.
+    // Use the same expression, sign and layout proof at every tile size.
     fn product(&self, slots: &[Slot]) -> Option<Product> {
-        let Stmt::Set(_, _, Expr::Binary(add, a, term)) = self.store else {
-            return None;
-        };
-        let (Expr::Element(dst, _), Expr::Binary(mul, x, y)) = (&**a, &**term) else {
-            return None;
-        };
-        let (Expr::Element(x, _), Expr::Element(y, _)) = (&**x, &**y) else {
-            return None;
-        };
-        if add != "+"
-            || mul != "*"
-            || *dst != self.dst
-            || self.sources[*x] != Some(Source::RowByPass)
-        {
-            return None;
-        }
-        let by_column = match self.sources[*y]? {
-            Source::ColumnByPass => false,
-            Source::PassByColumn => true,
-            _ => return None,
-        };
+        let product = self.packed_product()?;
+        let [(x, x_by_column), (y, by_column)] = product.factors();
         let height = prepared_count(self.rows, slots)?;
         let width = prepared_count(self.repeat?.columns, slots)?;
         if !(1..=4).contains(&height) || !(1..=REGISTER_COLUMNS as u64).contains(&width) {
@@ -52,8 +33,10 @@ impl Update<'_> {
         }
         Some(Product {
             dst: self.dst,
-            x: *x,
-            y: *y,
+            x,
+            y,
+            x_by_column,
+            subtract: product.subtract(),
             by_column,
             height: height as i64,
             width: width as i64,
@@ -92,13 +75,14 @@ impl Emitter<'_, '_> {
         // The caller checked the logical spans. Also validate the strides
         // used as constants below, since backing matrices may have padding.
         let mut fits = self.b.ins().icmp_imm_s(I::Equal, columns, width);
-        for r in [
-            rows,
-            self.dim(product.dst, offset_of!(Slot, rows)),
-            self.dim(product.x, offset_of!(Slot, rows)),
-        ] {
+        for r in [rows, self.dim(product.dst, offset_of!(Slot, rows))] {
             let ok = self.b.ins().icmp_imm_s(I::Equal, r, height);
             fits = self.b.ins().band(fits, ok);
+        }
+        if !product.x_by_column {
+            let stride = self.dim(product.x, offset_of!(Slot, rows));
+            let packed = self.b.ins().icmp_imm_s(I::Equal, stride, height);
+            fits = self.b.ins().band(fits, packed);
         }
         if !product.by_column {
             let stride = self.dim(product.y, offset_of!(Slot, rows));
@@ -205,6 +189,16 @@ impl Emitter<'_, '_> {
         } else {
             bases.push(self.element_address(p.y, first));
         }
+        let x_columns = if p.x_by_column {
+            (0..p.height)
+                .map(|r| {
+                    let col = self.b.ins().iconst(I64, r);
+                    self.column_base(p.x, col)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let packed = !p.by_column && p.height == 1;
         // Each sum needs a multiply and an add. Budget one broadcast of
         // x for packed columns, otherwise one broadcast or insert per y.
@@ -216,10 +210,30 @@ impl Emitter<'_, '_> {
         }
         .factor(false);
         let update = |this: &mut Self, k, offset| {
-            let i = this.b.ins().imul_imm_s(k, p.height);
-            let left = this.element_address(p.x, i);
-            let left = this.b.ins().iadd_imm_s(left, offset * p.height * 8);
-            let x = this.tile_inputs(left, p.height, true);
+            let x = if p.x_by_column {
+                let bytes = this.b.ins().imul_imm_s(k, 8);
+                x_columns
+                    .chunks(2)
+                    .map(|cols| {
+                        let mut load = |base| {
+                            let address = this.b.ins().iadd(base, bytes);
+                            this.load_cells(Cells::Scalar(address, (8 * offset) as i32))
+                        };
+                        let a = load(cols[0]);
+                        if cols.len() == 1 {
+                            a
+                        } else {
+                            let b = load(cols[1]);
+                            this.pair(a, b)
+                        }
+                    })
+                    .collect()
+            } else {
+                let i = this.b.ins().imul_imm_s(k, p.height);
+                let left = this.element_address(p.x, i);
+                let left = this.b.ins().iadd_imm_s(left, offset * p.height * 8);
+                this.tile_inputs(left, p.height, true)
+            };
             let step = if p.by_column { 8 } else { 8 * p.width };
             let bytes = this.b.ins().imul_imm_s(k, step);
             let y = if p.by_column {
@@ -250,7 +264,7 @@ impl Emitter<'_, '_> {
                     }
                     Axis::Single => (a, y[j]),
                 };
-                this.add_product(sum.acc, lhs, rhs);
+                this.accumulate_product(sum.acc, lhs, rhs, p.subtract);
             }
             Some(())
         };

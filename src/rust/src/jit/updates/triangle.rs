@@ -8,6 +8,7 @@ use crate::jit::{
     F, INTEGER, Variable,
     bounds::{literal, shifted, split_shift},
     jam::fixed_sequence,
+    lanes::Cells,
     variable,
 };
 
@@ -21,9 +22,10 @@ pub(in crate::jit) struct Triangle<'a> {
     setup: &'a [Stmt],
     test: Option<&'a Expr>,
     sparse: bool,
+    shared_diagonal: bool,
 }
 
-fn same_bound(a: &Expr, b: &Expr) -> bool {
+pub(super) fn same_bound(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
         (Expr::Size(f, i), Expr::Size(g, j)) => f == g && i == j,
@@ -145,13 +147,17 @@ impl Emitter<'_, '_> {
         // Either use b[k,j] directly or save it, optionally normalising
         // it first. The stored value must be the one used in every row.
         let pivot = |v: &Expr| matches!(v, Expr::Element(id, at) if *id == dst && cell(at, k, j));
-        let normalize = |x: &Expr| {
+        let mut shared_diagonal = false;
+        let mut normalize = |x: &Expr| {
             simd::arithmetic_cost(x, &mut |src, at| {
-                src == dst && cell(at, k, j)
-                    || src != dst
-                        && !effects.writes(src)
-                        && self.locals[src].kind == DOUBLE
-                        && (cell(at, k, k) || matches!(at, [Expr::Scalar(r)] if *r == k))
+                if src == dst {
+                    let diagonal = cell(at, k, k);
+                    shared_diagonal |= diagonal;
+                    return diagonal || cell(at, k, j);
+                }
+                !effects.writes(src)
+                    && self.locals[src].kind == DOUBLE
+                    && (cell(at, k, k) || matches!(at, [Expr::Scalar(r)] if *r == k))
             })
         };
         let saved = match setup {
@@ -251,6 +257,7 @@ impl Emitter<'_, '_> {
             setup,
             test,
             sparse,
+            shared_diagonal,
         })
     }
 
@@ -271,12 +278,14 @@ impl Emitter<'_, '_> {
             setup,
             test,
             sparse,
+            shared_diagonal,
         } = triangle;
         let ordinary = self.b.create_block();
         let zero = self.b.ins().iconst(I64, 0);
         let full = self.b.ins().icmp(I::Equal, start, zero);
         self.loop_test(full, ordinary);
         let inner = self.sequence(second)?;
+        self.loop_test(inner.0, ordinary);
         let (passes, columns) = if column_first {
             (inner, outer)
         } else {
@@ -285,9 +294,19 @@ impl Emitter<'_, '_> {
         let (len, Items::Indices { first, stride, .. }) = passes else {
             return None;
         };
-        // Grouped column sweeps already handle short upper triangles
-        // efficiently. The crossover is earlier for guarded columns.
-        let minimum = if upper && !sparse { 320 } else { 128 };
+        // A product can share coefficients even when its entire
+        // triangle fits in a single pivot block.
+        let product = plan.packed_product();
+        let band = product
+            .filter(|_| !sparse)
+            .and_then(|p| p.band_setup(k, plan.j, setup));
+        let minimum = if product.is_some() {
+            super::PASS_BATCH
+        } else if upper && !sparse {
+            320
+        } else {
+            128
+        };
         let enough = self
             .b
             .ins()
@@ -327,7 +346,10 @@ impl Emitter<'_, '_> {
         };
         let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThanOrEqual, lo, 0);
         self.loop_test(positive, ordinary);
-        let allow_empty = test.is_some() && !sparse;
+        // seq_len(k - 1L) visits no rows at pivot one. The colon
+        // range 1L:(k - 1L) instead visits 1 and 0 at that pivot.
+        let empty_count = upper && plan.rows.can_be_empty();
+        let allow_empty = empty_count || (test.is_some() && !sparse);
         let fits = if upper {
             let limit = if allow_empty {
                 self.b.ins().iadd_imm_s(edge, -1)
@@ -352,19 +374,17 @@ impl Emitter<'_, '_> {
         } else {
             edge
         };
-        // A panel of the same matrix is safe only if none of its
-        // coefficient columns can be changed by the pivot or row writes.
-        let extent = if upper { hi } else { edge };
-        if matches!(
-            plan.sources[plan.i],
-            Some(Source::RowByPass | Source::PassByRow)
-        ) {
-            let (first, last) = if plan.sources[plan.i] == Some(Source::RowByPass) {
+        // Columns holding coefficients or a shared diagonal must be
+        // disjoint from every output column. Transposed coefficients
+        // cover the row interval, which also contains the diagonal.
+        let transposed = plan.sources[plan.i] == Some(Source::PassByRow);
+        if shared_diagonal || transposed || plan.sources[plan.i] == Some(Source::RowByPass) {
+            let (first, last) = if !transposed {
                 (lo, hi)
             } else if upper {
                 (outer, hi)
             } else {
-                (lo, extent)
+                (lo, edge)
             };
             let before = self.b.ins().icmp(I::UnsignedLessThanOrEqual, last, left);
             let after = self.b.ins().icmp(I::UnsignedLessThanOrEqual, right, first);
@@ -372,7 +392,12 @@ impl Emitter<'_, '_> {
             self.loop_test(separate, ordinary);
         }
         self.matrix_span(plan.dst, hi, right);
-        let step = self.b.ins().iconst(I64, HOST.passes);
+        let depth = if band.is_some() {
+            HOST.band
+        } else {
+            HOST.passes
+        };
+        let step = self.b.ins().iconst(I64, depth);
         let last_position = variable(self.b, zero);
         self.block_range(zero, len, step, |this, (from, to)| {
             let (start, end) = if upper {
@@ -396,9 +421,111 @@ impl Emitter<'_, '_> {
             } else {
                 (this.b.ins().isub(outer, even), outer)
             };
-            let pending = variable(this.b, left);
-            this.nonempty_range(left, right, 1, |this, j| {
+            let bulk = product.map(|product| {
+                let defer = this.packable(product, top_row..bottom_row, left..right, pass, sparse);
+                // The final block may consist entirely of dependent rows.
+                // Keep sharing each coefficient across the right-hand sides
+                // even when there is no rectangle left to pack.
+                let defer = if band.is_some() {
+                    let many = this
+                        .b
+                        .ins()
+                        .icmp_imm_s(I::UnsignedGreaterThanOrEqual, cols, 16);
+                    let pivots = this.b.ins().isub(end, start);
+                    let enough = this
+                        .b
+                        .ins()
+                        .icmp_imm_s(I::UnsignedGreaterThanOrEqual, pivots, 8);
+                    let dense = this.b.ins().band(many, enough);
+                    this.b.ins().bor(defer, dense)
+                } else {
+                    defer
+                };
+                (product, defer)
+            });
+            // Empty columns at either edge can dominate the early steps
+            // of a sparse solve. Divide just the active range among jobs.
+            let span = (sparse && bulk.is_some())
+                .then(|| (variable(this.b, right), variable(this.b, left)));
+            // Keep the final group in the checked loop to publish R
+            // bindings. Workers can prepare whole dense groups when
+            // they also own the corresponding rectangular update.
+            let begin = if !sparse && let Some((_, defer)) = bulk {
+                let count = this.b.ins().iadd_imm_s(cols, -1);
+                let (_, split) = this.full_groups(left, count, COLUMNS);
+                let begin = if band.is_some() {
+                    let (_, aligned) =
+                        this.full_groups(left, count, super::packed::BAND_COLUMNS as i64);
+                    this.b.ins().select(defer, aligned, split)
+                } else {
+                    split
+                };
+                let ready = this.b.create_block();
+                let band_only = this.b.ins().icmp_imm_s(I::Equal, even, 0);
+                let grouped = this.b.ins().bor(defer, band_only);
+                this.loop_test(grouped, ready);
+                let rows = if upper {
+                    this.b.ins().iadd_imm_s(end, -1)
+                } else {
+                    edge
+                };
+                // A guarded final pivot at the lower edge performs only
+                // its setup. Its coefficient column need not exist.
+                let limit = if !upper && allow_empty {
+                    let last = this.b.ins().iadd_imm_s(edge, -1);
+                    this.b.ins().umin(end, last)
+                } else {
+                    end
+                };
+                this.update_spans(plan, rows, right, Some(Passes { end: limit, ..pass }))?;
+                if band.is_some() {
+                    let local = this.b.create_block();
+                    this.b.ins().brif(defer, ready, &[], local, &[]);
+                    this.b.switch_to_block(local);
+                }
+                this.for_range(left, split, COLUMNS, |this, j| {
+                    this.each_pass(pass, |this, pivot| {
+                        let (first, last) = if upper {
+                            (bottom_row, pivot)
+                        } else {
+                            (this.b.ins().iadd_imm_s(pivot, 1), top_row)
+                        };
+                        this.update_panel(plan, first..last, j, COLUMNS, Some(pivot), setup)?;
+                        let count = this.b.ins().isub(last, first);
+                        let paired = this.b.ins().band_imm_s(count, -2);
+                        let rows = this.b.ins().iadd(paired, even);
+                        let total = this.b.ins().imul_imm_s(rows, COLUMNS);
+                        this.add_count(this.simd_elements, total);
+                        Some(())
+                    })
+                })?;
+                this.b.ins().jump(ready, &[]);
+                this.b.switch_to_block(ready);
+                this.b.ins().select(grouped, begin, left)
+            } else {
+                left
+            };
+            let pending = variable(this.b, begin);
+            // A zero pivot leaves the entire column unchanged. With no
+            // pivot writes a full strip of zeros skips every row update.
+            let skip_zeros = sparse
+                && (setup.is_empty() || matches!(setup, [Stmt::Set(_, at, _)] if at.is_empty()));
+            this.nonempty_range(begin, right, 1, |this, j| {
                 let active = variable(this.b, zero);
+                let checked = this.b.create_block();
+                if skip_zeros {
+                    // Run the last column normally to publish saved scalars.
+                    let passes = this.b.ins().isub(end, start);
+                    let full = this.b.ins().icmp(I::Equal, passes, step);
+                    let last = this.b.ins().iadd_imm_s(right, -1);
+                    let earlier = this.b.ins().icmp(I::UnsignedLessThan, j, last);
+                    let inspect = this.b.ins().band(full, earlier);
+                    let visit = this.b.create_block();
+                    this.loop_test(inspect, visit);
+                    let all = this.zero_pivots(plan.dst, start, j);
+                    this.b.ins().brif(all, checked, &[], visit, &[]);
+                    this.b.switch_to_block(visit);
+                }
                 this.each_pass(pass, |this, pivot| {
                     let col = this.b.ins().iadd_imm_s(j, 1);
                     this.assign_integer(plan.j, col)?;
@@ -407,6 +534,12 @@ impl Emitter<'_, '_> {
                     if let Some(test) = test {
                         let yes = this.condition(test)?;
                         this.loop_test(yes, skip);
+                    }
+                    // A zero count still executes the pivot setup and
+                    // binds the counter, without touching a coefficient.
+                    let bind = empty_count.then(|| this.b.create_block());
+                    if let Some(bind) = bind {
+                        this.loop_test(pivot, bind);
                     }
                     // Guard only rows and coefficients actually consumed.
                     // A skipped pivot need not have a coefficient column.
@@ -419,11 +552,15 @@ impl Emitter<'_, '_> {
                     } else {
                         (this.b.ins().iadd_imm_s(pivot, 1), top_row)
                     };
-                    this.update_panel(plan, first, last, j, 1, Some(pivot))?;
+                    this.update_panel(plan, first..last, j, 1, Some(pivot), &[])?;
                     let n = this.b.ins().isub(last, first);
                     let count = this.b.ins().band_imm_s(n, -2);
                     this.add_count(this.simd_elements, count);
                     this.write(plan.dst);
+                    if let Some(bind) = bind {
+                        this.b.ins().jump(bind, &[]);
+                        this.b.switch_to_block(bind);
+                    }
                     if upper && sparse {
                         // The last executed row loop can belong to an earlier
                         // column. Compare positions in the original R order.
@@ -439,16 +576,37 @@ impl Emitter<'_, '_> {
                         this.loop_test(later, skip);
                         this.b.def_var(last_position, pos);
                     }
-                    this.assign_integer(plan.i, if upper { pivot } else { edge })?;
+                    if empty_count {
+                        this.finish_count(plan.i, pivot)?;
+                    } else {
+                        this.assign_integer(plan.i, if upper { pivot } else { edge })?;
+                    }
                     this.b.ins().jump(skip, &[]);
                     this.b.switch_to_block(skip);
                     Some(())
                 })?;
+                this.b.ins().jump(checked, &[]);
+                this.b.switch_to_block(checked);
                 let done = this.b.create_block();
                 let count = this.b.use_var(active);
                 this.loop_test(even, done);
                 let total = this.b.ins().imul(even, count);
                 this.add_count(this.simd_elements, total);
+                if let Some((first, last)) = span {
+                    let start = this.b.use_var(first);
+                    let end = this.b.use_var(last);
+                    let begin = this.b.ins().umin(start, j);
+                    let next = this.b.ins().iadd_imm_s(j, 1);
+                    let start = this.b.ins().select(count, begin, start);
+                    let end = this.b.ins().select(count, next, end);
+                    this.b.def_var(first, start);
+                    this.b.def_var(last, end);
+                }
+                if let Some((_, defer)) = bulk {
+                    let now = this.b.create_block();
+                    this.b.ins().brif(defer, done, &[], now, &[]);
+                    this.b.switch_to_block(now);
+                }
                 this.finish_triangle_columns(
                     plan,
                     pass,
@@ -460,7 +618,24 @@ impl Emitter<'_, '_> {
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
                 Some(())
-            })
+            })?;
+            if let Some((product, defer)) = bulk {
+                let done = this.b.create_block();
+                this.loop_test(defer, done);
+                let cols = if let Some((first, last)) = span {
+                    let start = this.b.use_var(first);
+                    let end = this.b.use_var(last);
+                    let any = this.b.ins().icmp(I::UnsignedLessThan, start, end);
+                    this.loop_test(any, done);
+                    start..end
+                } else {
+                    left..right
+                };
+                this.packed_update(product, top_row..bottom_row, cols, pass, sparse, band);
+                this.b.ins().jump(done, &[]);
+                this.b.switch_to_block(done);
+            }
+            Some(())
         })?;
         let last = if upper {
             self.b.ins().iadd_imm_s(lo, 1)
@@ -469,6 +644,22 @@ impl Emitter<'_, '_> {
         };
         self.assign_integer(k, last)?;
         self.update_fallback(ordinary, fallback)
+    }
+
+    // The caller has established a full strip of consecutive pivot rows.
+    // Both signs of zero compare equal. A NaN takes the checked pivot path.
+    fn zero_pivots(&mut self, dst: usize, start: Value, j: Value) -> Value {
+        let ptr = self.matrix_address(dst, start, j);
+        let zero = self.b.ins().f64const(0.);
+        let zeros = self.splat_pair(zero);
+        let first = self.load_cells(Cells::Pair(ptr, 0));
+        let mut empty = self.b.ins().fcmp(F::Equal, first, zeros);
+        for row in (2..HOST.passes).step_by(2) {
+            let pair = self.load_cells(Cells::Pair(ptr, row as i32 * 8));
+            let eq = self.b.ins().fcmp(F::Equal, pair, zeros);
+            empty = self.b.ins().band(empty, eq);
+        }
+        self.b.ins().vall_true(empty)
     }
 
     // Defer consecutive complete columns until four can share the same
@@ -521,7 +712,7 @@ impl Emitter<'_, '_> {
                 let z = this.b.ins().f64const(0.);
                 let nonzero = this.b.ins().fcmp(F::NotEqual, u.0, z);
                 this.loop_test(nonzero, skip);
-                this.update_panel(plan, top, bottom, j, 1, Some(pivot))?;
+                this.update_panel(plan, top..bottom, j, 1, Some(pivot), &[])?;
                 this.b.ins().jump(skip, &[]);
                 this.b.switch_to_block(skip);
                 Some(())

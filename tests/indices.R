@@ -278,3 +278,70 @@ local({
         stopifnot(stats["runs"] == 8, stats["retries"] == 0)
     }
 })
+
+local({
+    old <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old))
+    packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
+    stats <- function(g) accelerate:::loop_stats(g)[[1L]]
+    # Duplicate destinations in one pair need source order. A duplicate
+    # across pairs can consume the preceding pair's committed result.
+    scatter <- function(x, y, r) {
+        for (i in seq_along(r)) y[r[i]] <- y[r[i]] + x[i] * 2L
+        list(y, i)
+    }
+    x <- 1:9
+    for (y in list(x, x / 2)) {
+        g <- accelerate(scatter)
+        for (r in list(9:1, c(1:4, 3L, 3L, 2:4), rep(1:3, 3L), as.double(9:1))) {
+            before <- stats(g)
+            stopifnot(identical(g(x, y, r), scatter(x, y, r)))
+            d <- stats(g) - before
+            expected <- if (!packed) 0 else if (r[5L] == r[6L]) 4 else 8
+            stopifnot(d["runs"] == 1, d["retries"] == 0, d["simd_elements"] == expected)
+        }
+    }
+    # Both coordinates are indirect. Check reverse order, shifted reads,
+    # missing indices and a bad row that still lies in the flat storage.
+    matrix_update <- function(x, y, r, h) {
+        i <- length(h)
+        while (i >= 1L) {
+            y[r[i + 1L], h[i]] <- y[r[i + 1L], h[i]] + x[i]
+            i <- i - 1L
+        }
+        list(y, i)
+    }
+    y <- matrix(1:18, 3L)
+    r <- rep(1:3, length.out = 10L)
+    h <- rep(c(1, 2, 3), 3L)
+    g <- check(matrix_update, x, y, r, h)
+    if (packed) stopifnot(stats(g)["simd_elements"] == 8)
+    for (bad in list(NA_integer_, 4L, 0L, -1L, 1.5)) {
+        v <- r
+        v[4L] <- bad
+        expected <- try(matrix_update(x, y, v, h), silent = TRUE)
+        actual <- try(g(x, y, v, h), silent = TRUE)
+        if (inherits(expected, "try-error")) stopifnot(inherits(actual, "try-error"))
+        else stopifnot(identical(actual, expected))
+        stopifnot(identical(y, matrix(1:18, 3L)))
+    }
+    stopifnot(identical(g(x, y, r, h), matrix_update(x, y, r, h)))
+    # A fixed cell and a gathered input use different registers.
+    gather <- function(x, y, r) {
+        for (i in seq_along(r)) y[1L] <- y[1L] + x[r[i]]
+        y
+    }
+    g <- check(gather, x, numeric(2L), 9:1)
+    if (packed) stopifnot(stats(g)["simd_elements"] == 8)
+    # Changing index data and mixed reads of a destination may depend
+    # on earlier stores in the same pair.
+    change <- function(y, r) {
+        for (i in seq_len(length(r) - 1L)) {
+            r[i + 1L] <- r[i]
+            y[r[i]] <- y[i] + 1
+        }
+        list(r, y)
+    }
+    g <- check(change, as.double(x), 9:1)
+    stopifnot(stats(g)["simd_elements"] == 0)
+})

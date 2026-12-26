@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     paired <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     stats <- function(g) accelerate:::loop_stats(g)[[1L]]
@@ -307,6 +310,33 @@ local({
             list(a, i, j)
         }, list(n = limit))
         check(f)(1, values(33L, 33L))
+    }
+
+    # When both bounds move together, every column can have an empty
+    # intersection even though the strip itself spans many columns.
+    rising <- check(function(a, offset) {
+        for (i in seq_len(nrow(a))) {
+            j <- i
+            while (j < i + offset) {
+                a[i, j] <- i
+                j <- j + 1L
+            }
+        }
+        list(a, i, j)
+    })
+    falling <- check(function(a, offset) {
+        for (i in nrow(a):2L) {
+            j <- i
+            while (j >= i + offset) {
+                j <- j - 1L
+                a[i, j] <- i
+            }
+        }
+        list(a, i, j)
+    })
+    for (offset in c(0L, 1L, 0L)) {
+        rising(1, values(64L, 64L), offset)
+        falling(1, values(65L, 64L), 1L - offset)
     }
 
     # Both endpoints move, including a partial strip at the centre.
@@ -648,3 +678,5 @@ local({
                   stats(probe)["update_panels"] == as.integer(n > 4096L))
     }
 })
+
+options(old_mode)

@@ -2,6 +2,9 @@
 # Compare the cost of compiling one standalone loop with a reusable function.
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 measure <- function(label, expr, n) {
     x <- seq_len(n) / n
     y <- numeric(n)
@@ -55,3 +58,5 @@ for (label in names(cases)) {
     print(do.call(rbind, lapply(sizes, function(n) measure(label, cases[[label]], n))),
           row.names = FALSE, digits = 4L)
 }
+
+options(old_mode)

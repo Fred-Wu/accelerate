@@ -1,5 +1,8 @@
 library(accelerate)
 
+# These checks compare numerical results with R bit for bit.
+old_mode <- options(accelerate.numeric.mode = "strict")
+
 local({
     packed <- R.version$arch %in% c("x86_64", "aarch64", "arm64")
     paired <- function(n) if (packed) n - n %% 2L else 0L
@@ -623,3 +626,5 @@ local({
     accelerate(for (i in 2L:11L) y[i] <- y[i + 1L] + y[i])
     stopifnot(identical(y, expected), identical(i, 11L))
 })
+
+options(old_mode)

@@ -159,6 +159,8 @@ local({
 # R supplies the fitted values. Further input reads and arithmetic consume
 # that buffer directly, including operands on either side of the product.
 local({
+    old_mode <- options(accelerate.numeric.mode = "strict")
+    on.exit(options(old_mode))
     fit <- list(fitted.values = x %*% (1 / seq_len(ncol(x))))
     weight <- seq(0.5, 1.5, length.out = nrow(x))
     check(function(fit, y, weight) {

@@ -163,6 +163,34 @@ impl Terms {
         Some(self.intern(axis))
     }
 
+    // Leave the affine coordinates in the ordinary span proof. A
+    // varying selector supplies a checked offset from position one.
+    pub(super) fn indexed(&mut self, e: &Emitter, at: &[Expr]) -> Option<(Location, Indices)> {
+        let mut indices = [None; 2];
+        let mut axis = |d: usize| {
+            let x = at.get(d)?;
+            if let Some(term) = self.parse(e, x) {
+                return Some(term);
+            }
+            let Expr::Element(id, selectors) = x else {
+                return None;
+            };
+            if self.effects.writes(*id) || !matches!(e.locals[*id].kind, INTEGER | DOUBLE) {
+                return None;
+            }
+            e.locals[*id].buffer?;
+            indices[d] = Some((*id, self.location(e, selectors)?));
+            Some(self.intern(Axis::Constant(1)))
+        };
+        let row = axis(0)?;
+        let column = match at.len() {
+            1 => None,
+            2 => Some(axis(1)?),
+            _ => return None,
+        };
+        Some((Location { row, column }, indices))
+    }
+
     pub(super) fn location(&mut self, e: &Emitter, at: &[Expr]) -> Option<Location> {
         let (row, column) = match at {
             [i] => (self.parse(e, i)?, None),
@@ -214,7 +242,8 @@ impl Terms {
                 e.read(id);
                 let n = e.dim(id, dim);
                 if dim != offset_of!(Slot, len) {
-                    e.loop_test(n, tail);
+                    let matrix = e.dim(id, offset_of!(Slot, matrix));
+                    e.loop_test(matrix, tail);
                 }
                 Span::constant(e, n)
             }
@@ -282,7 +311,17 @@ pub(super) struct Location {
     column: Option<Term>,
 }
 
+pub(super) type Indices = [Option<(usize, Location)>; 2];
+
 impl Location {
+    pub(super) fn dimension(&self, axis: usize) -> usize {
+        match (self.column, axis) {
+            (None, _) => offset_of!(Slot, len),
+            (Some(_), 0) => offset_of!(Slot, rows),
+            _ => offset_of!(Slot, cols),
+        }
+    }
+
     pub(super) fn fixed(&self) -> bool {
         self.row.fixed && self.column.is_none_or(|c| c.fixed)
     }

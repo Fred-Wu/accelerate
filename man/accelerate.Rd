@@ -42,7 +42,8 @@ or logical vectors, \code{seq_along(x)}, \code{seq_len(n)}, ascending and
 descending integer ranges such as \code{2:n} and \code{n:1}, and
 \code{seq(from, to, by)} or \code{seq.int(from, to, by)} with an optional
 step. For example, \code{seq(1, n, by = 2)} visits alternate positions.
-R handles empty sequences, direct iteration over a vector the loop modifies,
+Empty count and element sequences skip the body and set the loop variable
+to \code{NULL}. R handles direct iteration over a vector the loop modifies
 and cases where the compiler cannot reproduce the sequence type or rounding.
 Use local scalars and preallocated, plain double, integer or logical
 vectors and matrices. Subscripts must select one in-bounds element.
@@ -159,6 +160,36 @@ numerical work to run in R. R calls with observable effects are never replayed.
 The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
+
+When the package loads, it sets \code{accelerate.numeric.mode} to
+\code{"relaxed"} and \code{accelerate.threads} to \code{2L} unless you
+have already set them. Use \code{getOption("accelerate.numeric.mode")}
+or \code{getOption("accelerate.threads")} to inspect the settings.
+
+Use \code{options(accelerate.numeric.mode = "strict")} when you need
+the same rounding and summation order as the original R code.
+The three modes are
+\describe{
+  \item{\code{"relaxed"} (default)}{The compiler may split a sum into
+    partial sums and combine them. It may also round a multiplication
+    and the following addition or subtraction just once.}
+  \item{\code{"ordered"}}{The compiler keeps sums in their original order.
+    It may still round a multiplication and addition or subtraction once.}
+  \item{\code{"strict"}}{The compiler keeps the original order and rounds
+    each operation separately.}
+}
+The compiler reads this option on each invocation and caches code separately
+for each mode. In relaxed mode, the result can depend on the thread limit.
+Rounding differences can grow when terms nearly cancel, change a comparison
+or affect a poorly conditioned result. Check results against a reference
+at a tolerance appropriate to the data. No fixed error bound is guaranteed.
+
+\code{options(accelerate.threads = 2L)} sets the default upper limit
+for large independent numerical loops, including the calling thread.
+Use \code{1L} for serial execution. The limit is capped by the available
+parallelism and 32 threads. R callbacks and interrupt checks run on the
+calling thread. These options apply to package kernels. External providers
+control their own arithmetic and threading.
 
 Compilation and input checks can outweigh the benefit for short loops.
 Compare results and timings on representative inputs before relying on

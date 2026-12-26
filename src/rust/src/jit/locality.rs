@@ -188,6 +188,7 @@ pub(super) struct Sweep<'a> {
     body: Cow<'a, Stmt>,
     swap: bool,
     pass: Option<(usize, &'a Sequence)>,
+    pass_first: bool,
     height: i64,
     stream_input: Option<usize>,
     pitches: Vec<Extent>,
@@ -416,6 +417,7 @@ impl Emitter<'_, '_> {
                 .collect();
             return Some(Sweep {
                 pass,
+                pass_first: !move_inner,
                 pitches,
                 varying,
                 ordered_rows: proof.ordered_rows || (varying.is_some() && proof.defined != 0),
@@ -510,12 +512,18 @@ impl Emitter<'_, '_> {
     ) -> Option<(Value, Items, Option<Value>)> {
         let mut final_counter = None;
         let (n, items) = match &plan.traversal {
-            Traversal::For(seq) => self.sequence(seq)?,
+            Traversal::For(seq) => {
+                let span = self.sequence(seq)?;
+                if plan.varying.is_none() {
+                    self.loop_test(span.0, fallback);
+                }
+                span
+            }
             Traversal::Counted(init, p) => {
                 let init = self.expr(init)?;
                 let (first, exact) = self.whole_number(init.0);
                 self.loop_test(exact, fallback);
-                if init.1 == DOUBLE && !p.leading {
+                if init.1 == DOUBLE && (!p.leading || !p.after) {
                     let bits = self.b.ins().bitcast(I64, super::MEM, init.0);
                     let valid = self.b.ins().icmp_imm_s(I::NotEqual, bits, i64::MIN);
                     self.loop_test(valid, fallback);
@@ -524,10 +532,29 @@ impl Emitter<'_, '_> {
                 if let Some(ok) = exact {
                     self.loop_test(ok, fallback);
                 }
-                if !p.after || plan.varying.is_some() {
-                    let enter = self.b.ins().icmp(p.enter, first, limit);
-                    self.loop_test(enter, fallback);
-                }
+                // A first or last row can have zero visits. Only an
+                // adjacent empty interval retains the affine endpoints.
+                let unit = super::bounds::literal(p.amount.0).is_some_and(|d| d.abs() == 1);
+                let boundary =
+                    if !p.after && plan.varying.is_some() && unit && p.enter != I::NotEqual {
+                        let enter = self.b.ins().icmp(p.enter, first, limit);
+                        let offset = match p.enter {
+                            I::SignedLessThanOrEqual => 1,
+                            I::SignedGreaterThanOrEqual => -1,
+                            _ => 0,
+                        };
+                        let next = self.b.ins().iadd_imm_s(limit, offset);
+                        let adjacent = self.b.ins().icmp(I::Equal, first, next);
+                        let valid = self.b.ins().bor(enter, adjacent);
+                        self.loop_test(valid, fallback);
+                        Some(enter)
+                    } else {
+                        if !p.after || plan.varying.is_some() {
+                            let enter = self.b.ins().icmp(p.enter, first, limit);
+                            self.loop_test(enter, fallback);
+                        }
+                        None
+                    };
                 let (amount, exact) = self.counter_value(p.amount.0)?;
                 if let Some(ok) = exact {
                     self.loop_test(ok, fallback);
@@ -538,6 +565,12 @@ impl Emitter<'_, '_> {
                     amount
                 };
                 let steps = self.counted_steps(p.enter, first, limit, step, fallback);
+                let steps = if let Some(enter) = boundary {
+                    let empty = self.b.ins().iconst(I64, -1);
+                    self.b.ins().select(enter, steps, empty)
+                } else {
+                    steps
+                };
                 let count = self.b.ins().iadd_imm_s(steps, 1);
                 let end = self.index_at(first, step, count);
                 let abs = self.b.ins().iabs(end);
@@ -552,7 +585,6 @@ impl Emitter<'_, '_> {
                 } else {
                     first
                 };
-                let unit = super::bounds::literal(p.amount.0).is_some_and(|d| d.abs() == 1);
                 let last = self.index_at(first, step, steps);
                 (count, self.counted_items(first, step, last, unit, init.1))
             }
@@ -591,6 +623,17 @@ impl Emitter<'_, '_> {
         let zero = self.b.ins().iconst(I64, 0);
         if plan.varying.is_some() {
             return self.varying_sweep(&plan, items, start, len, fallback);
+        }
+        let pass_span = |this: &mut Self, k, seq: &Sequence| {
+            let span = this.sequence(seq)?;
+            this.loop_test(span.0, fallback);
+            Some((k, span))
+        };
+        let mut passes = None;
+        if plan.pass_first
+            && let Some((k, seq)) = plan.pass
+        {
+            passes = Some(pass_span(self, k, seq)?);
         }
         let (n, inner, final_counter) = self.inner_span(&plan, fallback)?;
         let outer = (plan.outer, items, start, len);
@@ -649,11 +692,11 @@ impl Emitter<'_, '_> {
             self.loop_test(split, fallback);
         }
         let size = self.b.ins().iconst(I64, plan.height);
-        let passes = if let Some((k, seq)) = plan.pass {
-            Some((k, self.sequence(seq)?))
-        } else {
-            None
-        };
+        if !plan.pass_first
+            && let Some((k, seq)) = plan.pass
+        {
+            passes = Some(pass_span(self, k, seq)?);
+        }
         self.block_range(a, b, size, |this, (first, end)| {
             let sweep = |this: &mut Self| {
                 this.count_one(this.blocked_panels);
@@ -780,12 +823,12 @@ impl Emitter<'_, '_> {
         let mut endpoints = |pos| {
             self.bind_item(plan.outer, items, pos)?;
             let (n, cols, exit) = self.inner_span(plan, fallback)?;
-            let (first, last, _, kind) = self.unit_span(cols, n, fallback)?;
+            let (first, last, step, kind) = self.unit_span(cols, n, fallback)?;
             self.locals[plan.outer].index = None;
-            Some((first, last, kind, exit))
+            Some((first, last, step, kind, exit))
         };
-        let (a, b, _, _) = endpoints(start)?;
-        let (c, d, col_kind, exit) = endpoints(last)?;
+        let (a, b, _, _, _) = endpoints(start)?;
+        let (c, d, step, col_kind, exit) = endpoints(last)?;
         let r0 = self.index_at(origin, stride, start);
         let r1 = self.index_at(origin, stride, last);
         // A colon range can reverse partway through the nest. A singleton
@@ -795,10 +838,17 @@ impl Emitter<'_, '_> {
             let right = self.b.ins().icmp(cc, c, d);
             self.b.ins().band(left, right)
         };
-        let up = ordered(I::SignedLessThanOrEqual);
-        let down = ordered(I::SignedGreaterThanOrEqual);
-        let consistent = self.b.ins().bor(up, down);
-        self.loop_test(consistent, fallback);
+        let count = matches!(plan.traversal, Traversal::For(Sequence::Count(_)));
+        let up = if count || matches!(plan.traversal, Traversal::Counted(..)) {
+            // The stride supplies the direction even at an empty endpoint.
+            self.b.ins().icmp_imm_s(I::SignedGreaterThan, step, 0)
+        } else {
+            let up = ordered(I::SignedLessThanOrEqual);
+            let down = ordered(I::SignedGreaterThanOrEqual);
+            let consistent = self.b.ins().bor(up, down);
+            self.loop_test(consistent, fallback);
+            up
+        };
         let one = self.b.ins().iconst(I64, 1);
         let minus = self.b.ins().iconst(I64, -1);
         let dir = self.b.ins().select(up, one, minus);
@@ -847,6 +897,11 @@ impl Emitter<'_, '_> {
             };
             let extra = if high { b } else { one };
             let stop = this.b.ins().iadd(right, extra);
+            // A final strip can consist solely of an empty row. Descending
+            // columns use negative coordinates and can stop exactly at zero.
+            let done = this.b.create_block();
+            let nonempty = this.b.ins().icmp(I::SignedLessThan, lo, stop);
+            this.loop_test(nonempty, done);
             this.nonempty_range(lo, stop, 1, |this, col| {
                 let mut from = a;
                 let mut to = b;
@@ -862,6 +917,11 @@ impl Emitter<'_, '_> {
                     let next = this.b.ins().iadd_imm_s(max, 1);
                     to = this.b.ins().smin(b, next);
                 }
+                // Two moving bounds can enclose a strip even when no
+                // row visits this column. emit_iterations needs a first row.
+                let skip = this.b.create_block();
+                let active = this.b.ins().icmp(I::SignedLessThan, from, to);
+                this.loop_test(active, skip);
                 let j = this.b.ins().imul(col, dir);
                 if col_kind == DOUBLE {
                     let value = this.b.ins().fcvt_from_sint(F64, j);
@@ -874,10 +934,19 @@ impl Emitter<'_, '_> {
                 }
                 this.emit_iterations(plan.outer, &plan.body, from, to, rows)?;
                 this.locals[plan.inner].index = None;
+                this.b.ins().jump(skip, &[]);
+                this.b.switch_to_block(skip);
                 Some(())
-            })
+            })?;
+            this.b.ins().jump(done, &[]);
+            this.b.switch_to_block(done);
+            Some(())
         })?;
         self.advance_counter(plan.outer, r1)?;
-        self.advance_counter(plan.inner, exit.unwrap_or(d))
+        if count {
+            self.finish_count(plan.inner, d)
+        } else {
+            self.advance_counter(plan.inner, exit.unwrap_or(d))
+        }
     }
 }

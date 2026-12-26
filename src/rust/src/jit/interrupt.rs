@@ -7,7 +7,7 @@ use cranelift_module::FuncId;
 
 unsafe extern "C" {
     #[allow(improper_ctypes, reason = "SEXP is an opaque pointer")]
-    fn accelerate_check_interrupt() -> extendr_ffi::SEXP;
+    pub(super) fn accelerate_check_interrupt() -> extendr_ffi::SEXP;
 }
 
 pub(super) fn declare(module: &mut JITModule) -> Option<FuncId> {
@@ -32,6 +32,11 @@ pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<cranelift_cod
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
+    let threads = b.ins().load(I64, MEM, run, offset_of!(Run, threads) as i32);
+    let poll = b.create_block();
+    let done = b.create_block();
+    b.ins().brif(threads, poll, &[], done, &[]);
+    b.switch_to_block(poll);
     let mut sig = Signature::new(native);
     sig.returns.push(AbiParam::new(I64));
     let sig = b.import_signature(sig);
@@ -42,6 +47,8 @@ pub(super) fn define(module: &mut JITModule, id: FuncId) -> Option<cranelift_cod
     let result = b.inst_results(call)[0];
     b.ins()
         .store(MEM, result, run, offset_of!(Run, condition) as i32);
+    b.ins().jump(done, &[]);
+    b.switch_to_block(done);
     b.ins().return_(&[]);
     b.seal_all_blocks();
     b.finalize(module.target_config());

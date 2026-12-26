@@ -49,21 +49,42 @@ impl Emitter<'_, '_> {
 
     pub(super) fn map(&mut self, body: &Stmt, access: &[Access]) -> Option<i32> {
         let output = self.locals.len() - 1;
-        let (_, len) = self.locals[output].buffer?;
+        let len = self.b.ins().load(
+            I64,
+            super::LAYOUT,
+            self.run,
+            std::mem::offset_of!(super::Run, map_len) as i32,
+        );
+        let offset = self.b.ins().load(
+            I64,
+            super::LAYOUT,
+            self.run,
+            std::mem::offset_of!(super::Run, map_start) as i32,
+        );
+        self.map_start = Some(offset);
         let zero = self.b.ins().iconst(I64, 0);
         let recycled: Vec<_> = access
             .iter()
-            .map(|mode| (*mode == Access::Recycle).then(|| super::variable(self.b, zero)))
+            .enumerate()
+            .map(|(id, mode)| {
+                (*mode == Access::Recycle).then(|| {
+                    let len = self.locals[id].buffer.expect("recycled input").1;
+                    let start = self.b.ins().urem(offset, len);
+                    super::variable(self.b, start)
+                })
+            })
             .collect();
 
         // Every linear input has the output length.
         let start = if let Some(plan) = self.map_plan(body, access, &recycled) {
+            self.parallel_map = super::parallel::independent(body);
             let one = self.b.ins().iconst(I64, 1);
             self.simd_prefix(plan, len, one, false)?
         } else {
             zero
         };
         self.for_range(start, len, 1, |this, i| {
+            let i = this.b.ins().iadd(i, offset);
             let mut locals = Vec::with_capacity(this.locals.len());
             let clean = this.b.ins().iconst(I32, 0);
             for id in 0..this.locals.len() {

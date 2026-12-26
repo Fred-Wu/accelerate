@@ -1,6 +1,7 @@
 //! Rectangular matrix updates. A row input is shared across columns,
 //! a column input across rows, and a matrix input belongs to one cell.
 mod fixed;
+mod packed;
 mod registers;
 mod triangle;
 
@@ -12,7 +13,7 @@ use crate::jit::{
     lanes::Cells,
 };
 use crate::syntax::Sequence;
-use std::mem::offset_of;
+use std::{mem::offset_of, ops::Range};
 
 use super::hardware::HOST;
 const COLUMNS: i64 = 4;
@@ -53,7 +54,8 @@ struct Repeat<'a> {
     passes: &'a Sequence,
     moved: bool,
     inner: usize,
-    window: Option<[(usize, &'a Sequence); 3]>,
+    axes: [(usize, &'a Sequence); 3],
+    window: bool,
 }
 
 struct Inputs<'a> {
@@ -80,7 +82,7 @@ pub(super) struct Update<'a> {
 
 impl Update<'_> {
     pub(super) fn has_window(&self) -> bool {
-        self.repeat.is_some_and(|r| r.window.is_some())
+        self.repeat.is_some_and(|r| r.window)
     }
 }
 
@@ -353,7 +355,8 @@ impl Emitter<'_, '_> {
                     passes,
                     moved,
                     inner: *id,
-                    window: window.then_some(axes),
+                    axes,
+                    window,
                 }),
             )
         } else if i == *id
@@ -368,7 +371,7 @@ impl Emitter<'_, '_> {
             return None;
         };
         let pass = repeat.map(|r| r.id);
-        let window = repeat.is_some_and(|r| r.window.is_some());
+        let window = repeat.is_some_and(|r| r.window);
         let (temp, block_rows) = if window {
             (None, true)
         } else {
@@ -418,7 +421,9 @@ impl Emitter<'_, '_> {
         }
         // When both inputs already stream along the innermost pass,
         // keep the grouped dot products instead of gathering x[k, i].
-        if repeat.is_some_and(|r| r.inner == r.id)
+        // Offset windows use the checked spans and packed product below.
+        if !window
+            && repeat.is_some_and(|r| r.inner == r.id)
             && sources.contains(&Some(Source::PassByRow))
             && sources.contains(&Some(Source::PassByColumn))
             && !sources.contains(&Some(Source::RowByPass))
@@ -498,7 +503,25 @@ impl Emitter<'_, '_> {
                 };
                 // The packed expression never uses the counters as values.
                 // Their slots can hold two independent reads of the output.
-                let slot = if original != id || id != dst {
+                let slot = if pass.is_some()
+                    && original == id
+                    && id != dst
+                    && sources[id].is_some_and(|old| old != source)
+                {
+                    // Orthogonal read-only views can share the same matrix.
+                    // Retain a separate register for the second access.
+                    match (sources[id]?, source) {
+                        (
+                            Source::RowByPass | Source::PassByRow,
+                            Source::ColumnByPass | Source::PassByColumn,
+                        ) => j,
+                        (
+                            Source::ColumnByPass | Source::PassByColumn,
+                            Source::RowByPass | Source::PassByRow,
+                        ) => i,
+                        _ => return None,
+                    }
+                } else if original != id || id != dst {
                     original
                 } else {
                     match source {
@@ -507,6 +530,9 @@ impl Emitter<'_, '_> {
                         _ => id,
                     }
                 };
+                if sources[slot].is_some() && bindings[slot] != id {
+                    return None;
+                }
                 bindings[slot] = id;
                 sources[slot]
                     .replace(source)
@@ -521,13 +547,15 @@ impl Emitter<'_, '_> {
         })
     }
 
-    fn update_count(&mut self, seq: &Sequence, fallback: Option<super::Block>) -> Option<Value> {
+    fn update_count(&mut self, seq: &Sequence, fallback: super::Block) -> Option<Value> {
         let (n, Items::Indices { stride, .. }) = self.sequence(seq)? else {
             return None;
         };
-        if !matches!(seq, Sequence::Count(_)) {
+        if seq.can_be_empty() {
+            self.loop_test(n, fallback);
+        } else {
             let ascending = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
-            self.loop_test(ascending, fallback?);
+            self.loop_test(ascending, fallback);
         }
         Some(n)
     }
@@ -545,12 +573,12 @@ impl Emitter<'_, '_> {
         };
         let zero = self.b.ins().iconst(I64, 0);
         if let Some(r) = plan.repeat
-            && let Some(axes) = r.window
+            && r.window
         {
             let ordinary = self.b.create_block();
             let full = self.b.ins().icmp(I::Equal, start, zero);
             self.loop_test(full, ordinary);
-            self.update_window(&mut plan, axes, r.id, (len, items), ordinary)?;
+            self.update_window(&mut plan, r.axes, r.id, (len, items), ordinary)?;
             return self.update_fallback(ordinary, fallback);
         }
         // For a short, wide output, a contiguous column input or
@@ -575,59 +603,63 @@ impl Emitter<'_, '_> {
                 .iter()
                 .any(|s| !matches!(s, Sequence::Count(_)))
         });
-        let overlap = (ranges
-            || !plan.selectors.0.is_empty()
-            || plan.repeat.is_some_and(|r| r.moved)
-            || short_limit.is_some())
-        .then(|| self.b.create_block());
+        let empty_only = !ranges
+            && plan.selectors.0.is_empty()
+            && !plan.repeat.is_some_and(|r| r.moved)
+            && short_limit.is_none();
+        let overlap = self.b.create_block();
         if ranges {
             let ascending = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
-            self.loop_test(ascending, overlap?);
+            self.loop_test(ascending, overlap);
         }
-        let (start, len, pass) = if let Some(r) = plan.repeat {
-            let end = if r.moved {
-                // A resumed search can start in the middle of a row or
-                // column range. The original traversal owns that suffix.
-                let full = self.b.ins().icmp(I::Equal, start, zero);
-                self.loop_test(full, overlap?);
-                self.update_count(r.passes, overlap)?
-            } else {
-                len
-            };
+        if plan.repeat.is_some_and(|r| r.moved) {
+            let full = self.b.ins().icmp(I::Equal, start, zero);
+            self.loop_test(full, overlap);
+        }
+        // Resolve all counts in source order. Reordering the bounds would
+        // force skipped arguments when the middle loop is empty.
+        let bail = std::mem::replace(&mut self.bail, overlap);
+        let (start, len, pass, rows) = if let Some(r) = plan.repeat {
+            let mut sizes = [len; 3];
+            for &(id, seq) in &r.axes[1..] {
+                let axis = if id == plan.i {
+                    0
+                } else if id == plan.j {
+                    1
+                } else {
+                    2
+                };
+                sizes[axis] = self.update_count(seq, overlap)?;
+            }
+            let [rows, columns, end] = sizes;
             (
                 zero,
-                self.update_count(r.columns, overlap)?,
+                columns,
                 Some(Passes {
                     reverse: false,
                     id: r.id,
                     start,
                     end,
                 }),
+                rows,
             )
         } else {
-            (start, len, None)
+            (start, len, None, self.update_count(plan.rows, overlap)?)
         };
-        let rows = if plan.selectors.0.is_empty() {
-            self.update_count(plan.rows, overlap)?
-        } else {
-            let overlap = overlap?;
+        if !plan.selectors.0.is_empty() {
             // The prefix can replace an invalid count before R reads it.
-            // Failed speculative reads must resume the original column loop.
-            let bail = std::mem::replace(&mut self.bail, overlap);
             let extra_row = match plan.prefix {
                 [_, Stmt::Set(_, at, _)] => {
                     Some(self.subscript(&at[0], plan.dst, offset_of!(Slot, rows))?)
                 }
                 _ => None,
             };
-            let rows = self.update_count(plan.rows, Some(overlap))?;
             let clear = plan
                 .selectors
                 .outside(self, plan.dst, rows, start..len, extra_row)??;
-            self.bail = bail;
             self.loop_test(clear, overlap);
-            rows
-        };
+        }
+        self.bail = bail;
         if let Some(limit) = short_limit {
             let tall = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, rows, limit);
             let narrow = self
@@ -644,7 +676,7 @@ impl Emitter<'_, '_> {
                     .icmp_imm_s(I::UnsignedGreaterThan, pass?.end, 4);
                 profitable = self.b.ins().bor(profitable, reuse);
             }
-            self.loop_test(profitable, overlap?);
+            self.loop_test(profitable, overlap);
         }
         self.update_spans(&plan, rows, len, pass)?;
         let count = self.b.ins().isub(len, start);
@@ -699,10 +731,12 @@ impl Emitter<'_, '_> {
         self.write(plan.dst);
         self.assign_integer(plan.i, rows)?;
         self.assign_integer(plan.j, len)?;
-        if let Some(overlap) = overlap {
-            return self.update_fallback(overlap, fallback);
-        }
-        Some(())
+        // Keep the original traversal for skipped rows and their visible
+        // prefix assignments. There is no row work to optimise in that case.
+        self.checked_path = empty_only;
+        let result = self.update_fallback(overlap, fallback);
+        self.checked_path = false;
+        result
     }
 
     fn update_fallback(
@@ -753,9 +787,33 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    // A product can read panels of its own destination. For a[i,k]
-    // the pass interval must miss the written columns. For a[k,j] it
-    // must miss the written rows. Recheck both on each invocation.
+    // Disjointness on either physical axis suffices, including when a
+    // factor is transposed. All intervals are zero-based and half open.
+    fn disjoint_input(
+        &mut self,
+        output: [Range<Value>; 2],
+        input: [Range<Value>; 2],
+        ordinary: super::Block,
+    ) {
+        let [rows, cols] = input;
+        let [a, b] = output;
+        let mut separate = |a: Range<Value>, b: Range<Value>| {
+            let before = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, a.end, b.start);
+            let after = self
+                .b
+                .ins()
+                .icmp(I::UnsignedLessThanOrEqual, b.end, a.start);
+            self.b.ins().bor(before, after)
+        };
+        let row = separate(a, rows);
+        let col = separate(b, cols);
+        let clear = self.b.ins().bor(row, col);
+        self.loop_test(clear, ordinary);
+    }
+
     fn update_window(
         &mut self,
         plan: &mut Update,
@@ -796,15 +854,14 @@ impl Emitter<'_, '_> {
             if id != plan.dst {
                 continue;
             }
-            let (lo, hi) = match source {
-                Some(Source::RowByPass | Source::ColumnByPass) => (left, right),
-                Some(Source::PassByRow | Source::PassByColumn) => (top, bottom),
+            let input = match source {
+                Some(Source::RowByPass) => [top..bottom, start..end],
+                Some(Source::PassByRow) => [start..end, top..bottom],
+                Some(Source::ColumnByPass) => [left..right, start..end],
+                Some(Source::PassByColumn) => [start..end, left..right],
                 _ => continue,
             };
-            let before = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, lo);
-            let after = self.b.ins().icmp(I::UnsignedLessThanOrEqual, hi, start);
-            let clear = self.b.ins().bor(before, after);
-            self.loop_test(clear, ordinary);
+            self.disjoint_input([top..bottom, left..right], input, ordinary);
         }
         let pass = Passes {
             id: k,
@@ -830,10 +887,22 @@ impl Emitter<'_, '_> {
     fn repeated_blocks(
         &mut self,
         plan: &mut Update,
-        rows: std::ops::Range<Value>,
-        columns: std::ops::Range<Value>,
+        rows: Range<Value>,
+        columns: Range<Value>,
         pass: Passes,
     ) -> Option<()> {
+        let packed = if let Some(product) = plan.packed_product() {
+            let small = self.b.create_block();
+            let done = self.b.create_block();
+            let ok = self.packable(product, rows.clone(), columns.clone(), pass, false);
+            self.loop_test(ok, small);
+            self.packed_update(product, rows.clone(), columns.clone(), pass, false, None);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(small);
+            Some(done)
+        } else {
+            None
+        };
         let n = self.b.ins().isub(rows.end, rows.start);
         let m = self.b.ins().isub(columns.end, columns.start);
         let (full, split) = self.full_groups(columns.start, m, COLUMNS);
@@ -851,7 +920,12 @@ impl Emitter<'_, '_> {
                     this.update_columns(plan, block, edge, right, 1, batch)
                 })
             })
-        })
+        })?;
+        if let Some(done) = packed {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
+        Some(())
     }
 
     fn cache_columns(&mut self, pass: Passes, plan: &Update) -> Value {
@@ -965,12 +1039,12 @@ impl Emitter<'_, '_> {
                 let more = this.b.ins().icmp(I::UnsignedLessThan, begin, end);
                 this.loop_test(more, done);
                 this.each_pass(pass, |this, k| {
-                    this.update_panel(plan, begin, end, column, width, Some(k))
+                    this.update_panel(plan, begin..end, column, width, Some(k), &[])
                 })?;
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
             } else {
-                this.update_panel(plan, first, end, column, width, None)?;
+                this.update_panel(plan, first..end, column, width, None, plan.prefix)?;
             }
             Some(())
         })
@@ -1034,12 +1108,13 @@ impl Emitter<'_, '_> {
     fn update_panel(
         &mut self,
         plan: &mut Update,
-        first: Value,
-        end: Value,
+        rows: Range<Value>,
         column: Value,
         width: i64,
         pass: Option<Value>,
+        setup: &[Stmt],
     ) -> Option<()> {
+        let (first, end) = (rows.start, rows.end);
         let size = self.b.ins().isub(end, first);
         let (_, even) = self.full_groups(first, size, 2);
         let odd = self.b.ins().icmp(I::NotEqual, even, end);
@@ -1051,9 +1126,7 @@ impl Emitter<'_, '_> {
                 one_based,
                 bound: None,
             });
-            if pass.is_none() {
-                self.block(plan.prefix, None)?;
-            }
+            self.block(setup, None)?;
             let mut inputs = Vec::new();
             for (slot, source) in plan.sources.iter().enumerate() {
                 let id = plan.bindings[slot];
