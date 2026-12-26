@@ -111,6 +111,10 @@ pub(crate) fn nonempty(seq: &Sequence, slots: &[Slot]) -> bool {
 }
 
 fn evaluate(x: &Expr, slots: &[Slot]) -> Option<f64> {
+    if let Expr::Unary(op @ (Op::Add | Op::Sub), value) = x {
+        let n = evaluate(value, slots)?;
+        return Some(if *op == Op::Sub { -n } else { n });
+    }
     let Expr::Binary(op, a, b) = x else {
         return number(x, slots);
     };

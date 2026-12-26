@@ -14,14 +14,22 @@ use std::borrow::Cow;
 // window. In R a:b descends when a > b, whereas a while loop skips it.
 enum Guard {
     Stride(Expr),
-    Window(Expr, Expr),
+    Window {
+        from: Expr,
+        to: Expr,
+        by: Expr,
+        descending: bool,
+        exact: bool,
+    },
 }
 
 impl Guard {
     fn stable(&self, writes: Effects) -> bool {
         match self {
             Self::Stride(x) => writes.invariant(x),
-            Self::Window(a, b) => writes.invariant(a) && writes.invariant(b),
+            Self::Window { from, to, by, .. } => {
+                [from, to, by].into_iter().all(|x| writes.invariant(x))
+            }
         }
     }
 
@@ -29,7 +37,27 @@ impl Guard {
         let integer = |x| cost::prepared_integer(x, slots);
         match self {
             Self::Stride(x) => integer(x).is_some_and(|n| n != 0),
-            Self::Window(a, b) => integer(a).zip(integer(b)).is_some_and(|(a, b)| a <= b),
+            Self::Window {
+                from,
+                to,
+                by,
+                descending,
+                exact,
+            } => {
+                let (Some(a), Some(b), Some(step)) = (integer(from), integer(to), integer(by))
+                else {
+                    return false;
+                };
+                if *exact {
+                    // 'to' is the last visited value, one step before
+                    // the equality exit for a trailing increment.
+                    step != 0 && (b - a) % step == 0 && (b - a) / step >= 0
+                } else if *descending {
+                    step < 0 && a >= b
+                } else {
+                    step > 0 && a <= b
+                }
+            }
         }
     }
 }
@@ -129,7 +157,14 @@ impl Buffer {
             let Some(len) = dims[0].checked_mul(dims[1]) else {
                 return slot;
             };
-            if len > shape.len {
+            // Matching a shifted input can require padding before a
+            // panel. Bound padding by one destination and keep repeated
+            // sweeps over a smaller output in their original order.
+            if len > shape.len
+                && (!self.product
+                    || cells.is_none_or(|n| n > shape.len as u64)
+                    || len > shape.len.saturating_mul(2))
+            {
                 return slot;
             }
             slot.len = len;
@@ -274,10 +309,15 @@ fn distribute(
     }
 }
 
+struct Exit {
+    restore: Option<Stmt>,
+    window: Option<Guard>,
+}
+
 struct Axis<'a> {
     id: usize,
     sequence: Cow<'a, Sequence>,
-    exit: Option<Stmt>,
+    exit: Option<Exit>,
 }
 
 impl<'a> Axis<'a> {
@@ -318,46 +358,41 @@ impl<'a> Axis<'a> {
         Some((Self::counted(&c, types, outer, first)?, c.payload))
     }
 
-    // A unit induction has the same visited indices as a count or
-    // a guarded window. Preserve the binding after the final step.
+    // A count starts at one. Other integer inductions need a guard
+    // for the interval, direction and reachability of an equality exit.
     fn counted(
         c: &super::Counted<'a>,
         types: &[i32],
         outer: &[Self],
         reset: &Expr,
     ) -> Option<Self> {
-        let (Expr::Literal(1., INTEGER), descending) = c.step else {
-            return None;
-        };
-        if c.stop.storage(types) != Some(INTEGER)
-            || !matches!(
-                (descending, c.enter),
-                (true, Op::Gt | Op::Ge) | (false, Op::Lt | Op::Le) | (_, Op::Ne)
-            )
-        {
+        let (amount, subtract) = c.step;
+        if c.stop.storage(types) != Some(INTEGER) || amount.storage(types) != Some(INTEGER) {
             return None;
         }
-        let step = if descending { -1. } else { 1. };
-        let adjust =
-            |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
-        // Only an increasing pre-test starting at index one is a
-        // count. All other forms check the actual interval on entry.
-        let canonical = !descending
+        let by = if subtract {
+            Expr::Unary(Op::Sub, Box::new(amount.clone()))
+        } else {
+            amount.clone()
+        };
+        let descending = match c.enter {
+            Op::Gt | Op::Ge => true,
+            Op::Lt | Op::Le => false,
+            Op::Ne => false,
+            _ => return None,
+        };
+        let unit = !descending && step_value(&by) == Some(1);
+        let count = unit
             && !c.after
             && c.enter != Op::Ne
             && super::literal(reset) == Some(i64::from(!c.leading));
-        let from = (!canonical).then(|| {
-            if c.leading {
-                adjust(Op::Add, reset.clone(), step)
-            } else {
-                reset.clone()
-            }
-        });
-        // Evaluate the original bound before adjusting it. Cancelling
-        // +/- 1 can hide overflow. A count clamps at its zero-trip
-        // boundary. A shifted window uses the original loop if empty.
-        let inclusive = matches!(c.enter, Op::Le | Op::Ge);
-        let floor = step * (f64::from(!inclusive) - f64::from(c.leading));
+        let advance = |x| Expr::Binary(Op::Add, Box::new(x), Box::new(by.clone()));
+        let adjust =
+            |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
+        let strict = matches!(c.enter, Op::Lt | Op::Gt | Op::Ne);
+        // Preserve every operation in the original bound. Clamp counts
+        // at their zero-trip boundary before subtracting a strict edge.
+        let floor = f64::from(strict) - f64::from(c.leading);
         let proven = match c.stop {
             Expr::Literal(n, _) => *n >= floor,
             Expr::Size(..) => floor <= 0.,
@@ -366,42 +401,78 @@ impl<'a> Axis<'a> {
                 .any(|a| a.id == *id && matches!(a.sequence.as_ref(), Sequence::Count(_))),
             _ => false,
         };
-        let stop = if proven || from.is_some() {
-            c.stop.clone()
+        let mut to = c.stop.clone();
+        if count && !proven {
+            to = adjust(Op::Max, to, floor);
+        }
+        if unit {
+            if floor != 0. {
+                to = adjust(Op::Sub, to, floor);
+            }
+        } else if c.enter == Op::Ne {
+            if !c.leading {
+                to = Expr::Binary(Op::Sub, Box::new(to), Box::new(by.clone()));
+            }
         } else {
-            adjust(Op::Max, c.stop.clone(), floor)
-        };
-        let limit = if floor == 0. {
-            stop
+            if strict {
+                to = adjust(Op::Sub, to, if descending { -1. } else { 1. });
+            }
+            if c.leading {
+                to = advance(to);
+            }
+        }
+        let set = |value| Stmt::Set(c.id, vec![], value);
+        // For a strided window the last index may fall short of 'to'.
+        // Advance the actual value left by the generated sequence.
+        let restore = if unit {
+            Some(set(if c.leading {
+                to.clone()
+            } else {
+                advance(to.clone())
+            }))
+        } else if c.leading {
+            None
         } else {
-            adjust(Op::Sub, stop, floor)
+            Some(set(advance(Expr::Scalar(c.id))))
         };
-        let last = if c.leading {
-            limit.clone()
+        let mut window = None;
+        let sequence = if count {
+            Sequence::Count(to)
         } else {
-            adjust(Op::Add, limit.clone(), step)
-        };
-        let sequence = match from {
-            Some(from) if descending => Sequence::Seq {
-                from,
-                to: limit,
-                by: Some(Expr::Literal(step, INTEGER)),
-                seq_int: true,
-                order: [0, 1, 2],
-            },
-            Some(from) => Sequence::Range(from, limit),
-            None => Sequence::Count(limit),
+            let from = if c.leading {
+                advance(reset.clone())
+            } else {
+                reset.clone()
+            };
+            window = Some(Guard::Window {
+                from: from.clone(),
+                to: to.clone(),
+                by: by.clone(),
+                descending,
+                exact: c.enter == Op::Ne,
+            });
+            if unit {
+                Sequence::Range(from, to)
+            } else {
+                Sequence::Seq {
+                    from,
+                    to,
+                    by: Some(by),
+                    seq_int: true,
+                    order: [0, 1, 2],
+                }
+            }
         };
         Some(Self {
             id: c.id,
             sequence: Cow::Owned(sequence),
-            exit: Some(Stmt::Set(c.id, vec![], last)),
+            exit: Some(Exit { restore, window }),
         })
     }
 
     fn wrap(&self, body: Stmt, restore: bool) -> Stmt {
         let traversal = Stmt::For(self.id, self.sequence.as_ref().clone(), Box::new(body));
-        match &self.exit {
+        match self.exit.as_ref().and_then(|exit| exit.restore.as_ref()) {
             Some(exit) if restore => Stmt::Block(vec![traversal, exit.clone()]),
             _ => traversal,
         }
@@ -501,6 +572,12 @@ fn schedule(
         saves = *n;
     }
     let r = Reduction::read(region)?;
+    let mut guards: Vec<_> = axes
+        .iter_mut()
+        .filter_map(|axis| axis.exit.as_mut())
+        .chain(exit.as_mut())
+        .filter_map(|exit| exit.window.take())
+        .collect();
     let nest = |stmts, restore| {
         axes.iter()
             .rev()
@@ -510,9 +587,29 @@ fn schedule(
     let k = r.counter;
     let mut step = Reads::default();
     step.record(r.update);
-    // Keep pure ordered chains in producer form for direct and
-    // mirrored stores. They need neither a second pass nor a slot.
-    if r.store().is_some() && exit.is_none() && axes.iter().all(|a| a.exit.is_none()) {
+    let offsets = match axes.as_slice() {
+        [outer, inner] => {
+            super::Contraction::read(r.update, acc, &[], [inner.id, outer.id, k], None)
+                .map(|c| c.offsets)
+        }
+        _ => None,
+    };
+    let translated = |at: &[Expr]| {
+        offsets.is_some_and(|shifts| {
+            axes.iter().rev().zip(shifts).any(|(axis, shift)| {
+                !at.iter()
+                    .any(|x| super::shifted(x) == Some((axis.id, shift)))
+            })
+        })
+    };
+    // Direct and mirrored stores need only one pass when each physical
+    // coordinate agrees with the corresponding factor. Other layouts
+    // can use the same private product as an arithmetic consumer.
+    if let Some((_, at, _)) = r.store()
+        && !translated(at)
+        && exit.is_none()
+        && axes.iter().all(|a| a.exit.is_none())
+    {
         return (forwarded.is_some() && !step.ordered)
             .then(|| (nest(region.to_vec(), false), None));
     }
@@ -532,19 +629,6 @@ fn schedule(
         return None;
     }
     let entry = bounds;
-    let mut guards = Vec::new();
-    for seq in axes
-        .iter()
-        .filter(|a| a.exit.is_some())
-        .map(|a| a.sequence.as_ref())
-        .chain(exit.as_ref().map(|_| r.sequence))
-    {
-        match seq {
-            Sequence::Range(from, to) => guards.push(Guard::Window(from.clone(), to.clone())),
-            Sequence::Seq { from, to, .. } => guards.push(Guard::Window(to.clone(), from.clone())),
-            _ => {}
-        }
-    }
     for axis in &axes {
         if changed.writes(axis.id) || !axis.unique(bounds, &types, &mut guards) {
             return None;
@@ -588,23 +672,7 @@ fn schedule(
             (dst, at, direct)
         })
         .max_by_key(|(_, _, direct)| *direct)?;
-    // Keep separable physical addresses whenever the producer can
-    // use them directly. A packed contraction needs its own coordinates
-    // only if a factor uses a different offset from the destination.
-    let offsets = match axes.as_slice() {
-        [outer, inner] => {
-            super::Contraction::read(r.update, acc, &[], [inner.id, outer.id, k], None)
-                .map(|c| c.offsets)
-        }
-        _ => None,
-    };
-    let logical = !injective
-        || offsets.is_some_and(|shifts| {
-            axes.iter().rev().zip(shifts).any(|(axis, shift)| {
-                !at.iter()
-                    .any(|x| super::shifted(x) == Some((axis.id, shift)))
-            })
-        });
+    let logical = !injective || translated(at);
     let only_store = stores.repeated & (1 << dst) == 0;
     // For an injective store, a read of that very cell cannot see a
     // preceding iteration. A second store could invalidate this proof.
@@ -705,14 +773,25 @@ fn schedule(
     let mut producer = region[..2].to_vec();
     producer.push(Stmt::Set(temp, at.clone(), Expr::Scalar(acc)));
     let mut consumer = vec![Stmt::Set(acc, vec![], Expr::Element(temp, at.clone()))];
-    if saves > 0 && exit.is_some() {
-        // A counted exit can leave k one past the last element.
-        // Restore the last visited value before replaying each load.
+    let mut restore = exit.and_then(|exit| exit.restore);
+    if let Sequence::Seq { by: Some(by), .. } = r.sequence
+        && let Some(advance) = &restore
+    {
+        // Each point has the same guarded sequence. Publish its actual
+        // exit once, undoing the step only while replaying private loads.
+        producer.push(advance.clone());
+        if saves == 0 {
+            restore = None;
+        } else {
+            let prev = Expr::Binary(Op::Sub, Box::new(Expr::Scalar(k)), Box::new(by.clone()));
+            consumer.push(Stmt::Set(k, vec![], prev));
+        }
+    } else if saves > 0 && restore.is_some() {
         let (_, last) = r.sequence.bounds()?;
         consumer.push(Stmt::Set(k, vec![], last.clone()));
     }
     consumer.extend_from_slice(&r.results[..saves]);
-    consumer.extend(exit);
+    consumer.extend(restore);
     consumer.extend_from_slice(&r.results[saves..]);
     Some((
         Stmt::Block(vec![nest(producer, false), nest(consumer, true)]),

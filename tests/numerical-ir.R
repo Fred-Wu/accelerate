@@ -229,6 +229,45 @@ local({
                   stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 1)
     }
 
+    # The last visited index can fall short of the upper bound.
+    # Both a forwarded load and the counter remain observable.
+    stepped_count <- function(a, x, d) {
+        for (i in seq_along(a)) {
+            s <- 0
+            k <- 1L
+            while (k <= nrow(x)) {
+                v <- x[k, i]
+                s <- s + v
+                k <- k + d
+            }
+            a[i] <- s / 2 + k + v
+        }
+        list(a, i, k, v, s)
+    }
+    inputs <- list(numeric(37L), args[[2L]])
+    h <- verify(stepped_count, c(inputs, 2L))
+    for (d in c(3L, 5L, 8L)) {
+        call <- c(inputs, d)
+        stopifnot(same(do.call(h, call), do.call(stepped_count, call)))
+    }
+    stopifnot(stats(h)["runs"] == 4, stats(h)["distributed_reductions"] == 4)
+    equality <- function(a, x, d, start, end) {
+        for (i in seq_along(a)) {
+            s <- 0
+            k <- start
+            while (k != end) {
+                s <- s + x[k, i]
+                k <- k + d
+            }
+            a[i] <- s / 2
+        }
+        list(a, i, k, s)
+    }
+    h <- verify(equality, c(inputs, -2L, 39L, 1L))
+    call <- c(inputs, 3L, 1L, 40L)
+    stopifnot(same(do.call(h, call), do.call(equality, call)),
+              stats(h)["distributed_reductions"] == 2)
+
     # The outer counter arrives from R. Recheck its value on cache hits.
     # seq.int with a unit double step still binds integral indices.
     outer <- function(a, x, y, j) {
@@ -347,6 +386,22 @@ local({
     }
     h <- verify(aligned, rep(square[1L], 2L), packed = TRUE)
     stopifnot(stats(h)["scratch_bytes"] == 0)
+
+    # A direct store at a different offset can consume a private
+    # packed product. The second layout needs one row of padding.
+    for (source in list(FALSE, TRUE)) {
+        translated <- eval(bquote(function(a, x) {
+            for (j in seq_len(ncol(a))) for (i in 1:40) {
+                s <- 0
+                for (k in 1:40) s <- s + x[.(if (source) quote(i + 1L) else quote(i)), k] * x[k, j]
+                a[.(if (source) quote(i) else quote(i + 1L)), j] <- s
+            }
+            list(a, i, j, k, s)
+        }))
+        a <- matrix(0, if (source) 40L else 41L, 40L)
+        h <- verify(translated, list(a, square[[1L]]), packed = TRUE)
+        stopifnot(stats(h)["scratch_bytes"] == 8 * 40 * (40 + source))
+    }
 
     # Private coordinates start at one. R indices and the returned
     # counters keep their own origins, including a negative start.
