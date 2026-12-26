@@ -817,18 +817,30 @@ local({
             }
         list(a, s, k, j, q, p)
     }
-    x <- matrix(sin(seq_len(256L * 50L)), 256L)
-    h <- verify(alternating, list(numeric(50L), x))
-    stopifnot(stats(h)["scratch_bytes"] == 400)
-    for (n in c(100L, 50L)) {
-        before <- stats(h)
-        a <- numeric(n)
-        stopifnot(same(h(a, x), alternating(a, x)))
-        delta <- stats(h) - before
-        stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
-                  delta["distributed_reductions"] == 1,
-                  delta["scratch_bytes"] == 8 * n)
+    sparse_matrix <- function(a, x) {
+        for (q in 1:2)
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                a[j, q] <- a[j, q] + s
+            }
+        list(a, s, k, j, q)
     }
+    x <- matrix(sin(seq_len(256L * 50L)), 256L)
+    check_layout <- function(f, inner, full) {
+        h <- verify(f, list(inner, x))
+        stopifnot(stats(h)["scratch_bytes"] == 400)
+        for (a in list(full, inner)) {
+            before <- stats(h)
+            stopifnot(same(h(a, x), f(a, x)))
+            delta <- stats(h) - before
+            stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                      delta["distributed_reductions"] == 1,
+                      delta["scratch_bytes"] == if (length(a) == 100L) 800 else 400)
+        }
+    }
+    check_layout(alternating, numeric(50L), numeric(100L))
+    check_layout(sparse_matrix, matrix(0, 50L, 1000L), matrix(0, 50L, 2L))
 
     # The standalone entry point publishes the same counters and scalar.
     a <- args[[1L]]

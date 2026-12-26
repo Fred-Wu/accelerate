@@ -188,6 +188,29 @@ impl Buffer {
                 .is_none_or(|seq| fixed_sequence(seq, writes))
     }
 
+    // A full physical matrix always fits its destination. A projection
+    // or a sparse slice can fail the allocation checks on a cache hit,
+    // while the inner domain still fits in a vector.
+    fn needs_inner_plan(&self) -> bool {
+        !self.reuse
+            && self.axes.len() == 2
+            && self.axes.iter().any(|(seq, layout)| {
+                let (Layout::Physical(axis), Some((a, b))) = (layout, seq.bounds()) else {
+                    return true;
+                };
+                if let Sequence::Seq { by: Some(by), .. } = seq
+                    && !matches!(step_value(by), Some(1 | -1))
+                {
+                    return true;
+                }
+                let full = |start: &Expr, end: &Expr| {
+                    super::literal(start) == Some(1)
+                        && matches!(end, Expr::Size(dim, id) if *id == self.shape && dim == axis)
+                };
+                !full(a, b) && !full(b, a)
+            })
+    }
+
     pub fn requires_storage(&self) -> bool {
         !self.reuse
     }
@@ -257,10 +280,7 @@ fn distribute(
             *stmt = replacement;
             return;
         };
-        // A projected matrix can be larger than the physical output,
-        // for example when several sweeps update the same cells. In
-        // that case the inner domain can still use a single vector.
-        let projected = matches!(buffer.axes.as_slice(), [(_, Layout::Logical(_)), _]);
+        let inner = !single_use && buffer.needs_inner_plan();
         if enclosing.is_some_and(|writes| !buffer.stable(writes))
             || (single_use && buffer.slot(slots).len == 0)
         {
@@ -270,7 +290,7 @@ fn distribute(
         // A one-shot kernel knows which layout can be used at entry.
         buffers.push(buffer);
         let mut fallback = stmt.clone();
-        if projected && !single_use {
+        if inner {
             children(&mut fallback, slots, buffers, enclosing, single_use);
         }
         let choice = Stmt::If(
