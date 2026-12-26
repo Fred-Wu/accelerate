@@ -33,6 +33,13 @@ transposed <- function(a, x, y) {
         }
     a
 }
+shifted <- function(a, x, y) {
+    for (k in 0:(ncol(x) - 1L))
+        for (j in 0:(ncol(a) - 1L))
+            for (i in 0:(nrow(a) - 1L))
+                a[i + 1L, j + 1L] <- a[i + 1L, j + 1L] + x[i + 1L, k + 1L] * y[k + 1L, j + 1L]
+    a
+}
 gram <- function(a, x) {
     for (j in seq_len(ncol(a)))
         for (i in seq_len(nrow(a))) {
@@ -109,6 +116,8 @@ short_x <- x[, 1:4]
 short_y <- y[1:4, ]
 short_z <- short_x %*% short_y
 two <- x[, 1:2]
+window_x <- x[, 1:128]
+window_y <- y[1:128, ]
 v <- matrix_data(1537L, 439L)
 w <- runif(nrow(v))
 b <- runif(ncol(v))
@@ -129,7 +138,9 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
           bench("diagonal", plain, list(a, diagonal, y), diagonal %*% y, n),
           bench("band", plain, list(a, band, y), band %*% y, n),
           bench("triangle", plain, list(a, x, triangle), x %*% triangle, n),
-          bench("gram", gram, list(a, x), tcrossprod(x), n))
+          bench("gram", gram, list(a, x), tcrossprod(x), n),
+          bench("shifted_short", shifted, list(a, two, y[1:2, ]), a + two %*% y[1:2, ], n),
+          bench("shifted", shifted, list(a, window_x, window_y), a + window_x %*% window_y, n))
 }))
 print(results, row.names = FALSE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)

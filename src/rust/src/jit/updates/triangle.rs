@@ -424,7 +424,14 @@ impl Emitter<'_, '_> {
                 (this.b.ins().isub(outer, even), outer)
             };
             let bulk = product.map(|product| {
-                let defer = this.packable(product, top_row..bottom_row, left..right, pass, sparse);
+                let defer = this.packable(
+                    product,
+                    top_row..bottom_row,
+                    left..right,
+                    pass,
+                    sparse,
+                    crate::ir::cost::MIN_UPDATE_DEPTH,
+                );
                 // The final block may consist entirely of dependent rows.
                 // Keep sharing each coefficient across the right-hand sides
                 // even when there is no rectangle left to pack.

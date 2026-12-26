@@ -86,14 +86,7 @@ impl Emitter<'_, '_> {
         } else {
             start
         };
-        let emit = |this: &mut Self| {
-            let ordinary = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
-            if let Some(nest) = this.product_nest(id, sequence, body) {
-                this.run_product(nest, start, ordinary)
-            } else {
-                ordinary(this)
-            }
-        };
+        let emit = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
         let block = std::slice::from_ref(body);
         match items {
             Items::Indices {
@@ -155,23 +148,34 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
-        let traversal =
-            |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
-        if matches!(items, Items::Indices { .. })
-            && let Some(plan) = self.update_plan(id, sequence, body)
-        {
+        let plan = match items {
+            Items::Indices { .. } => self.update_plan(id, sequence, body),
+            _ => None,
+        };
+        // Delegate a product only when the update planner proved its
+        // actual accesses. Shifted axes can require the contraction path.
+        let packed = plan.as_ref().is_some_and(super::updates::Update::can_pack);
+        let ordinary = |this: &mut Self| {
+            let traversal =
+                |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
+            let Some(plan) = plan else {
+                return traversal(this);
+            };
             // A window may be descending or overlap on a later call.
-            // Keep the original alternatives for that traversal.
             let window = plan.has_window();
-            return self.emit_updates(plan, start, len, items, |this| {
+            this.emit_updates(plan, start, len, items, |this| {
                 if window {
                     traversal(this)
                 } else {
                     this.emit_iterations(id, body, start, len, items)
                 }
-            });
+            })
+        };
+        if !packed && let Some(nest) = self.product_nest(id, sequence, body) {
+            self.run_product(nest, start, ordinary)
+        } else {
+            ordinary(self)
         }
-        traversal(self)
     }
 
     fn emit_traversal(

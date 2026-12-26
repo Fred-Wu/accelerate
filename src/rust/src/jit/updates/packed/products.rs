@@ -4,7 +4,7 @@ use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SUB,
     SYMMETRIC, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
-use crate::ir::{Effects, Factor, Op, Sequence, cell, shifted, statements};
+use crate::ir::{Effects, Factor, Op, Sequence, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
@@ -97,7 +97,9 @@ impl Emitter<'_, '_> {
                     && ![i, j, k, dst, *id].contains(t)
                     && self.locals[*t].index.is_none()
                     && matches!(self.locals[*t].kind, UNBOUND | DOUBLE)
-                    && (cell(at, outer, *mid) || cell(at, *mid, outer)) =>
+                    && at.iter().all(|index| {
+                        shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
+                    }) =>
             {
                 Some((*t, value))
             }
@@ -192,27 +194,10 @@ impl Emitter<'_, '_> {
         if flags & (UPPER | LOWER) != 0 && row_offset != col_offset {
             return None;
         }
-        if flags & (UPPER | LOWER) == 0 {
-            // The general update planner leaves unit-stride inner products
-            // to the dot traversal. Large rectangles can pack them here.
-            let dot = k == last && tx == TRANSPOSE_X && ty == 0;
-            let window = [row, col, pass]
-                .iter()
-                .any(|(from, _)| !matches!(from, None | Some(Expr::Literal(1., _))));
-            let matrix_update = matches!(contraction.left, Factor::Matrix(_))
-                && matches!(contraction.right, Factor::Matrix(_))
-                && self.locals[x].kind == DOUBLE
-                && self.locals[y].kind == DOUBLE;
-            if mirror
-                || (acc.is_none()
-                    && matrix_update
-                    && flags & SYMMETRIC == 0
-                    && (window || (x != y && !dot)))
-            {
+        if mirror {
+            if flags & (UPPER | LOWER) == 0 {
                 return None;
             }
-        }
-        if mirror {
             flags |= MIRROR;
         }
         let axes = [(i, row.0, row.1), (j, col.0, col.1), (k, pass.0, pass.1)];
@@ -325,7 +310,14 @@ impl Emitter<'_, '_> {
             start: begin,
             end,
         };
-        let enough = self.packable(product, top..bottom, left..right, passes, false);
+        let enough = self.packable(
+            product,
+            top..bottom,
+            left..right,
+            passes,
+            false,
+            crate::ir::cost::product_depth(order),
+        );
         self.loop_test(enough, ordinary);
         self.matrix_span(product.dst, bottom, right);
         for (id, mut rows, mut cols, flag, vector, unit) in [

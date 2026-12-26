@@ -107,7 +107,51 @@ local({
                     a[i, j] <- a[i, j] - x[i, k] * u[k]
         list(a, i, j, k)
     }
-    check(update, accelerate(update), list(a, x, c(2, -3)))
+    h <- accelerate(update)
+    check(update, h, list(a, x, c(2, -3)), FALSE)
+    wide <- matrix(sin(seq_len(m * 9L)), m)
+    check(update, h, list(a, wide, cos(1:9)))
+
+    # Physical axes can have different origins from the R counters.
+    # Every loop order must pack the same shifted rectangle.
+    for (order in list(c("i", "j", "k"), c("i", "k", "j"), c("j", "i", "k"),
+                       c("j", "k", "i"), c("k", "i", "j"), c("k", "j", "i"))) {
+        expr <- quote(a[i + 1L, j + 1L] <- a[i + 1L, j + 1L] +
+                          x[i + 1L, k + 1L] * y[k + 1L, j + 1L])
+        for (index in rev(order)) {
+            expr <- substitute(for (counter in 0:39) body, list(counter = as.name(index), body = expr))
+        }
+        f <- eval(bquote(function(a, x, y) {
+            .(expr)
+            list(a, i, j, k)
+        }))
+        h <- accelerate(f)
+        block <- a[1:40, 1:40]
+        check(f, h, list(block, block, t(block)))
+        check(f, h, list(block, matrix(seq_along(block), 40L), t(block)))
+    }
+    saved_input <- function(a, x, y) {
+        for (k in 0:(ncol(x) - 1L))
+            for (j in 0:(ncol(a) - 1L)) {
+                u <- y[k + 1L, j + 1L]
+                for (i in 0:(nrow(a) - 1L))
+                    a[i + 1L, j + 1L] <- a[i + 1L, j + 1L] - u * x[i + 1L, k + 1L]
+            }
+        list(a, i, j, k, u)
+    }
+    h <- accelerate(saved_input)
+    check(saved_input, h, list(a, x, y), FALSE)
+    rhs <- matrix(cos(seq_len(n * 9L)), 9L)
+    check(saved_input, h, list(a, wide, rhs))
+    window <- function(a, x, y) {
+        for (k in 1:ncol(x))
+            for (j in 2:ncol(a))
+                for (i in 2:nrow(a)) a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+        list(a, i, j, k)
+    }
+    h <- accelerate(window)
+    check(window, h, list(a, x, y), FALSE)
+    check(window, h, list(a, wide, rhs))
 
     # Compare with a larger control to account for single-core hosts.
     simple <- function(x, y) x + y

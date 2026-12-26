@@ -66,7 +66,18 @@ fn visits(seq: &Sequence, value: impl Fn(&Expr) -> Option<f64>) -> Option<u64> {
 }
 
 pub(crate) const MIN_PRODUCT_AXIS: i64 = 16;
-pub(crate) const MIN_GUARDED_DEPTH: i64 = 8;
+// A register sweep can update several columns directly for short depths.
+// For shifted accesses the fallback depends on the innermost axis.
+pub(crate) const MIN_UPDATE_DEPTH: i64 = 8;
+
+pub(crate) fn product_depth(order: [usize; 3]) -> i64 {
+    match order {
+        [_, _, 2] => 1,        // A complete dot product per destination.
+        [_, _, 0] => 4,        // Direct contiguous row SIMD.
+        [0, 2, 1] => 2,        // Strided columns within a row.
+        _ => MIN_UPDATE_DEPTH, // The outer pass permits a column sweep.
+    }
+}
 pub(crate) const MIN_PRODUCT_CELLS: i64 = 1 << 14;
 pub(crate) const MIN_PRODUCT_WORK: i64 = 1 << 15;
 

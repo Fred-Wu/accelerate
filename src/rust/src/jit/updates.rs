@@ -77,6 +77,10 @@ pub(super) struct Update<'a> {
 }
 
 impl Update<'_> {
+    pub(super) fn can_pack(&self) -> bool {
+        self.packed_product().is_some()
+    }
+
     pub(super) fn has_window(&self) -> bool {
         self.repeat.is_some_and(|r| r.window)
     }
@@ -879,7 +883,14 @@ impl Emitter<'_, '_> {
         let packed = if let Some(product) = plan.packed_product() {
             let small = self.b.create_block();
             let done = self.b.create_block();
-            let ok = self.packable(product, rows.clone(), columns.clone(), pass, false);
+            let ok = self.packable(
+                product,
+                rows.clone(),
+                columns.clone(),
+                pass,
+                false,
+                crate::ir::cost::MIN_UPDATE_DEPTH,
+            );
             self.loop_test(ok, small);
             self.packed_update(product, rows.clone(), columns.clone(), pass, false, None);
             self.b.ins().jump(done, &[]);

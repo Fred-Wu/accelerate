@@ -112,6 +112,7 @@ impl Emitter<'_, '_> {
         cols: Range<Value>,
         pass: Passes,
         sparse: bool,
+        minimum_depth: i64,
     ) -> Value {
         let n = self.b.ins().isub(rows.end, rows.start);
         let m = self.b.ins().isub(cols.end, cols.start);
@@ -120,9 +121,7 @@ impl Emitter<'_, '_> {
         // Testing inactive columns and packing them again costs more than
         // the existing register loop on small ordered triangular sweeps.
         let guarded = sparse && !self.arithmetic.fuse();
-        use crate::ir::cost::{
-            MIN_GUARDED_DEPTH, MIN_PRODUCT_AXIS, MIN_PRODUCT_CELLS, MIN_PRODUCT_WORK,
-        };
+        use crate::ir::cost::{MIN_PRODUCT_AXIS, MIN_PRODUCT_CELLS, MIN_PRODUCT_WORK};
         let minimum = if guarded { 1 << 17 } else { MIN_PRODUCT_CELLS };
         let mut ok = self
             .b
@@ -154,7 +153,7 @@ impl Emitter<'_, '_> {
         for (size, min) in [
             (n, MIN_PRODUCT_AXIS),
             (m, MIN_PRODUCT_AXIS),
-            (k, if sparse { MIN_GUARDED_DEPTH } else { 1 }),
+            (k, minimum_depth),
         ] {
             let enough = self
                 .b
