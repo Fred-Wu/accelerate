@@ -76,8 +76,6 @@ struct Cache {
     jammed_by_2: u64,
     jammed_by_4: u64,
     jammed_by_8: u64,
-    distributions: u64,
-    scratch_bytes: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -197,8 +195,6 @@ impl Cache {
             self.jammed_by_2 += counts.jammed_by_2;
             self.jammed_by_4 += counts.jammed_by_4;
             self.jammed_by_8 += counts.jammed_by_8;
-            self.distributions += counts.distributions;
-            self.scratch_bytes += counts.scratch_bytes;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -505,8 +501,6 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_8 as f64,
             cache.workers as f64,
             cache.packed_panels as f64,
-            cache.distributions as f64,
-            cache.scratch_bytes as f64,
         ]);
     }
     let mut result = Robj::from(counts);

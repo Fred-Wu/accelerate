@@ -9,17 +9,15 @@ mod fold;
 mod iteration;
 mod ops;
 mod reduction;
-mod schedule;
 pub(crate) mod shape;
 use crate::{DOUBLE, INTEGER, functions, functions::Target, syntax::StatCall};
-pub(crate) use effects::{Effects, Reads, Selectors};
+pub(crate) use effects::{Effects, Selectors};
 pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
 pub(crate) use ops::Op;
 pub(crate) use reduction::{
-    Contraction, MatrixInput, Product, Reduction, accumulator_term, recurrence,
+    Contraction, MatrixInput, Output, Product, Reduction, accumulator_term, recurrence,
 };
-pub(crate) use schedule::{Buffer, Schedule};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dimension {
@@ -191,5 +189,28 @@ impl Expr {
             _ => return None,
         };
         (kind != crate::UNBOUND).then_some(kind)
+    }
+}
+
+pub(crate) fn pure(x: &Expr) -> bool {
+    worker_expr(x, false)
+}
+
+// Inspect the whole expression, including selectors and scalar tails.
+// In particular is.nan(double) calls R_IsNaN on the R thread.
+pub(crate) fn worker_expr(x: &Expr, indexed: bool) -> bool {
+    let allowed = |x| worker_expr(x, indexed);
+    match x {
+        Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
+        Expr::Unary(op, x) => {
+            matches!(
+                *op,
+                Op::Add | Op::Sub | Op::Not | Op::Abs | Op::IsNa | Op::Finite | Op::Infinite
+            ) && allowed(x)
+        }
+        Expr::Binary(op, a, b) => !op.lazy() && allowed(a) && allowed(b),
+        Expr::Call(target, args) => crate::ir::square(target, args).is_some_and(allowed),
+        Expr::Element(_, at) => indexed && at.iter().all(pure),
+        _ => false,
     }
 }

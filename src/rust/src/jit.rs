@@ -25,7 +25,7 @@ mod unwind;
 mod updates;
 
 use super::ir::shape::Access;
-use super::ir::{Buffer, Expr, Op, Schedule, Stmt};
+use super::ir::{Expr, Op, Stmt};
 use super::runtime::{Entry, Rmath};
 use super::{DOUBLE, INDEX, INTEGER, LOGICAL, Slot, UNBOUND, VECTOR, WRITE};
 use crate::syntax::Program;
@@ -50,15 +50,12 @@ struct Run {
     condition: extendr_ffi::SEXP,
     counts: Counts,
     panels: parallel::Workers,
-    scratch: Vec<u64>,
 }
 
 #[repr(C)]
 #[derive(Default)]
 pub struct Counts {
-    pub scratch_bytes: u64,
     pub workers: u64,
-    pub distributions: u64,
     pub packed_panels: u64,
     pub packed_tiles: u64,
     pub iterations: u64,
@@ -75,7 +72,6 @@ pub struct Counts {
 
 // The pointer never leaves its owning plan.
 pub struct Kernel {
-    buffers: Vec<Buffer>,
     indexed: Option<parallel::Indexed>,
     parallel_map: bool,
     module: Option<JITModule>,
@@ -101,32 +97,6 @@ impl Kernel {
         math: Option<&Rmath>,
         helper: Option<&Rmath>,
     ) -> Result<Option<Counts>, extendr_api::Robj> {
-        // Private results have the current shape of their R destination.
-        // Never cache a data address or expose a temporary as an R binding.
-        if self.buffers.is_empty() {
-            return self.execute(slots, math, helper);
-        }
-        let mut frame = slots.to_vec();
-        frame.extend(self.buffers.iter().map(|b| b.slot(slots)));
-        let mut outcome = self.execute(&mut frame, math, helper)?;
-        if let Some(counts) = &mut outcome {
-            // Count each selected site once per successful invocation,
-            // excluding alternatives skipped by enclosing control flow.
-            counts.distributions = frame[slots.len()..]
-                .iter()
-                .filter(|s| s.len != 0 && s.read != 0)
-                .count() as u64;
-            slots.copy_from_slice(&frame[..slots.len()]);
-        }
-        Ok(outcome)
-    }
-
-    fn execute(
-        &self,
-        slots: &mut [Slot],
-        math: Option<&Rmath>,
-        helper: Option<&Rmath>,
-    ) -> Result<Option<Counts>, extendr_api::Robj> {
         let mut run = Run {
             threads: parallel::threads(),
             map_start: 0,
@@ -136,7 +106,6 @@ impl Kernel {
             condition: unsafe { extendr_ffi::R_NilValue },
             counts: Counts::default(),
             panels: Default::default(),
-            scratch: Vec::new(),
         };
         let length = self.indexed.as_ref().and_then(|plan| plan.length(slots));
         if self.indexed.is_some() {
@@ -159,27 +128,8 @@ impl Kernel {
                 return Err(extendr_api::Robj::from_sexp(condition));
             }
         }
-        run.counts.scratch_bytes = (run.scratch.len() * size_of::<u64>()) as u64;
         Ok((run.completed != 0).then_some(run.counts))
     }
-}
-
-// Called only on entry to a selected traversal. A site consumes all
-// its results before another can start, including joining panel workers.
-unsafe extern "C" fn scratch(run: *mut Run, id: usize) -> *mut u64 {
-    // SAFETY: Generated code passes the active invocation and an index
-    // into its private slot suffix. Only the calling thread resizes it.
-    let (storage, slot) = unsafe { (&mut (*run).scratch, &mut *(*run).slots.add(id)) };
-    let words = slot.byte_len().div_ceil(size_of::<u64>());
-    if words > storage.len() {
-        if storage.try_reserve_exact(words - storage.len()).is_err() {
-            return std::ptr::null_mut();
-        }
-        storage.resize(words, 0);
-    }
-    let data = storage.as_mut_ptr();
-    slot.data = data.cast();
-    data
 }
 
 impl Drop for Kernel {
@@ -211,10 +161,7 @@ pub fn compile(
     single_use: bool,
     arithmetic: Arithmetic,
 ) -> Option<Kernel> {
-    let plan = Schedule::plan(&program.body, &program.roles, slots, single_use);
-    let mut layout = slots.to_vec();
-    layout.extend(plan.buffers.iter().map(Buffer::layout));
-    let slots = &layout[..];
+    let body = &program.body;
     // Check the IR we emit once in production. In debug builds also
     // verify Cranelift's internal transformations after each pass.
     let verify_passes = if cfg!(debug_assertions) {
@@ -245,47 +192,48 @@ pub fn compile(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
-    let mut scratch_slots = 0u64;
-    for (i, buffer) in plan.buffers.iter().enumerate() {
-        if buffer.requires_storage() {
-            scratch_slots |= 1 << (program.roles.len() + i);
-        }
-    }
+    let base = b
+        .ins()
+        .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
     let mut emitter = Emitter::new(
         &mut b,
-        run,
+        [run, base],
         check,
-        &plan.roles,
+        &program.roles,
         slots,
         access,
-        scratch_slots,
+        &mut module,
     );
     emitter.arithmetic = arithmetic;
     emitter.inlined = inlined;
     if single_use {
-        emitter.compact_updates = emitter.small_update(&plan.body, slots);
-        emitter.estimate_visits(&plan.body, 1, None, &mut Vec::new());
+        emitter.compact_updates = emitter.small_update(body, slots);
+        emitter.estimate_visits(body, 1, None, &mut Vec::new());
     }
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
-    let indexed = parallel::Indexed::inspect(&plan.body, arithmetic, slots);
+    let indexed = parallel::Indexed::inspect(body, arithmetic, slots);
     emitter.split_range = indexed.is_some();
     let output_kind = if access.is_empty() {
-        emitter.statement(&plan.body, None)?;
+        emitter.statement(body, None)?;
         None
     } else {
-        Some(emitter.map(&plan.body, access)?)
+        Some(emitter.map(body, access)?)
     };
     let parallel_map = emitter.parallel_map;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
     let unrolled = emitter.unrolled;
+    let mut stores = std::mem::take(&mut emitter.stores);
     emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
     let mut finalize = || {
+        for (func, body) in &mut stores {
+            define(&mut module, *func, body)?;
+        }
         define(&mut module, id, &mut ctx)?;
         let poll_ctx = if has_loops {
             Some(interrupt::define(&mut module, poll)?)
@@ -294,7 +242,9 @@ pub fn compile(
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            let functions = std::iter::once((id, &ctx)).chain(poll_ctx.as_ref().map(|c| (poll, c)));
+            let functions = std::iter::once((id, &ctx))
+                .chain(poll_ctx.as_ref().map(|c| (poll, c)))
+                .chain(stores.iter().map(|(id, body)| (*id, body)));
             unwind::finalize(&mut module, functions)
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -310,7 +260,6 @@ pub fn compile(
     let code = module.get_finalized_function(id);
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     Some(Kernel {
-        buffers: plan.buffers,
         indexed,
         parallel_map,
         module: Some(module),
@@ -388,7 +337,8 @@ impl Number {
 }
 
 struct Emitter<'a, 'b> {
-    scratch_slots: u64,
+    module: &'a mut JITModule,
+    stores: Vec<(cranelift_module::FuncId, cranelift_codegen::Context)>,
     parallel_map: bool,
     map_start: Option<Value>,
     split_range: bool,
@@ -452,16 +402,13 @@ impl crate::ir::Dimension {
 impl<'a, 'b> Emitter<'a, 'b> {
     fn new(
         b: &'a mut FunctionBuilder<'b>,
-        run: Value,
+        [run, base]: [Value; 2],
         check: FuncRef,
         roles: &[u8],
         slots: &'a [Slot],
         access: &[Access],
-        scratch_slots: u64,
+        module: &'a mut JITModule,
     ) -> Self {
-        let base = b
-            .ins()
-            .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
         let bail = b.create_block();
         b.set_cold_block(bail);
         let zero = b.ins().iconst(I32, 0);
@@ -488,12 +435,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let mapped = !access.is_empty()
                 && (i == slots.len() - 1 || access.get(i).is_some_and(|a| *a != Access::Scalar));
             if role & VECTOR != 0 || mapped {
-                let ptr = if scratch_slots & (1u64.checked_shl(i as u32).unwrap_or(0)) != 0 {
-                    initial
-                } else {
-                    b.ins()
-                        .load(I64, LAYOUT, base, field(i, offset_of!(Slot, data)))
-                };
+                let ptr = b
+                    .ins()
+                    .load(I64, LAYOUT, base, field(i, offset_of!(Slot, data)));
                 let len = b
                     .ins()
                     .load(I32, LAYOUT, base, field(i, offset_of!(Slot, len)));
@@ -503,7 +447,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         Self {
             b,
-            scratch_slots,
+            module,
+            stores: Vec::new(),
             parallel_map: false,
             map_start: None,
             split_range: false,
@@ -761,10 +706,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(v)
     }
 
-    fn scratch_slot(&self, id: usize) -> bool {
-        id < 64 && self.scratch_slots & (1 << id) != 0
-    }
-
     fn subscript(&mut self, expr: &Expr, id: usize, offset: usize) -> Option<Value> {
         if let Some(proven) = self.proven_offset(expr, id, offset) {
             return Some(proven);
@@ -787,13 +728,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let value = if self.integer_expr(expr) {
                     self.integer_value(expr)?
                 } else {
-                    // Logical coordinates include the original sequence
-                    // endpoints. Their rounding must match the traversal.
-                    let n = if self.scratch_slot(id) {
-                        self.sequence_value(expr)?
-                    } else {
-                        self.expr(expr)?
-                    };
+                    let n = self.expr(expr)?;
                     self.exact_integer(n)?
                 };
                 self.b.ins().iadd_imm_s(value, -1)
@@ -1222,34 +1157,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
             .find_map(|&(site, n)| std::ptr::eq(site, &**body).then_some(n))
     }
 
-    fn branch(
-        &mut self,
-        expr: &Expr,
-        body: &Stmt,
-        targets: Option<(Block, Block)>,
-    ) -> Option<bool> {
-        let Expr::Size(_, id) = *expr else {
-            return self.statement(body, targets);
-        };
-        if !self.scratch_slot(id) {
-            return self.statement(body, targets);
-        }
-        let mut sig = cranelift_codegen::ir::Signature::new(self.b.func.signature.call_conv);
-        sig.params.extend([AbiParam::new(I64); 2]);
-        sig.returns.push(AbiParam::new(I64));
-        let sig = self.b.import_signature(sig);
-        let addr = self.b.ins().iconst(I64, scratch as *const () as i64);
-        let index = self.b.ins().iconst(I64, id as i64);
-        let call = self.b.ins().call_indirect(sig, addr, &[self.run, index]);
-        let ptr = self.b.inst_results(call)[0];
-        self.guard(ptr);
-        let saved = self.locals[id].buffer?;
-        self.locals[id].buffer = Some((ptr, saved.1));
-        let result = self.statement(body, targets);
-        self.locals[id].buffer = Some(saved);
-        result
-    }
-
     // Return whether execution can fall through to the next statement.
     fn statement(&mut self, stmt: &Stmt, targets: Option<(Block, Block)>) -> Option<bool> {
         let parent = self.single_span;
@@ -1295,7 +1202,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.b.ins().brif(test, left, &[], right, &[]);
                 self.b.switch_to_block(left);
                 self.assume_bounds(expr, true);
-                let l = self.branch(expr, yes, targets)?;
+                let l = self.statement(yes, targets)?;
                 if l {
                     self.b.ins().jump(join, &[]);
                 }

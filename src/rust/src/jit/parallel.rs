@@ -180,28 +180,7 @@ pub(super) fn split(
     })
 }
 
-fn pure(x: &Expr) -> bool {
-    worker_expr(x, false)
-}
-
-// Inspect the whole expression, including selectors and scalar tails.
-// In particular is.nan(double) calls R_IsNaN on the R thread.
-fn worker_expr(x: &Expr, indexed: bool) -> bool {
-    let allowed = |x| worker_expr(x, indexed);
-    match x {
-        Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
-        Expr::Unary(op, x) => {
-            matches!(
-                *op,
-                Op::Add | Op::Sub | Op::Not | Op::Abs | Op::IsNa | Op::Finite | Op::Infinite
-            ) && allowed(x)
-        }
-        Expr::Binary(op, a, b) => !op.lazy() && allowed(a) && allowed(b),
-        Expr::Call(target, args) => crate::ir::square(target, args).is_some_and(allowed),
-        Expr::Element(_, at) => indexed && at.iter().all(pure),
-        _ => false,
-    }
-}
+use crate::ir::{pure, worker_expr};
 
 // Only arithmetic and dimension reads can run in a worker. A scalar tail
 // may call R even when a packed version of the expression exists.
@@ -365,7 +344,6 @@ impl Run {
                         completed: 0,
                         counts: Default::default(),
                         panels: Default::default(),
-                        scratch: Vec::new(),
                     };
                     // SAFETY: the original slots are immutable until all
                     // jobs join. An explicit loop writes its own copy.

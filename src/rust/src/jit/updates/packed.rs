@@ -2,6 +2,7 @@
 //! sweep. Pack strided inputs once, then reuse them across output columns.
 //! The generated loop retains the bounds, dependence and exit-state proofs.
 mod band;
+mod output;
 mod prefix;
 mod products;
 
@@ -36,6 +37,7 @@ pub(super) struct Product {
     y: usize,
     flags: usize,
     seed: Option<f64>,
+    output: Option<[Value; 2]>,
 }
 
 impl Product {
@@ -93,6 +95,7 @@ impl Update<'_> {
             y: y?,
             flags,
             seed: None,
+            output: None,
         })
     }
 }
@@ -220,9 +223,12 @@ impl Emitter<'_, '_> {
             .iconst(I64, product.seed.unwrap_or_default().to_bits() as i64);
         let [dst, x, y, flags] =
             [product.dst, product.x, product.y, flags].map(|v| self.b.ins().iconst(I64, v as i64));
+        let [store, bindings] = product
+            .output
+            .unwrap_or_else(|| [self.b.ins().iconst(I64, 0); 2]);
         let args = [
             self.run, dst, x, y, flags, rows.start, rows.end, cols.start, cols.end, pass.start,
-            pass.end, seed, diagonal,
+            pass.end, seed, diagonal, store, bindings,
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -258,9 +264,24 @@ impl Matrix {
     }
 }
 
+// Same signature as the anonymous function in output.rs.
+type Store = unsafe extern "C" fn(usize, usize, usize, usize, usize, f64, usize) -> f64;
+
+#[derive(Clone, Copy)]
+struct Output {
+    store: Store,
+    slots: usize,
+    bindings: usize,
+    bottom: usize,
+    right: usize,
+    end: usize,
+}
+
 #[derive(Clone, Copy)]
 struct Panel {
     tiles: u64,
+    source: Matrix,
+    output: Option<Output>,
     dst: Matrix,
     x: Matrix,
     y: Matrix,
@@ -487,7 +508,7 @@ impl Panel {
                     // SAFETY: only the checked portion owned by this job.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            self.dst.at(i + r.start, j),
+                            self.source.at(i + r.start, j),
                             sum[r.clone()].as_mut_ptr(),
                             r.len(),
                         );
@@ -495,24 +516,46 @@ impl Panel {
                 }
             }
         }
-        let sums = if self.flags & FUSE != 0 {
+        let mut sums = if self.flags & FUSE != 0 {
             self.kernel::<N, true>(sums, a, b)
         } else {
             self.kernel::<N, false>(sums, a, b)
         };
-        for ((sum, j), r) in sums.iter().zip(cols).zip(ranges) {
+        for ((sum, j), r) in sums.iter_mut().zip(cols).zip(ranges) {
             if r.is_empty() {
                 continue;
             }
-            let sum = &sum[r.clone()];
+            let sum = &mut sum[r.clone()];
             if sum.iter().fold(false, |bad, x| bad | x.is_nan()) {
                 return false;
+            }
+            if let Some(out) = self.output {
+                for (row, value) in r.clone().zip(sum.iter_mut()) {
+                    let (row, col) = (i + row + 1, j + 1);
+                    let last = row == out.bottom && col == out.right;
+                    // SAFETY: the compiled body reads stable inputs and this
+                    // cell. Only the final cell can publish scalar results.
+                    *value = unsafe {
+                        (out.store)(
+                            out.slots,
+                            out.bindings,
+                            row,
+                            col,
+                            out.end,
+                            *value,
+                            usize::from(last),
+                        )
+                    };
+                    if value.is_nan() {
+                        return false;
+                    }
+                }
             }
             // SAFETY: same exclusive rectangle as the initial load.
             unsafe {
                 std::ptr::copy_nonoverlapping(sum.as_ptr(), self.dst.at(i + r.start, j), r.len());
                 if self.flags & MIRROR != 0 {
-                    for (row, &value) in r.zip(sum) {
+                    for (row, &value) in r.zip(sum.iter()) {
                         self.dst.at(j, i + row).write(value);
                     }
                 }
@@ -564,6 +607,8 @@ unsafe extern "C" fn apply(
     end: usize,
     seed: u64,
     diagonal: usize,
+    store: Option<Store>,
+    bindings: usize,
 ) -> usize {
     let matrix = |id, transpose| {
         let slot = unsafe { &*run.slots.add(id) };
@@ -577,11 +622,22 @@ unsafe extern "C" fn apply(
             col: strides[1],
         }
     };
+    let target = matrix(dst, false);
+    let output = store.map(|store| Output {
+        store,
+        slots: run.slots as usize,
+        bindings,
+        bottom,
+        right,
+        end,
+    });
     let panel = Panel {
+        source: target,
+        output: None,
         seed: None,
         tiles: 0,
         flags,
-        dst: matrix(dst, false),
+        dst: target,
         x: matrix(x, flags & TRANSPOSE_X != 0),
         y: matrix(y, flags & TRANSPOSE_Y != 0),
     };
@@ -602,15 +658,39 @@ unsafe extern "C" fn apply(
     let depth = HOST.depth as usize / terms;
     let columns = 1024.max(width * run.threads);
     let triangular = flags & (UPPER | LOWER) != 0;
+    // A deep product spans several cache panels. Keep partial sums in
+    // a bounded block so the old destination remains available at the
+    // final store. A single panel uses the register sums directly.
+    let split = output.is_some() && end - start > depth;
+    let mut block = Vec::<f64>::new();
     for first in (left..right).step_by(columns) {
         let last = (first + columns).min(right);
         // Bound the interval between polls. Workers finish each batch
         // before R proceeds to the next set of dependent pivots.
         let budget = 64 * 1024 * 1024 * run.threads / (last - first) / terms;
-        let height = (budget / depth.min(end - start)).clamp(64, 2048);
+        let height = (budget / depth.min(end - start)).clamp(64, if split { 256 } else { 2048 });
         // A band alone still needs one job for its dependent rows.
         for i in (top..bottom.max(top + 1)).step_by(height) {
             let stop = (i + height).min(bottom);
+            let partial = if split {
+                let pitch = stop - i;
+                let cells = pitch * (last - first);
+                if cells > block.len() {
+                    if block.try_reserve_exact(cells - block.len()).is_err() {
+                        return 0;
+                    }
+                    block.resize(cells, 0.);
+                }
+                // The same global row and column indices address the block.
+                // Only [i,stop) x [first,last) can be reached by these jobs.
+                Matrix {
+                    base: block.as_mut_ptr().wrapping_sub(i + first * pitch) as usize,
+                    row: 1,
+                    col: pitch,
+                }
+            } else {
+                target
+            };
             let batch = (budget / (stop - i).max(1) / depth).max(1) * depth;
             for base in (start..end).step_by(batch) {
                 let finish = (base + batch).min(end);
@@ -654,6 +734,9 @@ unsafe extern "C" fn apply(
                         };
                         panel.seed =
                             (p == start && flags & RESET != 0).then_some(f64::from_bits(seed));
+                        panel.source = if p == start { target } else { partial };
+                        panel.dst = if limit == end { target } else { partial };
+                        panel.output = if limit == end { output } else { None };
                         panel.flags = if limit == end { flags } else { flags & !MIRROR };
                         for span in [cols.clone(), opposite.clone()] {
                             for j in (span.clone()).step_by(width) {

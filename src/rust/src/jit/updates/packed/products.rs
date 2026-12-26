@@ -15,6 +15,7 @@ pub(in crate::jit) struct Nest<'a> {
     offsets: [i64; 3],
     acc: Option<usize>,
     prefix: &'a [Stmt],
+    output: Option<crate::ir::Output<'a>>,
 }
 
 impl Emitter<'_, '_> {
@@ -35,31 +36,43 @@ impl Emitter<'_, '_> {
             return None;
         };
         let region = statements(body);
-        let (last, end, expr, dst, at, init, mirror, prefix) =
-            if let Some(r) = crate::ir::Reduction::read(region) {
-                if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
-                    return None;
-                }
-                let (dst, at, mirror) = r.store()?;
-                (
-                    r.counter,
-                    r.sequence,
-                    r.update,
-                    dst,
-                    at,
-                    Some((r.acc, r.seed)),
-                    mirror,
-                    &[][..],
-                )
-            } else {
-                let [prefix @ .., Stmt::For(last, end, inner)] = region else {
-                    return None;
-                };
-                let Stmt::Set(dst, at, expr) = crate::ir::single(inner) else {
-                    return None;
-                };
-                (*last, end, expr, *dst, at.as_slice(), None, false, prefix)
+        let (last, end, expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
+            crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
+        {
+            if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
+                return None;
+            }
+            let store = r.store(&[outer, *mid])?;
+            (
+                r.counter,
+                r.sequence,
+                r.update,
+                store.dst,
+                store.at,
+                Some((r.acc, r.seed)),
+                store.mirror,
+                &[][..],
+                store.output,
+            )
+        } else {
+            let [prefix @ .., Stmt::For(last, end, inner)] = region else {
+                return None;
             };
+            let Stmt::Set(dst, at, expr) = crate::ir::single(inner) else {
+                return None;
+            };
+            (
+                *last,
+                end,
+                std::borrow::Cow::Borrowed(expr),
+                *dst,
+                at.as_slice(),
+                None,
+                false,
+                prefix,
+                None,
+            )
+        };
         let [row, col] = at else {
             return None;
         };
@@ -108,7 +121,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
-        let contraction = crate::ir::Contraction::read(expr, id, target, [i, j, k], saved)?;
+        let contraction = crate::ir::Contraction::read(&expr, id, target, [i, j, k], saved)?;
         // Panel coordinates are physical. Every use of an axis must
         // translate its R counter by the same amount.
         let offsets = contraction.offsets;
@@ -207,6 +220,7 @@ impl Emitter<'_, '_> {
                 y,
                 flags: flags | tx | ty,
                 seed,
+                output: None,
             },
             axes,
             offsets,
@@ -220,6 +234,7 @@ impl Emitter<'_, '_> {
                 }
             }),
             acc,
+            output,
             prefix,
         })
     }
@@ -231,11 +246,12 @@ impl Emitter<'_, '_> {
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let Nest {
-            product,
+            mut product,
             axes,
             offsets,
             order,
             acc,
+            output,
             prefix,
         } = nest;
         let ordinary = self.b.create_block();
@@ -302,6 +318,11 @@ impl Emitter<'_, '_> {
                 self.disjoint_input([top..bottom, left..right], [rows, cols], ordinary);
             }
         }
+        let mut saved = Vec::new();
+        if let Some(output) = output {
+            product.output =
+                Some(self.compile_output(output, axes.map(|a| a.0), offsets, &mut saved)?);
+        }
         self.packed_update(product, top..bottom, left..right, passes, false, None);
         self.write(product.dst);
         for (((id, _, _), size), offset) in axes.into_iter().zip(ends).zip(offsets) {
@@ -309,7 +330,15 @@ impl Emitter<'_, '_> {
             self.assign_integer(id, counter)?;
         }
         self.block(prefix, None)?;
-        if let Some(s) = acc {
+        if let Some([_, bindings]) = product.output {
+            for (id, kind) in saved {
+                let value =
+                    self.b
+                        .ins()
+                        .load(crate::jit::F64, crate::jit::MEM, bindings, (8 * id) as i32);
+                self.assign(id, &[], crate::jit::Number(value, kind))?;
+            }
+        } else if let Some(s) = acc {
             let row = self.b.ins().iadd_imm_s(bottom, -1);
             let col = self.b.ins().iadd_imm_s(right, -1);
             let ptr = self.matrix_address(product.dst, row, col);

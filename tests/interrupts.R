@@ -267,7 +267,7 @@ local({
               identical(run(4L), expected), accelerate:::loop_stats(g)[[1L]]["kernels"] == 1)
 })
 
-# Interrupt a repeated matrix update and a distributed reduction. Both
+# Interrupt a repeated matrix update and a scaled product. Both
 # must join every worker, discard partial writes and reuse the same kernel.
 local({
     saved <- options(accelerate.threads = 2L)
@@ -278,7 +278,7 @@ local({
                 for (i in seq_len(n)) a[i, j] <- a[i, j] + x[i, k] * y[k, j]
         a
     }
-    distributed <- function(a, x, y, n) {
+    scaled <- function(a, x, y, n) {
         for (j in seq_len(n))
             for (i in seq_len(n)) {
                 s <- 0
@@ -295,13 +295,12 @@ local({
     a0 <- matrix(1, small, small)
     x0 <- matrix(2, small, small)
     y0 <- matrix(3, small, small)
-    for (f in list(update, distributed)) {
+    for (f in list(update, scaled)) {
         g <- accelerate(f)
         run <- function(m) g(a, x, y, m)
         expected <- g(a0, x0, y0, small)
         stopifnot(identical(g(a0, x0, y0, small), expected))
         before <- accelerate:::loop_stats(g)[[1L]]
-        stopifnot(before["distributed_reductions"] == if (identical(f, distributed)) 2L else 0L)
         if (R.version$arch %in% c("aarch64", "arm64", "x86_64"))
             stopifnot(before["packed_panels"] > 0)
         interrupted <- limited(run, n)

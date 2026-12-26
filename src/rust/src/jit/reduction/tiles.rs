@@ -56,7 +56,9 @@ impl Emitter<'_, '_> {
         let dots = self.reduction(*k, inner, Some(j))?;
         let group = dots.group?;
         let dst = group.output.id;
-        if dots.product || group.output.column != Some(j) {
+        // This tile resumes partial sums from the destination. A final
+        // expression needs the old cell until the whole sum is ready.
+        if group.result.is_some() || dots.product || group.output.column != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);

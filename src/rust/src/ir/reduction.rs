@@ -3,20 +3,41 @@
 //! further assignments, or store it without any intervening arithmetic.
 use super::{Expr, Op, Sequence, Stmt, same_cell, single};
 
+use std::borrow::Cow;
+
+// The destination and the expression producing its value are independent.
+// Preserve intermediate scalar assignments and their rounding boundaries.
+#[derive(Clone, Copy)]
+pub(crate) struct Output<'a> {
+    pub acc: usize,
+    loads: &'a [Stmt],
+    defs: &'a [Stmt],
+    pub value: &'a Expr,
+    pub inputs: u64,
+}
+
+pub(crate) struct Store<'a> {
+    pub dst: usize,
+    pub at: &'a [Expr],
+    pub mirror: bool,
+    pub output: Option<Output<'a>>,
+}
+
 pub(crate) struct Reduction<'a> {
     pub acc: usize,
     pub seed: &'a Expr,
     pub counter: usize,
     pub sequence: &'a Sequence,
-    pub update: &'a Expr,
-    pub results: &'a [Stmt],
+    pub update: Cow<'a, Expr>,
+    results: &'a [Stmt],
+    inputs: &'a [Stmt],
 }
 
 impl<'a> Reduction<'a> {
-    pub fn read(body: &'a [Stmt]) -> Option<Self> {
+    pub fn read(body: &'a [Stmt], types: impl FnOnce() -> Vec<i32>) -> Option<Self> {
         let [
             Stmt::Set(acc, at, seed),
-            Stmt::For(counter, sequence, update),
+            Stmt::For(counter, sequence, inner),
             results @ ..,
         ] = body
         else {
@@ -25,56 +46,119 @@ impl<'a> Reduction<'a> {
         if !at.is_empty() || acc == counter || results.is_empty() {
             return None;
         }
-        let Stmt::Set(id, target, update) = single(update) else {
-            return None;
+        let (update, inputs) = match single(inner) {
+            Stmt::Set(id, pos, rhs) if id == acc && pos.is_empty() => (Cow::Borrowed(rhs), &[][..]),
+            _ => {
+                let (expr, defs) = forward_inputs(inner, *counter, sequence, *acc, types())?;
+                (Cow::Owned(expr), defs)
+            }
         };
-        (*id == *acc && target.is_empty()).then_some(Self {
+        Some(Self {
             acc: *acc,
             seed,
             counter: *counter,
             sequence,
             update,
             results,
+            inputs,
         })
     }
 
-    // A direct result can optionally fill the reflected cell of a
-    // triangle. Every other use belongs to the consumer traversal.
-    pub fn store(&self) -> Option<(usize, &'a [Expr], bool)> {
-        let [Stmt::Set(dst, at, Expr::Scalar(s)), rest @ ..] = self.results else {
+    pub fn store(&self, axes: &[usize]) -> Option<Store<'a>> {
+        let (rest, mirror) = match self.results {
+            [
+                defs @ ..,
+                Stmt::Set(dst, at, value),
+                Stmt::Set(other, pos, copy),
+            ] if dst == other
+                && matches!(at.as_slice(), [Expr::Scalar(i),Expr::Scalar(j)] if super::cell(pos,*j,*i))
+                && (matches!(copy, Expr::Element(t,p) if t==dst && same_cell(p,at))
+                    || matches!((value,copy), (Expr::Scalar(v),Expr::Scalar(w)) if v==w)) =>
+            {
+                (&self.results[..defs.len() + 1], true)
+            }
+            _ => (self.results, false),
+        };
+        let (Stmt::Set(dst, at, value), defs) = rest.split_last()? else {
             return None;
         };
-        if *s != self.acc || at.is_empty() {
+        if at.is_empty() {
             return None;
         }
-        if rest.is_empty() {
-            return Some((*dst, at, false));
-        }
-        let ([Expr::Scalar(i), Expr::Scalar(j)], [Stmt::Set(other, pos, value)]) =
-            (at.as_slice(), rest)
-        else {
-            return None;
+        let mut store = Store {
+            dst: *dst,
+            at,
+            mirror,
+            output: None,
         };
-        (*other == *dst
-            && super::cell(pos, *j, *i)
-            && (matches!(value, Expr::Scalar(r) if *r==self.acc)
-                || matches!(value, Expr::Element(t,p) if *t==*dst && super::cell(p,*i,*j))))
-        .then_some((*dst, at, true))
+        if self.inputs.is_empty()
+            && defs.is_empty()
+            && matches!(value, Expr::Scalar(s) if *s==self.acc)
+        {
+            return Some(store);
+        }
+        let mut inputs = 0u64;
+        let mut locals = 0u64;
+        // A temporary must be defined before use at each output cell.
+        // Only the original value at that same cell may feed its store.
+        let read = |expr: &Expr| {
+            if !super::worker_expr(expr, true) {
+                return None;
+            }
+            super::arithmetic(expr, Some(&mut 0), &mut |id, pos| {
+                id != *dst || same_cell(pos, at)
+            })?;
+            Some(expr.bindings())
+        };
+        for def in self.inputs.iter().chain(defs) {
+            let Stmt::Set(id, pos, rhs) = def else {
+                return None;
+            };
+            inputs |= read(rhs)? & !locals;
+            let bit = 1u64 << id;
+            if !pos.is_empty()
+                || axes.contains(id)
+                || [self.acc, self.counter, *dst].contains(id)
+                || (locals | inputs) & bit != 0
+            {
+                return None;
+            }
+            locals |= bit;
+        }
+        inputs |= read(value)? & !locals;
+        if inputs & (1 << self.acc) == 0
+            || self.update.bindings() & locals != 0
+            || self.seed.bindings() & locals != 0
+        {
+            return None;
+        }
+        store.output = Some(Output {
+            acc: self.acc,
+            defs,
+            value,
+            inputs,
+            loads: self.inputs,
+        });
+        Some(store)
     }
 }
 
-// Propagate private loads through a reduction, retaining each definition
-// for replay at the final reduction index. The ordinary dependence checks
-// then see both the actual input expressions and every observable store.
-pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>, usize)> {
-    let [
-        seed @ Stmt::Set(acc, _, _),
-        Stmt::For(k, seq, inner),
-        rest @ ..,
-    ] = body
-    else {
-        return None;
-    };
+impl<'a> Output<'a> {
+    pub fn definitions(self) -> impl Iterator<Item = &'a Stmt> {
+        self.loads.iter().chain(self.defs)
+    }
+}
+
+// Inline private reduction inputs only in the optimized expression.
+// The ordinary loop retains the source statements and zero-trip behavior.
+fn forward_inputs<'a>(
+    inner: &'a Stmt,
+    counter: usize,
+    seq: &Sequence,
+    accumulator: usize,
+    mut kinds: Vec<i32>,
+) -> Option<(Expr, &'a [Stmt])> {
+    let (k, acc) = (&counter, &accumulator);
     let stmts = super::statements(inner);
     if stmts.len() < 2 {
         return None;
@@ -83,7 +167,7 @@ pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>,
         .iter()
         .position(|stmt| matches!(stmt,Stmt::Set(id,..) if id==acc))?;
     let (defs, updates) = stmts.split_at(start);
-    let [Stmt::Set(id, at, update), rest_updates @ ..] = updates else {
+    let [Stmt::Set(_, at, update), rest_updates @ ..] = updates else {
         return None;
     };
     if !at.is_empty() || (!rest_updates.is_empty() && recurrence(update, *acc, at).is_none()) {
@@ -102,7 +186,7 @@ pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>,
         }
         let (op, term) = recurrence(rhs, *acc, at)?;
         if (super::multiply(&value) && matches!(op, Op::Add | Op::Sub))
-            || super::Reads::bindings(term) & (1 << acc) != 0
+            || term.bindings() & (1 << acc) != 0
         {
             return None;
         }
@@ -117,10 +201,8 @@ pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>,
         value = Expr::Binary(*op, Box::new(left), Box::new(right));
     }
     let mut unused = 0u64;
-    let mut kinds = Vec::new();
     if !defs.is_empty() {
-        kinds.extend_from_slice(types);
-        kinds[*k] = seq.index_kind(types)?;
+        kinds[*k] = seq.index_kind(&kinds)?;
     }
     for def in defs {
         let Stmt::Set(tmp, pos, input) = def else {
@@ -130,7 +212,7 @@ pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>,
             || tmp == k
             || tmp == acc
             || unused & (1 << tmp) != 0
-            || super::Reads::bindings(input) & (1 << acc) != 0
+            || input.bindings() & (1 << acc) != 0
         {
             return None;
         }
@@ -157,13 +239,7 @@ pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>,
             return None;
         }
     }
-    let mut rewritten = vec![
-        seed.clone(),
-        Stmt::For(*k, seq.clone(), Box::new(Stmt::Set(*id, vec![], value))),
-    ];
-    rewritten.extend_from_slice(defs);
-    rewritten.extend_from_slice(rest);
-    Some((rewritten, defs.len()))
+    Some((value, defs))
 }
 
 // A chain such as p <- ix[q, q] can duplicate a subscript at each

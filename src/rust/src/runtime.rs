@@ -600,7 +600,7 @@ impl Slot {
         }
     }
 
-    pub(crate) fn byte_len(&self) -> usize {
+    fn byte_len(&self) -> usize {
         self.len as usize * if self.kind == DOUBLE { 8 } else { 4 }
     }
 

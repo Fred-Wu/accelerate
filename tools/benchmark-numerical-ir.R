@@ -82,7 +82,6 @@ bench <- function(name, fun, inputs, expected, threads) {
     stopifnot(counters()["retries"] == 0)
     data.frame(case = name, threads = threads, median_ms = median(elapsed),
                compilation_ms = 1000 * before[["compile_seconds"]],
-               distributed = unname(delta["distributed_reductions"]),
                packed_panels = delta[["packed_panels"]], simd = delta[["simd_elements"]],
                workers = delta[["workers"]])
 }

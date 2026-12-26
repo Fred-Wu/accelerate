@@ -100,59 +100,18 @@ impl Effects {
     }
 }
 
-// A layout read depends on the binding but survives element stores.
-// Track the distinction even inside selectors and lazy operands.
-#[derive(Default)]
-pub(crate) struct Reads {
-    values: u64,
-    dimensions: u64,
-    pub ordered: bool,
-}
-
-impl Reads {
-    pub fn record(&mut self, x: &Expr) {
-        match x {
-            Expr::Literal(..) => {}
-            Expr::Size(_, id) => self.dimensions |= 1 << id,
-            Expr::Scalar(id) => self.values |= 1 << id,
-            Expr::Element(id, at) => {
-                self.values |= 1 << id;
-                self.arguments(at);
-            }
-            Expr::Unary(_, x) => self.record(x),
-            Expr::Binary(_, x, y) => {
-                self.record(x);
-                self.record(y);
-            }
-            Expr::Call(target, args) => {
-                self.ordered |= !target.reorderable;
-                self.arguments(args);
-            }
-            Expr::Stat(_) | Expr::Helper(..) => {
-                self.values = u64::MAX;
-                self.ordered = true;
-            }
+impl Expr {
+    pub(crate) fn bindings(&self) -> u64 {
+        let operands = |args: &[Expr]| args.iter().fold(0, |bits, x| bits | x.bindings());
+        match self {
+            Self::Literal(..) => 0,
+            Self::Size(_, id) | Self::Scalar(id) => 1 << id,
+            Self::Element(id, at) => (1 << id) | operands(at),
+            Self::Unary(_, x) => x.bindings(),
+            Self::Binary(_, x, y) => x.bindings() | y.bindings(),
+            Self::Call(_, args) => operands(args),
+            Self::Stat(_) | Self::Helper(..) => u64::MAX,
         }
-    }
-
-    fn arguments(&mut self, args: &[Expr]) {
-        for x in args {
-            self.record(x);
-        }
-    }
-
-    pub fn bindings(x: &Expr) -> u64 {
-        let mut reads = Self::default();
-        reads.record(x);
-        reads.values | reads.dimensions
-    }
-
-    pub fn uses(&self, id: usize) -> bool {
-        self.values & (1 << id) != 0
-    }
-
-    pub fn stable(&self, writes: Effects) -> bool {
-        !self.ordered && self.values & writes.written == 0
     }
 }
 
@@ -167,111 +126,6 @@ impl<'a> Selectors<'a> {
             self.0.push((id, at));
             true
         })
-    }
-}
-
-// Keep the original address for emission. This mask follows private
-// scalar definitions solely to identify the axes that select the cell.
-pub(crate) struct Store<'a> {
-    pub id: usize,
-    pub at: &'a Vec<Expr>,
-    pub indices: u64,
-}
-
-#[derive(Clone)]
-struct Sources([u64; 64]);
-
-impl Sources {
-    fn resolve(&self, x: &Expr) -> u64 {
-        let mut inputs = Reads::bindings(x);
-        let mut sources = 0;
-        while inputs != 0 {
-            sources |= self.0[inputs.trailing_zeros() as usize];
-            inputs &= inputs - 1;
-        }
-        sources
-    }
-}
-
-// A conditional can supply an output only when both arms write
-// the same location. Count repeated writes along a path, so mutually
-// exclusive assignments still qualify for destination reuse.
-#[derive(Default)]
-pub(crate) struct Stores<'a> {
-    pub guaranteed: Vec<Store<'a>>,
-    pub repeated: u64,
-    possible: u64,
-}
-
-impl<'a> Stores<'a> {
-    pub fn inspect(stmts: &'a [Stmt], reads: &mut Reads) -> Option<Self> {
-        let mut sources = Sources(std::array::from_fn(|id| 1 << id));
-        Self::visit(stmts, reads, &mut sources, 0)
-    }
-
-    fn visit(
-        stmts: &'a [Stmt],
-        reads: &mut Reads,
-        sources: &mut Sources,
-        control: u64,
-    ) -> Option<Self> {
-        let mut out = Self::default();
-        for stmt in stmts {
-            let part = match stmt {
-                Stmt::Set(id, at, value) => {
-                    reads.record(value);
-                    reads.arguments(at);
-                    let mut part = Self {
-                        possible: 1 << id,
-                        ..Self::default()
-                    };
-                    if at.is_empty() {
-                        sources.0[*id] = control | sources.resolve(value);
-                    } else {
-                        let indices = at.iter().fold(0, |mask, x| mask | sources.resolve(x));
-                        part.guaranteed.push(Store {
-                            id: *id,
-                            at,
-                            indices,
-                        });
-                    }
-                    part
-                }
-                Stmt::Block(body) => Self::visit(body, reads, sources, control)?,
-                Stmt::If(test, yes, no) => {
-                    reads.record(test);
-                    let branch = control | sources.resolve(test);
-                    let mut other = sources.clone();
-                    let mut a = Self::visit(super::statements(yes), reads, sources, branch)?;
-                    let b = Self::visit(
-                        no.as_deref().map_or(&[], super::statements),
-                        reads,
-                        &mut other,
-                        branch,
-                    )?;
-                    for (dst, src) in sources.0.iter_mut().zip(other.0) {
-                        *dst |= src;
-                    }
-                    a.guaranteed.retain_mut(|store| {
-                        let Some(matched) = b.guaranteed.iter().find(|other| {
-                            store.id == other.id && super::same_cell(store.at, other.at)
-                        }) else {
-                            return false;
-                        };
-                        store.indices |= matched.indices;
-                        true
-                    });
-                    a.possible |= b.possible;
-                    a.repeated |= b.repeated;
-                    a
-                }
-                _ => return None,
-            };
-            out.guaranteed.extend(part.guaranteed);
-            out.repeated |= part.repeated | (part.possible & out.possible);
-            out.possible |= part.possible;
-        }
-        Some(out)
     }
 }
 

@@ -285,6 +285,7 @@ impl Emitter<'_, '_> {
                 y: dst,
                 flags,
                 seed: None,
+                output: None,
             },
             scale,
             j,

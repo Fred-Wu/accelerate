@@ -22,6 +22,7 @@ struct Group<'a> {
     rows: &'a Sequence,
     seed: f64,
     output: Input,
+    result: Option<crate::ir::Output<'a>>,
     selectors: Selectors<'a>,
 }
 
@@ -74,11 +75,14 @@ impl Emitter<'_, '_> {
             return None;
         }
         let stmts = crate::ir::statements(body);
-        let (row, acc, rhs, group) = if let Some(r) = crate::ir::Reduction::read(stmts) {
-            let (dst, indices, _) = r.store()?;
-            let (Expr::Literal(seed, DOUBLE), Sequence::Count(limit), [_]) =
-                (r.seed, r.sequence, r.results)
-            else {
+        let (row, acc, rhs, group) = if let Some(r) =
+            crate::ir::Reduction::read(stmts, || self.locals.iter().map(|l| l.kind).collect())
+        {
+            let store = r.store(&[id])?;
+            if store.mirror {
+                return None;
+            }
+            let (Expr::Literal(seed, DOUBLE), Sequence::Count(limit)) = (r.seed, r.sequence) else {
                 return None;
             };
             let mut selectors = Selectors::default();
@@ -90,7 +94,8 @@ impl Emitter<'_, '_> {
                 row: r.counter,
                 rows: r.sequence,
                 seed: *seed,
-                output: self.reduction_input(dst, indices, id, None, outer)?,
+                output: self.reduction_input(store.dst, store.at, id, None, outer)?,
+                result: store.output,
                 selectors,
             };
             (r.counter, r.acc, r.update, Some(group))
@@ -101,13 +106,13 @@ impl Emitter<'_, '_> {
             if !at.is_empty() {
                 return None;
             }
-            (id, *acc, rhs, None)
+            (id, *acc, std::borrow::Cow::Borrowed(rhs), None)
         };
         let kind = self.locals[acc].kind;
         if kind != DOUBLE && !(kind == UNBOUND && (group.is_some() || outer.is_some())) {
             return None;
         }
-        let (op, term) = crate::ir::accumulator_term(rhs, acc)?;
+        let (op, term) = crate::ir::accumulator_term(&rhs, acc)?;
         let column = group.as_ref().map(|g| g.column);
         let input = |expr: &Expr| {
             let Expr::Element(src, at) = expr else {
@@ -305,6 +310,37 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // Leave the original accumulator and every named result visible
+    // while storing only the value of the final expression.
+    fn store_column(
+        &mut self,
+        group: &Group,
+        [first, rows, address]: [Value; 3],
+        lane: usize,
+        mut value: Value,
+    ) -> Option<()> {
+        if let Some(out) = group.result {
+            let col = self.b.ins().iadd_imm_s(first, lane as i64 + 1);
+            self.assign_integer(group.column, col)?;
+            self.assign_integer(group.row, rows)?;
+            value = self.output_value(out, value)?.0;
+        }
+        self.store_cells(Cells::Scalar(address, 8 * lane as i32), value);
+        Some(())
+    }
+
+    pub(super) fn output_value(&mut self, output: crate::ir::Output, sum: Value) -> Option<Number> {
+        self.assign(output.acc, &[], Number(sum, DOUBLE))?;
+        for def in output.definitions() {
+            let Stmt::Set(id, at, rhs) = def else {
+                return None;
+            };
+            let value = self.expr(rhs)?;
+            self.assign(*id, at, value)?;
+        }
+        self.expr(output.value)
+    }
+
     fn reduce_group(
         &mut self,
         plan: &Reduction,
@@ -363,7 +399,7 @@ impl Emitter<'_, '_> {
             for (j, &sum) in sums.iter().enumerate() {
                 let value = self.b.use_var(sum);
                 self.checked(value, DOUBLE);
-                self.store_cells(Cells::Scalar(address, 8 * j as i32), value);
+                self.store_column(group, [k, rows, address], j, value)?;
             }
             self.write(group.output.id);
             let last = self.b.use_var(sums[3]);
@@ -401,8 +437,16 @@ impl Emitter<'_, '_> {
             }
             Some(())
         })?;
-        for sum in sums {
-            self.store_reduction(sum);
+        for (pair, sum) in sums.into_iter().enumerate() {
+            if group.result.is_none() {
+                self.store_reduction(sum);
+                continue;
+            }
+            let packed = self.b.use_var(sum.value);
+            for (lane, value) in self.unpack_pair(packed).into_iter().enumerate() {
+                self.checked(value, DOUBLE);
+                self.store_column(group, [k, rows, address], 2 * pair + lane, value)?;
+            }
         }
         self.write(group.output.id);
         // These bindings are visible to R even when there is no scalar tail.

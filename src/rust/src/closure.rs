@@ -32,7 +32,7 @@ impl Site {
         Self {
             id,
             allow_r: false,
-            inputs: args.iter().map(crate::ir::Reads::bindings).collect(),
+            inputs: args.iter().map(Expr::bindings).collect(),
             registry: registry.clone(),
         }
     }

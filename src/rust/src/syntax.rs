@@ -350,11 +350,17 @@ impl<'a> Parser<'a> {
         let (op, args) = self.call(x, depth)?;
         let depth = depth + 1;
         Some(match (op.as_str(), args.as_slice()) {
-            ("{", _) => Stmt::Block(
-                args.iter()
-                    .map(|arg| self.statement(arg, depth))
-                    .collect::<Option<_>>()?,
-            ),
+            ("{", _) => {
+                // Nested braces share one R scope and statement order.
+                let mut body = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.statement(&arg, depth)? {
+                        Stmt::Block(items) => body.extend(items),
+                        item => body.push(item),
+                    }
+                }
+                Stmt::Block(body)
+            }
             ("<-" | "=", [lhs, rhs]) => {
                 let (id, indices) = if lhs.is_symbol() {
                     (self.var(lhs, SCALAR | WRITE)?, Vec::new())
