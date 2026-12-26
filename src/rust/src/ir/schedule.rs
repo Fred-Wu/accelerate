@@ -177,6 +177,17 @@ impl Buffer {
         slot
     }
 
+    // Private layouts and costs use values prepared on entry.
+    // An enclosing write can invalidate them before this site runs.
+    fn stable(&self, writes: Effects) -> bool {
+        self.guards.iter().all(|guard| guard.stable(writes))
+            && self.axes.iter().all(|(seq, _)| fixed_sequence(seq, writes))
+            && self
+                .reduction
+                .as_ref()
+                .is_none_or(|seq| fixed_sequence(seq, writes))
+    }
+
     pub fn requires_storage(&self) -> bool {
         !self.reuse
     }
@@ -246,30 +257,26 @@ fn distribute(
             *stmt = replacement;
             return;
         };
-        // Private layouts and costs use the values prepared on entry.
-        // An enclosing write can invalidate them before this site runs.
-        if let Some(writes) = enclosing
-            && (buffer.guards.iter().any(|guard| !guard.stable(writes))
-                || buffer
-                    .axes
-                    .iter()
-                    .any(|(seq, _)| !fixed_sequence(seq, writes))
-                || buffer
-                    .reduction
-                    .as_ref()
-                    .is_some_and(|seq| !fixed_sequence(seq, writes)))
+        // A projected matrix can be larger than the physical output,
+        // for example when several sweeps update the same cells. In
+        // that case the inner domain can still use a single vector.
+        let projected = matches!(buffer.axes.as_slice(), [(_, Layout::Logical(_)), _]);
+        if enclosing.is_some_and(|writes| !buffer.stable(writes))
+            || (single_use && buffer.slot(slots).len == 0)
         {
-            return;
+            return children(stmt, slots, buffers, enclosing, single_use);
         }
-        // A one-shot plan cannot recover the cost of generating a
-        // second traversal when the prepared call cannot select it.
-        if single_use && buffer.slot(slots).len == 0 {
-            return;
+        // Reserve this site's slot before planning its alternative.
+        // A one-shot kernel knows which layout can be used at entry.
+        buffers.push(buffer);
+        let mut fallback = stmt.clone();
+        if projected && !single_use {
+            children(&mut fallback, slots, buffers, enclosing, single_use);
         }
         let choice = Stmt::If(
             Expr::Size(Dimension::Length, temp),
             Box::new(replacement),
-            Some(Box::new(stmt.clone())),
+            Some(Box::new(fallback)),
         );
         // Only the initialisation of an outer counted loop happens
         // outside the kernel. Preserve an untouched binding on a failed
@@ -286,9 +293,18 @@ fn distribute(
             },
             _ => choice,
         };
-        buffers.push(buffer);
         return;
     }
+    children(stmt, slots, buffers, enclosing, single_use);
+}
+
+fn children(
+    stmt: &mut Stmt,
+    slots: &[Slot],
+    buffers: &mut Vec<Buffer>,
+    enclosing: Option<Effects>,
+    single_use: bool,
+) {
     let enclosing = enclosing.or_else(|| Some(Effects::inspect(std::slice::from_ref(stmt))));
     match stmt {
         Stmt::Block(body) => {

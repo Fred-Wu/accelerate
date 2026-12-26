@@ -805,6 +805,31 @@ local({
         stopifnot(stats(h)["scratch_bytes"] == 400)
     }
 
+    # The index depends on the sweep, but both sweeps can still
+    # address the same cells. A cache hit may fit only one sweep.
+    alternating <- function(a, x) {
+        for (q in 1:2)
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                if (q == 1L) p <- j else p <- 51L - j
+                a[p] <- a[p] + s
+            }
+        list(a, s, k, j, q, p)
+    }
+    x <- matrix(sin(seq_len(256L * 50L)), 256L)
+    h <- verify(alternating, list(numeric(50L), x))
+    stopifnot(stats(h)["scratch_bytes"] == 400)
+    for (n in c(100L, 50L)) {
+        before <- stats(h)
+        a <- numeric(n)
+        stopifnot(same(h(a, x), alternating(a, x)))
+        delta <- stats(h) - before
+        stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                  delta["distributed_reductions"] == 1,
+                  delta["scratch_bytes"] == 8 * n)
+    }
+
     # The standalone entry point publishes the same counters and scalar.
     a <- args[[1L]]
     x <- args[[2L]]
