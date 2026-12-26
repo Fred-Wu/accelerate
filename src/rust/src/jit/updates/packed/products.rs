@@ -140,10 +140,11 @@ impl Emitter<'_, '_> {
         };
         let axis = |id| {
             let (_, sequence) = loops.iter().find(|(name, _)| *name == id)?;
+            let moving = |x: &Expr| matches!(x, Expr::Scalar(s) if [i,j,k].contains(s));
             match sequence {
                 Sequence::Count(to) => Some((None, to)),
                 Sequence::Range(from, to) | Sequence::Seq { from, to, .. }
-                    if sequence.unit_step(false, integral) =>
+                    if sequence.unit_step(false, moving(from) || moving(to), integral) =>
                 {
                     Some((Some(from), to))
                 }

@@ -104,6 +104,26 @@ local({
     body(explicit)[[2L]][[4L]][[3L]] <- quote(seq.int(1L, j, by = 1L))
     verify(explicit, wide, packed = TRUE)
 
+    # At a zero singleton seq.int returns the 'to' endpoint. Away
+    # from zero the type follows 'from', even with a double unit step.
+    for (limit in list(0L, 0, 40L, 40)) {
+        shift <- 40L - as.integer(limit)
+        edge <- eval(bquote(function(a, x) {
+            for (j in .(1L - shift):.(40L - shift))
+                for (i in seq.int(j, .(limit), 1)) {
+                    s <- 0
+                    for (k in 1:40)
+                        s <- s + x[i + .(shift), k] * x[k, j + .(shift)]
+                    a[i + .(shift), j + .(shift)] <- s
+                }
+            list(a, i, j, k, s)
+        }))
+        h <- accelerate(edge)
+        values <- rep(square[1L], 2L)
+        stopifnot(same(do.call(h, values), do.call(edge, values)),
+                  (stats(h)["packed_panels"] > 0) == (paired && !identical(limit, 0)))
+    }
+
     # A descending diagonal traversal can reuse the final k only when
     # every reduction ends at the same index.
     diagonal <- function(a, x) {

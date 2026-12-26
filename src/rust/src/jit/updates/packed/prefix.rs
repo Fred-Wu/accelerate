@@ -119,9 +119,9 @@ impl Emitter<'_, '_> {
         let (i, terms, update, reverse) = reduction(fold, k, first)?;
         let expanding = matches!(last, Expr::Scalar(id) if *id == j);
         let integer = |x: &Expr| self.integer_expr(x) || matches!(x, Expr::Size(..));
-        if !rows.unit_step(reverse, |x| {
+        if !rows.unit_step(reverse, expanding, |x| {
             integer(x) || matches!(x, Expr::Scalar(id) if *id == j)
-        }) || !terms.unit_step(reverse, |x| {
+        }) || !terms.unit_step(reverse, true, |x| {
             integer(x)
                 || matches!(x, Expr::Binary(_, a, b) if matches!(&**a, Expr::Scalar(id) if *id == k) && integer(b))
         }) {
@@ -239,7 +239,7 @@ impl Emitter<'_, '_> {
                 };
                 let (start, stop) = range.bounds()?;
                 if *op != before
-                    || !range.unit_step(reverse, |x| {
+                    || !range.unit_step(reverse, true, |x| {
                         integer(x)
                             || matches!(x, Expr::Binary(_, a, b) if matches!(&**a, Expr::Scalar(id) if *id == j) && integer(b))
                     })

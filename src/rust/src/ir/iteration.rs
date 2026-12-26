@@ -180,10 +180,15 @@ impl super::Sequence {
         }
     }
 
-    // A literal unit step produces integer indices for seq.int once
-    // its endpoints pass the emitter's guards. seq.default also needs
-    // integer arguments to preserve the counter's R storage type.
-    pub(crate) fn unit_step(&self, reverse: bool, integer: impl Fn(&Expr) -> bool) -> bool {
+    // A packed rectangle proves its axes have at least two elements.
+    // A triangular edge can shrink to a singleton. With an explicit
+    // step seq.int returns 'from' on a nonzero tie and 'to' at zero.
+    pub(crate) fn unit_step(
+        &self,
+        reverse: bool,
+        singleton: bool,
+        integer: impl Fn(&Expr) -> bool,
+    ) -> bool {
         let Self::Seq {
             from,
             to,
@@ -198,11 +203,17 @@ impl super::Sequence {
             Expr::Unary(_, x) => x.as_ref(),
             x => x,
         };
-        step_value(step) == Some(if reverse { -1 } else { 1 })
-            && (*seq_int
-                || (matches!(magnitude, Expr::Literal(_, crate::INTEGER))
-                    && integer(from)
-                    && integer(to)))
+        if step_value(step) != Some(if reverse { -1 } else { 1 }) {
+            return false;
+        }
+        if !seq_int {
+            return matches!(magnitude, Expr::Literal(_, crate::INTEGER))
+                && integer(from)
+                && integer(to);
+        }
+        !singleton
+            || (integer(from) && (integer(to) || step_value(to).is_some_and(|n| n != 0)))
+            || (integer(to) && step_value(from) == Some(0))
     }
 
     pub(crate) fn index_kind(&self, types: &[i32]) -> Option<i32> {
