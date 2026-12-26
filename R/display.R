@@ -16,7 +16,7 @@ print.accelerate <- function(x, ...) {
 
 #' @exportMethod show
 setMethod("show", "accelerate", function(object) {
-    if (isTRUE(getOption("accelerate.show_plan"))) return(print.function(asS3(object)))
+    if (isTRUE(getOption("accelerate.showPlan"))) return(print.function(asS3(object)))
 
     # Let R quote names and format defaults on a temporary function.
     # A mapped or accelerated default can itself contain a whole body.

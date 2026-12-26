@@ -50,9 +50,9 @@ machine code with different values, lengths and matrix dimensions.
 }
 \details{
 Type the name of a returned function to display it. With
-\code{options(accelerate.show_plan = TRUE)}, the same function displays
+\code{options(accelerate.showPlan = TRUE)}, the same function displays
 its rewritten R body, including dispatchers, plan pointers and fallback
-expressions. Set \code{options(accelerate.show_plan = FALSE)} to restore
+expressions. Set \code{options(accelerate.showPlan = FALSE)} to restore
 the compact display. The option takes effect immediately for existing
 functions and leaves execution unchanged. An explicit \code{print()}
 uses the same class display as the console.

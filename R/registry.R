@@ -48,8 +48,8 @@
         options(accelerate.numeric.mode = "relaxed")
     if (is.null(getOption("accelerate.threads")))
         options(accelerate.threads = 2L)
-    if (is.null(getOption("accelerate.show_plan")))
-        options(accelerate.show_plan = FALSE)
+    if (is.null(getOption("accelerate.showPlan")))
+        options(accelerate.showPlan = FALSE)
 }
 
 # Rcpp and extendr produce a .Call expression with a literal address, a

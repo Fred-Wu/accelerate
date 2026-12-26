@@ -1,6 +1,6 @@
 library(accelerate)
 
-previous <- options(deparse.cutoff = 100L, accelerate.show_plan = FALSE)
+previous <- options(deparse.cutoff = 100L, accelerate.showPlan = FALSE)
 
 # Check console display and explicit print() separately.
 display <- function(x) capture.output(methods::show(x))
@@ -19,12 +19,12 @@ printed <- capture.output(result <- withVisible(print(g)))
 stopifnot(identical(printed, out), !result$visible, identical(result$value, g))
 
 # The session setting applies to the same closure on its next display.
-options(accelerate.show_plan = TRUE)
+options(accelerate.showPlan = TRUE)
 verbose <- display(g)
 stopifnot(identical(verbose, display(asS3(g))),
           identical(capture.output(print(g)), verbose),
           any(grepl("scalar_result", verbose, fixed = TRUE)))
-options(accelerate.show_plan = FALSE)
+options(accelerate.showPlan = FALSE)
 stopifnot(identical(trimws(out), expected(g)),
           identical(display(g), out),
           identical(capture.output(print(g)), out),

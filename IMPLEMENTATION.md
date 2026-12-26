@@ -4,7 +4,7 @@
 
 Ordinary rewritten closures use the `accelerate` subclass of `function`. R's `trace()` uses the registered traceable subclass. Functions with existing application classes retain their own dispatch. Scalar inlining of classed helpers requires the package's exact function class and checks the embedded dispatcher, plan, arguments and bindings.
 
-The `show()` method reads `accelerate.show_plan` each time R displays the function at the console. The default is `FALSE`. Compact output uses a temporary function so R formats the signature and argument names. A temporary external pointer keeps the closure alive while R formats its address. A single closure can own several plans and kernels. Function objects stored as defaults also appear as addresses. Setting the option to `TRUE` displays the rewritten R body with its dispatchers, plan pointers and fallback expressions.
+The `show()` method reads `accelerate.showPlan` each time R displays the function at the console. The default is `FALSE`. Compact output uses a temporary function so R formats the signature and argument names. A temporary external pointer keeps the closure alive while R formats its address. A single closure can own several plans and kernels. Function objects stored as defaults also appear as addresses. Setting the option to `TRUE` displays the rewritten R body with its dispatchers, plan pointers and fallback expressions.
 
 ## Build and run
 
