@@ -101,8 +101,33 @@ impl Drop for Workers {
     }
 }
 
-fn partitions(len: usize, threads: usize, cost: usize) -> usize {
-    threads.min(len).min(cost / (1 << 19)).max(1)
+// Charge a streaming loop for reading and writing a chunk of elements.
+// Matrix jobs supply the equivalent cost from their own tile shape.
+const STREAM_GRAIN: usize = 1 << 19;
+
+pub(super) fn stream_weight(ops: usize) -> usize {
+    // Four cheap operations can share the cost of streaming one element.
+    // Cap the weight so small, expensive expressions still run locally.
+    ops.div_ceil(4).clamp(1, 4)
+}
+
+pub(super) fn partitions(len: usize, threads: usize) -> usize {
+    threads.min(len / STREAM_GRAIN).max(1)
+}
+
+fn jobs(len: usize, threads: usize, cost: usize) -> usize {
+    partitions(cost, threads).min(len).max(1)
+}
+
+pub(super) fn panel_cost(cells: usize, depth: usize, dependent: bool, output: bool) -> usize {
+    // A band reuses the workers for successive pivots. An independent
+    // dense product needs enough work to cover startup. Shallow products
+    // spend most of their time on the destination and final arithmetic.
+    if dependent {
+        cells * depth
+    } else {
+        (cells * depth / 4).max(if output { cells * 4 } else { cells * 2 })
+    }
 }
 
 impl Workers {
@@ -113,7 +138,7 @@ impl Workers {
         cost: usize,
         job: impl Fn(Range<usize>) -> Option<u64> + Copy + Send + 'static,
     ) -> (Option<u64>, usize) {
-        let n = partitions(range.len(), threads, cost);
+        let n = jobs(range.len(), threads, cost);
         if n == 1 {
             return (job(range), 0);
         }
@@ -151,7 +176,7 @@ pub(super) fn split(
     cost: usize,
     job: impl Fn(usize, Range<usize>) -> bool + Sync,
 ) -> (bool, usize) {
-    let n = partitions(range.len(), threads, cost);
+    let n = jobs(range.len(), threads, cost);
     if n < 2 {
         return (job(0, range), 0);
     }
@@ -199,6 +224,7 @@ pub(super) struct Indexed {
     counter: usize,
     sequence: Sequence,
     sum: Option<usize>,
+    pub weight: usize,
 }
 
 impl Indexed {
@@ -219,16 +245,15 @@ impl Indexed {
             let (Op::Add | Op::Sub, term) = crate::ir::accumulator_term(rhs, *id)? else {
                 return None;
             };
-            if !crate::ir::fixed_sequence(sequence, effects)
-                || !crate::ir::unchanged(term, effects)
-                || !worker_expr(term, true)
-            {
+            let work = crate::ir::invariant_cost(term, effects)?;
+            if !crate::ir::fixed_sequence(sequence, effects) || !worker_expr(term, true) {
                 return None;
             }
             return Some(Self {
                 counter: *counter,
                 sequence: sequence.clone(),
                 sum: Some(*id),
+                weight: stream_weight(work + 1),
             });
         }
         if matches!(sequence, Sequence::Elements(_)) {
@@ -265,6 +290,7 @@ impl Indexed {
             counter: *counter,
             sequence: sequence.clone(),
             sum: None,
+            weight: stream_weight(work),
         })
     }
 
@@ -309,7 +335,13 @@ impl Run {
         }
     }
 
-    pub(super) fn chunks(&mut self, entry: Entry, indexed: Option<&Indexed>, slots_len: usize) {
+    pub(super) fn chunks(
+        &mut self,
+        entry: Entry,
+        indexed: Option<&Indexed>,
+        slots_len: usize,
+        weight: usize,
+    ) {
         let counter = indexed.map(|plan| plan.counter);
         let sum = indexed.and_then(|plan| plan.sum);
         let slots = self.slots as usize;
@@ -332,7 +364,7 @@ impl Run {
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
-                end - start,
+                (end - start) * weight,
                 |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
@@ -405,6 +437,17 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_account_for_compute_and_store_work() {
+        let threads = |cells, k, output| partitions(panel_cost(cells, k, false, output), 8);
+        assert_eq!(threads(128 * 128, 128, false), 1);
+        assert_eq!(threads(512 * 512, 3, true), 2);
+        assert_eq!(threads(512 * 512, 512, false), 8);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(1), 4), 1);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(6), 4), 2);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(20), 2), 2);
+    }
 
     #[test]
     fn panels_reuse_workers_and_drain_failures() {

@@ -349,11 +349,44 @@ impl MatrixInput {
     }
 }
 
+// A missing factor is the multiplicative identity. A vector varies
+// only along the reduction axis and broadcasts across output cells.
+#[derive(Clone, Copy)]
+pub(crate) enum Factor {
+    Matrix(MatrixInput),
+    Vector(usize),
+    One,
+}
+
+impl Factor {
+    fn read(
+        x: Option<&Expr>,
+        axis: usize,
+        k: usize,
+        shift: i64,
+        left: bool,
+    ) -> Option<(Self, Option<i64>)> {
+        let Some(x) = x else {
+            return Some((Self::One, None));
+        };
+        if let Expr::Element(id, at) = x
+            && let [index] = at.as_slice()
+            && let (counter, offset) = super::shifted(index)?
+            && counter == k
+        {
+            return Some((Self::Vector(*id), Some(offset)));
+        }
+        let (mut input, [d, p]) = MatrixInput::layout(x, axis, k)?;
+        input.transposed ^= !left;
+        (shift == d).then_some((Self::Matrix(input), Some(p)))
+    }
+}
+
 /// The logical axes describe the computation. Loop order and the
 /// physical layout of each input are independent scheduling choices.
 pub(crate) struct Contraction {
-    pub left: MatrixInput,
-    pub right: MatrixInput,
+    pub left: Factor,
+    pub right: Factor,
     pub subtract: bool,
     pub symmetric: bool,
     pub offsets: [i64; 3],
@@ -365,48 +398,69 @@ impl Contraction {
         id: usize,
         at: &[Expr],
         [row, column, reduce]: [usize; 3],
+        [i, j]: [i64; 2],
         saved: Option<(usize, &Expr)>,
     ) -> Option<Self> {
         let mut used = false;
-        let mut layout = |[a, b]: [&Expr; 2]| {
-            let [a, b] = [a, b].map(|x| match (x, saved) {
-                (Expr::Scalar(id), Some((s, value))) if *id == s => {
+        let mut layout = |a: &Expr, b: Option<&Expr>| {
+            let [a, b] = [Some(a), b].map(|x| match (x, saved) {
+                (Some(Expr::Scalar(id)), Some((s, value))) if *id == s => {
                     used = true;
-                    value
+                    Some(value)
                 }
                 _ => x,
             });
             let ordered = |x, y| {
-                let (x, [i, k]) = MatrixInput::layout(x, row, reduce)?;
-                let (y, [l, j]) = MatrixInput::layout(y, reduce, column)?;
-                (k == l).then_some((x, y, [i, j, k]))
+                let (x, k) = Factor::read(x, row, reduce, i, true)?;
+                let (y, l) = Factor::read(y, column, reduce, j, false)?;
+                let pass = k.or(l)?;
+                (k.is_none() || l.is_none() || k == l).then_some((x, y, [i, j, pass]))
             };
             ordered(a, b).or_else(|| ordered(b, a))
         };
-        let (product, other) = if let Some(first) = Product::read(rhs, id, at) {
-            (first, None)
-        } else {
-            // Symmetric rank-two update. Keep both operations in order.
-            let Expr::Binary(op, prior, next) = rhs else {
+        let (subtract, first, other) =
+            if let Some((op @ (Op::Add | Op::Sub), term)) = recurrence(rhs, id, at) {
+                let terms = if let Expr::Binary(Op::Mul, a, b) = term {
+                    layout(a, Some(b))?
+                } else {
+                    layout(term, None)?
+                };
+                (*op == Op::Sub, terms, None)
+            } else {
+                // Symmetric rank-two update. Keep both operations in order.
+                let Expr::Binary(op, prior, next) = rhs else {
+                    return None;
+                };
+                let first = Product::read(prior, id, at)?;
+                let Expr::Binary(Op::Mul, a, b) = next.as_ref() else {
+                    return None;
+                };
+                if !matches!(op, Op::Add | Op::Sub) || first.subtract != (*op == Op::Sub) {
+                    return None;
+                }
+                let [x, y] = first.factors;
+                (
+                    first.subtract,
+                    layout(x, Some(y))?,
+                    Some(layout(a, Some(b))?),
+                )
+            };
+        let (left, right, offsets) = first;
+        if let Some((u, v, other)) = other {
+            let [
+                Factor::Matrix(x),
+                Factor::Matrix(y),
+                Factor::Matrix(u),
+                Factor::Matrix(v),
+            ] = [left, right, u, v]
+            else {
                 return None;
             };
-            let first = Product::read(prior, id, at)?;
-            let Expr::Binary(Op::Mul, a, b) = next.as_ref() else {
-                return None;
-            };
-            if !matches!(op, Op::Add | Op::Sub) || first.subtract != (*op == Op::Sub) {
-                return None;
-            }
-            (first, Some([a.as_ref(), b.as_ref()]))
-        };
-        let (left, right, offsets) = layout(product.factors)?;
-        if let Some(second) = other {
-            let (u, v, other) = layout(second)?;
             if offsets != other
-                || u.slot != right.slot
-                || v.slot != left.slot
-                || u.transposed == right.transposed
-                || v.transposed == left.transposed
+                || u.slot != y.slot
+                || v.slot != x.slot
+                || u.transposed == y.transposed
+                || v.transposed == x.transposed
             {
                 return None;
             }
@@ -417,7 +471,7 @@ impl Contraction {
         Some(Self {
             left,
             right,
-            subtract: product.subtract,
+            subtract,
             symmetric: other.is_some(),
             offsets,
         })

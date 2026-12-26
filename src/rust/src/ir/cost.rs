@@ -66,7 +66,7 @@ fn visits(seq: &Sequence, value: impl Fn(&Expr) -> Option<f64>) -> Option<u64> {
 }
 
 pub(crate) const MIN_PRODUCT_AXIS: i64 = 16;
-pub(crate) const MIN_PRODUCT_DEPTH: i64 = 8;
+pub(crate) const MIN_GUARDED_DEPTH: i64 = 8;
 pub(crate) const MIN_PRODUCT_CELLS: i64 = 1 << 14;
 pub(crate) const MIN_PRODUCT_WORK: i64 = 1 << 15;
 

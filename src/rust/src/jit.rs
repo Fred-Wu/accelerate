@@ -73,7 +73,7 @@ pub struct Counts {
 // The pointer never leaves its owning plan.
 pub struct Kernel {
     indexed: Option<parallel::Indexed>,
-    parallel_map: bool,
+    map_weight: usize,
     module: Option<JITModule>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     unwind: unwind::Table,
@@ -112,18 +112,21 @@ impl Kernel {
             run.map_len = length.unwrap_or(usize::MAX);
         }
         let data = std::ptr::from_mut(&mut run).cast();
+        let weight = self
+            .indexed
+            .as_ref()
+            .filter(|_| length.is_some())
+            .map_or(self.map_weight, |p| p.weight);
         unsafe {
-            let condition = if (self.parallel_map || length.is_some())
-                && run.threads > 1
-                && run.map_len >= 1 << 20
-            {
-                run.chunks(self.entry, self.indexed.as_ref(), slots.len());
-                run.condition
-            } else if let Some(math) = math {
-                math.run(self.entry, data, helper)
-            } else {
-                (self.entry)(data)
-            };
+            let condition =
+                if parallel::partitions(run.map_len.saturating_mul(weight), run.threads) > 1 {
+                    run.chunks(self.entry, self.indexed.as_ref(), slots.len(), weight);
+                    run.condition
+                } else if let Some(math) = math {
+                    math.run(self.entry, data, helper)
+                } else {
+                    (self.entry)(data)
+                };
             if condition != extendr_ffi::R_NilValue {
                 return Err(extendr_api::Robj::from_sexp(condition));
             }
@@ -222,7 +225,7 @@ pub fn compile(
     } else {
         Some(emitter.map(body, access)?)
     };
-    let parallel_map = emitter.parallel_map;
+    let map_weight = emitter.map_weight;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
     let unrolled = emitter.unrolled;
@@ -261,7 +264,7 @@ pub fn compile(
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     Some(Kernel {
         indexed,
-        parallel_map,
+        map_weight,
         module: Some(module),
         #[cfg(all(windows, target_arch = "x86_64"))]
         unwind: _unwind,
@@ -339,7 +342,7 @@ impl Number {
 struct Emitter<'a, 'b> {
     module: &'a mut JITModule,
     stores: Vec<(cranelift_module::FuncId, cranelift_codegen::Context)>,
-    parallel_map: bool,
+    map_weight: usize,
     map_start: Option<Value>,
     split_range: bool,
     arithmetic: Arithmetic,
@@ -449,7 +452,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             b,
             module,
             stores: Vec::new(),
-            parallel_map: false,
+            map_weight: 0,
             map_start: None,
             split_range: false,
             arithmetic: Arithmetic::default(),
@@ -1080,7 +1083,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             if kind != UNBOUND && kind != rhs.1 {
                 return None;
             }
-            if rhs.1 == INTEGER {
+            if self.b.func.dfg.value_type(rhs.0).is_vector() {
+                self.locals[id].scalar = self.b.declare_var(self.b.func.dfg.value_type(rhs.0));
+            } else if rhs.1 == INTEGER {
                 let v = self.b.ins().fcvt_to_sint_sat(I64, rhs.0);
                 return self.assign_integer(id, v);
             }

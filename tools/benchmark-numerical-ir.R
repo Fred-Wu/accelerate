@@ -33,6 +33,15 @@ transposed <- function(a, x, y) {
         }
     a
 }
+gram <- function(a, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i, k] * x[j, k]
+            a[i, j] <- s
+        }
+    a
+}
 columns <- function(a, x, y) {
     for (j in seq_along(a)) {
         s <- 0
@@ -89,6 +98,13 @@ a <- matrix_data(512L, 512L)
 x <- matrix_data(512L, 512L)
 y <- matrix_data(512L, 512L)
 z <- x %*% y
+eye <- diag(nrow(x))
+diagonal <- diag(diag(x))
+band <- x * (abs(row(x) - col(x)) <= 2)
+triangle <- y * upper.tri(y, diag = TRUE)
+one_x <- x[, 1, drop = FALSE]
+one_y <- y[1, , drop = FALSE]
+small <- x[1:128, 1:128]
 short_x <- x[, 1:4]
 short_y <- y[1:4, ]
 short_z <- short_x %*% short_y
@@ -106,7 +122,14 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
           bench("transposed", transposed, list(a, t(x), t(y)), -z / (1 + abs(z)), n),
           bench("columns", columns, list(b, v, w), (drop(crossprod(v, w)) + b) / 2, n),
           bench("elementwise", vector, list(u, r), vector(u, r), n),
-          bench("scan", scan, list(u, r), scan(u, r), n))
+          bench("scan", scan, list(u, r), scan(u, r), n),
+          bench("small", plain, list(small, small, small), small %*% small, n),
+          bench("rank_one", plain, list(a, one_x, one_y), one_x %*% one_y, n),
+          bench("identity", plain, list(a, x, eye), x, n),
+          bench("diagonal", plain, list(a, diagonal, y), diagonal %*% y, n),
+          bench("band", plain, list(a, band, y), band %*% y, n),
+          bench("triangle", plain, list(a, x, triangle), x %*% triangle, n),
+          bench("gram", gram, list(a, x), tcrossprod(x), n))
 }))
 print(results, row.names = FALSE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)

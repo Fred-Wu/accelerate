@@ -16,7 +16,7 @@ pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
 pub(crate) use ops::Op;
 pub(crate) use reduction::{
-    Contraction, MatrixInput, Output, Product, Reduction, accumulator_term, recurrence,
+    Contraction, Factor, MatrixInput, Output, Product, Reduction, accumulator_term, recurrence,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,11 +90,14 @@ pub(crate) fn arithmetic_cost(
 
 // Only move packed terms past definitions that cannot change their
 // inputs, including every subscript and the base of a square.
-pub(crate) fn unchanged(expr: &Expr, writes: Effects) -> bool {
+pub(crate) fn invariant_cost(expr: &Expr, writes: Effects) -> Option<usize> {
     arithmetic(expr, Some(&mut 0), &mut |id, at| {
         !writes.writes(id) && at.iter().all(|x| writes.invariant(x))
     })
-    .is_some()
+}
+
+fn unchanged(expr: &Expr, writes: Effects) -> bool {
+    invariant_cost(expr, writes).is_some()
 }
 
 pub(crate) fn arithmetic(

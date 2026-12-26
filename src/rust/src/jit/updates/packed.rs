@@ -29,6 +29,10 @@ const DIVIDE: usize = 4096;
 const MULTIPLY: usize = 8192;
 const VECTOR: usize = 16384;
 const ALL_COLUMNS: usize = 32768;
+const VECTOR_X: usize = 1 << 16;
+const VECTOR_Y: usize = 1 << 17;
+const ONE_X: usize = 1 << 18;
+const ONE_Y: usize = 1 << 19;
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -117,7 +121,7 @@ impl Emitter<'_, '_> {
         // the existing register loop on small ordered triangular sweeps.
         let guarded = sparse && !self.arithmetic.fuse();
         use crate::ir::cost::{
-            MIN_PRODUCT_AXIS, MIN_PRODUCT_CELLS, MIN_PRODUCT_DEPTH, MIN_PRODUCT_WORK,
+            MIN_GUARDED_DEPTH, MIN_PRODUCT_AXIS, MIN_PRODUCT_CELLS, MIN_PRODUCT_WORK,
         };
         let minimum = if guarded { 1 << 17 } else { MIN_PRODUCT_CELLS };
         let mut ok = self
@@ -150,7 +154,7 @@ impl Emitter<'_, '_> {
         for (size, min) in [
             (n, MIN_PRODUCT_AXIS),
             (m, MIN_PRODUCT_AXIS),
-            (k, MIN_PRODUCT_DEPTH),
+            (k, if sparse { MIN_GUARDED_DEPTH } else { 1 }),
         ] {
             let enough = self
                 .b
@@ -250,6 +254,7 @@ impl Emitter<'_, '_> {
 #[derive(Clone, Copy)]
 struct Matrix {
     base: usize,
+    narrow: bool,
     row: usize,
     col: usize,
 }
@@ -260,12 +265,26 @@ impl Matrix {
     fn get(self, i: usize, j: usize) -> f64 {
         // SAFETY: spans have been checked before this job. Inputs are
         // either read-only or owned exclusively by the calling worker.
-        unsafe { self.at(i, j).read() }
+        if self.narrow {
+            let x = unsafe {
+                (self.base as *const i32)
+                    .add(i * self.row + j * self.col)
+                    .read()
+            };
+            if x == i32::MIN {
+                f64::NAN
+            } else {
+                f64::from(x)
+            }
+        } else {
+            unsafe { self.at(i, j).read() }
+        }
     }
 }
 
 // Same signature as the anonymous function in output.rs.
-type Store = unsafe extern "C" fn(usize, usize, usize, usize, usize, f64, usize) -> f64;
+type Store =
+    unsafe extern "C" fn(usize, usize, usize, usize, usize, *mut f64, *const f64, usize) -> usize;
 
 #[derive(Clone, Copy)]
 struct Output {
@@ -289,9 +308,53 @@ struct Panel {
     seed: Option<f64>,
 }
 
-const ROWS: usize = 8;
+const ROWS: usize = if cfg!(target_arch = "aarch64") { 12 } else { 8 };
 const COLS: usize = 4;
 pub(super) const BAND_COLUMNS: usize = 2 * COLS;
+
+// A diagonal, triangular or banded input can have long zero runs at
+// either end of a strip. Discover them during packing, on every call.
+struct Strip {
+    active: Range<usize>,
+    finite: Option<bool>,
+}
+
+impl Strip {
+    fn inspect<const N: usize>(v: &[[f64; N]]) -> Self {
+        let any = |row: &[f64; N]| row.iter().any(|&x| x != 0.);
+        let active = if v.len() < 8 {
+            0..v.len()
+        } else if let Some(first) = v.iter().position(any) {
+            let last = v.iter().rposition(any).unwrap_or(first);
+            first..last + 1
+        } else {
+            0..0
+        };
+        Self {
+            active,
+            finite: None,
+        }
+    }
+
+    fn finite<const N: usize>(&mut self, data: &[[f64; N]]) -> bool {
+        *self
+            .finite
+            .get_or_insert_with(|| data.as_flattened().iter().all(|x| x.is_finite()))
+    }
+
+    fn overlap(&mut self, rhs: &mut Self, a: &[[f64; ROWS]], b: &[[f64; COLS]]) -> Range<usize> {
+        let first = self.active.start.max(rhs.active.start);
+        let last = self.active.end.min(rhs.active.end);
+        // 0 * Inf and 0 * NA must reach the normal arithmetic guards.
+        // Check an opposite strip at most once, and only for a real skip.
+        if (self.active.len() != a.len() && !rhs.finite(b))
+            || (rhs.active.len() != b.len() && !self.finite(a))
+        {
+            return 0..a.len();
+        }
+        first.min(last)..last
+    }
+}
 
 impl Panel {
     // Compile the same register loop at the native vector width. The
@@ -339,26 +402,44 @@ impl Panel {
         if N == COLS {
             // Keep each pair aligned to the same two rows for all columns.
             // The scalar loop can otherwise be split at odd row boundaries.
-            use std::arch::aarch64::{float64x2_t, vaddq_f64, vfmaq_n_f64, vmulq_n_f64};
+            use std::arch::aarch64::{
+                float64x2_t, vaddq_f64, vfmaq_laneq_f64, vld1q_f64, vmulq_laneq_f64,
+            };
             type Column = [float64x2_t; ROWS / 2];
-            // SAFETY: both representations contain eight adjacent f64 lanes.
+            // SAFETY: both representations contain ROWS adjacent f64 lanes.
             let pairs = |v| unsafe { std::mem::transmute::<[f64; ROWS], Column>(v) };
             let mut acc = sums.map(pairs);
-            for (&x, y) in a.iter().zip(b) {
+            let step = |x, y: &[f64; N]| {
                 let u = pairs(x);
-                for (col, &v) in acc.iter_mut().zip(y) {
-                    for (sum, &term) in col.iter_mut().zip(&u) {
-                        // SAFETY: this block is compiled only with NEON enabled.
-                        *sum = unsafe {
-                            if FMA {
-                                vfmaq_n_f64(*sum, term, v)
+                // Load adjacent coefficients together. Select the lane in
+                // the arithmetic instruction instead of extracting a double.
+                for (cols, rhs) in acc
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(y.as_chunks::<2>().0)
+                {
+                    // SAFETY: each complete pair holds two f64 values.
+                    unsafe {
+                        let v = vld1q_f64(rhs.as_ptr());
+                        for (r, &term) in u.iter().enumerate() {
+                            let lo = cols[0][r];
+                            let hi = cols[1][r];
+                            cols[0][r] = if FMA {
+                                vfmaq_laneq_f64::<0>(lo, term, v)
                             } else {
-                                vaddq_f64(*sum, vmulq_n_f64(term, v))
-                            }
-                        };
+                                vaddq_f64(lo, vmulq_laneq_f64::<0>(term, v))
+                            };
+                            cols[1][r] = if FMA {
+                                vfmaq_laneq_f64::<1>(hi, term, v)
+                            } else {
+                                vaddq_f64(hi, vmulq_laneq_f64::<1>(term, v))
+                            };
+                        }
                     }
                 }
-            }
+            };
+            passes(a, b, step);
             // SAFETY: reverse the layout conversion above.
             return acc.map(|v| unsafe { std::mem::transmute::<Column, [f64; ROWS]>(v) });
         }
@@ -417,7 +498,7 @@ impl Panel {
             width += 1;
             if width == COLS {
                 packed.extend((0..k).map(|p| group.map(|j| signed(p, j))));
-                full.push(group);
+                full.push((group, Strip::inspect(&packed[packed.len() - k..])));
                 width = 0;
             }
         }
@@ -433,11 +514,23 @@ impl Panel {
                 (j, b)
             })
             .collect();
+        // A broadcast factor and a common seed give identical raw sums.
+        // Keep them private to this panel. Each destination still gets
+        // its own arithmetic, bounds and final-binding checks.
+        let repeat_rows = self.seed.is_some() && self.x.row == 0;
+        let repeat_cols = self.seed.is_some() && self.y.col == 0;
+        let mut by_column = vec![None; if repeat_rows { full.len() } else { 0 }];
         let mut tiles = 0;
         for i in (rows.clone()).step_by(ROWS) {
             let take = (rows.end - i).min(ROWS);
+            let contiguous = self.x.row == 1 && !self.x.narrow && !symmetric && take == ROWS;
             for (p, row) in a.iter_mut().enumerate() {
                 let pivot = index(p);
+                if contiguous {
+                    // SAFETY: the complete strip is inside the checked input.
+                    *row = unsafe { self.x.at(i, pivot).cast::<[f64; ROWS]>().read() };
+                    continue;
+                }
                 for (r, v) in row.iter_mut().take(take).enumerate() {
                     *v = if symmetric && p % 2 == 1 {
                         self.y.get(pivot, i + r)
@@ -446,7 +539,12 @@ impl Panel {
                     };
                 }
             }
-            for (&columns, b) in full.iter().zip(packed.chunks_exact(k)) {
+            let mut left = Strip::inspect(&a);
+            let mut by_row = None;
+            for (group, ((columns, right), b)) in
+                full.iter_mut().zip(packed.chunks_exact(k)).enumerate()
+            {
+                let columns = *columns;
                 if self.flags & UPPER != 0 && i > columns[COLS - 1]
                     || self.flags & LOWER != 0 && i + take <= columns[0]
                 {
@@ -456,10 +554,16 @@ impl Panel {
                 let whole = take == ROWS
                     && (self.flags & UPPER == 0 || i + ROWS <= columns[0] + 1)
                     && (self.flags & LOWER == 0 || i >= columns[COLS - 1]);
+                let active = left.overlap(right, &a, b);
                 let ok = if whole {
-                    self.tile::<COLS, true>(i, ROWS, columns, &a, b)
+                    let cache = if repeat_cols {
+                        Some(&mut by_row)
+                    } else {
+                        by_column.get_mut(group)
+                    };
+                    self.tile::<COLS, true>(i, ROWS, columns, (&a, b), active, cache)
                 } else {
-                    self.tile::<COLS, false>(i, take, columns, &a, b)
+                    self.tile::<COLS, false>(i, take, columns, (&a, b), active, None)
                 };
                 if !ok {
                     return false;
@@ -470,7 +574,7 @@ impl Panel {
                     continue;
                 }
                 tiles += 1;
-                if !self.tile::<1, false>(i, take, [*j], &a, b) {
+                if !self.tile::<1, false>(i, take, [*j], (&a, b), 0..k, None) {
                     return false;
                 }
             }
@@ -485,8 +589,9 @@ impl Panel {
         i: usize,
         take: usize,
         cols: [usize; N],
-        a: &[[f64; ROWS]],
-        b: &[[f64; N]],
+        (a, b): (&[[f64; ROWS]], &[[f64; N]]),
+        active: Range<usize>,
+        cache: Option<&mut Option<[[f64; ROWS]; N]>>,
     ) -> bool {
         // A mirrored store belongs to the job that owns the original cell.
         // Never read or write the other half as an independent destination.
@@ -516,10 +621,10 @@ impl Panel {
                 }
             }
         }
-        let mut sums = if self.flags & FUSE != 0 {
-            self.kernel::<N, true>(sums, a, b)
-        } else {
-            self.kernel::<N, false>(sums, a, b)
+        let compute = || self.reduce(sums, a, b, active);
+        let mut sums = match cache {
+            Some(entry) => *entry.get_or_insert_with(compute),
+            None => compute(),
         };
         for ((sum, j), r) in sums.iter_mut().zip(cols).zip(ranges) {
             if r.is_empty() {
@@ -530,25 +635,35 @@ impl Panel {
                 return false;
             }
             if let Some(out) = self.output {
-                for (row, value) in r.clone().zip(sum.iter_mut()) {
-                    let (row, col) = (i + row + 1, j + 1);
-                    let last = row == out.bottom && col == out.right;
-                    // SAFETY: the compiled body reads stable inputs and this
-                    // cell. Only the final cell can publish scalar results.
-                    *value = unsafe {
+                let mut pos = 0;
+                while pos < sum.len() {
+                    let (row, col) = (i + r.start + pos + 1, j + 1);
+                    let final_column = col == out.right && i + r.end == out.bottom;
+                    let count = if final_column {
+                        usize::from(row == out.bottom)
+                    } else if sum.len() - pos == ROWS {
+                        ROWS
+                    } else {
+                        0
+                    };
+                    // SAFETY: both pointers span the requested cells. Only
+                    // the worker owning the final cell publishes bindings.
+                    let done = unsafe {
                         (out.store)(
                             out.slots,
                             out.bindings,
                             row,
                             col,
                             out.end,
-                            *value,
-                            usize::from(last),
+                            sum[pos..].as_mut_ptr(),
+                            self.dst.at(row - 1, j),
+                            count,
                         )
                     };
-                    if value.is_nan() {
+                    if done == 0 {
                         return false;
                     }
+                    pos += done;
                 }
             }
             // SAFETY: same exclusive rectangle as the initial load.
@@ -565,19 +680,49 @@ impl Panel {
     }
 
     #[inline(always)]
+    fn reduce<const N: usize>(
+        &self,
+        seeds: [[f64; ROWS]; N],
+        a: &[[f64; ROWS]],
+        b: &[[f64; N]],
+        mut active: Range<usize>,
+    ) -> [[f64; ROWS]; N] {
+        loop {
+            let x = &a[active.clone()];
+            let y = &b[active.clone()];
+            let result = if self.flags & FUSE != 0 {
+                self.kernel::<N, true>(seeds, x, y)
+            } else {
+                self.kernel::<N, false>(seeds, x, y)
+            };
+            // Skipping a zero addend can preserve a negative zero that
+            // the original sequence turned positive. Replay those tiles.
+            if active.len() == a.len()
+                || !result
+                    .as_flattened()
+                    .iter()
+                    .any(|v| v.to_bits() == (-0f64).to_bits())
+            {
+                return result;
+            }
+            active = 0..a.len();
+        }
+    }
+
+    #[inline(always)]
     fn accumulate<const N: usize, const FMA: bool>(
         &self,
         mut sums: [[f64; ROWS]; N],
         a: &[[f64; ROWS]],
         b: &[[f64; N]],
     ) -> [[f64; ROWS]; N] {
-        for (x, y) in a.iter().zip(b) {
+        passes(a, b, |x, y| {
             for (sum, &v) in sums.iter_mut().zip(y) {
                 if N == 1 && self.flags & SKIP_ZERO != 0 && v == 0. {
                     continue;
                 }
 
-                for (cell, &u) in sum.iter_mut().zip(x) {
+                for (cell, u) in sum.iter_mut().zip(x) {
                     *cell = if FMA {
                         u.mul_add(v, *cell)
                     } else {
@@ -585,8 +730,27 @@ impl Panel {
                     };
                 }
             }
-        }
+        });
         sums
+    }
+}
+
+// Interleave the loads of consecutive passes while keeping every
+// accumulator in source order. A rank-one update uses the same tail.
+#[inline(always)]
+fn passes<const N: usize>(
+    a: &[[f64; ROWS]],
+    b: &[[f64; N]],
+    mut step: impl FnMut([f64; ROWS], &[f64; N]),
+) {
+    let (left, tail_x) = a.as_chunks::<2>();
+    let (right, tail_y) = b.as_chunks::<2>();
+    for (x, y) in left.iter().zip(right) {
+        step(x[0], &y[0]);
+        step(x[1], &y[1]);
+    }
+    if let (Some(&x), Some(y)) = (tail_x.first(), tail_y.first()) {
+        step(x, y);
     }
 }
 
@@ -618,9 +782,27 @@ unsafe extern "C" fn apply(
         }
         Matrix {
             base: slot.data as usize,
+            narrow: slot.kind != crate::DOUBLE,
             row: strides[0],
             col: strides[1],
         }
+    };
+    let factor = |id, transpose, vector, unit, left: bool| {
+        if flags & unit != 0 {
+            static ONE: f64 = 1.;
+            return Matrix {
+                base: (&raw const ONE) as usize,
+                narrow: false,
+                row: 0,
+                col: 0,
+            };
+        }
+        let mut input = matrix(id, flags & transpose != 0);
+        if flags & vector != 0 {
+            input.row = usize::from(!left);
+            input.col = usize::from(left);
+        }
+        input
     };
     let target = matrix(dst, false);
     let output = store.map(|store| Output {
@@ -638,8 +820,8 @@ unsafe extern "C" fn apply(
         tiles: 0,
         flags,
         dst: target,
-        x: matrix(x, flags & TRANSPOSE_X != 0),
-        y: matrix(y, flags & TRANSPOSE_Y != 0),
+        x: factor(x, TRANSPOSE_X, VECTOR_X, ONE_X, true),
+        y: factor(y, TRANSPOSE_Y, VECTOR_Y, ONE_Y, false),
     };
     // Keep a whole group of pivot columns on one worker. The checked
     // tail has already published the final R bindings and pivot values.
@@ -653,10 +835,21 @@ unsafe extern "C" fn apply(
         left
     };
     let diagonal = (flags & (DIVIDE | MULTIPLY) != 0).then(|| matrix(diagonal, false));
-    let width = HOST.columns.clamp(64, 256) as usize;
     let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
     let depth = HOST.depth as usize / terms;
-    let columns = 1024.max(width * run.threads);
+    let footprint = terms * depth.min(end - start);
+    let width = (HOST.packed_cells / footprint / run.threads).clamp(64, 256) & !(COLS - 1);
+    let columns = 1024.max(width.min(256) * run.threads);
+    // Equal axes and one common input prove symmetry only for a fresh
+    // scalar seed, before any asymmetric per-cell calculation.
+    let gram = flags & (UPPER | LOWER | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
+        && flags & RESET != 0
+        && output.is_none()
+        && x == y
+        && top == left
+        && bottom == right
+        && (flags & TRANSPOSE_X != 0) != (flags & TRANSPOSE_Y != 0);
+    let flags = if gram { flags | UPPER | MIRROR } else { flags };
     let triangular = flags & (UPPER | LOWER) != 0;
     // A deep product spans several cache panels. Keep partial sums in
     // a bounded block so the old destination remains available at the
@@ -685,6 +878,7 @@ unsafe extern "C" fn apply(
                 // Only [i,stop) x [first,last) can be reached by these jobs.
                 Matrix {
                     base: block.as_mut_ptr().wrapping_sub(i + first * pitch) as usize,
+                    narrow: false,
                     row: 1,
                     col: pitch,
                 }
@@ -699,7 +893,13 @@ unsafe extern "C" fn apply(
                 } else {
                     0
                 };
-                let cost = (stop - i + band_rows) * (last - first) * (finish - base) * terms;
+                let cells = (stop - i + band_rows) * (last - first);
+                let cost = crate::jit::parallel::panel_cost(
+                    cells,
+                    (finish - base) * terms,
+                    prepare || flags & SKIP_ZERO != 0,
+                    output.is_some(),
+                );
                 let centre = if triangular {
                     first + (last - first).div_ceil(2)
                 } else {
@@ -777,4 +977,30 @@ unsafe extern "C" fn apply(
         return 1 + (band_end - left) * extra;
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_ranges_preserve_non_finite_products() {
+        let mut a = [[-0.; ROWS]; 32];
+        let mut b = [[0.; COLS]; 32];
+        a[5][0] = 3.;
+        a[13][ROWS - 1] = 2.;
+        b[9][0] = 1.;
+        b[21][COLS - 1] = -1.;
+        let overlap = |x: &[[f64; ROWS]], y: &[[f64; COLS]]| {
+            Strip::inspect(x).overlap(&mut Strip::inspect(y), x, y)
+        };
+        assert_eq!(overlap(&a, &b), 9..14);
+        a[13][ROWS - 1] = 0.;
+        assert!(overlap(&a, &b).is_empty());
+        a[1][0] = f64::INFINITY;
+        assert_eq!(overlap(&a, &b), 0..32);
+        a[1][0] = 0.;
+        b[15][0] = f64::NAN;
+        assert_eq!(overlap(&a, &b), 0..32);
+    }
 }

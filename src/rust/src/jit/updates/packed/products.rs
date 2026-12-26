@@ -1,10 +1,10 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
 use super::{
-    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, Passes, Product, SUB, SYMMETRIC, Stmt,
-    TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
+    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SUB,
+    SYMMETRIC, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
-use crate::ir::{Effects, Op, Sequence, cell, shifted, statements};
+use crate::ir::{Effects, Factor, Op, Sequence, cell, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
@@ -121,27 +121,28 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
-        let contraction = crate::ir::Contraction::read(&expr, id, target, [i, j, k], saved)?;
-        // Panel coordinates are physical. Every use of an axis must
-        // translate its R counter by the same amount.
+        let contraction = crate::ir::Contraction::read(
+            &expr,
+            id,
+            target,
+            [i, j, k],
+            [row_offset, col_offset],
+            saved,
+        )?;
         let offsets = contraction.offsets;
-        if offsets[..2] != [row_offset, col_offset] {
+        let factor = |input, transpose, vector, unit| match input {
+            Factor::Matrix(m) => Some((m.slot, if m.transposed { transpose } else { 0 })),
+            Factor::Vector(id) if id != dst => Some((id, vector)),
+            Factor::One => Some((dst, unit)),
+            _ => None,
+        };
+        let (x, tx) = factor(contraction.left, TRANSPOSE_X, VECTOR_X, ONE_X)?;
+        let (y, ty) = factor(contraction.right, TRANSPOSE_Y, VECTOR_Y, ONE_Y)?;
+        // Widening an integer factor is exact. An integer product needs
+        // its original overflow check before addition to a double sum.
+        if self.locals[x].kind != DOUBLE && self.locals[y].kind != DOUBLE {
             return None;
         }
-        let (x, y) = (contraction.left.slot, contraction.right.slot);
-        if [x, y].iter().any(|&id| self.locals[id].kind != DOUBLE) {
-            return None;
-        }
-        let tx = if contraction.left.transposed {
-            TRANSPOSE_X
-        } else {
-            0
-        };
-        let ty = if contraction.right.transposed {
-            TRANSPOSE_Y
-        } else {
-            0
-        };
         let mut flags = if contraction.subtract { SUB } else { 0 };
         if contraction.symmetric {
             flags |= SYMMETRIC;
@@ -189,11 +190,20 @@ impl Emitter<'_, '_> {
         if flags & (UPPER | LOWER) == 0 {
             // The general update planner leaves unit-stride inner products
             // to the dot traversal. Large rectangles can pack them here.
-            let dot = k == last && tx != 0 && ty == 0;
+            let dot = k == last && tx == TRANSPOSE_X && ty == 0;
             let window = [row, col, pass]
                 .iter()
                 .any(|(from, _)| !matches!(from, None | Some(Expr::Literal(1., _))));
-            if mirror || (acc.is_none() && flags & SYMMETRIC == 0 && (window || (x != y && !dot))) {
+            let matrix_update = matches!(contraction.left, Factor::Matrix(_))
+                && matches!(contraction.right, Factor::Matrix(_))
+                && self.locals[x].kind == DOUBLE
+                && self.locals[y].kind == DOUBLE;
+            if mirror
+                || (acc.is_none()
+                    && matrix_update
+                    && flags & SYMMETRIC == 0
+                    && (window || (x != y && !dot)))
+            {
                 return None;
             }
         }
@@ -306,10 +316,34 @@ impl Emitter<'_, '_> {
         let enough = self.packable(product, top..bottom, left..right, passes, false);
         self.loop_test(enough, ordinary);
         self.matrix_span(product.dst, bottom, right);
-        for (id, mut rows, mut cols, flag) in [
-            (product.x, top..bottom, begin..end, TRANSPOSE_X),
-            (product.y, begin..end, left..right, TRANSPOSE_Y),
+        for (id, mut rows, mut cols, flag, vector, unit) in [
+            (
+                product.x,
+                top..bottom,
+                begin..end,
+                TRANSPOSE_X,
+                VECTOR_X,
+                ONE_X,
+            ),
+            (
+                product.y,
+                begin..end,
+                left..right,
+                TRANSPOSE_Y,
+                VECTOR_Y,
+                ONE_Y,
+            ),
         ] {
+            if product.flags & unit != 0 {
+                continue;
+            }
+            if product.flags & vector != 0 {
+                self.read(id);
+                let length = self.dim(id, std::mem::offset_of!(super::Slot, len));
+                let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, length);
+                self.guard(fits);
+                continue;
+            }
             if product.flags & flag != 0 {
                 std::mem::swap(&mut rows, &mut cols);
             }
@@ -320,8 +354,13 @@ impl Emitter<'_, '_> {
         }
         let mut saved = Vec::new();
         if let Some(output) = output {
-            product.output =
-                Some(self.compile_output(output, axes.map(|a| a.0), offsets, &mut saved)?);
+            product.output = Some(self.compile_output(
+                output,
+                product.dst,
+                axes.map(|a| a.0),
+                offsets,
+                &mut saved,
+            )?);
         }
         self.packed_update(product, top..bottom, left..right, passes, false, None);
         self.write(product.dst);

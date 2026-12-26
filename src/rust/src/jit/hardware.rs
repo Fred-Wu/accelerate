@@ -9,6 +9,7 @@ pub(crate) struct Tuning {
     pub passes: i64,
     pub band: i64,
     pub depth: i64,
+    pub packed_cells: usize,
     pub columns: i64,
     pub shared_cells: Option<i64>,
     pub stream: i64,
@@ -116,9 +117,12 @@ impl Tuning {
             passes: (l1 / 1024).clamp(8, 32),
             // Keep the square coefficient band within half the L1 cache.
             band: (1 << ((l1 / 16).ilog2() / 2)).clamp(8, MAX_BAND),
-            // An 8 by 4 tile consumes 96 bytes per pass. Keep its two
+            // A tile consumes up to 128 bytes per pass. Keep its two
             // input strips below half L1 and each packed panel below half L2.
             depth: (l1 / 256).min(l2 / 1024).clamp(32, 256),
+            // Reserve half of L2 for packed coefficients and share it
+            // between jobs on machines reporting a shared cache.
+            packed_cells: (l2 / 16).clamp(4096, 1 << 18) as usize,
             // A full column sweep can reuse a vector in L2.
             stream: (l2 / 8).clamp(4096, 32768),
             // A 4 x 4 dot tile streams eight columns.
