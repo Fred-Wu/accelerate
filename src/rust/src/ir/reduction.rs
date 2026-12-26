@@ -66,7 +66,7 @@ impl<'a> Reduction<'a> {
 // Propagate private loads through a reduction, retaining each definition
 // for replay at the final reduction index. The ordinary dependence checks
 // then see both the actual input expressions and every observable store.
-pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
+pub(super) fn forward_inputs(body: &[Stmt], types: &[i32]) -> Option<(Vec<Stmt>, usize)> {
     let [
         seed @ Stmt::Set(acc, _, _),
         Stmt::For(k, seq, inner),
@@ -117,6 +117,11 @@ pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
         value = Expr::Binary(*op, Box::new(left), Box::new(right));
     }
     let mut unused = 0u64;
+    let mut kinds = Vec::new();
+    if !defs.is_empty() {
+        kinds.extend_from_slice(types);
+        kinds[*k] = seq.index_kind(types)?;
+    }
     for def in defs {
         let Stmt::Set(tmp, pos, input) = def else {
             return None;
@@ -130,14 +135,20 @@ pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
             return None;
         }
         unused |= 1 << tmp;
-        // A load can be substituted without changing contraction or
-        // rounding boundaries. Keep computed intermediates explicit.
-        if !matches!(
-            input,
-            Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..)
-        ) {
-            return None;
+        // Integer arithmetic retains its intermediate overflow guards.
+        // A whole literal offset of an integer is also exact in double
+        // storage. Keep floating-point product assignments explicit so
+        // moving an input cannot introduce a fused multiply-add.
+        let kind = input.storage(&kinds)?;
+        let exact = kind == crate::INTEGER
+            || super::shifted(input).is_some_and(|(id, _)| kinds[id] == crate::INTEGER);
+        match input {
+            Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => {}
+            Expr::Unary(Op::Add | Op::Sub | Op::Abs, _) if exact => {}
+            Expr::Binary(op, ..) if op.arithmetic() && exact => {}
+            _ => return None,
         }
+        kinds[*tmp] = kind;
     }
     if !defs.is_empty() {
         let mut budget = super::MAX_NODES;

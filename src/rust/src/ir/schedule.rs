@@ -601,7 +601,7 @@ fn schedule(
         region = &normal;
         exit = axis.exit;
     }
-    let forwarded = super::reduction::forward_inputs(region);
+    let forwarded = super::reduction::forward_inputs(region, &types);
     let mut saves = 0;
     if let Some((body, n)) = &forwarded {
         region = body;

@@ -559,6 +559,24 @@ local({
         }
     }
 
+    # A shifted index has the same packed layout as its inline form.
+    # Its final binding retains the type chosen by R arithmetic.
+    for (shift in list(1L, 1)) {
+        shifted_index <- eval(bquote(function(a, x, y) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    s <- 0
+                    for (k in 0:(ncol(x) - 1L)) {
+                        p <- k + .(shift)
+                        s <- s + x[i, p] * y[p, j]
+                    }
+                    a[i, j] <- s / 2
+                }
+            list(a, s, i, j, k, p)
+        }))
+        verify(shifted_index, args[1:3], packed = TRUE)
+    }
+
     # The same private index feeds both a nested load and the result.
     indirect <- function(a, x, ix) {
         for (i in seq_along(a)) {
@@ -761,6 +779,24 @@ local({
         }), error = conditionMessage)
         list(warnings, result)
     }
+    # Forwarded integer operations must still check each intermediate.
+    checked <- function(a, n) {
+        for (i in seq_along(a)) {
+            s <- 0
+            for (k in 1:8) {
+                p <- k + n[i]
+                s <- s + p
+            }
+            a[i] <- s / 2
+        }
+        list(a, p, s, k)
+    }
+    h <- verify(checked, list(numeric(2L), c(1L, 2L)))
+    input <- c(1L, .Machine$integer.max - 7L)
+    expected <- conditions(checked, input)
+    stopifnot(length(expected[[1L]]) == 1L, identical(conditions(h, input), expected),
+              stats(h)["retries"] == 1)
+
     for (fun in list(leading, trailing)) {
         h <- verify(fun, list(numeric(3L), c(4L, 0L, -3L)))
         bound <- if (identical(fun, leading)) -.Machine$integer.max else .Machine$integer.max
