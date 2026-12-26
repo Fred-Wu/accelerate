@@ -4,14 +4,15 @@ use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, Passes, Product, SUB, SYMMETRIC, Stmt,
     TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
 };
-use crate::ir::{Op, Sequence, cell, statements};
-use crate::jit::{DOUBLE, UNBOUND, bounds::split_shift};
+use crate::ir::{Effects, Op, Sequence, cell, shifted, statements};
+use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
     product: Product,
     // Logical output row, output column, reduction index.
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
+    offsets: [i64; 3],
     acc: Option<usize>,
     prefix: &'a [Stmt],
 }
@@ -59,10 +60,10 @@ impl Emitter<'_, '_> {
                 };
                 (*last, end, expr, *dst, at.as_slice(), None, false, prefix)
             };
-        let [Expr::Scalar(i), Expr::Scalar(j)] = at else {
+        let [row, col] = at else {
             return None;
         };
-        let (i, j) = (*i, *j);
+        let ((i, row_offset), (j, col_offset)) = (shifted(row)?, shifted(col)?);
         let loops = [(outer, seq), (*mid, middle), (last, end)];
         let k = loops.iter().find(|(id, _)| *id != i && *id != j)?.0;
         if i == j
@@ -92,7 +93,7 @@ impl Emitter<'_, '_> {
         // tile then loads that cell once just like a repeated update.
         let seed = match init {
             None => None,
-            Some((_, Expr::Element(t, p))) if *t == dst && cell(p, i, j) => None,
+            Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
             Some((_, Expr::Literal(seed, DOUBLE))) => Some(*seed),
             Some((_, Expr::Unary(op, x))) if *op == Op::Sub => {
                 let Expr::Literal(seed, DOUBLE) = x.as_ref() else {
@@ -108,6 +109,12 @@ impl Emitter<'_, '_> {
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
         let contraction = crate::ir::Contraction::read(expr, id, target, [i, j, k], saved)?;
+        // Panel coordinates are physical. Every use of an axis must
+        // translate its R counter by the same amount.
+        let offsets = contraction.offsets;
+        if offsets[..2] != [row_offset, col_offset] {
+            return None;
+        }
         let (x, y) = (contraction.left.slot, contraction.right.slot);
         if [x, y].iter().any(|&id| self.locals[id].kind != DOUBLE) {
             return None;
@@ -162,6 +169,9 @@ impl Emitter<'_, '_> {
                 }
             }
         }
+        if flags & (UPPER | LOWER) != 0 && row_offset != col_offset {
+            return None;
+        }
         if flags & (UPPER | LOWER) == 0 {
             // The general update planner leaves unit-stride inner products
             // to the dot traversal. Large rectangles can pack them here.
@@ -177,31 +187,17 @@ impl Emitter<'_, '_> {
             flags |= MIRROR;
         }
         let axes = [(i, row.0, row.1), (j, col.0, col.1), (k, pass.0, pass.1)];
-        for bound in axes
+        // Only stable endpoints can move out of a tile. A moving
+        // triangular edge has already been replaced by its envelope.
+        let writes = Effects::inspect(region)
+            .with_counter(outer)
+            .with_counter(*mid);
+        if axes
             .iter()
             .flat_map(|&(_, from, to)| from.into_iter().chain([to]))
+            .any(|bound| !writes.invariant(bound))
         {
-            // Classify the underlying input without rewriting the
-            // expression. run_product still emits every integer guard.
-            let mut input = bound;
-            while let Expr::Binary(Op::Sub | Op::Add | Op::Max, base, n) = input
-                && crate::ir::literal(n).is_some()
-            {
-                input = base;
-            }
-            let fixed = match split_shift(input).0 {
-                Expr::Literal(..) => true,
-                Expr::Size(_, s) => self.locals[*s].buffer.is_some(),
-                Expr::Scalar(s) => {
-                    ![i, j, k].contains(s)
-                        && Some(*s) != acc
-                        && saved.is_none_or(|(id, _)| id != *s)
-                }
-                _ => false,
-            };
-            if !fixed {
-                return None;
-            }
+            return None;
         }
         Some(Nest {
             product: Product {
@@ -212,6 +208,7 @@ impl Emitter<'_, '_> {
                 seed,
             },
             axes,
+            offsets,
             order: loops.map(|(id, _)| {
                 if id == i {
                     0
@@ -235,6 +232,7 @@ impl Emitter<'_, '_> {
         let Nest {
             product,
             axes,
+            offsets,
             order,
             acc,
             prefix,
@@ -249,15 +247,24 @@ impl Emitter<'_, '_> {
         // the original traversal, including any unevaluated inner bounds.
         for axis in order {
             let (_, from, to) = axes[axis];
+            let offset = offsets[axis];
             if let Some(from) = from {
                 let value = self.expr(from)?;
-                let first = self.exact_integer(value)?;
-                let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, first, 0);
-                self.loop_test(positive, ordinary);
-                starts[axis] = self.b.ins().iadd_imm_s(first, -1);
+                let first = self.endpoint(value)?;
+                starts[axis] = self.b.ins().iadd_imm_s(first, offset - 1);
+            } else if offset != 0 {
+                starts[axis] = self.b.ins().iconst(I64, offset);
+            }
+            if from.is_some() || offset != 0 {
+                let valid = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(I::SignedGreaterThanOrEqual, starts[axis], 0);
+                self.loop_test(valid, ordinary);
             }
             let value = self.expr(to)?;
-            ends[axis] = self.exact_integer(value)?;
+            let end = self.endpoint(value)?;
+            ends[axis] = self.b.ins().iadd_imm_s(end, offset);
             let forward = self
                 .b
                 .ins()
@@ -296,8 +303,9 @@ impl Emitter<'_, '_> {
         }
         self.packed_update(product, top..bottom, left..right, passes, false, None);
         self.write(product.dst);
-        for ((id, _, _), size) in axes.into_iter().zip(ends) {
-            self.assign_integer(id, size)?;
+        for (((id, _, _), size), offset) in axes.into_iter().zip(ends).zip(offsets) {
+            let counter = self.b.ins().iadd_imm_s(size, -offset);
+            self.assign_integer(id, counter)?;
         }
         self.block(prefix, None)?;
         if let Some(s) = acc {

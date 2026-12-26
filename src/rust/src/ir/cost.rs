@@ -65,21 +65,44 @@ fn visits(seq: &Sequence, value: impl Fn(&Expr) -> Option<f64>) -> Option<u64> {
     }
 }
 
-// Logical coordinates index private storage independently of the
-// physical result. Require a prepared, positive, bounded extent. The
-// generated accesses retain the ordinary per-dimension bounds guards.
-pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot]) -> Option<i32> {
-    let bound = |x: &Expr| {
-        let n = integer(estimate(x, slots)?)? as i32;
-        (n > 0).then_some(n)
-    };
-    match seq {
-        Sequence::Count(n) => bound(n),
-        Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. } => {
-            Some(bound(a)?.max(bound(b)?))
+// Use a literal edge as the origin when possible. The layout check
+// verifies it is the low edge on every call, including descending ranges.
+fn origin(seq: &Sequence) -> Option<i64> {
+    let (a, b) = seq.bounds()?;
+    [a, b].into_iter().filter_map(super::step_value).min()
+}
+
+pub(crate) fn coordinate(seq: &Sequence, id: usize) -> Option<Expr> {
+    let counter = Expr::Scalar(id);
+    let int = |n: i64| Box::new(Expr::Literal(n as f64, crate::INTEGER));
+    Some(match origin(seq) {
+        Some(1) => counter,
+        Some(start) => {
+            let offset = 1 - start;
+            if offset.abs() > i64::from(i32::MAX) {
+                return None;
+            }
+            Expr::Binary(Op::Add, Box::new(counter), int(offset))
         }
-        Sequence::Elements(_) => None,
+        None => {
+            let (a, b) = seq.bounds()?;
+            let low = Expr::Binary(Op::Min, Box::new(a.clone()), Box::new(b.clone()));
+            let position = Expr::Binary(Op::Sub, Box::new(counter), Box::new(low));
+            Expr::Binary(Op::Add, Box::new(position), int(1))
+        }
+    })
+}
+
+// Logical coordinates are one-based even for zero or negative R counters.
+// Each generated access still checks its actual subscript.
+pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot]) -> Option<i32> {
+    let (a, b) = seq.bounds()?;
+    let (a, b) = (prepared_integer(a, slots)?, prepared_integer(b, slots)?);
+    let low = a.min(b);
+    if origin(seq).is_some_and(|start| start != low) {
+        return None;
     }
+    (a.max(b) - low + 1).try_into().ok()
 }
 
 // Estimate arithmetic on prepared scalars and dimensions without
@@ -89,10 +112,8 @@ fn estimate(x: &Expr, slots: &[Slot]) -> Option<f64> {
     evaluate(x, slots, false)
 }
 
-pub(crate) fn whole_stride(x: &Expr, slots: &[Slot]) -> bool {
-    evaluate(x, slots, true)
-        .and_then(integer)
-        .is_some_and(|n| n != 0)
+pub(crate) fn prepared_integer(x: &Expr, slots: &[Slot]) -> Option<i64> {
+    integer(evaluate(x, slots, true)?)
 }
 
 fn evaluate(x: &Expr, slots: &[Slot], exact: bool) -> Option<f64> {

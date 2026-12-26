@@ -494,7 +494,7 @@ impl Emitter<'_, '_> {
         Some(Number(self.b.use_var(step), kind))
     }
 
-    fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
+    pub(super) fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
         if kind == LOGICAL {
             return None;
         }

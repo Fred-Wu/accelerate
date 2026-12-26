@@ -237,17 +237,28 @@ pub(crate) struct MatrixInput {
 
 impl MatrixInput {
     pub fn read(x: &Expr, row: usize, column: usize) -> Option<Self> {
+        let (input, offsets) = Self::layout(x, row, column)?;
+        (offsets == [0, 0]).then_some(input)
+    }
+
+    fn layout(x: &Expr, row: usize, column: usize) -> Option<(Self, [i64; 2])> {
         let Expr::Element(slot, at) = x else {
             return None;
         };
-        let transposed = !super::cell(at, row, column);
-        if transposed && !super::cell(at, column, row) {
+        let [a, b] = at.as_slice() else { return None };
+        let ((i, u), (j, v)) = (super::shifted(a)?, super::shifted(b)?);
+        let transposed = (i, j) != (row, column);
+        if transposed && (j, i) != (row, column) {
             return None;
         }
-        Some(Self {
-            slot: *slot,
-            transposed,
-        })
+        let offsets = if transposed { [v, u] } else { [u, v] };
+        Some((
+            Self {
+                slot: *slot,
+                transposed,
+            },
+            offsets,
+        ))
     }
 }
 
@@ -258,6 +269,7 @@ pub(crate) struct Contraction {
     pub right: MatrixInput,
     pub subtract: bool,
     pub symmetric: bool,
+    pub offsets: [i64; 3],
 }
 
 impl Contraction {
@@ -278,10 +290,9 @@ impl Contraction {
                 _ => x,
             });
             let ordered = |x, y| {
-                Some((
-                    MatrixInput::read(x, row, reduce)?,
-                    MatrixInput::read(y, reduce, column)?,
-                ))
+                let (x, [i, k]) = MatrixInput::layout(x, row, reduce)?;
+                let (y, [l, j]) = MatrixInput::layout(y, reduce, column)?;
+                (k == l).then_some((x, y, [i, j, k]))
             };
             ordered(a, b).or_else(|| ordered(b, a))
         };
@@ -301,10 +312,11 @@ impl Contraction {
             }
             (first, Some([a.as_ref(), b.as_ref()]))
         };
-        let (left, right) = layout(product.factors)?;
+        let (left, right, offsets) = layout(product.factors)?;
         if let Some(second) = other {
-            let (u, v) = layout(second)?;
-            if u.slot != right.slot
+            let (u, v, other) = layout(second)?;
+            if offsets != other
+                || u.slot != right.slot
                 || v.slot != left.slot
                 || u.transposed == right.transposed
                 || v.transposed == left.transposed
@@ -320,6 +332,7 @@ impl Contraction {
             right,
             subtract: product.subtract,
             symmetric: other.is_some(),
+            offsets,
         })
     }
 }

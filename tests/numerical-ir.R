@@ -146,6 +146,32 @@ local({
     empty <- data(2L, 3L, 0L)[1:3]
     stopifnot(same(do.call(h, empty), do.call(counted, empty)))
 
+    # A shifted while window must stay empty when its reset exceeds
+    # the bound. A colon expression would visit a descending interval.
+    window <- function(a, x, y, start) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                k <- start
+                while (k <= ncol(x)) {
+                    s <- s + x[i, k] * y[k, j]
+                    k <- k + 1L
+                }
+                a[i, j] <- s / 2
+            }
+        list(a, i, j, k, s)
+    }
+    h <- verify(window, c(args[1:3], 2L), packed = TRUE)
+    for (start in c(38L, 37L, 3L)) {
+        inputs <- c(args[1:3], start)
+        before <- stats(h)
+        stopifnot(same(do.call(h, inputs), do.call(window, inputs)))
+        delta <- stats(h) - before
+        stopifnot(delta["kernels"] == 0, delta["runs"] == 1,
+                  delta["distributed_reductions"] == as.integer(start == 3L),
+                  (delta["packed_panels"] > 0) == (paired && start == 3L))
+    }
+
     # The outer counter arrives from R. Recheck its value on cache hits.
     # seq.int with a unit double step still binds integral indices.
     outer <- function(a, x, y, j) {
@@ -232,6 +258,33 @@ local({
     overlap <- c(values, 38L)
     stopifnot(same(do.call(h, overlap), do.call(flat, overlap)),
               stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 2)
+
+    # Private coordinates start at one. R indices and the returned
+    # counters keep their own origins, including a negative start.
+    offset <- function(a, x, y) {
+        for (j in 0:(ncol(y) - 1L))
+            for (i in -2L:(nrow(x) - 3L)) {
+                s <- 0
+                for (k in 0:(ncol(x) - 1L))
+                    s <- s + x[i + 3L, k + 1L] * y[k + 1L, j + 1L]
+                a[j * nrow(x) + i + 3L] <- s / 2
+            }
+        list(a, i, j, k, s)
+    }
+    h <- verify(offset, values, packed = TRUE)
+    stopifnot(stats(h)["scratch_bytes"] == length(values[[1L]]) * 8)
+    # The two factors must agree on the offset of the reduction axis.
+    misaligned <- function(a, x, y) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in 1:(ncol(x) - 1L))
+                    s <- s + x[i, k] * y[k + 1L, j]
+                a[i, j] <- s
+            }
+        list(a, i, j, k, s)
+    }
+    verify(misaligned, args[1:3], split = FALSE)
 
     # The injective assignment reads its own initial value. A reset
     # before the seed is independent of that read.

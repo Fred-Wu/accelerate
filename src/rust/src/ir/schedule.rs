@@ -10,6 +10,30 @@ use crate::{DOUBLE, INTEGER, LOGICAL, Slot, VECTOR, WRITE};
 use super::effects::Stores;
 use std::borrow::Cow;
 
+// A shifted count becomes an inclusive range only for a nonempty
+// window. In R a:b descends when a > b, whereas a while loop skips it.
+enum Guard {
+    Stride(Expr),
+    Window(Expr, Expr),
+}
+
+impl Guard {
+    fn stable(&self, writes: Effects) -> bool {
+        match self {
+            Self::Stride(x) => writes.invariant(x),
+            Self::Window(a, b) => writes.invariant(a) && writes.invariant(b),
+        }
+    }
+
+    fn holds(&self, slots: &[Slot]) -> bool {
+        let integer = |x| cost::prepared_integer(x, slots);
+        match self {
+            Self::Stride(x) => integer(x).is_some_and(|n| n != 0),
+            Self::Window(a, b) => integer(a).zip(integer(b)).is_some_and(|(a, b)| a <= b),
+        }
+    }
+}
+
 // Each site gets a private layout. A zero length selects the original
 // traversal before evaluating any R operand. Sequential sites reuse the
 // same allocation and a write-only result needs only the selection flag.
@@ -19,7 +43,7 @@ pub(crate) struct Buffer {
     reuse: bool,
     product: bool,
     axes: Vec<(Sequence, Option<Dimension>)>,
-    strides: Vec<Expr>,
+    guards: Vec<Guard>,
     reduction: Option<Sequence>,
     needs_iteration: bool,
     initial: Option<(usize, f64)>,
@@ -36,10 +60,7 @@ impl Buffer {
     pub fn slot(&self, slots: &[Slot]) -> Slot {
         let mut slot = self.layout();
         if self.initial.is_some_and(|(id, n)| slots[id].scalar != n)
-            || self
-                .strides
-                .iter()
-                .any(|step| !cost::whole_stride(step, slots))
+            || self.guards.iter().any(|guard| !guard.holds(slots))
         {
             return slot;
         }
@@ -183,7 +204,7 @@ fn distribute(
         // Private layouts and costs use the values prepared on entry.
         // An enclosing write can invalidate them before this site runs.
         if let Some(writes) = enclosing
-            && (buffer.strides.iter().any(|step| !writes.invariant(step))
+            && (buffer.guards.iter().any(|guard| !guard.stable(writes))
                 || buffer
                     .axes
                     .iter()
@@ -273,23 +294,27 @@ impl<'a> Axis<'a> {
         types: &[i32],
         outer: &[Self],
     ) -> Option<(Self, &'a [Stmt])> {
-        let Stmt::Set(id, at, Expr::Literal(first, INTEGER)) = reset else {
+        let Stmt::Set(id, at, first) = reset else {
             return None;
         };
         let Stmt::While(test, body) = loop_stmt else {
             return None;
         };
-        let (axis, inner, init) = Self::counted(test.as_ref(), body, types, outer)?;
-        (at.is_empty() && axis.id == *id && *first == init).then_some((axis, inner))
+        if !at.is_empty() || first.storage(types) != Some(INTEGER) {
+            return None;
+        }
+        let (axis, inner, _) = Self::counted(test.as_ref(), body, types, outer, Some(first))?;
+        (axis.id == *id).then_some((axis, inner))
     }
 
-    // Sequence::Count checks that the invariant limit is nonnegative. Restore
-    // the original binding on exit, including a zero-trip while/repeat.
+    // A unit induction has the same visited indices as a count or
+    // a guarded window. Preserve the binding after the final increment.
     fn counted(
         test: Option<&'a Expr>,
         body: &'a Stmt,
         types: &[i32],
         outer: &[Self],
+        reset: Option<&Expr>,
     ) -> Option<(Self, &'a [Stmt], f64)> {
         let c = super::Counted::parse(test, body, false)?;
         if c.after
@@ -299,11 +324,21 @@ impl<'a> Axis<'a> {
         {
             return None;
         }
-        // Evaluate the original R expression before adjusting the
-        // bound. Cancelling +/- 1 can hide an intermediate overflow.
-        // Clamp at the last zero-trip bound before subtracting it so
-        // even the smallest valid integer limit has a native exit.
         let first = if c.leading { 0. } else { 1. };
+        let adjust =
+            |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
+        let from = reset
+            .filter(|x| super::literal(x) != Some(first as i64))
+            .map(|x| {
+                if c.leading {
+                    adjust(Op::Add, x.clone(), 1.)
+                } else {
+                    x.clone()
+                }
+            });
+        // Evaluate the original bound before adjusting it. Cancelling
+        // +/- 1 can hide overflow. A count clamps at its zero-trip
+        // boundary. A shifted window uses the original loop if empty.
         let floor = if c.enter == Op::Le { first - 1. } else { first };
         let proven = match c.stop {
             Expr::Literal(n, _) => *n >= floor,
@@ -313,9 +348,7 @@ impl<'a> Axis<'a> {
                 .any(|a| a.id == *id && matches!(a.sequence.as_ref(), Sequence::Count(_))),
             _ => false,
         };
-        let adjust =
-            |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
-        let stop = if proven {
+        let stop = if proven || from.is_some() {
             c.stop.clone()
         } else {
             adjust(Op::Max, c.stop.clone(), floor)
@@ -330,10 +363,14 @@ impl<'a> Axis<'a> {
         } else {
             adjust(Op::Add, limit.clone(), 1.)
         };
+        let sequence = match from {
+            Some(from) => Sequence::Range(from, limit),
+            None => Sequence::Count(limit),
+        };
         Some((
             Self {
                 id: c.id,
-                sequence: Cow::Owned(Sequence::Count(limit)),
+                sequence: Cow::Owned(sequence),
                 exit: Some(Stmt::Set(c.id, vec![], last)),
             },
             c.payload,
@@ -349,7 +386,7 @@ impl<'a> Axis<'a> {
         }
     }
 
-    fn unique(&self, effects: Effects, types: &[i32], strides: &mut Vec<Expr>) -> bool {
+    fn unique(&self, effects: Effects, types: &[i32], guards: &mut Vec<Guard>) -> bool {
         // A direct element loop may repeat values. Fractional steps can
         // truncate to one subscript, even when successive values differ.
         let injective = match self.sequence.as_ref() {
@@ -362,7 +399,7 @@ impl<'a> Axis<'a> {
                 None => match step.storage(types) {
                     Some(INTEGER) => true,
                     Some(DOUBLE) => {
-                        strides.push(step.clone());
+                        guards.push(Guard::Stride(step.clone()));
                         true
                     }
                     _ => false,
@@ -390,7 +427,7 @@ fn schedule(
     // The R front end passes the outer loop on its own. Its reset
     // happened in R, so check the prepared counter on every invocation.
     if root && let [Stmt::While(test, body)] = region {
-        let (axis, inner, first) = Axis::counted(test.as_ref(), body, &types, &axes)?;
+        let (axis, inner, first) = Axis::counted(test.as_ref(), body, &types, &axes, None)?;
         if slots[axis.id].kind != INTEGER {
             return None;
         }
@@ -420,8 +457,8 @@ fn schedule(
         rest @ ..,
     ] = region
     {
-        // A literal reset commutes with an independent seed. The
-        // stability proof below rejects a seed that reads the counter.
+        // A reset commutes with an independent seed. The proof below
+        // checks both the seed and the original reset expression.
         let (seed, (axis, update)) = [(a, b), (b, a)].into_iter().find_map(|(seed, reset)| {
             Some((seed, Axis::reset(reset, loop_stmt, &types, &axes)?))
         })?;
@@ -468,14 +505,24 @@ fn schedule(
         return None;
     }
     let entry = bounds;
-    let mut strides = Vec::new();
+    let mut guards = Vec::new();
+    for seq in axes
+        .iter()
+        .filter(|a| a.exit.is_some())
+        .map(|a| a.sequence.as_ref())
+        .chain(exit.as_ref().map(|_| r.sequence))
+    {
+        if let Sequence::Range(from, to) = seq {
+            guards.push(Guard::Window(from.clone(), to.clone()));
+        }
+    }
     for axis in &axes {
-        if changed.writes(axis.id) || !axis.unique(bounds, &types, &mut strides) {
+        if changed.writes(axis.id) || !axis.unique(bounds, &types, &mut guards) {
             return None;
         }
         bounds = bounds.without_counter(axis.id);
     }
-    if strides.iter().any(|step| !entry.invariant(step))
+    if guards.iter().any(|guard| !guard.stable(entry))
         || writes.writes(k)
         || !fixed_sequence(r.sequence, changed)
         || !step.uses(acc)
@@ -540,7 +587,6 @@ fn schedule(
     let mut ids = Vec::new();
     let mut project = |axis: &Axis, index: Expr, dimension| {
         ids.push(axis.id);
-        projected.push(index);
         // A moving triangular endpoint spans the enclosing axis.
         // Use this envelope only for sizing. The emitted sequence
         // retains the original endpoints, direction and step.
@@ -566,6 +612,11 @@ fn schedule(
         if logical && !fixed_sequence(span, Effects::default().with_counter(outer.id)) {
             return None;
         }
+        projected.push(if logical {
+            cost::coordinate(span, axis.id)?
+        } else {
+            index
+        });
         layout.push((span.clone(), dimension));
         Some(())
     };
@@ -597,7 +648,7 @@ fn schedule(
         reuse,
         product,
         axes: layout,
-        strides,
+        guards,
         reduction: fixed_exit.then(|| r.sequence.clone()),
         needs_iteration: saves > 0,
         initial,
@@ -609,9 +660,7 @@ fn schedule(
     if saves > 0 && exit.is_some() {
         // A counted exit can leave k one past the last element.
         // Restore the last visited value before replaying each load.
-        let Sequence::Count(last) = r.sequence else {
-            return None;
-        };
+        let (_, last) = r.sequence.bounds()?;
         consumer.push(Stmt::Set(k, vec![], last.clone()));
     }
     consumer.extend_from_slice(&r.results[..saves]);
@@ -670,7 +719,7 @@ mod tests {
                 Sequence::Count(Expr::Size(Dimension::Rows, 0)),
                 Some(Dimension::Rows),
             )],
-            strides: Vec::new(),
+            guards: Vec::new(),
             reduction: Some(Sequence::Count(Expr::Scalar(1))),
             needs_iteration: false,
             initial: None,
