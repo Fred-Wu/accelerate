@@ -484,7 +484,7 @@ local({
                   stats(h)["runs"] == 3, stats(h)["distributed_reductions"] == 1)
     }
     # Two ordered rank-one terms share the same reduction axis.
-    paired_terms <- function(a, x, y) {
+    paired_terms <- function(result) eval(bquote(function(a, x, y) {
         for (j in seq_len(ncol(a)))
             for (i in seq_len(nrow(a))) {
                 s <- 0
@@ -492,11 +492,14 @@ local({
                     s <- s + x[i, k] * y[j, k]
                     s <- s + y[i, k] * x[j, k]
                 }
-                a[i, j] <- s / 2
+                a[i, j] <- .(result)
             }
         list(a, s, i, j, k)
-    }
-    verify(paired_terms, list(square[[1L]], square[[2L]], t(square[[3L]])), packed = TRUE)
+    }))
+    inputs <- list(square[[1L]], square[[2L]], t(square[[3L]]))
+    verify(paired_terms(quote(s / 2)), inputs, packed = TRUE)
+    h <- verify(paired_terms(quote(s)), inputs, split = FALSE, packed = TRUE)
+    stopifnot(stats(h)["scratch_bytes"] == 0)
 
     repeated_sweep <- function(a, x) {
         for (q in 1:2)

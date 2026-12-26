@@ -169,10 +169,11 @@ fn distribute(
     single_use: bool,
 ) {
     let temp = slots.len() + buffers.len();
-    if temp >= 64 {
-        return;
-    }
-    if let Some((replacement, buffer)) = split(stmt, slots, temp, enclosing.is_none()) {
+    if let Some((replacement, buffer)) = schedule(stmt, slots, temp, enclosing.is_none()) {
+        let Some(buffer) = buffer else {
+            *stmt = replacement;
+            return;
+        };
         // Private layouts and costs use the values prepared on entry.
         // An enclosing write can invalidate them before this site runs.
         if let Some(writes) = enclosing
@@ -358,7 +359,12 @@ impl<'a> Axis<'a> {
     }
 }
 
-fn split(stmt: &Stmt, slots: &[Slot], temp: usize, root: bool) -> Option<(Stmt, Buffer)> {
+fn schedule(
+    stmt: &Stmt,
+    slots: &[Slot],
+    temp: usize,
+    root: bool,
+) -> Option<(Stmt, Option<Buffer>)> {
     if !matches!(stmt, Stmt::For(..) | Stmt::While(..) | Stmt::Block(_)) {
         return None;
     }
@@ -416,15 +422,24 @@ fn split(stmt: &Stmt, slots: &[Slot], temp: usize, root: bool) -> Option<(Stmt, 
         saves = *n;
     }
     let r = Reduction::read(region)?;
-    // A direct store is already in producer form. In particular the
-    // triangular and mirrored schedules can keep their paired stores.
-    if r.store().is_some() && exit.is_none() && axes.iter().all(|a| a.exit.is_none()) {
-        return None;
-    }
+    let nest = |stmts, restore| {
+        axes.iter()
+            .rev()
+            .fold(Stmt::Block(stmts), |body, axis| axis.wrap(body, restore))
+    };
     let acc = r.acc;
     let k = r.counter;
     let mut step = Reads::default();
     step.record(r.update);
+    // Keep pure ordered chains in producer form for direct and
+    // mirrored stores. They need neither a second pass nor a slot.
+    if r.store().is_some() && exit.is_none() && axes.iter().all(|a| a.exit.is_none()) {
+        return (forwarded.is_some() && !step.ordered)
+            .then(|| (nest(region.to_vec(), false), None));
+    }
+    if temp >= 64 {
+        return None;
+    }
     let mut seed = Reads::default();
     seed.record(r.seed);
     let writes = Effects::inspect(r.results);
@@ -583,14 +598,9 @@ fn split(stmt: &Stmt, slots: &[Slot], temp: usize, root: bool) -> Option<(Stmt, 
     consumer.extend_from_slice(&r.results[..saves]);
     consumer.extend(exit);
     consumer.extend_from_slice(&r.results[saves..]);
-    let nest = |stmts, restore| {
-        axes.iter()
-            .rev()
-            .fold(Stmt::Block(stmts), |body, axis| axis.wrap(body, restore))
-    };
     Some((
         Stmt::Block(vec![nest(producer, false), nest(consumer, true)]),
-        allocation,
+        Some(allocation),
     ))
 }
 
