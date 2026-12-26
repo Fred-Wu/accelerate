@@ -66,6 +66,25 @@ local({
     b <- c(1, 0, 1)
     stopifnot(equal(g(a, b), columns(a, b)), counts(g)["retries"] == 6)
 
+    # An odd row count distinguishes full column groups from paired rows
+    # with a scalar tail. Adding only negative zeros exposes the seed sign.
+    for (seed in alist(-0, -1, +1, -(-0))) {
+        f <- eval(bquote(function(a, x) {
+            for (j in seq_along(a)) {
+                s <- .(seed)
+                for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                a[j] <- s / 2
+            }
+            list(a, s, j, k)
+        }))
+        h <- accelerate(f)
+        out <- double(128L)
+        for (m in list(matrix(-0, 7L, 128L), matrix(1, 7L, 128L)))
+            stopifnot(equal(h(out, m), f(out, m)))
+        stopifnot(counts(h)["simd_elements"] == lanes(2L * 128L * 7L),
+                  counts(h)["runs"] == 2, counts(h)["retries"] == 0)
+    }
+
     # Products use the same ordered traversal, including signed zero.
     products <- function(x) {
         out <- numeric(ncol(x))
@@ -189,14 +208,14 @@ local({
                 for (i in seq_len(nrow(x))) s <- s + x[i, k] * x[i, j]
                 out[k, j] <- s
             }
-            t <- 0
+            t <- -1
             for (r in seq_len(nrow(y))) t <- t + y[r, j]
             z[j] <- t
         }), NULL, environment())
         eval(body(probe), envir = environment())
         stats <- accelerate:::loop_stats(probe)[[1L]]
         rows <- attr(stats, "block_rows")$dots
-        stopifnot(rows %in% 2^(8:11), all(out == n), all(z == nrow(y)), stats["runs"] == 1,
+        stopifnot(rows %in% 2^(8:11), all(out == n), all(z == nrow(y) - 1), stats["runs"] == 1,
                   stats["retries"] == 0, stats["reduction_tiles"] == lanes(if (n == 4L) 0 else 4 * ceiling(n / rows)),
                   stats["simd_elements"] == lanes(if (n == 4L) 131072 else 1048576))
     }

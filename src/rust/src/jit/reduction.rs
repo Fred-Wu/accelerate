@@ -94,9 +94,7 @@ impl Emitter<'_, '_> {
             if store.mirror {
                 return None;
             }
-            let Expr::Literal(seed, DOUBLE) = r.seed else {
-                return None;
-            };
+            let seed = r.seed.double_literal()?;
             let (from, to) = r.sequence.bounds()?;
             let effects = Effects::inspect(stmts).with_counter(id);
             let mut selectors = Selectors::default();
@@ -111,7 +109,7 @@ impl Emitter<'_, '_> {
                 column: id,
                 row: r.counter,
                 rows: r.sequence,
-                seed: *seed,
+                seed,
                 output: self.reduction_input(store.dst, store.at, id, None, outer)?,
                 result: store.output,
                 selectors,

@@ -169,6 +169,17 @@ pub(crate) fn multiply(x: &Expr) -> bool {
 }
 
 impl Expr {
+    // R parses signs as unary operations. Negating the literal directly
+    // preserves signed zero without widening integer seeds.
+    pub(crate) fn double_literal(&self) -> Option<f64> {
+        match self {
+            Self::Literal(value, DOUBLE) => Some(*value),
+            Self::Unary(Op::Add, x) => x.double_literal(),
+            Self::Unary(Op::Sub, x) => Some(-x.double_literal()?),
+            _ => None,
+        }
+    }
+
     // A scalar that is established later by the emitter has no type on
     // entry. Keep the original schedule until its storage is known.
     pub(crate) fn storage(&self, types: &[i32]) -> Option<i32> {

@@ -4,7 +4,7 @@ use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SUB,
     SYMMETRIC, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
-use crate::ir::{Effects, Factor, Op, Sequence, shifted, statements};
+use crate::ir::{Effects, Factor, Sequence, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
@@ -111,14 +111,7 @@ impl Emitter<'_, '_> {
         let seed = match init {
             None => None,
             Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
-            Some((_, Expr::Literal(seed, DOUBLE))) => Some(*seed),
-            Some((_, Expr::Unary(op, x))) if *op == Op::Sub => {
-                let Expr::Literal(seed, DOUBLE) = x.as_ref() else {
-                    return None;
-                };
-                Some(-*seed)
-            }
-            _ => return None,
+            Some((_, seed)) => Some(seed.double_literal()?),
         };
         let acc = init.map(|x| x.0);
         if acc.is_some() && k != last {

@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
-    Stmt, Value, offset_of,
+    Cells, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot, Stmt,
+    Value, offset_of,
 };
 
 use super::super::hardware::HOST;
@@ -74,13 +74,14 @@ impl Emitter<'_, '_> {
         let mut extra = None;
         if !rest.is_empty() {
             let [
-                Stmt::Set(v, at, Expr::Literal(_, DOUBLE)),
+                Stmt::Set(v, at, seed),
                 Stmt::For(r, Sequence::Count(n), update),
                 Stmt::Set(out, indices, Expr::Scalar(result)),
             ] = rest
             else {
                 return None;
             };
+            seed.double_literal()?;
             if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
                 return None;
             }
