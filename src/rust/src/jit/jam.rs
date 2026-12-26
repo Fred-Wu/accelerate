@@ -3,9 +3,9 @@
 //! so the ordinary emitters also handle the last group and all visible locals.
 use super::{
     Emitter, Expr, I, I32, I64, InstBuilder, Local, Number, Stmt, UNBOUND, Value, bounds, counted,
-    dependence::Effects, reduction::Fold, sequence::Items, variable,
+    sequence::Items, variable,
 };
-use crate::syntax::Sequence;
+use crate::ir::{Effects, Fold, Op, Sequence, fixed_sequence, operands, statements};
 
 #[derive(Clone, Copy, PartialEq)]
 enum SharedRows {
@@ -146,7 +146,7 @@ impl Rows {
                 Sequence::Seq {
                     by: Some(Expr::Unary(op, x)),
                     ..
-                } if op == "-" => builder.stable_extent(x),
+                } if *op == Op::Sub => builder.stable_extent(x),
                 Sequence::Seq { by: Some(by), .. } => builder.stable_extent(by),
                 _ => Some(Extent::Literal(1)),
             },
@@ -189,29 +189,10 @@ pub(super) enum Extent {
 pub(super) fn extent(x: &Expr) -> Option<Extent> {
     let (base, shift) = bounds::split_shift(x);
     Some(match base {
-        Expr::Size(op, id) => Extent::Size(*id, super::size_offset(op)?, shift),
+        Expr::Size(op, id) => Extent::Size(*id, op.offset(), shift),
         Expr::Scalar(id) => Extent::Count(*id, shift),
         _ => Extent::Literal(bounds::literal(x)?),
     })
-}
-
-pub(super) fn operands<'a>(x: &'a Expr, operator: &str) -> Option<[(&'a Expr, &'a Expr); 2]> {
-    let Expr::Binary(op, a, b) = x else {
-        return None;
-    };
-    (op == operator).then_some([(a, b), (b, a)])
-}
-
-pub(super) fn fixed_sequence(seq: &Sequence, effects: Effects) -> bool {
-    let fixed = |x| effects.invariant(x);
-    match seq {
-        Sequence::Count(n) => fixed(n),
-        Sequence::Elements(src) => !effects.writes(*src),
-        Sequence::Range(a, b) => fixed(a) && fixed(b),
-        Sequence::Seq { from, to, by, .. } => {
-            fixed(from) && fixed(to) && by.as_ref().is_none_or(fixed)
-        }
-    }
 }
 
 // A common expression is evaluated at its original row, inside its
@@ -258,13 +239,6 @@ struct Builder<'a> {
     shared: Vec<(&'a Expr, usize)>,
     reuse: bool,
     shared_call: bool,
-}
-
-fn list(stmt: &Stmt) -> &[Stmt] {
-    match stmt {
-        Stmt::Block(body) => body,
-        _ => std::slice::from_ref(stmt),
-    }
 }
 
 impl<'a> Builder<'a> {
@@ -315,7 +289,7 @@ impl<'a> Builder<'a> {
         if let Some(shift) = column(x) {
             return Some((Extent::Literal(1), shift));
         }
-        operands(self.selector(x), "*")?
+        operands(self.selector(x), Op::Mul)?
             .into_iter()
             .find_map(|(a, b)| Some((self.stable_extent(a)?, column(b)?)))
     }
@@ -334,10 +308,10 @@ impl<'a> Builder<'a> {
             } else {
                 (self.axis_term(b)?, a, true)
             };
-            let op = match op.as_str() {
-                "+" => Offset::Add,
-                "-" if reversed => Offset::Reverse,
-                "-" => Offset::Subtract,
+            let op = match *op {
+                Op::Add => Offset::Add,
+                Op::Sub if reversed => Offset::Reverse,
+                Op::Sub => Offset::Subtract,
                 _ => return None,
             };
             offset = Some((self.stable_extent(other)?, op));
@@ -372,12 +346,12 @@ impl<'a> Builder<'a> {
         // Keep the block number's shift separate from a translation of
         // the whole address. Every access must agree on both.
         let (x, shift) = bounds::split_shift(x);
-        for (index, offset) in operands(x, "+")? {
+        for (index, offset) in operands(x, Op::Add)? {
             let Some((base, row_shift)) = bounds::shifted(self.selector(index)) else {
                 continue;
             };
             let (offset, padding) = bounds::split_shift(self.selector(offset));
-            let Some(product) = operands(offset, "*") else {
+            let Some(product) = operands(offset, Op::Mul) else {
                 continue;
             };
             for (n, col) in product {
@@ -474,7 +448,7 @@ impl<'a> Builder<'a> {
         };
         Some(match x {
             Expr::Literal(n, k) => Expr::Literal(*n, *k),
-            Expr::Size(op, id) => Expr::Size(op.clone(), *id),
+            Expr::Size(op, id) => Expr::Size(*op, *id),
             Expr::Scalar(id) => {
                 if self.effects.writes(*id) && self.defined & (1 << id) == 0 {
                     return None;
@@ -490,13 +464,13 @@ impl<'a> Builder<'a> {
                 Expr::Element(*id, indices)
             }
             Expr::Unary(op, a) => {
-                let eager = share.filter(|_| !op.starts_with("is."));
-                Expr::Unary(op.clone(), Box::new(self.expr(a, lane, eager)?))
+                let eager = share.filter(|_| !op.predicate());
+                Expr::Unary(*op, Box::new(self.expr(a, lane, eager)?))
             }
             Expr::Binary(op, a, b) => {
-                let eager = share.filter(|_| !matches!(op.as_str(), "&&" | "||"));
+                let eager = share.filter(|_| !op.lazy());
                 Expr::Binary(
-                    op.clone(),
+                    *op,
                     Box::new(self.expr(a, lane, eager)?),
                     Box::new(self.expr(b, lane, eager)?),
                 )
@@ -506,7 +480,7 @@ impl<'a> Builder<'a> {
                 // more than sharing its operands saves. A packed square
                 // uses the existing multiply path.
                 // A shared expression is emitted only for lane zero.
-                if lane != 0 && self.group.is_some() && super::simd::square(target, xs).is_none() {
+                if lane != 0 && self.group.is_some() && crate::ir::square(target, xs).is_none() {
                     return None;
                 }
                 self.work += 4;
@@ -529,10 +503,10 @@ impl<'a> Builder<'a> {
         }
         self.defined |= 1 << id;
         let before = self.defined;
-        let rows = self.assignments(list(inner), Some(self.effects.without_counter(id)))?;
+        let rows = self.assignments(statements(inner), Some(self.effects.without_counter(id)))?;
         // A transfer can bypass every assignment after it. Only bindings
         // defined on entry are guaranteed to exist when the loop exits.
-        if seq.can_be_empty() || Effects::inspect(list(inner)).transfer {
+        if seq.can_be_empty() || Effects::inspect(statements(inner)).transfer {
             self.defined = before;
         }
         Some(rows)
@@ -617,10 +591,12 @@ impl<'a> Builder<'a> {
                 // The same rows execute in every copy. Keep any shared
                 // expressions inside the branch that actually uses them.
                 let before = self.defined;
-                let yes = self.assignments(list(yes), incoming)?;
+                let yes = self.assignments(statements(yes), incoming)?;
                 let after_yes = std::mem::replace(&mut self.defined, before);
                 let no = match no {
-                    Some(no) => Some(Box::new(Stmt::Block(self.assignments(list(no), incoming)?))),
+                    Some(no) => Some(Box::new(Stmt::Block(
+                        self.assignments(statements(no), incoming)?,
+                    ))),
                     None => None,
                 };
                 self.defined &= after_yes;
@@ -637,11 +613,11 @@ impl<'a> Builder<'a> {
                     .collect::<Option<Vec<_>>>()?;
                 let defined = self.defined;
                 let before = self.streams;
-                let yes = self.assignments(list(yes), None)?;
+                let yes = self.assignments(statements(yes), None)?;
                 let assigned = std::mem::replace(&mut self.defined, defined);
                 let taken = std::mem::replace(&mut self.streams, before);
                 let no = match no {
-                    Some(no) => self.assignments(list(no), None)?,
+                    Some(no) => self.assignments(statements(no), None)?,
                     None => vec![],
                 };
                 self.streams = self.streams.max(taken);
@@ -755,7 +731,7 @@ impl<'a> Builder<'a> {
             self.streams = 0;
             for (lane, &(id, _)) in limits.iter().enumerate() {
                 let more = Expr::Binary(
-                    "!=".into(),
+                    Op::Ne,
                     Box::new(Expr::Scalar(id)),
                     Box::new(Expr::Scalar(first)),
                 );
@@ -791,8 +767,8 @@ impl<'a> Builder<'a> {
         if !plan.fixed {
             for lane in 1..width {
                 let test = self.expr(plan.condition, lane, None)?;
-                let op = if repeat { "||" } else { "&&" };
-                condition = Expr::Binary(op.into(), Box::new(condition), Box::new(test));
+                let op = if repeat { Op::OrElse } else { Op::AndThen };
+                condition = Expr::Binary(op, Box::new(condition), Box::new(test));
             }
         }
         let guard = if repeat {
@@ -828,7 +804,7 @@ impl<'a> Builder<'a> {
             for lane in 0..width {
                 let test = self.expr(plan.condition, lane, None)?;
                 let enter = if repeat {
-                    Expr::Unary("!".into(), Box::new(test))
+                    Expr::Unary(Op::Not, Box::new(test))
                 } else {
                     test
                 };
@@ -868,8 +844,8 @@ impl<'a> Builder<'a> {
                 && let Stmt::If(test, yes, no) = stmt
                 && self.effects.invariant(test)
             {
-                let yes = list(yes);
-                let no = no.as_deref().map_or(&[][..], list);
+                let yes = statements(yes);
+                let no = no.as_deref().map_or(&[][..], statements);
                 let take = Effects::inspect(yes).nested;
                 if take != Effects::inspect(no).nested {
                     guards.push((test, take));
@@ -903,7 +879,7 @@ impl<'a> Builder<'a> {
                     if fixed_sequence(seq, self.effects) {
                         self.reuse |= matches!(seq, Sequence::Elements(_));
                         self.block = Rows::sequence(seq, &self).map(|rows| (*id, Some(rows)));
-                        payload = Some(list(inner));
+                        payload = Some(statements(inner));
                         let rows = self.fixed_rows(*id, seq, inner)?;
                         Phase::For(*id, seq, Stmt::Block(rows))
                     } else {
@@ -946,9 +922,10 @@ impl<'a> Builder<'a> {
                         }
                         self.defined |= 1 << id;
                         let entered = self.defined;
-                        let common = Stmt::Block(
-                            self.assignments(list(inner), Some(self.effects.without_counter(*id)))?,
-                        );
+                        let common = Stmt::Block(self.assignments(
+                            statements(inner),
+                            Some(self.effects.without_counter(*id)),
+                        )?);
                         // A skipped copy must not hide the last write of
                         // a preceding lane to an unseeded scalar.
                         if seq.can_be_empty() && self.defined != entered && !can_resume {
@@ -960,7 +937,7 @@ impl<'a> Builder<'a> {
                         self.peak = self.peak.max(self.streams);
                         self.streams = 0;
                         let before = self.work;
-                        let rows = self.assignments(list(inner), None)?;
+                        let rows = self.assignments(statements(inner), None)?;
                         if part == SharedRows::Overlap {
                             self.work += self.work - before;
                         }
@@ -969,7 +946,7 @@ impl<'a> Builder<'a> {
                             edges.push((self.names[lane][*id], seq, Stmt::Block(body)));
                         }
                         if !can_resume {
-                            varying_limits.push((*id, list(inner)));
+                            varying_limits.push((*id, statements(inner)));
                         }
                         Phase::Varying {
                             row: *id,
@@ -1124,7 +1101,7 @@ const MAX_WORK: usize = 128;
 // Eight full iterations of the four-way unrolled packed loop.
 const MIN_PACKED_ROWS: i64 = 8 * 4 * 2;
 fn fits(work: usize, live: usize, arm64: bool) -> bool {
-    work <= MAX_WORK && live <= super::range::registers(arm64)
+    work <= MAX_WORK && live <= crate::ir::cost::registers(arm64)
 }
 
 impl Emitter<'_, '_> {
@@ -1137,7 +1114,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         let body = match body {
-            [one] => list(one),
+            [one] => statements(one),
             _ => body,
         };
         let effects = Effects::inspect(body);
@@ -1712,7 +1689,9 @@ impl Emitter<'_, '_> {
         // packed sweep require at least seven eighths of every column
         // to stay packed before committing any writes.
         if let Some(resume) = resume
-            && self.independent(rows[0].0, list(&rows[0].3)).is_some()
+            && self
+                .independent(rows[0].0, statements(&rows[0].3))
+                .is_some()
         {
             let longest = rows.iter().fold(n, |max, r| self.b.ins().umax(max, r.1));
             let short = self
@@ -1720,7 +1699,7 @@ impl Emitter<'_, '_> {
                 .ins()
                 .icmp_imm_s(I::UnsignedLessThan, longest, MIN_PACKED_ROWS);
             let worthwhile = if matches!(items, Items::Indices { .. })
-                && self.independent(row, list(common)).is_some()
+                && self.independent(row, statements(common)).is_some()
             {
                 let edge = self.b.ins().isub(longest, len);
                 let budget = self.b.ins().ushr_imm_s(longest, 3);

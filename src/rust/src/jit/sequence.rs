@@ -1,9 +1,9 @@
+use super::bounds::Limits;
 use super::{
     Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
-    size_offset,
 };
-use super::{bounds::Limits, dependence::Effects};
-use crate::{DOUBLE, INTEGER, LOGICAL, syntax::Sequence};
+use crate::ir::Effects;
+use crate::{DOUBLE, INTEGER, LOGICAL, ir::Sequence};
 use std::mem::offset_of;
 
 // The counter always counts positions. These values are computed once at
@@ -86,14 +86,7 @@ impl Emitter<'_, '_> {
         } else {
             start
         };
-        let emit = |this: &mut Self| {
-            let ordinary = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
-            if let Some(nest) = this.product_nest(id, sequence, body) {
-                this.run_product(nest, start, ordinary)
-            } else {
-                ordinary(this)
-            }
-        };
+        let emit = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
         let block = std::slice::from_ref(body);
         match items {
             Items::Indices {
@@ -155,23 +148,34 @@ impl Emitter<'_, '_> {
         len: Value,
         items: Items,
     ) -> Option<()> {
-        let traversal =
-            |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
-        if matches!(items, Items::Indices { .. })
-            && let Some(plan) = self.update_plan(id, sequence, body)
-        {
+        let plan = match items {
+            Items::Indices { .. } => self.update_plan(id, sequence, body),
+            _ => None,
+        };
+        // Delegate a product only when the update planner proved its
+        // actual accesses. Shifted axes can require the contraction path.
+        let packed = plan.as_ref().is_some_and(super::updates::Update::can_pack);
+        let ordinary = |this: &mut Self| {
+            let traversal =
+                |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
+            let Some(plan) = plan else {
+                return traversal(this);
+            };
             // A window may be descending or overlap on a later call.
-            // Keep the original alternatives for that traversal.
             let window = plan.has_window();
-            return self.emit_updates(plan, start, len, items, |this| {
+            this.emit_updates(plan, start, len, items, |this| {
                 if window {
                     traversal(this)
                 } else {
                     this.emit_iterations(id, body, start, len, items)
                 }
-            });
+            })
+        };
+        if !packed && let Some(nest) = self.product_nest(id, sequence, body) {
+            self.run_product(nest, start, ordinary)
+        } else {
+            ordinary(self)
         }
-        traversal(self)
     }
 
     fn emit_traversal(
@@ -233,9 +237,12 @@ impl Emitter<'_, '_> {
             Items::Elements(source) => Some(source),
             _ => None,
         };
-        let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
-            Some(self.reduction_prefix(plan, start, len)?)
-        } else if let Some(plan) = self.extremum(id, super::updates::statements(body), elements) {
+        let prefix = if matches!(items, Items::Indices { .. })
+            && let Some(plan) = self.reduction(id, body, None)
+            && plan.use_prefix(counted)
+        {
+            Some(self.reduction_prefix(plan, items, start, len)?)
+        } else if let Some(plan) = self.extremum(id, crate::ir::statements(body), elements) {
             let tail = self.extremum_prefix(plan, items, start, len)?;
             if !matches!(items, Items::Indices { .. }) {
                 let last = self.b.ins().iadd_imm_s(len, -1);
@@ -381,15 +388,32 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
+    // A fused operation can change a bound or select a different cell.
+    // Its dependency check must see the same subscript as the bound itself.
+    fn with_sequence_arithmetic<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
+        let mode = std::mem::replace(&mut self.arithmetic, super::Arithmetic::Strict);
+        let result = emit(self);
+        self.arithmetic = mode;
+        result
+    }
+
+    pub(super) fn sequence_value(&mut self, expr: &Expr) -> Option<Number> {
+        self.with_sequence_arithmetic(|this| this.expr(expr))
+    }
+
+    pub(super) fn sequence_index(&mut self, id: usize, at: &[Expr]) -> Option<Value> {
+        self.with_sequence_arithmetic(|this| this.element_index(id, at))
+    }
+
     pub(super) fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
         let (n, items) = match sequence {
             Sequence::Count(limit) => {
                 let (n, bound) = if let Expr::Size(op, source) = limit {
                     self.read(*source);
-                    let offset = size_offset(op)?;
+                    let offset = op.offset();
                     (self.size(*source, offset), Some((*source, offset)))
                 } else {
-                    let count = self.expr(limit)?;
+                    let count = self.sequence_value(limit)?;
                     (self.exact_integer(count)?, None)
                 };
                 let one = self.b.ins().iconst(I64, 1);
@@ -412,8 +436,8 @@ impl Emitter<'_, '_> {
                 )
             }
             Sequence::Range(from, to) => {
-                let from = self.expr(from)?;
-                let to = self.expr(to)?;
+                let from = self.sequence_value(from)?;
+                let to = self.sequence_value(to)?;
                 self.range(from, to)?
             }
             Sequence::Seq {
@@ -426,27 +450,23 @@ impl Emitter<'_, '_> {
                 let mut values = [None; 3];
                 for &i in order {
                     values[i] = match i {
-                        0 => Some(self.expr(from)?),
-                        1 => Some(self.expr(to)?),
+                        0 => Some(self.sequence_value(from)?),
+                        1 => Some(self.sequence_value(to)?),
                         _ => match by {
                             None => None,
                             Some(arg) if !*seq_int && order[0] != 2 => {
                                 Some(self.lazy_step(values[0]?, values[1]?, arg)?)
                             }
-                            Some(arg) => Some(self.expr(arg)?),
+                            Some(arg) => Some(self.sequence_value(arg)?),
                         },
                     };
                 }
                 let (from, to) = (values[0]?, values[1]?);
                 // seq.int with a literal unit step and distinct, integral
                 // endpoints returns integers even for double arguments.
-                let unit = match by {
-                    Some(Expr::Literal(1.0, INTEGER | DOUBLE)) => Some(I::SignedLessThan),
-                    Some(Expr::Unary(op, n))
-                        if op == "-" && matches!(**n, Expr::Literal(1.0, INTEGER | DOUBLE)) =>
-                    {
-                        Some(I::SignedGreaterThan)
-                    }
+                let unit = match by.as_ref().and_then(crate::ir::step_value) {
+                    Some(1) => Some(I::SignedLessThan),
+                    Some(-1) => Some(I::SignedGreaterThan),
                     _ => None,
                 };
                 if by.is_none() {
@@ -478,7 +498,7 @@ impl Emitter<'_, '_> {
     // forcing 'by'. A unit stride gives the same singleton on that path.
     fn lazy_step(&mut self, from: Number, to: Number, by: &Expr) -> Option<Number> {
         if matches!(by, Expr::Literal(..)) {
-            return self.expr(by);
+            return self.sequence_value(by);
         }
         let zero = self.b.ins().f64const(0.);
         let a = self.b.ins().fcmp(F::Equal, from.0, zero);
@@ -491,14 +511,14 @@ impl Emitter<'_, '_> {
         self.b.def_var(step, one);
         self.b.ins().brif(skip, done, &[], evaluate, &[]);
         self.b.switch_to_block(evaluate);
-        let Number(value, kind) = self.expr(by)?;
+        let Number(value, kind) = self.sequence_value(by)?;
         self.b.def_var(step, value);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         Some(Number(self.b.use_var(step), kind))
     }
 
-    fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
+    pub(super) fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
         if kind == LOGICAL {
             return None;
         }

@@ -2,12 +2,12 @@
 //! rectangle whose cells consume the completed pivots in source order.
 use super::{
     COLUMNS, DOUBLE, Effects, Emitter, Expr, HOST, I, I64, Inputs, InstBuilder, Items, Passes,
-    Selectors, Sequence, Source, Stmt, UNBOUND, Update, Value, cell, simd, statements,
+    Selectors, Sequence, Source, Stmt, UNBOUND, Update, Value,
 };
+use crate::ir::{Op, cell, fixed_sequence, statements};
 use crate::jit::{
     F, INTEGER, Variable,
     bounds::{literal, shifted, split_shift},
-    jam::fixed_sequence,
     lanes::Cells,
     variable,
 };
@@ -47,7 +47,9 @@ impl Emitter<'_, '_> {
             } => {
                 let unit = match step {
                     Expr::Literal(1., INTEGER) => true,
-                    Expr::Unary(op, x) => op == "-" && matches!(&**x, Expr::Literal(1., INTEGER)),
+                    Expr::Unary(op, x) => {
+                        *op == Op::Sub && matches!(&**x, Expr::Literal(1., INTEGER))
+                    }
                     _ => false,
                 };
                 unit && [from, to]
@@ -149,7 +151,7 @@ impl Emitter<'_, '_> {
         let pivot = |v: &Expr| matches!(v, Expr::Element(id, at) if *id == dst && cell(at, k, j));
         let mut shared_diagonal = false;
         let mut normalize = |x: &Expr| {
-            simd::arithmetic_cost(x, &mut |src, at| {
+            crate::ir::arithmetic_cost(x, &mut |src, at| {
                 if src == dst {
                     let diagonal = cell(at, k, k);
                     shared_diagonal |= diagonal;
@@ -188,14 +190,14 @@ impl Emitter<'_, '_> {
         let sparse = match test {
             None => false,
             Some(Expr::Binary(op, a, b))
-                if op == "!="
+                if *op == Op::Ne
                     && literal(b) == Some(0)
                     && (matches!(&**a, Expr::Scalar(t) if Some(*t) == saved) || pivot(a)) =>
             {
                 true
             }
             Some(Expr::Binary(op, a, b))
-                if op == if upper { ">" } else { "<" }
+                if *op == if upper { Op::Gt } else { Op::Lt }
                     && matches!(&**a, Expr::Scalar(r) if *r == k)
                     && same_bound(b, edge) =>
             {
@@ -422,7 +424,14 @@ impl Emitter<'_, '_> {
                 (this.b.ins().isub(outer, even), outer)
             };
             let bulk = product.map(|product| {
-                let defer = this.packable(product, top_row..bottom_row, left..right, pass, sparse);
+                let defer = this.packable(
+                    product,
+                    top_row..bottom_row,
+                    left..right,
+                    pass,
+                    sparse,
+                    crate::ir::cost::MIN_UPDATE_DEPTH,
+                );
                 // The final block may consist entirely of dependent rows.
                 // Keep sharing each coefficient across the right-hand sides
                 // even when there is no rectangle left to pack.

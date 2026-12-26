@@ -7,7 +7,7 @@ use super::{
     CALLABLE, DOUBLE, FILLS, INDEX, INTEGER, LOGICAL, READ_ELEMENTS, SEQUENCE_INPUT, Slot, VECTOR,
     WRITE, syntax::Program,
 };
-use crate::shape::{Layout, Shape};
+use crate::ir::shape::{Layout, Shape};
 use extendr_api::prelude::*;
 use extendr_ffi::{self as ffi, Rboolean, SEXP};
 use std::ffi::c_void;

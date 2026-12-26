@@ -1,8 +1,8 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
-    Stmt, Value, offset_of,
+    Cells, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot, Stmt,
+    Value, offset_of,
 };
 
 use super::super::hardware::HOST;
@@ -39,10 +39,7 @@ pub(in crate::jit) struct Tiles<'a> {
 
 impl Emitter<'_, '_> {
     pub(in crate::jit) fn tile_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Plan<'a>> {
-        let stmts = match body {
-            Stmt::Block(stmts) => stmts.as_slice(),
-            stmt => std::slice::from_ref(stmt),
-        };
+        let stmts = crate::ir::statements(body);
         let [
             Stmt::For(k, columns @ Sequence::Count(count), inner),
             rest @ ..,
@@ -53,13 +50,15 @@ impl Emitter<'_, '_> {
         // The tile covers the dot products only. An independent reduction
         // following the tile has its own extent and packing decision.
         let visits = self.visits_for(&stmts[0]).or(self.single_span);
-        if !super::super::range::worth_packing(visits, 2, 2) {
+        if !crate::ir::cost::worth_packing(visits, 2, 2) {
             return None;
         }
         let dots = self.reduction(*k, inner, Some(j))?;
         let group = dots.group?;
         let dst = group.output.id;
-        if dots.product || group.output.column != Some(j) {
+        // This tile resumes partial sums from the destination. A final
+        // expression needs the old cell until the whole sum is ready.
+        if group.result.is_some() || dots.product || group.output.column != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);
@@ -75,13 +74,14 @@ impl Emitter<'_, '_> {
         let mut extra = None;
         if !rest.is_empty() {
             let [
-                Stmt::Set(v, at, Expr::Literal(_, DOUBLE)),
+                Stmt::Set(v, at, seed),
                 Stmt::For(r, Sequence::Count(n), update),
                 Stmt::Set(out, indices, Expr::Scalar(result)),
             ] = rest
             else {
                 return None;
             };
+            seed.double_literal()?;
             if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
                 return None;
             }
@@ -187,7 +187,7 @@ impl Emitter<'_, '_> {
             };
             for &(slot, at) in &plan.selectors.0 {
                 if slot == id {
-                    let pos = self.element_index(id, at)?;
+                    let pos = self.sequence_index(id, at)?;
                     let offset = self.b.ins().isub(pos, base);
                     let clear = self
                         .b

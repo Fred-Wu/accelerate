@@ -1,32 +1,23 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
-use super::super::{Sequence, cell, statements};
 use super::{
-    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, Passes, Product, SUB, SYMMETRIC, Stmt,
-    TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
+    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SUB,
+    SYMMETRIC, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
-use crate::jit::{DOUBLE, INTEGER, UNBOUND, bounds::split_shift};
+use crate::ir::{Effects, Factor, Sequence, shifted, statements};
+use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
     product: Product,
     // Logical output row, output column, reduction index.
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
+    offsets: [i64; 3],
+    shifts: [[i64; 2]; 2],
+    integer_singleton: bool,
     acc: Option<usize>,
     prefix: &'a [Stmt],
-}
-
-pub(super) fn factor(x: &Expr, a: usize, b: usize, transpose: usize) -> Option<(usize, usize)> {
-    let Expr::Element(id, at) = x else {
-        return None;
-    };
-    if cell(at, a, b) {
-        Some((*id, 0))
-    } else if cell(at, b, a) {
-        Some((*id, transpose))
-    } else {
-        None
-    }
+    output: Option<crate::ir::Output<'a>>,
 }
 
 impl Emitter<'_, '_> {
@@ -46,35 +37,50 @@ impl Emitter<'_, '_> {
         let [Stmt::For(mid, middle, body)] = statements(body) else {
             return None;
         };
-        let (inner, store, init, copies, prefix) = match statements(body) {
-            [prefix @ .., step @ Stmt::For(_, _, inner)] if prefix.len() <= 1 => {
-                let [store] = statements(inner) else {
-                    return None;
-                };
-                (step, store, None, &[][..], prefix)
+        let region = statements(body);
+        let (last, end, expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
+            crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
+        {
+            if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
+                return None;
             }
-            [
-                Stmt::Set(acc, at, init),
-                step @ Stmt::For(..),
-                store,
-                rest @ ..,
-            ] if at.is_empty() && matches!(self.locals[*acc].kind, UNBOUND | DOUBLE) => {
-                (step, store, Some((*acc, init)), rest, &[][..])
-            }
-            _ => return None,
+            let store = r.store(&[outer, *mid])?;
+            (
+                r.counter,
+                r.sequence,
+                r.update,
+                store.dst,
+                store.at,
+                Some((r.acc, r.seed)),
+                store.mirror,
+                &[][..],
+                store.output,
+            )
+        } else {
+            let [prefix @ .., Stmt::For(last, end, inner)] = region else {
+                return None;
+            };
+            let Stmt::Set(dst, at, expr) = crate::ir::single(inner) else {
+                return None;
+            };
+            (
+                *last,
+                end,
+                std::borrow::Cow::Borrowed(expr),
+                *dst,
+                at.as_slice(),
+                None,
+                false,
+                prefix,
+                None,
+            )
         };
-        let Stmt::For(last, end, update) = inner else {
+        let [row, col] = at else {
             return None;
         };
-        let Stmt::Set(dst, at, rhs) = store else {
-            return None;
-        };
-        let [Expr::Scalar(i), Expr::Scalar(j)] = at.as_slice() else {
-            return None;
-        };
-        let (i, j, dst) = (*i, *j, *dst);
-        let loops = [(outer, seq), (*mid, middle), (*last, end)];
-        let k = loops.iter().find(|(id, _)| *id != i && *id != j)?.0;
+        let ((i, row_offset), (j, col_offset)) = (shifted(row)?, shifted(col)?);
+        let loops = [(outer, seq), (*mid, middle), (last, end)];
+        let &(k, reduction) = loops.iter().find(|(id, _)| *id != i && *id != j)?;
         if i == j
             || self.locals[dst].kind != DOUBLE
             || loops
@@ -92,7 +98,9 @@ impl Emitter<'_, '_> {
                     && ![i, j, k, dst, *id].contains(t)
                     && self.locals[*t].index.is_none()
                     && matches!(self.locals[*t].kind, UNBOUND | DOUBLE)
-                    && (cell(at, outer, *mid) || cell(at, *mid, outer)) =>
+                    && at.iter().all(|index| {
+                        shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
+                    }) =>
             {
                 Some((*t, value))
             }
@@ -102,87 +110,39 @@ impl Emitter<'_, '_> {
         // tile then loads that cell once just like a repeated update.
         let seed = match init {
             None => None,
-            Some((_, Expr::Element(t, p))) if *t == dst && cell(p, i, j) => None,
-            Some((_, Expr::Literal(seed, DOUBLE))) => Some(*seed),
-            Some((_, Expr::Unary(op, x))) if op == "-" => {
-                let Expr::Literal(seed, DOUBLE) = x.as_ref() else {
-                    return None;
-                };
-                Some(-*seed)
-            }
-            _ => return None,
+            Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
+            Some((_, seed)) => Some(seed.double_literal()?),
         };
         let acc = init.map(|x| x.0);
-        let expr = if let Some(s) = acc {
-            let [Stmt::Set(t, pos, expr)] = statements(update) else {
-                return None;
-            };
-            if k != *last || s != *t || !pos.is_empty() || !matches!(rhs,Expr::Scalar(r) if *r==s) {
-                return None;
-            }
-            expr
-        } else {
-            rhs
-        };
-        let Expr::Binary(op, a, b) = expr else {
+        if acc.is_some() && k != last {
             return None;
+        }
+        let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
+        let contraction = crate::ir::Contraction::read(
+            &expr,
+            id,
+            target,
+            [i, j, k],
+            [row_offset, col_offset],
+            saved,
+        )?;
+        let offsets = contraction.offsets;
+        let factor = |input, transpose, vector, unit| match input {
+            Factor::Matrix(m) => Some((m.slot, if m.transposed { transpose } else { 0 })),
+            Factor::Vector(id) if id != dst => Some((id, vector)),
+            Factor::One => Some((dst, unit)),
+            _ => None,
         };
-        let prior = |x: &Expr| match x {
-            Expr::Scalar(t) => Some(*t) == acc,
-            Expr::Element(t, pos) => acc.is_none() && *t == dst && cell(pos, i, j),
-            _ => false,
-        };
-        let mut used = false;
-        let mut input = |x: &'a Expr| {
-            if let Some((id, value)) = saved
-                && matches!(x, Expr::Scalar(t) if *t == id)
-            {
-                used = true;
-                value
-            } else {
-                x
-            }
-        };
-        let mut product = |term: &'a Expr| {
-            let Expr::Binary(op, l, r) = term else {
-                return None;
-            };
-            if op != "*" {
-                return None;
-            }
-            let (l, r) = (input(l), input(r));
-            let factors =
-                |l, r| Some((factor(l, i, k, TRANSPOSE_X)?, factor(r, k, j, TRANSPOSE_Y)?));
-            factors(l, r).or_else(|| factors(r, l))
-        };
-        // A second product can share the same packed strips in reverse
-        // roles. Preserve both additions in their original evaluation order.
-        let mut flags = match op.as_str() {
-            "+" => 0,
-            "-" => SUB,
-            _ => return None,
-        };
-        let ((x, tx), (y, ty)) = if prior(a) {
-            product(b)?
-        } else if op == "+" && prior(b) {
-            product(a)?
-        } else {
-            let Expr::Binary(prev, seed, first) = a.as_ref() else {
-                return None;
-            };
-            if prev != op || !prior(seed) {
-                return None;
-            }
-            let terms @ ((x, tx), (y, ty)) = product(first)?;
-            let ((u, tu), (v, tv)) = product(b)?;
-            if u != y || v != x || (tu == 0) == (ty == 0) || (tv == 0) == (tx == 0) {
-                return None;
-            }
+        let (x, tx) = factor(contraction.left, TRANSPOSE_X, VECTOR_X, ONE_X)?;
+        let (y, ty) = factor(contraction.right, TRANSPOSE_Y, VECTOR_Y, ONE_Y)?;
+        // Widening an integer factor is exact. An integer product needs
+        // its original overflow check before addition to a double sum.
+        if self.locals[x].kind != DOUBLE && self.locals[y].kind != DOUBLE {
+            return None;
+        }
+        let mut flags = if contraction.subtract { SUB } else { 0 };
+        if contraction.symmetric {
             flags |= SYMMETRIC;
-            terms
-        };
-        if saved.is_some() && !used || [x, y].iter().any(|&id| self.locals[id].kind != DOUBLE) {
-            return None;
         }
         let integral = |x: &Expr| {
             self.integer_expr(x)
@@ -191,24 +151,23 @@ impl Emitter<'_, '_> {
         };
         let axis = |id| {
             let (_, sequence) = loops.iter().find(|(name, _)| *name == id)?;
+            let moving = |x: &Expr| matches!(x, Expr::Scalar(s) if [i,j,k].contains(s));
             match sequence {
                 Sequence::Count(to) => Some((None, to)),
-                Sequence::Range(from, to)
-                | Sequence::Seq {
-                    from, to, by: None, ..
-                } => Some((Some(from), to)),
-                // An explicit double step can leave the R counter double.
-                Sequence::Seq {
-                    from,
-                    to,
-                    by: Some(Expr::Literal(1., INTEGER)),
-                    ..
-                } if integral(from) && integral(to) => Some((Some(from), to)),
+                Sequence::Range(from, to) | Sequence::Seq { from, to, .. }
+                    if sequence.unit_step(false, moving(from) || moving(to), integral) =>
+                {
+                    Some((Some(from), to))
+                }
                 _ => None,
             }
         };
         let (mut row, mut col) = (axis(i)?, axis(j)?);
         let pass = axis(k)?;
+        // A short contraction may have a single pass. With an explicit
+        // unit step seq.int can then return a double endpoint. Test only
+        // ambiguous reductions at runtime, keeping the cached longer path.
+        let integer_singleton = reduction.unit_step(false, true, integral);
         let position = |id| loops.iter().position(|(name, _)| *name == id);
         for (id, bound, other, opposite, upper, lower) in [
             (i, &mut row, j, col, UPPER, LOWER),
@@ -226,50 +185,27 @@ impl Emitter<'_, '_> {
                 }
             }
         }
-        if flags & (UPPER | LOWER) == 0 {
-            // The general update planner leaves unit-stride inner products
-            // to the dot traversal. Large rectangles can pack them here.
-            let dot = k == *last && tx != 0 && ty == 0;
-            let window = [row, col, pass]
-                .iter()
-                .any(|(from, _)| !matches!(from, None | Some(Expr::Literal(1., _))));
-            if !copies.is_empty()
-                || (acc.is_none() && flags & SYMMETRIC == 0 && (window || (x != y && !dot)))
-            {
-                return None;
-            }
+        if flags & (UPPER | LOWER) != 0 && row_offset != col_offset {
+            return None;
         }
-        if !copies.is_empty() {
-            let [Stmt::Set(t, pos, value)] = copies else {
-                return None;
-            };
-            if *t != dst
-                || !cell(pos, j, i)
-                || !(matches!(value,Expr::Scalar(s) if Some(*s)==acc)
-                    || matches!(value,Expr::Element(t,p) if *t==dst && cell(p,i,j)))
-            {
+        if mirror {
+            if flags & (UPPER | LOWER) == 0 {
                 return None;
             }
             flags |= MIRROR;
         }
         let axes = [(i, row.0, row.1), (j, col.0, col.1), (k, pass.0, pass.1)];
-        for bound in axes
+        // Only stable endpoints can move out of a tile. A moving
+        // triangular edge has already been replaced by its envelope.
+        let writes = Effects::inspect(region)
+            .with_counter(outer)
+            .with_counter(*mid);
+        if axes
             .iter()
             .flat_map(|&(_, from, to)| from.into_iter().chain([to]))
+            .any(|bound| !writes.invariant(bound))
         {
-            let fixed = match split_shift(bound).0 {
-                Expr::Literal(..) => true,
-                Expr::Size(_, s) => self.locals[*s].buffer.is_some(),
-                Expr::Scalar(s) => {
-                    ![i, j, k].contains(s)
-                        && Some(*s) != acc
-                        && saved.is_none_or(|(id, _)| id != *s)
-                }
-                _ => false,
-            };
-            if !fixed {
-                return None;
-            }
+            return None;
         }
         Some(Nest {
             product: Product {
@@ -278,8 +214,13 @@ impl Emitter<'_, '_> {
                 y,
                 flags: flags | tx | ty,
                 seed,
+                origins: None,
+                output: None,
             },
             axes,
+            offsets,
+            shifts: contraction.shifts,
+            integer_singleton,
             order: loops.map(|(id, _)| {
                 if id == i {
                     0
@@ -290,6 +231,7 @@ impl Emitter<'_, '_> {
                 }
             }),
             acc,
+            output,
             prefix,
         })
     }
@@ -301,10 +243,14 @@ impl Emitter<'_, '_> {
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let Nest {
-            product,
+            mut product,
             axes,
+            offsets,
+            shifts,
+            integer_singleton,
             order,
             acc,
+            output,
             prefix,
         } = nest;
         let ordinary = self.b.create_block();
@@ -317,15 +263,24 @@ impl Emitter<'_, '_> {
         // the original traversal, including any unevaluated inner bounds.
         for axis in order {
             let (_, from, to) = axes[axis];
+            let offset = offsets[axis];
             if let Some(from) = from {
-                let value = self.expr(from)?;
-                let first = self.exact_integer(value)?;
-                let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, first, 0);
-                self.loop_test(positive, ordinary);
-                starts[axis] = self.b.ins().iadd_imm_s(first, -1);
+                let value = self.sequence_value(from)?;
+                let first = self.endpoint(value)?;
+                starts[axis] = self.b.ins().iadd_imm_s(first, offset - 1);
+            } else if offset != 0 {
+                starts[axis] = self.b.ins().iconst(I64, offset);
             }
-            let value = self.expr(to)?;
-            ends[axis] = self.exact_integer(value)?;
+            if from.is_some() || offset != 0 {
+                let valid = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(I::SignedGreaterThanOrEqual, starts[axis], 0);
+                self.loop_test(valid, ordinary);
+            }
+            let value = self.sequence_value(to)?;
+            let end = self.endpoint(value)?;
+            ends[axis] = self.b.ins().iadd_imm_s(end, offset);
             let forward = self
                 .b
                 .ins()
@@ -334,6 +289,11 @@ impl Emitter<'_, '_> {
         }
         let [top, left, begin] = starts;
         let [bottom, right, end] = ends;
+        if !integer_singleton {
+            let length = self.b.ins().isub(end, begin);
+            let distinct = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, length, 1);
+            self.loop_test(distinct, ordinary);
+        }
         let tri = product.flags & (UPPER | LOWER) != 0;
         if tri || product.flags & SYMMETRIC != 0 {
             for (a, b) in [(top, left), (bottom, right)] {
@@ -347,28 +307,110 @@ impl Emitter<'_, '_> {
             start: begin,
             end,
         };
-        let enough = self.packable(product, top..bottom, left..right, passes, false);
+        let enough = self.packable(
+            product,
+            top..bottom,
+            left..right,
+            passes,
+            false,
+            crate::ir::cost::product_depth(order),
+        );
         self.loop_test(enough, ordinary);
         self.matrix_span(product.dst, bottom, right);
-        for (id, mut rows, mut cols, flag) in [
-            (product.x, top..bottom, begin..end, TRANSPOSE_X),
-            (product.y, begin..end, left..right, TRANSPOSE_Y),
-        ] {
+        let mut origins = [zero; 2];
+        for (axis, (id, rows, cols, flag, vector, unit)) in [
+            (
+                product.x,
+                top..bottom,
+                begin..end,
+                TRANSPOSE_X,
+                VECTOR_X,
+                ONE_X,
+            ),
+            (
+                product.y,
+                begin..end,
+                left..right,
+                TRANSPOSE_Y,
+                VECTOR_Y,
+                ONE_Y,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if product.flags & unit != 0 {
+                continue;
+            }
+            let mut translate = |span: std::ops::Range<Value>, shift: i64| {
+                if shift == 0 {
+                    return span;
+                }
+                let start = self.b.ins().iadd_imm_s(span.start, shift);
+                let valid = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(I::SignedGreaterThanOrEqual, start, 0);
+                self.loop_test(valid, ordinary);
+                start..self.b.ins().iadd_imm_s(span.end, shift)
+            };
+            let [mut dr, mut dc] = shifts[axis];
+            let mut rows = translate(rows, dr);
+            let mut cols = translate(cols, dc);
+            if product.flags & vector != 0 {
+                self.read(id);
+                let length = self.dim(id, std::mem::offset_of!(super::Slot, len));
+                let (end, shift) = if axis == 0 {
+                    (cols.end, dc)
+                } else {
+                    (rows.end, dr)
+                };
+                let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, length);
+                self.guard(fits);
+                origins[axis] = self.b.ins().iconst(I64, shift);
+                continue;
+            }
             if product.flags & flag != 0 {
                 std::mem::swap(&mut rows, &mut cols);
+                std::mem::swap(&mut dr, &mut dc);
             }
             self.matrix_span(id, rows.end, cols.end);
             if id == product.dst {
                 self.disjoint_input([top..bottom, left..right], [rows, cols], ordinary);
             }
+            if dr != 0 || dc != 0 {
+                let pitch = self.dim(id, std::mem::offset_of!(super::Slot, rows));
+                let col = self.b.ins().imul_imm_s(pitch, dc);
+                origins[axis] = self.b.ins().iadd_imm_s(col, dr);
+            }
+        }
+        product.origins = Some(origins);
+        let mut saved = Vec::new();
+        if let Some(output) = output {
+            product.output = Some(self.compile_output(
+                output,
+                product.dst,
+                axes.map(|a| a.0),
+                offsets,
+                &mut saved,
+            )?);
         }
         self.packed_update(product, top..bottom, left..right, passes, false, None);
         self.write(product.dst);
-        for ((id, _, _), size) in axes.into_iter().zip(ends) {
-            self.assign_integer(id, size)?;
+        for (((id, _, _), size), offset) in axes.into_iter().zip(ends).zip(offsets) {
+            let counter = self.b.ins().iadd_imm_s(size, -offset);
+            self.assign_integer(id, counter)?;
         }
         self.block(prefix, None)?;
-        if let Some(s) = acc {
+        if let Some([_, bindings]) = product.output {
+            for (id, kind) in saved {
+                let value =
+                    self.b
+                        .ins()
+                        .load(crate::jit::F64, crate::jit::MEM, bindings, (8 * id) as i32);
+                self.assign(id, &[], crate::jit::Number(value, kind))?;
+            }
+        } else if let Some(s) = acc {
             let row = self.b.ins().iadd_imm_s(bottom, -1);
             let col = self.b.ins().iadd_imm_s(right, -1);
             let ptr = self.matrix_address(product.dst, row, col);

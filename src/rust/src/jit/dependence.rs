@@ -2,17 +2,15 @@
 //! have private buffers. Within a binding, track each distinct address in
 //! source order and check dynamic distances once per loop invocation.
 mod affine;
-mod effects;
-
-use super::reduction::Fold;
+mod selectors;
 use super::sequence::Items;
 use super::simd::{Alias, Indirect, Input, Output, Plan, Selector, Stream};
 use super::{
     Block, DOUBLE, Emitter, Expr, I, I64, InstBuilder, Slot, Stmt, UNBOUND, Value, variable,
 };
+use crate::ir::{Effects, Fold, Op};
 use crate::{INTEGER, LOGICAL};
 use affine::{Location, Span, Terms};
-pub(super) use effects::{Effects, Selectors};
 
 #[derive(Default)]
 struct Usage {
@@ -68,7 +66,7 @@ pub(super) struct Loop<'a> {
     counter: usize,
     pub(super) values: Option<(Items, Value)>,
     selectors: Vec<&'a Stmt>,
-    scan: Option<(usize, Location, &'a str, bool)>,
+    scan: Option<(usize, Location, &'a Op, bool)>,
 }
 
 impl Loop<'_> {
@@ -111,8 +109,8 @@ impl Emitter<'_, '_> {
         }
         if let [Stmt::If(test, yes, Some(no))] = single
             && Effects::inspect(body).with_counter(counter).invariant(test)
-            && let [Stmt::Set(a, at, _)] = super::updates::statements(yes)
-            && let [Stmt::Set(b, bt, _)] = super::updates::statements(no)
+            && let [Stmt::Set(a, at, _)] = crate::ir::statements(yes)
+            && let [Stmt::Set(b, bt, _)] = crate::ir::statements(no)
             && a == b
             && !at.is_empty()
             && !bt.is_empty()
@@ -160,7 +158,7 @@ impl Emitter<'_, '_> {
         // For the whole body, a next that skips one store is the
         // complement of a conditional store. Counted loops rule out a
         // transfer that could skip a step or an exit test.
-        let skips_store = |stmt: &Stmt| matches!(super::updates::statements(stmt), [Stmt::Next]);
+        let skips_store = |stmt: &Stmt| matches!(crate::ir::statements(stmt), [Stmt::Next]);
         let selection = match single {
             [Stmt::If(test, yes, None), store] if skips_store(yes) => {
                 Some((test, store, None, true))
@@ -178,12 +176,12 @@ impl Emitter<'_, '_> {
         };
         let mut condition = None;
         if let Some((test, yes, no, invert)) = selection {
-            let [yes @ Stmt::Set(dst, out, rhs)] = super::updates::statements(yes) else {
+            let [yes @ Stmt::Set(dst, out, rhs)] = crate::ir::statements(yes) else {
                 return None;
             };
             let mut already_indexed = false;
-            super::simd::arithmetic(test, Some(&mut 0), &mut |_, at| {
-                already_indexed |= super::reduction::same_cell(out, at);
+            crate::ir::arithmetic(test, Some(&mut 0), &mut |_, at| {
+                already_indexed |= crate::ir::same_cell(out, at);
                 true
             })?;
             if out.is_empty() || !(already_indexed || out.iter().all(|x| {
@@ -194,10 +192,10 @@ impl Emitter<'_, '_> {
             }
             let other = match no {
                 Some(stmt) => {
-                    let [Stmt::Set(id, indices, x)] = super::updates::statements(stmt) else {
+                    let [Stmt::Set(id, indices, x)] = crate::ir::statements(stmt) else {
                         return None;
                     };
-                    if id != dst || !super::reduction::same_cell(out, indices) {
+                    if id != dst || !crate::ir::same_cell(out, indices) {
                         return None;
                     }
                     Some(x)
@@ -310,7 +308,7 @@ impl Emitter<'_, '_> {
                 // Track the definition reaching each subscript. A numeric
                 // temporary may also be used as ordinary packed data.
                 let packed = ordered
-                    || super::simd::arithmetic(rhs, Some(&mut 0), &mut |i, _| {
+                    || crate::ir::arithmetic(rhs, Some(&mut 0), &mut |i, _| {
                         i != counter
                             && self.locals[i].index.is_none()
                             && index_only & (1 << i) == 0
@@ -336,7 +334,7 @@ impl Emitter<'_, '_> {
                 && !indices.is_empty()
                 && self.locals[id].kind == DOUBLE
                 && let Expr::Binary(op, a, b) = rhs
-                && matches!(op.as_str(), "+" | "-" | "*" | "/")
+                && op.arithmetic()
                 && let Some(output) = terms.location(self, indices)
             {
                 for (n, (previous, term)) in [(a, b), (b, a)].into_iter().enumerate().skip(skip) {
@@ -349,7 +347,7 @@ impl Emitter<'_, '_> {
                         // independent plan for lookahead and non-unit steps.
                         let other = self.analyze_pairs(counter, body, values, n + 1)?;
                         alternatives.push((Choice::ScanStep(step), other));
-                        scan = Some((id, input, op.as_str(), n == 1));
+                        scan = Some((id, input, op, n == 1));
                         rhs = term;
                         break;
                     }
@@ -447,7 +445,7 @@ impl Emitter<'_, '_> {
         // Computed sequence values and unused counters have no such load.
         let elements = matches!(values, Some((Items::Elements(_), _))) && scalars[counter].input;
         let streams = addresses.len() + usize::from(elements);
-        if !super::range::worth_packing(self.single_span, plan.operations, streams)
+        if !crate::ir::cost::worth_packing(self.single_span, plan.operations, streams)
             || (!ordered && !addresses.iter().any(|a| a.usage.first_write.is_some()))
         {
             return None;

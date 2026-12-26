@@ -37,18 +37,18 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-### Vector and matrix benchmark — accelerate 0.0.11 (26 December 2026)
+### Vector and matrix benchmark — accelerate 0.0.12 (27 December 2026)
 
 We used vectors of 1,000,000 doubles and 1,000 × 1,000 matrices on an Apple M1 Max with R 4.6.1 and Apple’s vecLib BLAS. We accelerated R loops for the dot product, column sums and Cholesky factorisation. The other three operations use the base R expressions shown below.
 
-| Operation                          | Base R expression         |      Base R median | accelerate first call | accelerate cached median |
-| ---------------------------------- | ------------------------- | -----------------: | --------------------: | -----------------------: |
-| Vector addition                    | `x + y`                 | **0.359 ms** |              3.068 ms |                 0.444 ms |
-| Vector multiply-add                | `x * y + 1`             |           0.739 ms |              1.249 ms |       **0.417 ms** |
-| Dot product                        | `drop(crossprod(x, y))` |           1.683 ms |              3.062 ms |       **0.327 ms** |
-| Element-wise matrix multiplication | `a * b`                 | **0.363 ms** |              1.208 ms |                 0.437 ms |
-| Matrix column sums                 | `colSums(a)`            |           0.809 ms |              4.095 ms |       **0.131 ms** |
-| Cholesky factorisation             | `chol(spd)`             | **2.765 ms** |             19.814 ms |                 8.652 ms |
+| Operation                          | Base R expression       | Base R median | accelerate first call | accelerate cached median |
+| ---------------------------------- | ----------------------- | ------------: | --------------------: | -----------------------: |
+| Vector addition                    | `x + y`                 |  **0.410 ms** |              4.780 ms |                 0.449 ms |
+| Vector multiply-add                | `x * y + 1`             |      0.738 ms |              1.321 ms |             **0.403 ms** |
+| Dot product                        | `drop(crossprod(x, y))` |      1.680 ms |              3.171 ms |             **0.327 ms** |
+| Element-wise matrix multiplication | `a * b`                 |  **0.364 ms** |              1.431 ms |                 0.441 ms |
+| Matrix column sums                 | `colSums(a)`            |      0.809 ms |              4.304 ms |             **0.131 ms** |
+| Cholesky factorisation             | `chol(spd)`             |  **2.756 ms** |             21.011 ms |                 9.588 ms |
 
 The first call includes `accelerate()` and JIT compilation. In the default `"relaxed"` mode, **accelerate** used two threads for Cholesky and one for each other operation. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
 
@@ -112,22 +112,22 @@ upper <- cholesky_fast(spd)
 
 </details>
 
-### OLS benchmark — accelerate 0.0.11 (26 December 2026)
+### OLS benchmark — accelerate 0.0.12 (27 December 2026)
 
 We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
 
 Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 columns, including the intercept. `ols()` calls a separate QR function, computes Qᵀy and solves the triangular system by back substitution. We compare QR written in R with [RcppArmadillo](https://cran.r-project.org/package=RcppArmadillo)'s `arma::qr_econ()`, supplied through `native=`.
 
-| Method                                                      | Numeric mode      | First fit | Cached median |
-| ----------------------------------------------------------- | ----------------- | --------: | ------------: |
-| `ols()` with `qr_factor()`                              | —                | 159.089 s |            — |
-| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.742 s |       0.693 s |
-| Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.965 s |       0.910 s |
-| `ols()` with RcppArmadillo QR                             | —                |   3.070 s |            — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.655 s |       0.629 s |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.690 s |       0.639 s |
-| Base R `qr.solve()`                                       | —                |   0.857 s |            — |
-| `stats::lm.fit()`                                         | —                |   0.908 s |            — |
+| Method                                                  | Numeric mode      | First fit | Cached median |
+| ------------------------------------------------------- | ----------------- | --------: | ------------: |
+| `ols()` with `qr_factor()`                              | —                 | 158.915 s |             — |
+| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.764 s |       0.696 s |
+| Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.968 s |       0.912 s |
+| `ols()` with RcppArmadillo QR                           | —                 |   3.091 s |             — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.647 s |       0.637 s |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.655 s |       0.642 s |
+| Base R `qr.solve()`                                     | —                 |   0.873 s |             — |
+| `stats::lm.fit()`                                       | —                 |   0.861 s |             — |
 
 Each fit recomputes QR. First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Timings exclude data generation and compilation of the Rcpp export.
 

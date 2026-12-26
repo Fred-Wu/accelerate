@@ -1,16 +1,15 @@
 //! Block triangular dot products whose earlier results feed later rows.
 //! Completed rows supply a rectangular product. Only the new diagonal
 //! block has a dependence between columns.
-use super::super::{Items, Sequence, cell, statements, triangle::same_bound};
+use super::super::{Items, triangle::same_bound};
 use super::{
     ALL_COLUMNS, BAND_COLUMNS, Band, Emitter, Expr, HOST, I, I64, InstBuilder, LOWER, Passes,
     Product, SUB, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
 };
+use crate::ir::{Effects, Op, Sequence, cell, statements};
 use crate::jit::{
-    DOUBLE, INTEGER, UNBOUND,
-    arithmetic::accumulator_term,
+    DOUBLE, UNBOUND,
     bounds::{literal, shifted},
-    dependence::Effects,
     variable,
 };
 
@@ -27,35 +26,6 @@ pub(in crate::jit) struct Prefix<'a> {
     update: &'a Stmt,
     store: &'a Stmt,
     tail: &'a [Stmt],
-}
-
-fn bounds(seq: &Sequence) -> Option<(&Expr, &Expr)> {
-    const ONE: Expr = Expr::Literal(1., crate::INTEGER);
-    match seq {
-        Sequence::Count(n) => Some((&ONE, n)),
-        Sequence::Range(a, b) | Sequence::Seq { from: a, to: b, .. } => Some((a, b)),
-        _ => None,
-    }
-}
-
-// A double step can change the storage type of the final counter. An
-// inner endpoint may depend on an outer counter still unbound at planning.
-fn unit_step(seq: &Sequence, reverse: bool, integer: impl Fn(&Expr) -> bool) -> bool {
-    let Sequence::Seq {
-        from,
-        to,
-        by: Some(step),
-        ..
-    } = seq
-    else {
-        return true;
-    };
-    let step = match step {
-        Expr::Unary(op, x) if op == "-" && reverse => x.as_ref(),
-        x if !reverse => x,
-        _ => return false,
-    };
-    matches!(step, Expr::Literal(1., INTEGER)) && integer(from) && integer(to)
 }
 
 // The diagonal expression stays in generated code. It can only depend on
@@ -88,23 +58,24 @@ fn reduction<'a>(
         let [step] = statements(yes) else {
             return None;
         };
-        (step, Some((op.as_str(), b.as_ref())))
+        (step, Some((*op, b.as_ref())))
     } else {
         (stmt, None)
     };
     let Stmt::For(i, seq, update) = step else {
         return None;
     };
-    let (start, last) = bounds(seq)?;
+    let (start, last) = seq.bounds()?;
     let reverse = shifted(last) == Some((k, 1));
     if reverse {
-        if !same_bound(first, start) || !matches!(guard, Some(("<", n)) if same_bound(n, first)) {
+        if !same_bound(first, start) || !matches!(guard, Some((Op::Lt, n)) if same_bound(n, first))
+        {
             return None;
         }
     } else if literal(start) != Some(1)
         || shifted(last) != Some((k, -1))
         || !match guard {
-            Some((">", n)) => literal(n) == Some(1),
+            Some((Op::Gt, n)) => literal(n) == Some(1),
             // At pivot one a count is empty, but 1:0 visits two indices.
             None => seq.can_be_empty(),
             _ => false,
@@ -144,13 +115,13 @@ impl Emitter<'_, '_> {
             return None;
         };
         let (k, s, dst) = (*k, *s, *dst);
-        let (first, last) = bounds(rows)?;
+        let (first, last) = rows.bounds()?;
         let (i, terms, update, reverse) = reduction(fold, k, first)?;
         let expanding = matches!(last, Expr::Scalar(id) if *id == j);
         let integer = |x: &Expr| self.integer_expr(x) || matches!(x, Expr::Size(..));
-        if !unit_step(rows, reverse, |x| {
+        if !rows.unit_step(reverse, expanding, |x| {
             integer(x) || matches!(x, Expr::Scalar(id) if *id == j)
-        }) || !unit_step(terms, reverse, |x| {
+        }) || !terms.unit_step(reverse, true, |x| {
             integer(x)
                 || matches!(x, Expr::Binary(_, a, b) if matches!(&**a, Expr::Scalar(id) if *id == k) && integer(b))
         }) {
@@ -179,12 +150,8 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let (op, Expr::Binary(mul, a, b)) = accumulator_term(rhs, s)? else {
-            return None;
-        };
-        if op == "*" || mul != "*" {
-            return None;
-        }
+        let product = crate::ir::Product::read(rhs, s, &[])?;
+        let [a, b] = product.factors;
         let factors = |a: &Expr, b: &Expr| {
             let Expr::Element(id, at) = b else {
                 return None;
@@ -192,19 +159,21 @@ impl Emitter<'_, '_> {
             if *id != dst || !output(at, i) {
                 return None;
             }
-            super::products::factor(a, k, i, TRANSPOSE_X)
+            crate::ir::MatrixInput::read(a, k, i)
         };
-        let (x, mut flags) = factors(a, b).or_else(|| factors(b, a))?;
+        let input = factors(a, b).or_else(|| factors(b, a))?;
+        let x = input.slot;
+        let mut flags = if input.transposed { TRANSPOSE_X } else { 0 };
         if self.locals[x].kind != DOUBLE {
             return None;
         }
         if transpose {
             flags |= TRANSPOSE_Y;
         }
-        if op == "-" {
+        if product.subtract {
             flags |= SUB;
         }
-        let (left, _) = bounds(seq)?;
+        let (left, _) = seq.bounds()?;
         let effects = Effects::inspect(statements(body)).with_counter(j);
         let fixed = |bound: &Expr| match bound {
             Expr::Size(_, id) => self.locals[*id].buffer.is_some(),
@@ -216,7 +185,7 @@ impl Emitter<'_, '_> {
         } else {
             (first, last)
         };
-        let before = if reverse { ">" } else { "<" };
+        let before = if reverse { Op::Gt } else { Op::Lt };
         let mut normal = store;
         if expanding {
             if !same_bound(first, left) || !fixed(first) {
@@ -229,9 +198,13 @@ impl Emitter<'_, '_> {
                 // The inner counter approaches the outer one from a
                 // known side. The opposite inclusive test means equality.
                 let (lo, hi) = if reverse { (j, k) } else { (k, j) };
-                let (regular, diagonal) = match (op.as_str(), *a, *b) {
-                    ("<" | "!=", x, y) | (">" | "!=", y, x) if (x, y) == (lo, hi) => (yes, no),
-                    (">=" | "==", x, y) | ("<=" | "==", y, x) if (x, y) == (lo, hi) => (no, yes),
+                let (regular, diagonal) = match (*op, *a, *b) {
+                    (Op::Lt | Op::Ne, x, y) | (Op::Gt | Op::Ne, y, x) if (x, y) == (lo, hi) => {
+                        (yes, no)
+                    }
+                    (Op::Ge | Op::Eq, x, y) | (Op::Le | Op::Eq, y, x) if (x, y) == (lo, hi) => {
+                        (no, yes)
+                    }
                     _ => return None,
                 };
                 let [save] = statements(regular) else {
@@ -264,9 +237,9 @@ impl Emitter<'_, '_> {
                 let [Stmt::For(r, range, clear)] = statements(yes) else {
                     return None;
                 };
-                let (start, stop) = bounds(range)?;
-                if op != before
-                    || !unit_step(range, reverse, |x| {
+                let (start, stop) = range.bounds()?;
+                if *op != before
+                    || !range.unit_step(reverse, true, |x| {
                         integer(x)
                             || matches!(x, Expr::Binary(_, a, b) if matches!(&**a, Expr::Scalar(id) if *id == j) && integer(b))
                     })
@@ -312,6 +285,8 @@ impl Emitter<'_, '_> {
                 y: dst,
                 flags,
                 seed: None,
+                origins: None,
+                output: None,
             },
             scale,
             j,
@@ -401,7 +376,7 @@ impl Emitter<'_, '_> {
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, count, 32);
         self.loop_test(enough, ordinary);
         let (lo, hi) = if let Some(bound) = rows {
-            let n = self.expr(bound)?;
+            let n = self.sequence_value(bound)?;
             let n = self.exact_integer(n)?;
             let enough = self.b.ins().icmp_imm_s(I::SignedGreaterThanOrEqual, n, 16);
             self.loop_test(enough, ordinary);

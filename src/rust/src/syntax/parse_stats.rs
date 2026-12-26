@@ -34,7 +34,7 @@ impl Parser<'_> {
         let params = formal.iter().map(|(key, _)| key).collect::<Vec<_>>();
         let actual = call.as_language()?.iter().skip(1).collect::<Vec<_>>();
         self.nodes += actual.len();
-        if self.nodes > 512 || actual.len() > params.len() {
+        if self.nodes > crate::ir::MAX_NODES || actual.len() > params.len() {
             return None;
         }
         let mut used = vec![false; params.len()];

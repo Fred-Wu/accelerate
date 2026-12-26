@@ -24,10 +24,11 @@ mod simd;
 mod unwind;
 mod updates;
 
+use super::ir::shape::Access;
+use super::ir::{Expr, Op, Stmt};
 use super::runtime::{Entry, Rmath};
-use super::shape::Access;
-use super::syntax::{Expr, Program, Stmt};
 use super::{DOUBLE, INDEX, INTEGER, LOGICAL, Slot, UNBOUND, VECTOR, WRITE};
+use crate::syntax::Program;
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Value,
     condcodes::{FloatCC as F, IntCC as I},
@@ -72,7 +73,7 @@ pub struct Counts {
 // The pointer never leaves its owning plan.
 pub struct Kernel {
     indexed: Option<parallel::Indexed>,
-    parallel_map: bool,
+    map_weight: usize,
     module: Option<JITModule>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     unwind: unwind::Table,
@@ -111,18 +112,21 @@ impl Kernel {
             run.map_len = length.unwrap_or(usize::MAX);
         }
         let data = std::ptr::from_mut(&mut run).cast();
+        let weight = self
+            .indexed
+            .as_ref()
+            .filter(|_| length.is_some())
+            .map_or(self.map_weight, |p| p.weight);
         unsafe {
-            let condition = if (self.parallel_map || length.is_some())
-                && run.threads > 1
-                && run.map_len >= 1 << 20
-            {
-                run.chunks(self.entry, self.indexed.as_ref(), slots.len());
-                run.condition
-            } else if let Some(math) = math {
-                math.run(self.entry, data, helper)
-            } else {
-                (self.entry)(data)
-            };
+            let condition =
+                if parallel::partitions(run.map_len.saturating_mul(weight), run.threads) > 1 {
+                    run.chunks(self.entry, self.indexed.as_ref(), slots.len(), weight);
+                    run.condition
+                } else if let Some(math) = math {
+                    math.run(self.entry, data, helper)
+                } else {
+                    (self.entry)(data)
+                };
             if condition != extendr_ffi::R_NilValue {
                 return Err(extendr_api::Robj::from_sexp(condition));
             }
@@ -160,6 +164,7 @@ pub fn compile(
     single_use: bool,
     arithmetic: Arithmetic,
 ) -> Option<Kernel> {
+    let body = &program.body;
     // Check the IR we emit once in production. In debug builds also
     // verify Cranelift's internal transformations after each pass.
     let verify_passes = if cfg!(debug_assertions) {
@@ -190,33 +195,48 @@ pub fn compile(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let run = b.block_params(entry)[0];
-    let mut emitter = Emitter::new(&mut b, run, check, &program.roles, slots, access);
+    let base = b
+        .ins()
+        .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
+    let mut emitter = Emitter::new(
+        &mut b,
+        [run, base],
+        check,
+        &program.roles,
+        slots,
+        access,
+        &mut module,
+    );
     emitter.arithmetic = arithmetic;
     emitter.inlined = inlined;
     if single_use {
-        emitter.compact_updates = emitter.small_update(&program.body, slots);
-        emitter.estimate_visits(&program.body, 1, None, &mut Vec::new());
+        emitter.compact_updates = emitter.small_update(body, slots);
+        emitter.estimate_visits(body, 1, None, &mut Vec::new());
     }
     if program.helper.is_some() {
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
-    let indexed = parallel::Indexed::inspect(&program.body, arithmetic, slots);
+    let indexed = parallel::Indexed::inspect(body, arithmetic, slots);
     emitter.split_range = indexed.is_some();
     let output_kind = if access.is_empty() {
-        emitter.statement(&program.body, None)?;
+        emitter.statement(body, None)?;
         None
     } else {
-        Some(emitter.map(&program.body, access)?)
+        Some(emitter.map(body, access)?)
     };
-    let parallel_map = emitter.parallel_map;
+    let map_weight = emitter.map_weight;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
     let unrolled = emitter.unrolled;
+    let mut stores = std::mem::take(&mut emitter.stores);
     emitter.finish();
     b.seal_all_blocks();
     b.finalize(module.target_config());
     let mut finalize = || {
+        for (func, body) in &mut stores {
+            define(&mut module, *func, body)?;
+        }
         define(&mut module, id, &mut ctx)?;
         let poll_ctx = if has_loops {
             Some(interrupt::define(&mut module, poll)?)
@@ -225,7 +245,9 @@ pub fn compile(
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            let functions = std::iter::once((id, &ctx)).chain(poll_ctx.as_ref().map(|c| (poll, c)));
+            let functions = std::iter::once((id, &ctx))
+                .chain(poll_ctx.as_ref().map(|c| (poll, c)))
+                .chain(stores.iter().map(|(id, body)| (*id, body)));
             unwind::finalize(&mut module, functions)
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -242,7 +264,7 @@ pub fn compile(
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     Some(Kernel {
         indexed,
-        parallel_map,
+        map_weight,
         module: Some(module),
         #[cfg(all(windows, target_arch = "x86_64"))]
         unwind: _unwind,
@@ -318,7 +340,9 @@ impl Number {
 }
 
 struct Emitter<'a, 'b> {
-    parallel_map: bool,
+    module: &'a mut JITModule,
+    stores: Vec<(cranelift_module::FuncId, cranelift_codegen::Context)>,
+    map_weight: usize,
     map_start: Option<Value>,
     split_range: bool,
     arithmetic: Arithmetic,
@@ -368,27 +392,26 @@ fn field(i: usize, offset: usize) -> i32 {
     (i * size_of::<Slot>() + offset) as i32
 }
 
-fn size_offset(op: &str) -> Option<usize> {
-    Some(match op {
-        "length" => offset_of!(Slot, len),
-        "nrow" => offset_of!(Slot, rows),
-        "ncol" => offset_of!(Slot, cols),
-        _ => return None,
-    })
+impl crate::ir::Dimension {
+    fn offset(self) -> usize {
+        match self {
+            Self::Length => offset_of!(Slot, len),
+            Self::Rows => offset_of!(Slot, rows),
+            Self::Columns => offset_of!(Slot, cols),
+        }
+    }
 }
 
 impl<'a, 'b> Emitter<'a, 'b> {
     fn new(
         b: &'a mut FunctionBuilder<'b>,
-        run: Value,
+        [run, base]: [Value; 2],
         check: FuncRef,
         roles: &[u8],
         slots: &'a [Slot],
         access: &[Access],
+        module: &'a mut JITModule,
     ) -> Self {
-        let base = b
-            .ins()
-            .load(I64, LAYOUT, run, offset_of!(Run, slots) as i32);
         let bail = b.create_block();
         b.set_cold_block(bail);
         let zero = b.ins().iconst(I32, 0);
@@ -427,7 +450,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
         Self {
             b,
-            parallel_map: false,
+            module,
+            stores: Vec::new(),
+            map_weight: 0,
             map_start: None,
             split_range: false,
             arithmetic: Arithmetic::default(),
@@ -767,11 +792,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
         }
     }
 
-    fn predicate(&mut self, op: &str, arg: &Expr) -> Option<Number> {
+    fn predicate(&mut self, op: &Op, arg: &Expr) -> Option<Number> {
         let Number(x, kind) = self.expr_value(arg, true)?;
         let test = match op {
-            "is.na" => self.missing(Number(x, kind)),
-            "is.nan" if kind == DOUBLE => {
+            Op::IsNa => self.missing(Number(x, kind)),
+            Op::IsNan if kind == DOUBLE => {
                 let mut sig =
                     cranelift_codegen::ir::Signature::new(self.b.func.signature.call_conv);
                 sig.params.push(AbiParam::new(F64));
@@ -785,17 +810,17 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let flag = self.b.inst_results(call)[0];
                 self.b.ins().icmp_imm_s(I::NotEqual, flag, 0)
             }
-            "is.nan" | "is.infinite" if kind != DOUBLE => {
+            Op::IsNan | Op::Infinite if kind != DOUBLE => {
                 return Some(Number(self.b.ins().f64const(0.), LOGICAL));
             }
-            "is.finite" if kind != DOUBLE => {
+            Op::Finite if kind != DOUBLE => {
                 let missing = self.missing(Number(x, kind));
                 self.b.ins().icmp_imm_s(I::Equal, missing, 0)
             }
-            "is.finite" | "is.infinite" => {
+            Op::Finite | Op::Infinite => {
                 let inf = self.b.ins().f64const(f64::INFINITY);
                 let magnitude = self.b.ins().fabs(x);
-                let cc = if op == "is.finite" {
+                let cc = if *op == Op::Finite {
                     F::LessThan
                 } else {
                     F::Equal
@@ -814,9 +839,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
         match x {
             Expr::Element(id, _) | Expr::Scalar(id) =>
                 self.locals[*id].kind == DOUBLE && self.locals[*id].buffer.is_some(),
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*") => {
+            Expr::Binary(op, a, b) if matches!(*op, Op::Add | Op::Sub | Op::Mul) => {
                 [(a, b), (b, a)].iter().any(|(value, constant)| {
-                    matches!(constant.as_ref(), Expr::Literal(n, _) if n.is_finite() && (op != "*" || *n != 0.))
+                    matches!(constant.as_ref(), Expr::Literal(n, _) if n.is_finite() && (*op != Op::Mul || *n != 0.))
                         && self.propagates(value)
                 })
             }
@@ -826,13 +851,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn map_value(&mut self, x: &Expr) -> Option<Number> {
         if let Expr::Binary(op, a, b) = x {
-            let inline = [arithmetic::multiply(a), arithmetic::multiply(b)];
+            let inline = [crate::ir::multiply(a), crate::ir::multiply(b)];
             let a = self.map_value(a)?.0;
             let b = self.map_value(b)?.0;
-            let value = match op.as_str() {
-                "+" => self.sum(a, b, false, inline),
-                "-" => self.sum(a, b, true, inline),
-                "*" => self.b.ins().fmul(a, b),
+            let value = match *op {
+                Op::Add => self.sum(a, b, false, inline),
+                Op::Sub => self.sum(a, b, true, inline),
+                Op::Mul => self.b.ins().fmul(a, b),
                 _ => return None,
             };
             Some(Number(value, DOUBLE))
@@ -873,12 +898,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.read(*id);
                 if self.locals[*id].buffer.is_none() {
                     // Scalar calls, including helpers inlined in explicit loops.
-                    return (op == "length").then(|| {
+                    return (*op == crate::ir::Dimension::Length).then(|| {
                         let one = self.b.ins().f64const(1.);
                         Number(self.broadcast(one), INTEGER)
                     });
                 }
-                let offset = size_offset(op)?;
+                let offset = op.offset();
                 let n = self.size(*id, offset);
                 let value = self.b.ins().fcvt_from_sint(F64, n);
                 Number(self.broadcast(value), INTEGER)
@@ -899,30 +924,30 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
                 number
             }
-            Expr::Call(target, args) if simd::square(target, args).is_some() => {
+            Expr::Call(target, args) if crate::ir::square(target, args).is_some() => {
                 // Base R_pow(x, 2) multiplies the base by itself.
-                let base = self.expr(simd::square(target, args)?)?;
-                self.binary("*", Number(base.0, DOUBLE), base)?
+                let base = self.expr(crate::ir::square(target, args)?)?;
+                self.binary(&Op::Mul, Number(base.0, DOUBLE), base)?
             }
             Expr::Call(target, args) if self.lane_mask.is_none() => self.call(target, args)?,
             Expr::Call(..) => return None,
             Expr::Stat(call) => self.stat(call)?,
             Expr::Helper(id, args) => self.helper(*id, args, allow_missing)?,
-            Expr::Unary(op, arg) if op.starts_with("is.") => self.predicate(op, arg)?,
+            Expr::Unary(op, arg) if op.predicate() => self.predicate(op, arg)?,
             Expr::Unary(op, arg) => {
                 let Number(x, kind) = self.expr(arg)?;
-                let k = kind.max(INTEGER);
-                match op.as_str() {
-                    "+" => Number(x, k),
-                    "abs" => {
+                let k = op.result(kind, kind);
+                match *op {
+                    Op::Add => Number(x, k),
+                    Op::Abs => {
                         let v = self.b.ins().fabs(x);
                         self.checked(v, k)
                     }
-                    "-" => {
+                    Op::Sub => {
                         let v = self.b.ins().fneg(x);
                         self.checked(v, k)
                     }
-                    "!" => {
+                    Op::Not => {
                         let zero = self.b.ins().f64const(0.0);
                         let zero = self.broadcast(zero);
                         self.check_lanes(x);
@@ -932,19 +957,19 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     _ => return None,
                 }
             }
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/") => {
+            Expr::Binary(op, a, b) if op.arithmetic() => {
                 let lhs = self.arithmetic_operand(a)?;
                 let rhs = self.arithmetic_operand(b)?;
                 self.infix(
                     op,
                     lhs,
                     rhs,
-                    [arithmetic::multiply(a), arithmetic::multiply(b)],
+                    [crate::ir::multiply(a), crate::ir::multiply(b)],
                 )?
             }
             Expr::Binary(op, a, b) => {
                 let lhs = self.expr(a)?;
-                if op == "&&" || op == "||" {
+                if op.lazy() {
                     return self.short_circuit(op, lhs, b);
                 }
                 let rhs = self.expr(b)?;
@@ -967,14 +992,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.guard(valid);
     }
 
-    fn short_circuit(&mut self, op: &str, lhs: Number, rhs: &Expr) -> Option<Number> {
+    fn short_circuit(&mut self, op: &Op, lhs: Number, rhs: &Expr) -> Option<Number> {
         let more = self.b.create_block();
         let done = self.b.create_block();
         let answer = self.b.declare_var(F64);
         let test = self.truth(lhs.0);
         let value = self.logical(test);
         self.b.def_var(answer, value.0);
-        let (yes, no) = if op == "&&" {
+        let (yes, no) = if *op == Op::AndThen {
             (more, done)
         } else {
             (done, more)
@@ -990,26 +1015,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(Number(self.b.use_var(answer), LOGICAL))
     }
 
-    fn binary(&mut self, op: &str, a: Number, b: Number) -> Option<Number> {
+    fn binary(&mut self, op: &Op, a: Number, b: Number) -> Option<Number> {
         self.infix(op, a, b, [false; 2])
     }
 
-    fn infix(&mut self, op: &str, a: Number, b: Number, inline: [bool; 2]) -> Option<Number> {
+    fn infix(&mut self, op: &Op, a: Number, b: Number, inline: [bool; 2]) -> Option<Number> {
         let (x, y) = (a.0, b.0);
-        let kind = if op == "/" {
-            DOUBLE
-        } else {
-            a.1.max(b.1).max(INTEGER)
-        };
+        let kind = op.result(a.1, b.1);
         let value = match op {
-            "+" if kind == DOUBLE => self.sum(x, y, false, inline),
-            "-" if kind == DOUBLE => self.sum(x, y, true, inline),
-            "+" => self.b.ins().fadd(x, y),
-            "-" => self.b.ins().fsub(x, y),
-            "*" => self.b.ins().fmul(x, y),
-            "/" => self.b.ins().fdiv(x, y),
-            "min" | "max" => {
-                let cc = if op == "min" {
+            Op::Add if kind == DOUBLE => self.sum(x, y, false, inline),
+            Op::Sub if kind == DOUBLE => self.sum(x, y, true, inline),
+            Op::Add => self.b.ins().fadd(x, y),
+            Op::Sub => self.b.ins().fsub(x, y),
+            Op::Mul => self.b.ins().fmul(x, y),
+            Op::Div => self.b.ins().fdiv(x, y),
+            Op::Min | Op::Max => {
+                let cc = if *op == Op::Min {
                     F::LessThan
                 } else {
                     F::GreaterThan
@@ -1023,24 +1044,24 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     self.b.ins().select(use_second, y, x)
                 }
             }
-            "&" | "|" | "xor" => {
+            Op::And | Op::Or | Op::Xor => {
                 let x = self.truth(x);
                 let y = self.truth(y);
                 let test = match op {
-                    "&" => self.b.ins().band(x, y),
-                    "|" => self.b.ins().bor(x, y),
+                    Op::And => self.b.ins().band(x, y),
+                    Op::Or => self.b.ins().bor(x, y),
                     _ => self.b.ins().bxor(x, y),
                 };
                 return Some(self.logical(test));
             }
             _ => {
                 let cc = match op {
-                    "<" => F::LessThan,
-                    "<=" => F::LessThanOrEqual,
-                    ">" => F::GreaterThan,
-                    ">=" => F::GreaterThanOrEqual,
-                    "==" => F::Equal,
-                    "!=" => F::NotEqual,
+                    Op::Lt => F::LessThan,
+                    Op::Le => F::LessThanOrEqual,
+                    Op::Gt => F::GreaterThan,
+                    Op::Ge => F::GreaterThanOrEqual,
+                    Op::Eq => F::Equal,
+                    Op::Ne => F::NotEqual,
                     _ => return None,
                 };
                 // A comparison discards the NaN that would otherwise
@@ -1062,7 +1083,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
             if kind != UNBOUND && kind != rhs.1 {
                 return None;
             }
-            if rhs.1 == INTEGER {
+            if self.b.func.dfg.value_type(rhs.0).is_vector() {
+                self.locals[id].scalar = self.b.declare_var(self.b.func.dfg.value_type(rhs.0));
+            } else if rhs.1 == INTEGER {
                 let v = self.b.ins().fcvt_to_sint_sat(I64, rhs.0);
                 return self.assign_integer(id, v);
             }
@@ -1093,7 +1116,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     fn update(&mut self, id: usize, at: &[Expr], expr: &Expr) -> Option<bool> {
         if self.locals[id].kind == DOUBLE
             && let Expr::Binary(op, left, right) = expr
-            && matches!(op.as_str(), "+" | "-" | "*" | "/")
+            && op.arithmetic()
             && let Expr::Element(source, indices) = left.as_ref()
             && *source == id
             && at.len() == indices.len()
@@ -1105,7 +1128,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let addr = self.address(id, at)?;
             let lhs = self.load_element(id, addr);
             let rhs = self.arithmetic_operand(right)?;
-            let result = self.infix(op, lhs, rhs, [false, arithmetic::multiply(right)])?;
+            let result = self.infix(op, lhs, rhs, [false, crate::ir::multiply(right)])?;
             self.store(addr, DOUBLE, result.0);
             self.write(id);
             return Some(true);
