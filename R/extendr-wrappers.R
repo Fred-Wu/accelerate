@@ -7,6 +7,8 @@ NULL
 
 rcpp_providers <- function() .Call(wrap__rcpp_providers)
 
+closure_pointer <- function(f) .Call(wrap__closure_pointer, f)
+
 user_target <- function(ptr, arity) .Call(wrap__user_target, ptr, arity)
 
 native_matches <- function(frame, parameters, functions) .Call(wrap__native_matches, frame, parameters, functions)

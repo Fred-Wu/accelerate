@@ -33,6 +33,8 @@ accelerate <- function(f, native = NULL) {
         body(f) <- rewritten
         attrs$srcref <- NULL
         attributes(f) <- attrs
+        # Keep dispatch for functions that already have an application class.
+        if (!is.object(f)) f <- new_accelerate(f)
     }
     # Keep ordinary calls in their original frame. R's byte compiler
     # preserves promises, function lookup and non-local control flow.

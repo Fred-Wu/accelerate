@@ -1,8 +1,12 @@
 \name{accelerate}
 \alias{accelerate}
+\alias{accelerate-class}
+\alias{show,accelerate-method}
+\alias{print.accelerate}
 \title{Compile numerical loops and element-wise R functions}
 \usage{
 accelerate(f, native = NULL)
+\method{print}{accelerate}(x, ...)
 }
 \arguments{
   \item{f}{An R function, a literal \code{for} loop, or a braced block
@@ -12,6 +16,8 @@ accelerate(f, native = NULL)
   \code{test_fun} to \code{cpp_fun} for this loop or returned function.
   A provider's exports can reside in the calling environment or the
   provider's defining environment.}
+  \item{x}{An accelerated function.}
+  \item{...}{Additional arguments to \code{print()}, ignored.}
 }
 \value{
 A standalone \code{for} loop runs immediately and returns invisible
@@ -23,6 +29,14 @@ For a function input, the result is a function with the same argument
 names. Mapped function arguments get
 new defaults. Other mappings are held in a private environment with the
 original enclosing environment as its parent. The input function is unchanged.
+An ordinary function with a rewritten body becomes an
+\code{accelerate} object, a subclass of \code{function}.
+By default it displays its signature and a compact
+\code{.accelerate} call with the function's address in the current R
+process and its argument names. The address identifies the R function,
+which can use several compiled kernels. The call is for display only.
+Functions with existing application classes retain their own dispatch.
+The print method returns the function invisibly.
 }
 \description{
 Compiles supported loops and scalar, vector and matrix expressions using
@@ -35,6 +49,14 @@ storage types and input access patterns. Later calls can reuse that
 machine code with different values, lengths and matrix dimensions.
 }
 \details{
+Type the name of a returned function to display it. With
+\code{options(accelerate.showPlan = TRUE)}, the same function displays
+its rewritten R body, including dispatchers, plan pointers and fallback
+expressions. Set \code{options(accelerate.showPlan = FALSE)} to restore
+the compact display. The option takes effect immediately for existing
+functions and leaves execution unchanged. An explicit \code{print()}
+uses the same class display as the console.
+
 The compiler recognizes statement-level \code{for}, \code{while} and
 \code{repeat} loops, including nested loops, branches, \code{break} and
 \code{next}. The compiler supports \code{for (v in x)} over plain numeric

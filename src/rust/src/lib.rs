@@ -212,6 +212,20 @@ fn rcpp_providers() -> List {
     native_registry::rcpp()
 }
 
+// Keep the closure alive for as long as R formats its address. The pointer
+// borrows the closure and has no finalizer or callable native entry point.
+#[extendr]
+fn closure_pointer(f: Function) -> Robj {
+    unsafe {
+        let addr = f.get();
+        Robj::from_sexp(extendr_ffi::R_MakeExternalPtr(
+            addr.cast(),
+            extendr_ffi::R_NilValue,
+            addr,
+        ))
+    }
+}
+
 #[extendr]
 fn user_target(ptr: Robj, arity: i32) -> Robj {
     native_registry::scalar(&ptr, arity)
@@ -507,6 +521,7 @@ fn stats(ptr: Robj) -> Robj {
 extendr_module! {
     mod accelerate_native;
     fn rcpp_providers;
+    fn closure_pointer;
     fn user_target;
     fn native_matches;
     fn plan;
