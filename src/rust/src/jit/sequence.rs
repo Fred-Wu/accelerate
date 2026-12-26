@@ -388,13 +388,21 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
-    // Fusing a product into a sum can add or remove an iteration.
-    // Keep sequence operands in R's evaluation order in every mode.
-    pub(super) fn sequence_value(&mut self, expr: &Expr) -> Option<Number> {
+    // A fused operation can change a bound or select a different cell.
+    // Its dependency check must see the same subscript as the bound itself.
+    fn with_sequence_arithmetic<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
         let mode = std::mem::replace(&mut self.arithmetic, super::Arithmetic::Strict);
-        let result = self.expr(expr);
+        let result = emit(self);
         self.arithmetic = mode;
         result
+    }
+
+    pub(super) fn sequence_value(&mut self, expr: &Expr) -> Option<Number> {
+        self.with_sequence_arithmetic(|this| this.expr(expr))
+    }
+
+    pub(super) fn sequence_index(&mut self, id: usize, at: &[Expr]) -> Option<Value> {
+        self.with_sequence_arithmetic(|this| this.element_index(id, at))
     }
 
     pub(super) fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {

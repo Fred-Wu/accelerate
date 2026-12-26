@@ -261,7 +261,8 @@ impl Emitter<'_, '_> {
             // A conflicting count must be re-evaluated by the original
             // column loop. No group stores have executed at this point.
             for &(id, at) in &group.selectors.0 {
-                let address = self.address(id, at)?;
+                let index = self.sequence_index(id, at)?;
+                let address = self.element_address(id, index);
                 let bytes = self.b.ins().isub(address, out);
                 let cell = self.b.ins().ushr_imm_s(bytes, 3);
                 let before = self.b.ins().icmp(I::UnsignedLessThan, cell, start);

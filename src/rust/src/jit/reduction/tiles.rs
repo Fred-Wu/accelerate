@@ -187,7 +187,7 @@ impl Emitter<'_, '_> {
             };
             for &(slot, at) in &plan.selectors.0 {
                 if slot == id {
-                    let pos = self.element_index(id, at)?;
+                    let pos = self.sequence_index(id, at)?;
                     let offset = self.b.ins().isub(pos, base);
                     let clear = self
                         .b

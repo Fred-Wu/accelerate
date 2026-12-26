@@ -19,7 +19,7 @@ impl Selectors<'_> {
             if id != dst {
                 continue;
             }
-            let pos = e.element_index(id, at)?;
+            let pos = e.sequence_index(id, at)?;
             let pitch = e.dim(id, offset_of!(Slot, rows));
             e.guard(pitch);
             let row = e.b.ins().urem(pos, pitch);

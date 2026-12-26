@@ -499,4 +499,66 @@ local({
     }
     x <- c(1e16, 1, -1e16, 1, numeric(31L))
     stopifnot(same(accelerate(scan)(x), scan(x)))
+
+    # (2^27 + 1)^2 rounds to 2^54 + 2^28 before subtraction in R.
+    # Fusing the subtraction leaves 1 instead of 0 and makes the bound
+    # appear to live outside the region that the loop overwrites.
+    group <- function(out, x, a, b) {
+        for (j in seq_len(4L)) {
+            s <- 0
+            for (i in seq_len(out[1 + 4 * (a * a - b)])) s <- s + x[i, j]
+            out[j] <- s * 2
+        }
+        list(out, s, i, j)
+    }
+    tile <- function(out, x, a, b) {
+        for (j in seq_len(4L))
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, 1 + 4 * (a * a - b)])) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+        list(out, s, i, j, k)
+    }
+    extra <- function(out, x, a, b) {
+        for (j in seq_len(4L)) {
+            for (k in seq_len(4L)) {
+                s <- 0
+                for (i in seq_len(out[1L, 5 + (a * a - b)])) s <- s + x[i, k] * x[i, j]
+                out[k, j] <- s
+            }
+            t <- 0
+            for (r in seq_len(4L)) t <- t + x[r, j]
+            out[j, 5L] <- t
+        }
+        list(out, s, t, i, j, k, r)
+    }
+    panel <- function(out, x, a, b) {
+        for (j in seq_len(4L))
+            for (i in seq_len(out[1L, 1 + 4 * (a * a - b)])) out[i, j] <- out[i, j] + x[i]
+        list(out, i, j)
+    }
+
+    check_bound <- function(f, out, x, counter = NULL) {
+        for (mode in c("strict", "ordered", "relaxed")) {
+            options(accelerate.numeric.mode = mode)
+            g <- accelerate(f)
+            for (overlap in c(FALSE, TRUE, FALSE)) {
+                a <- if (overlap) 2^27 + 1 else 1
+                b <- if (overlap) 2^54 + 2^28 else 0
+                expected <- f(out, x, a, b)
+                before <- stats(g)
+                stopifnot(same(g(out, x, a, b), expected))
+                delta <- stats(g) - before
+                stopifnot(delta["runs"] == 1, delta["retries"] == 0)
+                if (!is.null(counter))
+                    stopifnot(delta[counter] == as.integer(paired && !overlap))
+            }
+            stopifnot(stats(g)["kernels"] == 1)
+        }
+    }
+    check_bound(group, c(1, 0, 0, 0, 2), matrix(1, 2L, 4L))
+    check_bound(tile, matrix(1, 4L, 5L), matrix(2, 4L, 4L), "reduction_tiles")
+    check_bound(extra, matrix(2, 4L, 6L), matrix(1, 4L, 4L), "reduction_tiles")
+    check_bound(panel, matrix(3, 8L, 5L), rep(1, 8L), "update_panels")
 })
