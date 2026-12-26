@@ -761,6 +761,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(v)
     }
 
+    fn scratch_slot(&self, id: usize) -> bool {
+        id < 64 && self.scratch_slots & (1 << id) != 0
+    }
+
     fn subscript(&mut self, expr: &Expr, id: usize, offset: usize) -> Option<Value> {
         if let Some(proven) = self.proven_offset(expr, id, offset) {
             return Some(proven);
@@ -783,7 +787,13 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let value = if self.integer_expr(expr) {
                     self.integer_value(expr)?
                 } else {
-                    let n = self.expr(expr)?;
+                    // Logical coordinates include the original sequence
+                    // endpoints. Their rounding must match the traversal.
+                    let n = if self.scratch_slot(id) {
+                        self.sequence_value(expr)?
+                    } else {
+                        self.expr(expr)?
+                    };
                     self.exact_integer(n)?
                 };
                 self.b.ins().iadd_imm_s(value, -1)
@@ -1221,7 +1231,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let Expr::Size(_, id) = *expr else {
             return self.statement(body, targets);
         };
-        if id >= 64 || self.scratch_slots & (1 << id) == 0 {
+        if !self.scratch_slot(id) {
             return self.statement(body, targets);
         }
         let mut sig = cranelift_codegen::ir::Signature::new(self.b.func.signature.call_conv);

@@ -501,10 +501,20 @@ local({
         }
         list(a, v, k)
     }
+    rounded_origin <- function(a, x) {
+        for (i in ((134217729 * 134217727 - 18014398509481984) + 1):32L) {
+            s <- 0
+            for (k in 1:40) s <- s + x[k, i]
+            a[33L - i] <- s / 2
+        }
+        list(a, i, k, s)
+    }
     a <- numeric(3L)
     x <- c(1, 2, 3)
     for (mode in c("ordered", "relaxed", "strict")) {
         options(accelerate.numeric.mode = mode)
+        h <- verify(rounded_origin, list(numeric(32L), matrix(1, 40L, 32L)))
+        stopifnot(stats(h)["scratch_bytes"] == 32 * 8)
         h <- verify(rounded_count, list(a, x, 4))
         for (d in c(0, 1, 4)) {
             before <- stats(h)
