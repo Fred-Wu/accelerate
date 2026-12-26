@@ -216,7 +216,7 @@ impl Emitter<'_, '_> {
         } else {
             (first, last)
         };
-        let (before, after) = if reverse { (">", "<") } else { ("<", ">") };
+        let before = if reverse { ">" } else { "<" };
         let mut normal = store;
         if expanding {
             if !same_bound(first, left) || !fixed(first) {
@@ -226,10 +226,12 @@ impl Emitter<'_, '_> {
                 let (Expr::Scalar(a), Expr::Scalar(b)) = (&**a, &**b) else {
                     return None;
                 };
+                // The inner counter approaches the outer one from a
+                // known side. The opposite inclusive test means equality.
+                let (lo, hi) = if reverse { (j, k) } else { (k, j) };
                 let (regular, diagonal) = match (op.as_str(), *a, *b) {
-                    (op, r, c) if (r, c) == (k, j) && (op == before || op == "!=") => (yes, no),
-                    (op, c, r) if (r, c) == (k, j) && (op == after || op == "!=") => (yes, no),
-                    ("==", r, c) if (r, c) == (k, j) || (c, r) == (k, j) => (no, yes),
+                    ("<" | "!=", x, y) | (">" | "!=", y, x) if (x, y) == (lo, hi) => (yes, no),
+                    (">=" | "==", x, y) | ("<=" | "==", y, x) if (x, y) == (lo, hi) => (no, yes),
                     _ => return None,
                 };
                 let [save] = statements(regular) else {
@@ -237,9 +239,16 @@ impl Emitter<'_, '_> {
                 };
                 normal = save;
                 let (diag, guards) = statements(diagonal).split_last()?;
-                if !guards.iter().all(|v| exit(v, s))
-                    || !matches!(diag, Stmt::Set(id, at, rhs) if *id == dst
-                        && (cell(at, j, j) || output(at, k)) && local_value(rhs, s))
+                let Stmt::Set(id, at, rhs) = diag else {
+                    return None;
+                };
+                if *id != dst
+                    || at.len() != 2
+                    || !at
+                        .iter()
+                        .all(|v| matches!(v, Expr::Scalar(id) if *id == j || *id == k))
+                    || !local_value(rhs, s)
+                    || !guards.iter().all(|v| exit(v, s))
                 {
                     return None;
                 }

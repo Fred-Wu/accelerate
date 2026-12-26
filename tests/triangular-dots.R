@@ -34,7 +34,8 @@ local({
             for (k in 1L:j) {
                 s <- a[j, k]
                 if (k > 1L) for (i in 1L:(k - 1L)) s <- s - a[j, i] * a[k, i]
-                if (j == k) a[j, j] <- sqrt(s) else a[j, k] <- s / a[k, k]
+                # Within 1:j the inclusive comparison selects only k == j.
+                if (k >= j) a[k, k] <- sqrt(s) else a[j, k] <- s / a[k, k]
             }
             if (j < n) for (i in (j + 1L):n) a[j, i] <- 0
         }
@@ -130,7 +131,7 @@ local({
             for (k in n:j) {
                 s <- a[k, j]
                 if (k < n) for (i in n:(k + 1L)) s <- s - a[i, k] * a[i, j]
-                if (k > j) a[k, j] <- s / a[k, k] else a[j, j] <- sqrt(s)
+                if (k <= j) a[j, k] <- sqrt(s) else a[k, j] <- s / a[k, k]
             }
             if (j > 1L) for (i in (j - 1L):1L) a[i, j] <- 0
         }
