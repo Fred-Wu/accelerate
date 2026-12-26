@@ -1,11 +1,11 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
-use super::super::{Sequence, cell, statements};
 use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, Passes, Product, SUB, SYMMETRIC, Stmt,
     TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
 };
-use crate::jit::{DOUBLE, INTEGER, UNBOUND, bounds::split_shift};
+use crate::ir::{Op, Sequence, cell, statements};
+use crate::jit::{DOUBLE, UNBOUND, bounds::split_shift};
 
 pub(in crate::jit) struct Nest<'a> {
     product: Product,
@@ -14,19 +14,6 @@ pub(in crate::jit) struct Nest<'a> {
     order: [usize; 3],
     acc: Option<usize>,
     prefix: &'a [Stmt],
-}
-
-pub(super) fn factor(x: &Expr, a: usize, b: usize, transpose: usize) -> Option<(usize, usize)> {
-    let Expr::Element(id, at) = x else {
-        return None;
-    };
-    if cell(at, a, b) {
-        Some((*id, 0))
-    } else if cell(at, b, a) {
-        Some((*id, transpose))
-    } else {
-        None
-    }
 }
 
 impl Emitter<'_, '_> {
@@ -46,34 +33,37 @@ impl Emitter<'_, '_> {
         let [Stmt::For(mid, middle, body)] = statements(body) else {
             return None;
         };
-        let (inner, store, init, copies, prefix) = match statements(body) {
-            [prefix @ .., step @ Stmt::For(_, _, inner)] if prefix.len() <= 1 => {
-                let [store] = statements(inner) else {
+        let region = statements(body);
+        let (last, end, expr, dst, at, init, mirror, prefix) =
+            if let Some(r) = crate::ir::Reduction::read(region) {
+                if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
+                    return None;
+                }
+                let (dst, at, mirror) = r.store()?;
+                (
+                    r.counter,
+                    r.sequence,
+                    r.update,
+                    dst,
+                    at,
+                    Some((r.acc, r.seed)),
+                    mirror,
+                    &[][..],
+                )
+            } else {
+                let [prefix @ .., Stmt::For(last, end, inner)] = region else {
                     return None;
                 };
-                (step, store, None, &[][..], prefix)
-            }
-            [
-                Stmt::Set(acc, at, init),
-                step @ Stmt::For(..),
-                store,
-                rest @ ..,
-            ] if at.is_empty() && matches!(self.locals[*acc].kind, UNBOUND | DOUBLE) => {
-                (step, store, Some((*acc, init)), rest, &[][..])
-            }
-            _ => return None,
-        };
-        let Stmt::For(last, end, update) = inner else {
+                let Stmt::Set(dst, at, expr) = crate::ir::single(inner) else {
+                    return None;
+                };
+                (*last, end, expr, *dst, at.as_slice(), None, false, prefix)
+            };
+        let [Expr::Scalar(i), Expr::Scalar(j)] = at else {
             return None;
         };
-        let Stmt::Set(dst, at, rhs) = store else {
-            return None;
-        };
-        let [Expr::Scalar(i), Expr::Scalar(j)] = at.as_slice() else {
-            return None;
-        };
-        let (i, j, dst) = (*i, *j, *dst);
-        let loops = [(outer, seq), (*mid, middle), (*last, end)];
+        let (i, j) = (*i, *j);
+        let loops = [(outer, seq), (*mid, middle), (last, end)];
         let k = loops.iter().find(|(id, _)| *id != i && *id != j)?.0;
         if i == j
             || self.locals[dst].kind != DOUBLE
@@ -104,7 +94,7 @@ impl Emitter<'_, '_> {
             None => None,
             Some((_, Expr::Element(t, p))) if *t == dst && cell(p, i, j) => None,
             Some((_, Expr::Literal(seed, DOUBLE))) => Some(*seed),
-            Some((_, Expr::Unary(op, x))) if op == "-" => {
+            Some((_, Expr::Unary(op, x))) if *op == Op::Sub => {
                 let Expr::Literal(seed, DOUBLE) = x.as_ref() else {
                     return None;
                 };
@@ -113,76 +103,28 @@ impl Emitter<'_, '_> {
             _ => return None,
         };
         let acc = init.map(|x| x.0);
-        let expr = if let Some(s) = acc {
-            let [Stmt::Set(t, pos, expr)] = statements(update) else {
-                return None;
-            };
-            if k != *last || s != *t || !pos.is_empty() || !matches!(rhs,Expr::Scalar(r) if *r==s) {
-                return None;
-            }
-            expr
-        } else {
-            rhs
-        };
-        let Expr::Binary(op, a, b) = expr else {
+        if acc.is_some() && k != last {
             return None;
-        };
-        let prior = |x: &Expr| match x {
-            Expr::Scalar(t) => Some(*t) == acc,
-            Expr::Element(t, pos) => acc.is_none() && *t == dst && cell(pos, i, j),
-            _ => false,
-        };
-        let mut used = false;
-        let mut input = |x: &'a Expr| {
-            if let Some((id, value)) = saved
-                && matches!(x, Expr::Scalar(t) if *t == id)
-            {
-                used = true;
-                value
-            } else {
-                x
-            }
-        };
-        let mut product = |term: &'a Expr| {
-            let Expr::Binary(op, l, r) = term else {
-                return None;
-            };
-            if op != "*" {
-                return None;
-            }
-            let (l, r) = (input(l), input(r));
-            let factors =
-                |l, r| Some((factor(l, i, k, TRANSPOSE_X)?, factor(r, k, j, TRANSPOSE_Y)?));
-            factors(l, r).or_else(|| factors(r, l))
-        };
-        // A second product can share the same packed strips in reverse
-        // roles. Preserve both additions in their original evaluation order.
-        let mut flags = match op.as_str() {
-            "+" => 0,
-            "-" => SUB,
-            _ => return None,
-        };
-        let ((x, tx), (y, ty)) = if prior(a) {
-            product(b)?
-        } else if op == "+" && prior(b) {
-            product(a)?
+        }
+        let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
+        let contraction = crate::ir::Contraction::read(expr, id, target, [i, j, k], saved)?;
+        let (x, y) = (contraction.left.slot, contraction.right.slot);
+        if [x, y].iter().any(|&id| self.locals[id].kind != DOUBLE) {
+            return None;
+        }
+        let tx = if contraction.left.transposed {
+            TRANSPOSE_X
         } else {
-            let Expr::Binary(prev, seed, first) = a.as_ref() else {
-                return None;
-            };
-            if prev != op || !prior(seed) {
-                return None;
-            }
-            let terms @ ((x, tx), (y, ty)) = product(first)?;
-            let ((u, tu), (v, tv)) = product(b)?;
-            if u != y || v != x || (tu == 0) == (ty == 0) || (tv == 0) == (tx == 0) {
-                return None;
-            }
+            0
+        };
+        let ty = if contraction.right.transposed {
+            TRANSPOSE_Y
+        } else {
+            0
+        };
+        let mut flags = if contraction.subtract { SUB } else { 0 };
+        if contraction.symmetric {
             flags |= SYMMETRIC;
-            terms
-        };
-        if saved.is_some() && !used || [x, y].iter().any(|&id| self.locals[id].kind != DOUBLE) {
-            return None;
         }
         let integral = |x: &Expr| {
             self.integer_expr(x)
@@ -193,17 +135,11 @@ impl Emitter<'_, '_> {
             let (_, sequence) = loops.iter().find(|(name, _)| *name == id)?;
             match sequence {
                 Sequence::Count(to) => Some((None, to)),
-                Sequence::Range(from, to)
-                | Sequence::Seq {
-                    from, to, by: None, ..
-                } => Some((Some(from), to)),
-                // An explicit double step can leave the R counter double.
-                Sequence::Seq {
-                    from,
-                    to,
-                    by: Some(Expr::Literal(1., INTEGER)),
-                    ..
-                } if integral(from) && integral(to) => Some((Some(from), to)),
+                Sequence::Range(from, to) | Sequence::Seq { from, to, .. }
+                    if sequence.unit_step(false, integral) =>
+                {
+                    Some((Some(from), to))
+                }
                 _ => None,
             }
         };
@@ -229,27 +165,15 @@ impl Emitter<'_, '_> {
         if flags & (UPPER | LOWER) == 0 {
             // The general update planner leaves unit-stride inner products
             // to the dot traversal. Large rectangles can pack them here.
-            let dot = k == *last && tx != 0 && ty == 0;
+            let dot = k == last && tx != 0 && ty == 0;
             let window = [row, col, pass]
                 .iter()
                 .any(|(from, _)| !matches!(from, None | Some(Expr::Literal(1., _))));
-            if !copies.is_empty()
-                || (acc.is_none() && flags & SYMMETRIC == 0 && (window || (x != y && !dot)))
-            {
+            if mirror || (acc.is_none() && flags & SYMMETRIC == 0 && (window || (x != y && !dot))) {
                 return None;
             }
         }
-        if !copies.is_empty() {
-            let [Stmt::Set(t, pos, value)] = copies else {
-                return None;
-            };
-            if *t != dst
-                || !cell(pos, j, i)
-                || !(matches!(value,Expr::Scalar(s) if Some(*s)==acc)
-                    || matches!(value,Expr::Element(t,p) if *t==dst && cell(p,i,j)))
-            {
-                return None;
-            }
+        if mirror {
             flags |= MIRROR;
         }
         let axes = [(i, row.0, row.1), (j, col.0, col.1), (k, pass.0, pass.1)];

@@ -39,10 +39,7 @@ pub(in crate::jit) struct Tiles<'a> {
 
 impl Emitter<'_, '_> {
     pub(in crate::jit) fn tile_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Plan<'a>> {
-        let stmts = match body {
-            Stmt::Block(stmts) => stmts.as_slice(),
-            stmt => std::slice::from_ref(stmt),
-        };
+        let stmts = crate::ir::statements(body);
         let [
             Stmt::For(k, columns @ Sequence::Count(count), inner),
             rest @ ..,
@@ -53,7 +50,7 @@ impl Emitter<'_, '_> {
         // The tile covers the dot products only. An independent reduction
         // following the tile has its own extent and packing decision.
         let visits = self.visits_for(&stmts[0]).or(self.single_span);
-        if !super::super::range::worth_packing(visits, 2, 2) {
+        if !crate::ir::cost::worth_packing(visits, 2, 2) {
             return None;
         }
         let dots = self.reduction(*k, inner, Some(j))?;

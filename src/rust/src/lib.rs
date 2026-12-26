@@ -1,9 +1,10 @@
 mod closure;
 mod functions;
+mod ir;
 mod jit;
 mod native_registry;
 mod runtime;
-mod shape;
+use ir::shape;
 mod syntax;
 
 use extendr_api::prelude::*;
@@ -75,6 +76,8 @@ struct Cache {
     jammed_by_2: u64,
     jammed_by_4: u64,
     jammed_by_8: u64,
+    distributions: u64,
+    scratch_bytes: u64,
     calls: u64,
     inlined: u64,
     compile_seconds: f64,
@@ -194,6 +197,8 @@ impl Cache {
             self.jammed_by_2 += counts.jammed_by_2;
             self.jammed_by_4 += counts.jammed_by_4;
             self.jammed_by_8 += counts.jammed_by_8;
+            self.distributions += counts.distributions;
+            self.scratch_bytes += counts.scratch_bytes;
             if helper.is_some() {
                 self.inlined += counts.calls;
             } else {
@@ -437,8 +442,7 @@ fn seek(ptr: Robj, frame: Environment, start: i32, end: i32) -> Robj {
         return start.into();
     };
     let program = &plan.program;
-    let syntax::Stmt::For(index, syntax::Sequence::Count(syntax::Expr::Size(_, input)), _) =
-        &program.body
+    let ir::Stmt::For(index, ir::Sequence::Count(ir::Expr::Size(_, input)), _) = &program.body
     else {
         return start.into();
     };
@@ -501,6 +505,8 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_8 as f64,
             cache.workers as f64,
             cache.packed_panels as f64,
+            cache.distributions as f64,
+            cache.scratch_bytes as f64,
         ]);
     }
     let mut result = Robj::from(counts);

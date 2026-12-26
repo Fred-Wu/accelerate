@@ -4,6 +4,7 @@ use super::{
     Emitter, Expr, F64, I, I32, I64, INTEGER, InstBuilder, Local, LoopIndex, MEM, Slot, Stmt,
     UNBOUND, Value,
 };
+use crate::ir::Op;
 use std::mem::offset_of;
 
 impl Emitter<'_, '_> {
@@ -37,15 +38,7 @@ impl Emitter<'_, '_> {
 
     pub(super) fn condition(&mut self, expr: &Expr) -> Option<Value> {
         if let Expr::Binary(op, a, b) = expr
-            && let Some(cc) = match op.as_str() {
-                "==" => Some(I::Equal),
-                "!=" => Some(I::NotEqual),
-                "<" => Some(I::SignedLessThan),
-                "<=" => Some(I::SignedLessThanOrEqual),
-                ">" => Some(I::SignedGreaterThan),
-                ">=" => Some(I::SignedGreaterThanOrEqual),
-                _ => None,
-            }
+            && let Some(cc) = op.integer_cc()
             && self.integer_expr(a)
             && self.integer_expr(b)
         {
@@ -87,7 +80,7 @@ impl Emitter<'_, '_> {
             Expr::Scalar(i) => self.locals[*i].index.is_some() || self.locals[*i].kind == INTEGER,
             Expr::Element(i, _) => self.locals[*i].kind == INTEGER,
             Expr::Binary(op, a, b) => {
-                matches!(op.as_str(), "+" | "-" | "*")
+                matches!(*op, Op::Add | Op::Sub | Op::Mul)
                     && self.integer_expr(a)
                     && self.integer_expr(b)
             }
@@ -130,10 +123,10 @@ impl Emitter<'_, '_> {
             Expr::Binary(op, a, b) => {
                 let a = self.integer_value(a)?;
                 let b = self.integer_value(b)?;
-                let result = match op.as_str() {
-                    "+" => self.b.ins().iadd(a, b),
-                    "-" => self.b.ins().isub(a, b),
-                    "*" => self.b.ins().imul(a, b),
+                let result = match *op {
+                    Op::Add => self.b.ins().iadd(a, b),
+                    Op::Sub => self.b.ins().isub(a, b),
+                    Op::Mul => self.b.ins().imul(a, b),
                     _ => return None,
                 };
                 let abs = self.b.ins().iabs(result);
@@ -151,5 +144,19 @@ impl Emitter<'_, '_> {
         let valid = self.b.ins().icmp_imm_s(I::NotEqual, v, i32::MIN as i64);
         self.guard(valid);
         Some(v)
+    }
+}
+
+impl Op {
+    pub(super) fn integer_cc(self) -> Option<I> {
+        match self {
+            Op::Eq => Some(I::Equal),
+            Op::Ne => Some(I::NotEqual),
+            Op::Lt => Some(I::SignedLessThan),
+            Op::Le => Some(I::SignedLessThanOrEqual),
+            Op::Gt => Some(I::SignedGreaterThan),
+            Op::Ge => Some(I::SignedGreaterThanOrEqual),
+            _ => None,
+        }
     }
 }

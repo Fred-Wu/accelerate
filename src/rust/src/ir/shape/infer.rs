@@ -3,8 +3,10 @@
 //! hide an incompatible length or flatten two different matrix shapes.
 use super::{Layout, Shape};
 use crate::functions::{Adjustment, Target};
+use crate::ir::Op;
+use crate::ir::{Expr, Stmt};
 use crate::native_registry::Kind;
-use crate::syntax::{Expr, Program, Stmt};
+use crate::syntax::Program;
 
 struct Inference {
     inputs: Vec<Shape>,
@@ -88,23 +90,25 @@ impl Inference {
                 return self.inputs.get(*id).copied();
             }
             Expr::Size(op, id) => {
-                if op != "length" && !matches!(self.inputs.get(*id)?, Shape::Matrix { .. }) {
+                if *op != crate::ir::Dimension::Length
+                    && !matches!(self.inputs.get(*id)?, Shape::Matrix { .. })
+                {
                     return None;
                 }
                 return Some(Shape::Scalar);
             }
             // Only combine straight-line element-wise operators. Function
             // calls and short circuits retain their statement boundaries.
-            Expr::Unary(op, _) if self.fuse && !matches!(op.as_str(), "+" | "-" | "!") => {
+            Expr::Unary(op, _) if self.fuse && !matches!(*op, Op::Add | Op::Sub | Op::Not) => {
                 return None;
             }
             Expr::Unary(_, arg) => self.expr(arg)?,
             Expr::Binary(op, a, b) => {
-                if self.fuse && matches!(op.as_str(), "min" | "max" | "&&" | "||") {
+                if self.fuse && matches!(*op, Op::Min | Op::Max | Op::AndThen | Op::OrElse) {
                     return None;
                 }
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
-                if matches!(op.as_str(), "min" | "max" | "&&" | "||")
+                if matches!(*op, Op::Min | Op::Max | Op::AndThen | Op::OrElse)
                     && (a != Shape::Scalar || b != Shape::Scalar)
                 {
                     return None;

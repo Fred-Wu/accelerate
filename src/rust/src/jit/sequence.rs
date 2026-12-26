@@ -1,9 +1,9 @@
+use super::bounds::Limits;
 use super::{
     Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
-    size_offset,
 };
-use super::{bounds::Limits, dependence::Effects};
-use crate::{DOUBLE, INTEGER, LOGICAL, syntax::Sequence};
+use crate::ir::Effects;
+use crate::{DOUBLE, INTEGER, LOGICAL, ir::Sequence};
 use std::mem::offset_of;
 
 // The counter always counts positions. These values are computed once at
@@ -235,7 +235,7 @@ impl Emitter<'_, '_> {
         };
         let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
             Some(self.reduction_prefix(plan, start, len)?)
-        } else if let Some(plan) = self.extremum(id, super::updates::statements(body), elements) {
+        } else if let Some(plan) = self.extremum(id, crate::ir::statements(body), elements) {
             let tail = self.extremum_prefix(plan, items, start, len)?;
             if !matches!(items, Items::Indices { .. }) {
                 let last = self.b.ins().iadd_imm_s(len, -1);
@@ -386,7 +386,7 @@ impl Emitter<'_, '_> {
             Sequence::Count(limit) => {
                 let (n, bound) = if let Expr::Size(op, source) = limit {
                     self.read(*source);
-                    let offset = size_offset(op)?;
+                    let offset = op.offset();
                     (self.size(*source, offset), Some((*source, offset)))
                 } else {
                     let count = self.expr(limit)?;
@@ -440,13 +440,9 @@ impl Emitter<'_, '_> {
                 let (from, to) = (values[0]?, values[1]?);
                 // seq.int with a literal unit step and distinct, integral
                 // endpoints returns integers even for double arguments.
-                let unit = match by {
-                    Some(Expr::Literal(1.0, INTEGER | DOUBLE)) => Some(I::SignedLessThan),
-                    Some(Expr::Unary(op, n))
-                        if op == "-" && matches!(**n, Expr::Literal(1.0, INTEGER | DOUBLE)) =>
-                    {
-                        Some(I::SignedGreaterThan)
-                    }
+                let unit = match by.as_ref().and_then(crate::ir::step_value) {
+                    Some(1) => Some(I::SignedLessThan),
+                    Some(-1) => Some(I::SignedGreaterThan),
                     _ => None,
                 };
                 if by.is_none() {

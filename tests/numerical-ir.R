@@ -1,0 +1,424 @@
+library(accelerate)
+
+local({
+    saved <- options(accelerate.numeric.mode = "strict", accelerate.threads = 1L)
+    on.exit(options(saved))
+    paired <- R.version$arch %in% c("aarch64", "arm64", "x86_64")
+    stats <- function(g) Reduce(`+`, accelerate:::loop_stats(g))
+    same <- function(a, b) identical(a, b, num.eq = FALSE, single.NA = FALSE)
+    verify <- function(f, args, split = TRUE, packed = FALSE) {
+        g <- accelerate(f)
+        expected <- do.call(f, args)
+        result <- do.call(g, args)
+        st <- stats(g)
+        stopifnot(same(result, expected), st["runs"] == 1, st["retries"] == 0,
+                  st["distributed_reductions"] == as.integer(split),
+                  (st["packed_panels"] > 0) == (paired && packed))
+        g
+    }
+
+    product <- function(a, x, y, alpha, beta) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + x[i, k] * y[k, j]
+                a[i, j] <- alpha * s + beta * a[i, j]
+            }
+        list(a, i, j, k, s)
+    }
+    # Reuse one kernel across different layouts, zero reduction lengths,
+    # complete panels, odd edges and a failing post-reduction guard.
+    data <- function(m, n, k) {
+        list(matrix(cos(seq_len(m * n)), m, n), matrix(sin(seq_len(m * k)), m, k),
+             matrix(cos(seq_len(n * k)), k, n), 1.25, -0.25)
+    }
+    args <- data(39L, 41L, 37L)
+    g <- verify(product, args, packed = TRUE)
+    cached <- function(case, split) {
+        before <- stats(g)
+        stopifnot(same(do.call(g, case), do.call(product, case)),
+                  (stats(g) - before)["distributed_reductions"] == as.integer(split))
+    }
+    cached(data(5L, 3L, 0L), FALSE)
+    cached(data(39L, 41L, 1L), FALSE)
+    cached(data(8L, 17L, 9L), FALSE)
+    cached(data(55L, 46L, 35L), TRUE)
+    stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5)
+    bad <- args
+    bad[[1L]][39L, 41L] <- NA_real_
+    before <- stats(g)
+    stopifnot(same(do.call(g, bad), do.call(product, bad)),
+              stats(g)["retries"] > before["retries"], same(do.call(g, args), do.call(product, args)))
+    for (mode in c("ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode, accelerate.threads = 2L)
+        before <- stats(g)
+        stopifnot(isTRUE(all.equal(do.call(g, args), do.call(product, args), tolerance = 1e-11)))
+        delta <- stats(g) - before
+        stopifnot(delta["runs"] == 1L, delta["retries"] == 0L, delta["distributed_reductions"] == 1L,
+                  (delta["packed_panels"] > 0L) == paired)
+    }
+    options(accelerate.numeric.mode = "strict")
+
+    # Reversed factors, transposed inputs and a triangular domain. The
+    # original reduction value and every local remain observable on exit.
+    triangular <- function(a, x, y) {
+        for (i in seq_len(nrow(a)))
+            for (j in seq_len(i)) {
+                s <- -0.5
+                for (k in seq_len(nrow(x))) s <- s - y[j, k] * x[k, i]
+                z <- abs(s) + i
+                a[i, j] <- z / (j + 1) - s
+            }
+        list(a, i, j, k, s, z)
+    }
+    square <- data(43L, 43L, 39L)
+    verify(triangular, list(square[[1L]], t(square[[2L]]), t(square[[3L]])), packed = TRUE)
+    counted_triangle <- function(a, x) {
+        for (j in seq_len(ncol(a))) {
+            i <- 1L
+            while (i <= j) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[i, k] * x[k, j]
+                a[i, j] <- s / 2
+                i <- i + 1L
+            }
+        }
+        list(a, i, j, k, s)
+    }
+    verify(counted_triangle, list(square[[1L]], square[[1L]]), packed = TRUE)
+
+    # A range or explicit sequence spanning a triangle has the same
+    # footprint as a count. Braces can group any of the statements.
+    grouped <- function(a, x) {
+        for (j in 1:ncol(a))
+            for (i in 1:j) {
+                { s <- 0 }
+                { for (k in 1:ncol(x)) s <- s + x[i, k] * x[j, k] }
+                a[i, j] <- s + a[i, j]
+            }
+        a
+    }
+    wide <- list(matrix(1, 264L, 264L), matrix(2, 264L, 8L))
+    verify(grouped, wide, packed = TRUE)
+    explicit <- grouped
+    body(explicit)[[2L]][[4L]][[3L]] <- quote(seq.int(1L, j, by = 1L))
+    verify(explicit, wide, packed = TRUE)
+
+    # A descending diagonal traversal can reuse the final k only when
+    # every reduction ends at the same index.
+    diagonal <- function(a, x) {
+        for (i in seq.int(nrow(a), 1L, by = -1L)) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i, k]
+            a[i, i] <- s / k + a[i, i]
+        }
+        list(a, i, s, k)
+    }
+    prefix <- function(a, x) {
+        for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(i)) s <- s + x[i, k]
+            a[i, i] <- s / k + a[i, i]
+        }
+        list(a, i, s, k)
+    }
+    verify(diagonal, square[1:2])
+    verify(prefix, list(square[[1L]], square[[1L]]), split = FALSE)
+
+    counted <- function(a, x, y) {
+        for (j in seq_len(ncol(a))) {
+            i <- 0L
+            repeat {
+                if (i >= nrow(a)) break
+                i <- i + 1L
+                s <- 0
+                k <- 1L
+                while (k <= ncol(x)) {
+                    s <- s + x[i, k] * y[k, j]
+                    k <- k + 1L
+                }
+                a[i, j] <- s / (1 + abs(a[i, j]))
+            }
+        }
+        list(a, i, j, k, s)
+    }
+    h <- verify(counted, args[1:3], packed = TRUE)
+    empty <- data(2L, 3L, 0L)[1:3]
+    stopifnot(same(do.call(h, empty), do.call(counted, empty)))
+
+    # The outer counter arrives from R. Recheck its value on cache hits.
+    # seq.int with a unit double step still binds integral indices.
+    outer <- function(a, x, y, j) {
+        while (j < ncol(a)) {
+            j <- j + 1L
+            for (i in seq.int(1L, nrow(a), by = 1)) {
+                s <- 0
+                for (k in seq.int(1L, ncol(x), by = 1)) s <- s + x[i, k] * y[k, j]
+                a[i, j] <- s + a[i, j]
+            }
+        }
+        list(a, i, j, k, s)
+    }
+    h <- verify(outer, c(args[1:3], 0L), packed = TRUE)
+    for (start in c(1L, 0L)) {
+        inputs <- c(args[1:3], start)
+        before <- stats(h)
+        stopifnot(same(do.call(h, inputs), do.call(outer, inputs)))
+        delta <- stats(h) - before
+        stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                  delta["distributed_reductions"] == as.integer(start == 0L),
+                  (delta["packed_panels"] > 0) == (paired && start == 0L))
+    }
+    shifted <- function(a, x) {
+        for (j in seq_len(length(a) - 1L)) {
+            s <- j + 0
+            for (i in seq_len(nrow(x))) s <- s + x[i, j]
+            a[j + 1L] <- s / 2
+        }
+        list(a, j, i, s)
+    }
+    verify(shifted, list(numeric(9L), matrix(1, 8L, 8L)))
+    strided <- function(a, x, d) {
+        for (j in seq.int(1L, length(a), by = d)) {
+            s <- 0
+            for (k in seq_len(nrow(x))) s <- s + x[k, j]
+            a[j] <- s / 2
+        }
+        list(a, j, k, s)
+    }
+    values <- list(numeric(37L), args[[2L]])
+    h <- verify(strided, c(values, 2L))
+    for (step in c(1L, 5L)) {
+        inputs <- c(values, step)
+        stopifnot(same(do.call(h, inputs), do.call(strided, inputs)))
+    }
+    stopifnot(stats(h)["kernels"] == 1, stats(h)["distributed_reductions"] == 3)
+
+    # A logical matrix holds each reduction exactly once. A changed
+    # physical pitch can make the consumer revisit earlier output cells.
+    flat <- function(a, x, y, pitch) {
+        for (j in seq_len(ncol(y)))
+            for (i in seq_len(nrow(x))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + x[i, k] * y[k, j]
+                p <- (j - 1L) * pitch + i
+                a[p] <- s / 2 + a[p]
+            }
+        list(a, i, j, k, s, p)
+    }
+    values <- list(as.vector(args[[1L]]), args[[2L]], args[[3L]])
+    h <- verify(flat, c(values, 39L), packed = TRUE)
+    overlap <- c(values, 38L)
+    stopifnot(same(do.call(h, overlap), do.call(flat, overlap)),
+              stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 2)
+
+    # The injective assignment reads its own initial value. A reset
+    # before the seed is independent of that read.
+    seeded <- function(a, x, y) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                k <- 1L
+                s <- a[i, j]
+                while (k <= ncol(x)) {
+                    s <- s + x[i, k] * y[k, j]
+                    k <- k + 1L
+                }
+                a[i, j] <- s / 2
+            }
+        list(a, i, j, k, s)
+    }
+    verify(seeded, args[1:3], packed = TRUE)
+    # Preserve private factor loads at the final reduction index.
+    # With no terms, neither factor binding changes.
+    factors <- function(a, x, y) {
+        v <- -3
+        w <- -5
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                k <- 1L
+                while (k < ncol(x) + 1L) {
+                    v <- x[i, k]
+                    w <- y[k, j]
+                    s <- s + v * w
+                    k <- k + 1L
+                }
+                a[i, j] <- s / 2 + v - w
+            }
+        list(a, i, j, s, k, v, w)
+    }
+    h <- verify(factors, args[1:3], packed = TRUE)
+    empty <- data(3L, 5L, 0L)[1:3]
+    stopifnot(same(do.call(h, empty), do.call(factors, empty)),
+              stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 1)
+
+    cross <- function(a, x) {
+        for (i in seq_len(length(a) - 1L)) {
+            s <- a[i]
+            for (k in seq_len(ncol(x))) s <- s + x[i, k]
+            a[i + 1L] <- s / 2
+        }
+        a
+    }
+    verify(cross, list(numeric(40), args[[2L]]), split = FALSE)
+    shallow <- function(a, x) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + x[i, k]
+                a[i, j] <- s + a[i, j]
+            }
+        a
+    }
+    verify(shallow, list(args[[1L]], args[[2L]][, 1:2]), split = FALSE)
+
+    # Both branches replace the same cell. The seed and the loop
+    # counter must survive a separate pass through the conditional.
+    conditional <- function(a, x, y, n) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                k <- 1L
+                while (k <= n) {
+                    s <- s + x[i, k] * y[k, j]
+                    k <- k + 1L
+                }
+                if (s > 0) a[i, j] <- s / 2 else a[i, j] <- 0
+            }
+        list(a, i, j, k, s)
+    }
+    h <- verify(conditional, c(args[1:3], 37L), packed = TRUE)
+    stopifnot(stats(h)["scratch_bytes"] == 0)
+    for (n in c(0L, -1L)) {
+        empty <- c(args[1:3], n)
+        before <- stats(h)
+        stopifnot(same(do.call(h, empty), do.call(conditional, empty)))
+        delta <- stats(h) - before
+        stopifnot(delta["runs"] == 1, delta["retries"] == 0, delta["distributed_reductions"] == 0)
+    }
+
+    # A skipped enclosing branch must leave private storage unallocated.
+    optional <- function(a, flag) {
+        for (q in 1:1)
+            if (flag) for (i in seq_along(a)) {
+                s <- 0
+                for (k in 1:8) s <- s + k
+                a[i] <- s + a[i]
+            }
+        a
+    }
+    v <- numeric(10000L)
+    h <- verify(optional, list(v, FALSE), split = FALSE)
+    stopifnot(stats(h)["scratch_bytes"] == 0, identical(h(v, TRUE), v + 36),
+              identical(h(v, FALSE), v), stats(h)["scratch_bytes"] == 8 * length(v),
+              stats(h)["runs"] == 3, stats(h)["distributed_reductions"] == 1)
+
+    # Logical and integer intermediates must keep their type, including
+    # when the output is double. Test a strided reduction and vector result.
+    columns <- function(a, x) {
+        for (j in seq_along(a)) {
+            s <- 0L
+            for (i in seq.int(1L, nrow(x), by = 2L)) s <- s + x[i, j]
+            a[j] <- a[j] - s / 3
+        }
+        list(a, s, i, j)
+    }
+    verify(columns, list(numeric(9L), matrix(seq_len(99L), 11L)))
+    logicals <- function(a, x) {
+        for (j in seq_along(a)) {
+            s <- TRUE
+            for (i in seq_len(nrow(x))) s <- s & x[i, j]
+            a[j] <- !s
+        }
+        list(a, s)
+    }
+    verify(logicals, list(logical(9L), matrix(seq_len(99L) %% 7L > 0, 11L)))
+
+    # A later iteration reads an earlier result. Splitting would change
+    # the matrix used by the next dot product, even for disjoint stores.
+    dependent <- function(a, y) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in seq_len(ncol(a))) s <- s + a[i, k] * y[k, j]
+                a[i, j] <- s / 64
+            }
+        a
+    }
+    verify(dependent, list(square[[1L]], square[[1L]]), split = FALSE)
+    repeated <- function(a, x, index) {
+        for (i in index) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i, k]
+            a[i] <- a[i] + s
+        }
+        list(a, s, i, k)
+    }
+    verify(repeated, list(numeric(39), args[[2L]], c(2L, 1L, 2L)), split = FALSE)
+
+    # Entry bounds cannot size a logical temporary after an outer write.
+    changing <- function(a, n) {
+        for (q in 1:2) {
+            n <- n + 1L
+            for (i in seq_len(n)) {
+                s <- 0
+                for (k in 1:8) s <- s + k
+                p <- i
+                a[p] <- s + a[p]
+            }
+        }
+        list(a, n, i, s, p)
+    }
+    verify(changing, list(numeric(6), 4L), split = FALSE)
+
+    shifted_limits <- function(a, n, depth) {
+        for (j in seq_len(n - 1L)) {
+            s <- 0
+            for (k in seq_len(depth - 1L)) s <- s + k
+            a[j] <- a[j] + s
+        }
+        a
+    }
+    v <- numeric(1000L)
+    h <- verify(shifted_limits, list(v, 1001L, 1L), split = FALSE)
+    stopifnot(stats(h)["scratch_bytes"] == 0, identical(h(v, 1001L, 9L), v + 36),
+              stats(h)["distributed_reductions"] == 1, stats(h)["scratch_bytes"] == 8000,
+              stats(h)["kernels"] == 1, stats(h)["retries"] == 0)
+
+    # While limits can change sign across one distributed traversal.
+    varying <- function(a, x) {
+        for (j in seq_along(a)) {
+            s <- 0
+            k <- 1L
+            while (k <= j - 2L) {
+                s <- s + x[k]
+                k <- k + 1L
+            }
+            a[j] <- s / 2 + k
+        }
+        list(a, s, k, j)
+    }
+    verify(varying, list(numeric(50L), rep(1, 50L)))
+    repeated_sweep <- function(a, x) {
+        for (q in 1:2)
+            for (j in seq_along(a)) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                a[j] <- a[j] + s
+            }
+        list(a, s, k, j, q)
+    }
+    h <- verify(repeated_sweep, list(numeric(50L), matrix(1, 256L, 50L)))
+    stopifnot(stats(h)["scratch_bytes"] == 400)
+
+    # The standalone entry point publishes the same counters and scalar.
+    a <- args[[1L]]
+    x <- args[[2L]]
+    y <- args[[3L]]
+    alpha <- args[[4L]]
+    beta <- args[[5L]]
+    expected <- do.call(product, args)
+    code <- accelerate:::prepare_loop(body(product)[[2L]], NULL, environment())
+    eval(code, envir = environment())
+    stopifnot(same(list(a, i, j, k, s), expected))
+})

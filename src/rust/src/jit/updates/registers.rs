@@ -1,7 +1,8 @@
 //! The same cached function can see different extents on later calls.
 //! Keep small groups in registers for the general arithmetic emitter.
 use super::{COLUMNS, Emitter, I, I64, Input, InstBuilder, Passes, Slot, Source, Update, Value};
-use crate::jit::{lanes::Cells, range::registers};
+use crate::ir::cost::registers;
+use crate::jit::lanes::Cells;
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]

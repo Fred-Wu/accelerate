@@ -4,16 +4,10 @@
 mod extrema;
 mod ordered;
 mod tiles;
-pub(super) use ordered::{Fold, same_cell};
-
 use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
-    simd,
 };
-use crate::{
-    jit::dependence::{Effects, Selectors},
-    syntax::Sequence,
-};
+use crate::ir::{Effects, Op, Selectors, Sequence};
 use std::mem::offset_of;
 
 #[derive(Clone, Copy)]
@@ -79,55 +73,41 @@ impl Emitter<'_, '_> {
         if self.counts.is_some() || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
-        let (row, update, group) = match body {
-            Stmt::Block(stmts) if stmts.len() == 3 => {
-                let [
-                    Stmt::Set(s, at, Expr::Literal(seed, DOUBLE)),
-                    Stmt::For(i, rows @ Sequence::Count(limit), inner),
-                    Stmt::Set(dst, indices, Expr::Scalar(result)),
-                ] = stmts.as_slice()
-                else {
-                    return None;
-                };
-                // Hoist the row count only if it is unchanged across columns.
-                let mut selectors = Selectors::default();
-                let fixed = selectors.collect(Effects::inspect(stmts).with_counter(id), limit);
-                if !at.is_empty() || s != result || !fixed {
-                    return None;
-                }
-                let output = self.reduction_input(*dst, indices, id, None, outer)?;
-                let group = Group {
-                    column: id,
-                    row: *i,
-                    rows,
-                    seed: *seed,
-                    output,
-                    selectors,
-                };
-                (*i, inner.as_ref(), Some((*s, group)))
+        let stmts = crate::ir::statements(body);
+        let (row, acc, rhs, group) = if let Some(r) = crate::ir::Reduction::read(stmts) {
+            let (dst, indices, _) = r.store()?;
+            let (Expr::Literal(seed, DOUBLE), Sequence::Count(limit), [_]) =
+                (r.seed, r.sequence, r.results)
+            else {
+                return None;
+            };
+            let mut selectors = Selectors::default();
+            if !selectors.collect(Effects::inspect(stmts).with_counter(id), limit) {
+                return None;
             }
-            _ => (id, body, None),
+            let group = Group {
+                column: id,
+                row: r.counter,
+                rows: r.sequence,
+                seed: *seed,
+                output: self.reduction_input(dst, indices, id, None, outer)?,
+                selectors,
+            };
+            (r.counter, r.acc, r.update, Some(group))
+        } else {
+            let Stmt::Set(acc, at, rhs) = crate::ir::single(body) else {
+                return None;
+            };
+            if !at.is_empty() {
+                return None;
+            }
+            (id, *acc, rhs, None)
         };
-        let update = match update {
-            Stmt::Block(stmts) if stmts.len() == 1 => &stmts[0],
-            _ => update,
-        };
-        let Stmt::Set(acc, at, rhs) = update else {
-            return None;
-        };
-        if !at.is_empty() {
+        let kind = self.locals[acc].kind;
+        if kind != DOUBLE && !(kind == UNBOUND && (group.is_some() || outer.is_some())) {
             return None;
         }
-        let (op, term) = super::arithmetic::accumulator_term(rhs, *acc)?;
-        let group = match group {
-            Some((s, g)) if s == *acc && matches!(self.locals[s].kind, DOUBLE | UNBOUND) => Some(g),
-            None if self.locals[*acc].kind == DOUBLE
-                || (outer.is_some() && self.locals[*acc].kind == UNBOUND) =>
-            {
-                None
-            }
-            _ => return None,
-        };
+        let (op, term) = crate::ir::accumulator_term(rhs, acc)?;
         let column = group.as_ref().map(|g| g.column);
         let input = |expr: &Expr| {
             let Expr::Element(src, at) = expr else {
@@ -139,24 +119,24 @@ impl Emitter<'_, '_> {
             self.reduction_input(*src, at, row, column, outer)
         };
         let (x, y) = match term {
-            Expr::Binary(op, x, y) if op == "*" => (input(x)?, Some(input(y)?)),
+            Expr::Binary(op, x, y) if *op == Op::Mul => (input(x)?, Some(input(y)?)),
             Expr::Call(target, args) => {
-                let x = input(simd::square(target, args)?)?;
+                let x = input(crate::ir::square(target, args)?)?;
                 (x, Some(x))
             }
             x => (input(x)?, None),
         };
         let terms = 1 + usize::from(y.is_some());
-        if (outer.is_none() && !super::range::worth_packing(self.single_span, terms, terms))
+        if (outer.is_none() && !crate::ir::cost::worth_packing(self.single_span, terms, terms))
             || (column.is_some() && x.column != column && !y.is_some_and(|y| y.column == column))
         {
             return None;
         }
         Some(Reduction {
-            acc: *acc,
-            product: op == "*",
-            subtract: op == "-",
-            contract: super::arithmetic::multiply(term),
+            acc,
+            product: *op == Op::Mul,
+            subtract: *op == Op::Sub,
+            contract: crate::ir::multiply(term),
             x,
             y,
             group,

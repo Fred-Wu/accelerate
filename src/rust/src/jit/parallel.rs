@@ -1,7 +1,7 @@
 //! Bounded, synchronous jobs on already validated numerical storage.
 //! Only R's calling thread checks options, handles conditions or polls R.
-use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt, dependence::Effects};
-use crate::syntax::Sequence;
+use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt};
+use crate::ir::{Effects, Op, Sequence};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     ops::Range,
@@ -192,12 +192,12 @@ fn worker_expr(x: &Expr, indexed: bool) -> bool {
         Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
         Expr::Unary(op, x) => {
             matches!(
-                op.as_str(),
-                "+" | "-" | "!" | "abs" | "is.na" | "is.finite" | "is.infinite"
+                *op,
+                Op::Add | Op::Sub | Op::Not | Op::Abs | Op::IsNa | Op::Finite | Op::Infinite
             ) && allowed(x)
         }
-        Expr::Binary(op, a, b) => !matches!(op.as_str(), "&&" | "||") && allowed(a) && allowed(b),
-        Expr::Call(target, args) => super::simd::square(target, args).is_some_and(allowed),
+        Expr::Binary(op, a, b) => !op.lazy() && allowed(a) && allowed(b),
+        Expr::Call(target, args) => crate::ir::square(target, args).is_some_and(allowed),
         Expr::Element(_, at) => indexed && at.iter().all(pure),
         _ => false,
     }
@@ -227,7 +227,7 @@ impl Indexed {
         let Stmt::For(counter, sequence, body) = stmt else {
             return None;
         };
-        let statements = super::updates::statements(body);
+        let statements = crate::ir::statements(body);
         // Only relaxed sums can be partitioned. Each job reads the accumulator
         // as the running sum, including in all bounds and subscripts.
         if mode == Arithmetic::Relaxed
@@ -237,11 +237,11 @@ impl Indexed {
             && id != counter
         {
             let effects = Effects::inspect(statements);
-            let ("+" | "-", term) = super::arithmetic::accumulator_term(rhs, *id)? else {
+            let (Op::Add | Op::Sub, term) = crate::ir::accumulator_term(rhs, *id)? else {
                 return None;
             };
-            if !super::jam::fixed_sequence(sequence, effects)
-                || !super::simd::unchanged(term, effects)
+            if !crate::ir::fixed_sequence(sequence, effects)
+                || !crate::ir::unchanged(term, effects)
                 || !worker_expr(term, true)
             {
                 return None;
@@ -275,7 +275,7 @@ impl Indexed {
             if !access(*id, at) {
                 return None;
             }
-            work += super::simd::arithmetic(rhs, Some(&mut 0), &mut |src, at| {
+            work += crate::ir::arithmetic(rhs, Some(&mut 0), &mut |src, at| {
                 at.is_empty() || access(src, at)
             })?;
             if !worker_expr(rhs, true) {
@@ -296,7 +296,7 @@ impl Indexed {
         // Split by sequence position. Positive integral endpoints and an
         // integral stride give distinct subscripts in either direction.
         // prepared only reads literals, signs, slots and dimensions.
-        let value = |x| super::range::prepared(x, slots);
+        let value = |x| crate::ir::cost::prepared(x, slots);
         let n = match &self.sequence {
             Sequence::Count(x) => value(x)?,
             Sequence::Range(from, to) | Sequence::Seq { from, to, .. } => {
@@ -365,6 +365,7 @@ impl Run {
                         completed: 0,
                         counts: Default::default(),
                         panels: Default::default(),
+                        scratch: Vec::new(),
                     };
                     // SAFETY: the original slots are immutable until all
                     // jobs join. An explicit loop writes its own copy.

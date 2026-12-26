@@ -1,6 +1,7 @@
 //! Numeric modes control contraction and reassociation. Only independent sums can be
 //! split across lanes. Scans and intermediate stores expose prefix values.
-use super::{DOUBLE, Emitter, Expr, I64, InstBuilder, Value, simd, variable};
+use super::{DOUBLE, Emitter, I64, InstBuilder, Value, simd, variable};
+use crate::ir::{Op, multiply};
 use cranelift_codegen::ir::{Opcode, ValueDef};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -29,27 +30,6 @@ impl Arithmetic {
         return std::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
         cfg!(target_arch = "aarch64")
-    }
-}
-
-// Only an explicit product in this expression may be contracted.
-// A scalar reference can point at the very same SSA instruction, but
-// the R assignment has already rounded that value.
-pub(super) fn multiply(x: &super::Expr) -> bool {
-    matches!(x,super::Expr::Binary(op,_,_) if op=="*")
-}
-
-// A partial sum can carry the sign of each term. Swapping the
-// operands of subtraction would also negate the previous accumulator.
-pub(super) fn accumulator_term(rhs: &Expr, id: usize) -> Option<(&str, &Expr)> {
-    let Expr::Binary(op, a, b) = rhs else {
-        return None;
-    };
-    let acc = |x: &Expr| matches!(x, Expr::Scalar(s) if *s == id);
-    match op.as_str() {
-        "+" | "-" | "*" if acc(a) => Some((op, b)),
-        "+" | "*" if acc(b) => Some((op, a)),
-        _ => None,
     }
 }
 
@@ -127,7 +107,7 @@ impl Emitter<'_, '_> {
         // A missing term must preserve either sign of a zero seed.
         let zero = self.b.ins().f64const(-0.);
         let zero = self.splat_pair(zero);
-        let budget = super::range::registers(cfg!(target_arch = "aarch64"));
+        let budget = crate::ir::cost::registers(cfg!(target_arch = "aarch64"));
         let width = if seeds.len() * 5 <= budget {
             4
         } else if seeds.len() * 3 <= budget {
@@ -199,7 +179,8 @@ impl Emitter<'_, '_> {
                 // indexed_prefix has already isolated any fixed cell in
                 // a private local, after checking for conflicting reads.
                 f.steps.len() == 1
-                    && (f.steps[0].op == "+" || (f.steps[0].op == "-" && !f.steps[0].reversed))
+                    && (*f.steps[0].op == Op::Add
+                        || (*f.steps[0].op == Op::Sub && !f.steps[0].reversed))
                     && f.saves.is_empty()
                     && self.locals[f.id].kind == DOUBLE
             })
@@ -216,7 +197,7 @@ impl Emitter<'_, '_> {
         for fold in plan.folds.drain(..) {
             let (_, rhs) = plan.statements.iter_mut().find(|(id, _)| *id == fold.id)?;
             *rhs = fold.steps[0].term;
-            ids.push((fold.id, multiply(rhs), fold.steps[0].op == "-"));
+            ids.push((fold.id, multiply(rhs), *fold.steps[0].op == Op::Sub));
             seeds.push(self.scalar_value(self.locals[fold.id]));
         }
         let zero = self.b.ins().iconst(I64, 0);

@@ -1,0 +1,662 @@
+//! Loop distribution over an injective output domain. The reduction
+//! and its consumers retain their own expression trees and each passes
+//! through the ordinary legality, cost and emission machinery.
+use super::{
+    Dimension, Effects, Expr, Op, Reads, Reduction, Sequence, Stmt, cost, fixed_sequence, single,
+    statements, step_value,
+};
+use crate::{DOUBLE, INTEGER, LOGICAL, Slot, VECTOR, WRITE};
+
+use super::effects::Stores;
+use std::borrow::Cow;
+
+// Each site gets a private layout. A zero length selects the original
+// traversal before evaluating any R operand. Sequential sites reuse the
+// same allocation and a write-only result needs only the selection flag.
+pub(crate) struct Buffer {
+    shape: usize,
+    kind: i32,
+    reuse: bool,
+    product: bool,
+    axes: Vec<(Sequence, Option<Dimension>)>,
+    reduction: Option<Sequence>,
+    needs_iteration: bool,
+    initial: Option<(usize, f64)>,
+}
+
+impl Buffer {
+    pub fn layout(&self) -> Slot {
+        Slot {
+            kind: self.kind,
+            ..Slot::default()
+        }
+    }
+
+    pub fn slot(&self, slots: &[Slot]) -> Slot {
+        let mut slot = self.layout();
+        if self.initial.is_some_and(|(id, n)| slots[id].scalar != n) {
+            return slot;
+        }
+        let depth = self
+            .reduction
+            .as_ref()
+            .and_then(|seq| cost::footprint(seq, slots));
+        // Forwarded inputs are restored at the final reduction index.
+        // An empty loop must preserve the incoming bindings.
+        if self.needs_iteration && depth.is_none() {
+            return slot;
+        }
+        let shape = &slots[self.shape];
+        if shape.len == 0
+            || !cost::worth_distributing(depth, self.product, self.axes.len(), self.reuse)
+        {
+            return slot;
+        }
+        let mut dims = [1; 2];
+        let mut cells = Some(1u64);
+        for (pos, (seq, dim)) in self.axes.iter().enumerate() {
+            let capacity = match dim {
+                Some(Dimension::Length) => shape.len,
+                Some(Dimension::Rows) => shape.rows,
+                Some(Dimension::Columns) => shape.cols,
+                None => {
+                    let Some(n) = cost::axis_limit(seq, slots) else {
+                        return slot;
+                    };
+                    n
+                }
+            };
+            let visits = cost::footprint(seq, slots);
+            cells = cells.zip(visits).map(|(n, m)| n.saturating_mul(m));
+            if visits.is_some_and(|n| n == 0 || (self.product && n < cost::MIN_PRODUCT_AXIS as u64))
+            {
+                return slot;
+            }
+            // A slice must not pay for the untouched part of a large
+            // destination. Reject sparse or uncertain large footprints.
+            if !self.reuse && capacity as u64 > visits.unwrap_or(0).saturating_mul(4).max(256) {
+                return slot;
+            }
+            dims[pos] = capacity;
+        }
+        if self.product
+            && let Some((n, k)) = cells.zip(depth)
+            && n < cost::MIN_PRODUCT_CELLS as u64
+            && n.saturating_mul(k) < cost::MIN_PRODUCT_WORK as u64
+        {
+            return slot;
+        }
+        if self.reuse {
+            slot.len = 1;
+        } else {
+            let Some(len) = dims[0].checked_mul(dims[1]) else {
+                return slot;
+            };
+            if len > shape.len {
+                return slot;
+            }
+            slot.len = len;
+            if self.axes.len() == 2 {
+                slot.rows = dims[0];
+                slot.cols = dims[1];
+                slot.matrix = 1;
+            }
+        }
+        slot
+    }
+
+    pub fn requires_storage(&self) -> bool {
+        !self.reuse
+    }
+}
+
+pub(crate) struct Schedule {
+    pub body: Stmt,
+    pub roles: Vec<u8>,
+    pub buffers: Vec<Buffer>,
+}
+
+impl Schedule {
+    pub fn plan(body: &Stmt, roles: &[u8], slots: &[Slot], single_use: bool) -> Self {
+        let mut buffers = Vec::new();
+        let mut body = body.clone();
+        flatten(&mut body);
+        distribute(&mut body, slots, &mut buffers, None, single_use);
+        let mut roles = roles.to_vec();
+        roles.resize(roles.len() + buffers.len(), VECTOR | WRITE);
+        Self {
+            body,
+            roles,
+            buffers,
+        }
+    }
+}
+
+// R braces group statements in the same environment. Flatten nested
+// statement lists in source order, retaining loop and branch boundaries.
+fn flatten(stmt: &mut Stmt) {
+    match stmt {
+        Stmt::Block(body) => {
+            for child in body.iter_mut() {
+                flatten(child)
+            }
+            if body.iter().any(|s| matches!(s, Stmt::Block(_))) {
+                let old = std::mem::take(body);
+                for child in old {
+                    match child {
+                        Stmt::Block(inner) => body.extend(inner),
+                        s => body.push(s),
+                    }
+                }
+            }
+        }
+        Stmt::If(_, yes, no) => {
+            flatten(yes);
+            if let Some(no) = no {
+                flatten(no)
+            }
+        }
+        Stmt::For(_, _, body) | Stmt::While(_, body) => flatten(body),
+        _ => {}
+    }
+}
+
+fn distribute(
+    stmt: &mut Stmt,
+    slots: &[Slot],
+    buffers: &mut Vec<Buffer>,
+    enclosing: Option<Effects>,
+    single_use: bool,
+) {
+    let temp = slots.len() + buffers.len();
+    if temp >= 64 {
+        return;
+    }
+    if let Some((replacement, buffer)) = split(stmt, slots, temp, enclosing.is_none()) {
+        // Private layouts and costs use the values prepared on entry.
+        // An enclosing write can invalidate them before this site runs.
+        if let Some(writes) = enclosing
+            && (buffer
+                .axes
+                .iter()
+                .any(|(seq, _)| !fixed_sequence(seq, writes))
+                || buffer
+                    .reduction
+                    .as_ref()
+                    .is_some_and(|seq| !fixed_sequence(seq, writes)))
+        {
+            return;
+        }
+        // A one-shot plan cannot recover the cost of generating a
+        // second traversal when the prepared call cannot select it.
+        if single_use && buffer.slot(slots).len == 0 {
+            return;
+        }
+        *stmt = Stmt::If(
+            Expr::Size(Dimension::Length, temp),
+            Box::new(replacement),
+            Some(Box::new(stmt.clone())),
+        );
+        buffers.push(buffer);
+        return;
+    }
+    let enclosing = enclosing.or_else(|| Some(Effects::inspect(std::slice::from_ref(stmt))));
+    match stmt {
+        Stmt::Block(body) => {
+            for child in body {
+                distribute(child, slots, buffers, enclosing, single_use)
+            }
+        }
+        Stmt::If(_, yes, no) => {
+            distribute(yes, slots, buffers, enclosing, single_use);
+            if let Some(no) = no {
+                distribute(no, slots, buffers, enclosing, single_use)
+            }
+        }
+        Stmt::For(_, _, body) | Stmt::While(_, body) => {
+            distribute(body, slots, buffers, enclosing, single_use)
+        }
+        _ => {}
+    }
+}
+
+struct Axis<'a> {
+    id: usize,
+    sequence: Cow<'a, Sequence>,
+    exit: Option<Stmt>,
+}
+
+impl<'a> Axis<'a> {
+    fn read(stmts: &'a [Stmt], types: &[i32], outer: &[Self]) -> Option<(Self, &'a [Stmt])> {
+        match stmts {
+            [Stmt::For(id, seq, body)] => Some((
+                Self {
+                    id: *id,
+                    sequence: Cow::Borrowed(seq),
+                    exit: None,
+                },
+                statements(single(body)),
+            )),
+            [reset, loop_stmt] => Self::reset(reset, loop_stmt, types, outer),
+            _ => None,
+        }
+    }
+
+    fn reset(
+        reset: &Stmt,
+        loop_stmt: &'a Stmt,
+        types: &[i32],
+        outer: &[Self],
+    ) -> Option<(Self, &'a [Stmt])> {
+        let Stmt::Set(id, at, Expr::Literal(first, INTEGER)) = reset else {
+            return None;
+        };
+        let Stmt::While(test, body) = loop_stmt else {
+            return None;
+        };
+        let (axis, inner, init) = Self::counted(test.as_ref(), body, types, outer)?;
+        (at.is_empty() && axis.id == *id && *first == init).then_some((axis, inner))
+    }
+
+    // Sequence::Count checks that the invariant limit is nonnegative. Restore
+    // the original binding on exit, including a zero-trip while/repeat.
+    fn counted(
+        test: Option<&'a Expr>,
+        body: &'a Stmt,
+        types: &[i32],
+        outer: &[Self],
+    ) -> Option<(Self, &'a [Stmt], f64)> {
+        let c = super::Counted::parse(test, body, false)?;
+        if c.after
+            || !matches!(c.step, (Expr::Literal(1., INTEGER), false))
+            || c.stop.storage(types) != Some(INTEGER)
+            || !matches!(c.enter, Op::Lt | Op::Le)
+        {
+            return None;
+        }
+        // The running index starts at one. A leading increment tests
+        // the prior value. A strict test excludes the upper endpoint.
+        let plus_one =
+            |n: Expr| Expr::Binary(Op::Add, Box::new(n), Box::new(Expr::Literal(1., INTEGER)));
+        let first = if c.leading { 0. } else { 1. };
+        let (base, shift) = super::split_shift(c.stop);
+        let limit = match (c.leading, c.enter) {
+            (false, Op::Lt) if shift == 1 => base.clone(),
+            (false, Op::Lt) => Expr::Binary(
+                Op::Sub,
+                Box::new(c.stop.clone()),
+                Box::new(Expr::Literal(1., INTEGER)),
+            ),
+            (true, Op::Le) if shift == -1 => base.clone(),
+            (true, Op::Le) => plus_one(c.stop.clone()),
+            _ => c.stop.clone(),
+        };
+        let last = if c.leading {
+            limit.clone()
+        } else if c.enter == Op::Lt {
+            c.stop.clone()
+        } else {
+            plus_one(c.stop.clone())
+        };
+        // An inner while bound can be negative on some visits. Clamp
+        // only the canonical induction, preserving the reset on exit.
+        // A counter from an enclosing count is already positive.
+        let reads = Reads::bindings(&limit);
+        let varies = outer.iter().any(|a| reads & (1 << a.id) != 0);
+        let positive = outer.iter().any(|a| {
+            matches!(&limit,Expr::Scalar(id) if *id==a.id)
+                && matches!(a.sequence.as_ref(), Sequence::Count(_))
+        });
+        let clamp = |value: Expr, floor: f64| {
+            Expr::Binary(
+                Op::Max,
+                Box::new(value),
+                Box::new(Expr::Literal(floor, INTEGER)),
+            )
+        };
+        let (limit, last) = if varies && !positive {
+            (clamp(limit, 0.), clamp(last, first))
+        } else {
+            (limit, last)
+        };
+        Some((
+            Self {
+                id: c.id,
+                sequence: Cow::Owned(Sequence::Count(limit)),
+                exit: Some(Stmt::Set(c.id, vec![], last)),
+            },
+            c.payload,
+            first,
+        ))
+    }
+
+    fn wrap(&self, body: Stmt, restore: bool) -> Stmt {
+        let traversal = Stmt::For(self.id, self.sequence.as_ref().clone(), Box::new(body));
+        match &self.exit {
+            Some(exit) if restore => Stmt::Block(vec![traversal, exit.clone()]),
+            _ => traversal,
+        }
+    }
+
+    fn unique(&self, effects: Effects, types: &[i32]) -> bool {
+        // A direct element loop may repeat values. Fractional steps can
+        // truncate to one subscript, even when successive values differ.
+        let injective = match self.sequence.as_ref() {
+            Sequence::Elements(_) => false,
+            Sequence::Seq { by: Some(step), .. } => match step_value(step) {
+                Some(n) => n != 0,
+                // A prepared integer stride may vary between calls.
+                // The sequence emitter checks direction, zero and length.
+                None => step.storage(types) == Some(INTEGER),
+            },
+            _ => true,
+        };
+        injective && fixed_sequence(&self.sequence, effects)
+    }
+}
+
+fn split(stmt: &Stmt, slots: &[Slot], temp: usize, root: bool) -> Option<(Stmt, Buffer)> {
+    if !matches!(stmt, Stmt::For(..) | Stmt::While(..) | Stmt::Block(_)) {
+        return None;
+    }
+    let mut types: Vec<_> = slots.iter().map(|s| s.kind).collect();
+    let mut axes = Vec::new();
+    let mut region = statements(single(stmt));
+    let mut initial = None;
+    // The R front end passes the outer loop on its own. Its reset
+    // happened in R, so check the prepared counter on every invocation.
+    if root && let [Stmt::While(test, body)] = region {
+        let (axis, inner, first) = Axis::counted(test.as_ref(), body, &types, &axes)?;
+        if slots[axis.id].kind != INTEGER {
+            return None;
+        }
+        initial = Some((axis.id, first));
+        axes.push(axis);
+        region = inner;
+    }
+    while let Some((axis, inner)) = Axis::read(region, &types, &axes) {
+        if axes.len() == 2 || axes.iter().any(|a: &Axis| a.id == axis.id) {
+            return None;
+        }
+        // Establish each induction before reading dependent inner
+        // bounds. A for counter has no storage type on frame entry.
+        types[axis.id] = axis.sequence.index_kind(&types)?;
+        axes.push(axis);
+        region = inner;
+    }
+    if axes.is_empty() {
+        return None;
+    }
+    let mut normal;
+    let mut exit = None;
+    if let [
+        a @ Stmt::Set(..),
+        b @ Stmt::Set(..),
+        loop_stmt @ Stmt::While(..),
+        rest @ ..,
+    ] = region
+    {
+        // A literal reset commutes with an independent seed. The
+        // stability proof below rejects a seed that reads the counter.
+        let (seed, (axis, update)) = [(a, b), (b, a)].into_iter().find_map(|(seed, reset)| {
+            Some((seed, Axis::reset(reset, loop_stmt, &types, &axes)?))
+        })?;
+        normal = vec![seed.clone(), axis.wrap(Stmt::Block(update.to_vec()), false)];
+        normal.extend_from_slice(rest);
+        region = &normal;
+        exit = axis.exit;
+    }
+    let forwarded = super::reduction::forward_inputs(region);
+    let mut saves = 0;
+    if let Some((body, n)) = &forwarded {
+        region = body;
+        saves = *n;
+    }
+    let r = Reduction::read(region)?;
+    // A direct store is already in producer form. In particular the
+    // triangular and mirrored schedules can keep their paired stores.
+    if r.store().is_some() && exit.is_none() && axes.iter().all(|a| a.exit.is_none()) {
+        return None;
+    }
+    let acc = r.acc;
+    let k = r.counter;
+    let mut step = Reads::default();
+    step.record(r.update);
+    let mut seed = Reads::default();
+    seed.record(r.seed);
+    let writes = Effects::inspect(r.results);
+    let changed = writes.with_counter(acc).with_counter(k);
+    let mut bounds = changed;
+    for axis in &axes {
+        bounds = bounds.with_counter(axis.id);
+    }
+    let fixed_exit = fixed_sequence(r.sequence, bounds);
+    if saves > 0 && !fixed_exit {
+        return None;
+    }
+    for axis in &axes {
+        if changed.writes(axis.id) || !axis.unique(bounds, &types) {
+            return None;
+        }
+        bounds = bounds.without_counter(axis.id);
+    }
+    if writes.writes(k)
+        || !fixed_sequence(r.sequence, changed)
+        || !step.uses(acc)
+        || !step.stable(writes.without_counter(acc))
+    {
+        return None;
+    }
+    let mut results = Reads::default();
+    let stores = Stores::inspect(r.results, &mut results)?;
+    if !results.uses(acc) || results.ordered || (results.uses(k) && !fixed_exit && exit.is_none()) {
+        return None;
+    }
+    // Separable physical indices allow in-place interleaving. For a
+    // flattened or combined index use distinct logical coordinates and
+    // leave every physical read and write in the original consumer order.
+    let (dst, at, injective) = stores
+        .guaranteed
+        .into_iter()
+        .filter(|(_, at)| {
+            if at.is_empty() {
+                return false;
+            }
+            // A repeated sweep over the same output only needs the
+            // inner domain. Leave its enclosing loop around both passes.
+            let indices = at.iter().fold(0, |mask, x| mask | Reads::bindings(x));
+            axes.iter().all(|a| indices & (1 << a.id) != 0)
+                || at.iter().any(|e| !changed.invariant(e))
+        })
+        .map(|(dst, at)| {
+            let direct = axes
+                .iter()
+                .all(|a| at.iter().any(|e| affine_axis(e) == Some(a.id)))
+                && at.iter().all(|e| changed.invariant(e));
+            (dst, at, direct)
+        })
+        .max_by_key(|(_, _, direct)| *direct)?;
+    let logical =
+        !injective || (axes.len() == 2 && at.iter().any(|x| !matches!(x, Expr::Scalar(_))));
+    let only_store = stores.repeated & (1 << dst) == 0;
+    // For an injective store, a read of that very cell cannot see a
+    // preceding iteration. A second store could invalidate this proof.
+    if !seed.stable(changed)
+        && !(injective
+            && only_store
+            && matches!(r.seed,Expr::Element(id,indices) if *id==dst && super::same_cell(indices,at)))
+    {
+        return None;
+    }
+    // Use the exact accumulator storage type. A mixed-type replacement
+    // is still checked separately by the original consumer assignment.
+    let kind = r.seed.storage(&types)?;
+    if !matches!(kind, DOUBLE | INTEGER | LOGICAL) {
+        return None;
+    }
+    // Reuse a write-only destination when the consumer cannot observe
+    // the intermediate value and no other store could overwrite it.
+    let reuse = !logical && slots[dst].kind == kind && !results.uses(dst) && only_store;
+    // Project onto one physical dimension per axis. A diagonal or
+    // a single row/column requires a vector, even for matrix output.
+    let mut projected = Vec::new();
+    let mut layout = Vec::new();
+    let mut ids = Vec::new();
+    let mut project = |axis: &Axis, index: Expr, dimension| {
+        ids.push(axis.id);
+        projected.push(index);
+        // A moving triangular endpoint spans the enclosing axis.
+        // Use this envelope only for sizing. The emitted sequence
+        // retains the original endpoints, direction and step.
+        let outer = &axes[0];
+        let span = axis.sequence.as_ref();
+        let moving = |x: &Expr| matches!(x,Expr::Scalar(s) if *s==outer.id);
+        let span = match span.bounds() {
+            Some((a, b)) if moving(a) || moving(b) => {
+                // Only a matching edge proves that a private logical
+                // dimension fits inside this enclosing interval.
+                let fixed = if moving(a) { b } else { a };
+                let (lo, hi) = outer.sequence.bounds()?;
+                if logical
+                    && super::literal(fixed) != Some(1)
+                    && ![lo, hi].iter().any(|edge| super::same_index(edge, fixed))
+                {
+                    return None;
+                }
+                outer.sequence.as_ref()
+            }
+            _ => span,
+        };
+        if logical && !fixed_sequence(span, Effects::default().with_counter(outer.id)) {
+            return None;
+        }
+        layout.push((span.clone(), dimension));
+        Some(())
+    };
+    if logical {
+        for axis in axes.iter().rev() {
+            project(axis, Expr::Scalar(axis.id), None)?
+        }
+    } else {
+        for (pos, x) in at.iter().enumerate() {
+            if let Some(axis) = axes.iter().find(|a| affine_axis(x) == Some(a.id)) {
+                let dim = if at.len() == 1 {
+                    Dimension::Length
+                } else if pos == 0 {
+                    Dimension::Rows
+                } else {
+                    Dimension::Columns
+                };
+                project(axis, x.clone(), Some(dim))?;
+                if axes.len() == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    let product = matches!(ids.as_slice(),[i,j] if super::Contraction::read(r.update,acc,&[],[*i,*j,k],None).is_some());
+    let allocation = Buffer {
+        shape: dst,
+        kind,
+        reuse,
+        product,
+        axes: layout,
+        reduction: fixed_exit.then(|| r.sequence.clone()),
+        needs_iteration: saves > 0,
+        initial,
+    };
+    let (temp, at) = if reuse { (dst, at) } else { (temp, &projected) };
+    let mut producer = region[..2].to_vec();
+    producer.push(Stmt::Set(temp, at.clone(), Expr::Scalar(acc)));
+    let mut consumer = vec![Stmt::Set(acc, vec![], Expr::Element(temp, at.clone()))];
+    if saves > 0 && exit.is_some() {
+        // A counted exit can leave k one past the last element.
+        // Restore the last visited value before replaying each load.
+        let Sequence::Count(last) = r.sequence else {
+            return None;
+        };
+        consumer.push(Stmt::Set(k, vec![], last.clone()));
+    }
+    consumer.extend_from_slice(&r.results[..saves]);
+    consumer.extend(exit);
+    consumer.extend_from_slice(&r.results[saves..]);
+    let nest = |stmts, restore| {
+        axes.iter()
+            .rev()
+            .fold(Stmt::Block(stmts), |body, axis| axis.wrap(body, restore))
+    };
+    Some((
+        Stmt::Block(vec![nest(producer, false), nest(consumer, true)]),
+        allocation,
+    ))
+}
+
+fn affine_axis(expr: &Expr) -> Option<usize> {
+    let (base, _) = super::split_shift(expr);
+    if let Expr::Scalar(id) = base {
+        return Some(*id);
+    }
+    if let Expr::Binary(Op::Mul, a, b) = base {
+        for (x, c) in [(a, b), (b, a)] {
+            if let Expr::Scalar(id) = x.as_ref()
+                && step_value(c).is_some_and(|n| n != 0)
+            {
+                return Some(*id);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_size_follows_the_selected_domain_and_storage_type() {
+        let mut slots = [
+            Slot {
+                rows: 10_000,
+                cols: 10_000,
+                len: 100_000_000,
+                matrix: 1,
+                kind: DOUBLE,
+                ..Slot::default()
+            },
+            Slot {
+                kind: INTEGER,
+                scalar: 4.,
+                ..Slot::default()
+            },
+        ];
+        let mut b = Buffer {
+            shape: 0,
+            kind: DOUBLE,
+            reuse: false,
+            product: false,
+            axes: vec![(
+                Sequence::Count(Expr::Size(Dimension::Rows, 0)),
+                Some(Dimension::Rows),
+            )],
+            reduction: Some(Sequence::Count(Expr::Scalar(1))),
+            needs_iteration: false,
+            initial: None,
+        };
+        assert_eq!(b.slot(&slots).byte_len(), 80_000);
+        for kind in [INTEGER, LOGICAL] {
+            b.kind = kind;
+            assert_eq!(b.slot(&slots).byte_len(), 40_000);
+        }
+        let empty = Slot {
+            cols: 0,
+            len: 0,
+            ..slots[0]
+        };
+        assert_eq!(b.slot(&[empty, slots[1]]).byte_len(), 0);
+        slots[1].scalar = 1.;
+        assert_eq!(b.slot(&slots).len, 0);
+        slots[1].scalar = 4.;
+        b.axes[0].0 = Sequence::Count(Expr::Literal(5., INTEGER));
+        assert_eq!(b.slot(&slots).len, 0);
+    }
+}

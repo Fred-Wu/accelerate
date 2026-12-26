@@ -1,0 +1,273 @@
+//! Separate the value carried on a reduction edge from its uses after
+//! the loop. An output can consume the value more than once, use it in
+//! further assignments, or store it without any intervening arithmetic.
+use super::{Expr, Op, Sequence, Stmt, same_cell, single};
+
+pub(crate) struct Reduction<'a> {
+    pub acc: usize,
+    pub seed: &'a Expr,
+    pub counter: usize,
+    pub sequence: &'a Sequence,
+    pub update: &'a Expr,
+    pub results: &'a [Stmt],
+}
+
+impl<'a> Reduction<'a> {
+    pub fn read(body: &'a [Stmt]) -> Option<Self> {
+        let [
+            Stmt::Set(acc, at, seed),
+            Stmt::For(counter, sequence, update),
+            results @ ..,
+        ] = body
+        else {
+            return None;
+        };
+        if !at.is_empty() || acc == counter || results.is_empty() {
+            return None;
+        }
+        let Stmt::Set(id, target, update) = single(update) else {
+            return None;
+        };
+        (*id == *acc && target.is_empty()).then_some(Self {
+            acc: *acc,
+            seed,
+            counter: *counter,
+            sequence,
+            update,
+            results,
+        })
+    }
+
+    // A direct result can optionally fill the reflected cell of a
+    // triangle. Every other use belongs to the consumer traversal.
+    pub fn store(&self) -> Option<(usize, &'a [Expr], bool)> {
+        let [Stmt::Set(dst, at, Expr::Scalar(s)), rest @ ..] = self.results else {
+            return None;
+        };
+        if *s != self.acc || at.is_empty() {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((*dst, at, false));
+        }
+        let ([Expr::Scalar(i), Expr::Scalar(j)], [Stmt::Set(other, pos, value)]) =
+            (at.as_slice(), rest)
+        else {
+            return None;
+        };
+        (*other == *dst
+            && super::cell(pos, *j, *i)
+            && (matches!(value, Expr::Scalar(r) if *r==self.acc)
+                || matches!(value, Expr::Element(t,p) if *t==*dst && super::cell(p,*i,*j))))
+        .then_some((*dst, at, true))
+    }
+}
+
+// Propagate private loads through a reduction, retaining each definition
+// for replay at the final reduction index. The ordinary dependence checks
+// then see both the actual input expressions and every observable store.
+pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
+    let [
+        seed @ Stmt::Set(acc, _, _),
+        Stmt::For(k, seq, inner),
+        rest @ ..,
+    ] = body
+    else {
+        return None;
+    };
+    let (last, defs) = super::statements(inner).split_last()?;
+    if defs.is_empty() {
+        return None;
+    }
+    let Stmt::Set(id, at, update) = last else {
+        return None;
+    };
+    if id != acc || !at.is_empty() {
+        return None;
+    }
+    let mut value = update.clone();
+    let mut seen = 0u64;
+    for def in defs.iter().rev() {
+        let Stmt::Set(tmp, pos, input) = def else {
+            return None;
+        };
+        if !pos.is_empty()
+            || tmp == k
+            || tmp == acc
+            || seen & (1 << tmp) != 0
+            || super::Reads::bindings(input) & (1 << acc) != 0
+        {
+            return None;
+        }
+        seen |= 1 << tmp;
+        // A load can be substituted without changing contraction or
+        // rounding boundaries. Keep computed intermediates explicit.
+        if !matches!(
+            input,
+            Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..)
+        ) || !replace_load(&mut value, *tmp, input)
+        {
+            return None;
+        }
+    }
+    let mut rewritten = vec![
+        seed.clone(),
+        Stmt::For(*k, seq.clone(), Box::new(Stmt::Set(*id, vec![], value))),
+    ];
+    rewritten.extend_from_slice(defs);
+    rewritten.extend_from_slice(rest);
+    Some((rewritten, defs.len()))
+}
+
+fn replace_load(x: &mut Expr, id: usize, input: &Expr) -> bool {
+    match x {
+        Expr::Scalar(slot) if *slot == id => {
+            *x = input.clone();
+            true
+        }
+        Expr::Unary(_, v) => replace_load(v, id, input),
+        Expr::Binary(op, a, b) if !op.lazy() => {
+            replace_load(a, id, input) | replace_load(b, id, input)
+        }
+        Expr::Call(target, args) if target.reorderable => args
+            .iter_mut()
+            .fold(false, |found, arg| found | replace_load(arg, id, input)),
+        _ => false,
+    }
+}
+
+// A register and an indexed cell have the same recurrence relation.
+// Retain the order of non-commutative operands and of successive updates.
+pub(crate) fn recurrence<'a>(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<(&'a Op, &'a Expr)> {
+    let Expr::Binary(op, a, b) = expr else {
+        return None;
+    };
+    let prior = |x: &Expr| match x {
+        Expr::Scalar(s) => *s == id && at.is_empty(),
+        Expr::Element(s, p) => *s == id && same_cell(p, at),
+        _ => false,
+    };
+    match *op {
+        Op::Add | Op::Sub | Op::Mul | Op::Div if prior(a) => Some((op, b)),
+        Op::Add | Op::Mul if prior(b) => Some((op, a)),
+        _ => None,
+    }
+}
+
+pub(crate) fn accumulator_term(rhs: &Expr, id: usize) -> Option<(&Op, &Expr)> {
+    let (op, term) = recurrence(rhs, id, &[])?;
+    (*op != Op::Div).then_some((op, term))
+}
+
+/// A product independent of the layout and of the storage of its sum.
+pub(crate) struct Product<'a> {
+    pub subtract: bool,
+    pub factors: [&'a Expr; 2],
+}
+
+impl<'a> Product<'a> {
+    pub fn read(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<Self> {
+        let (op, Expr::Binary(Op::Mul, a, b)) = recurrence(expr, id, at)? else {
+            return None;
+        };
+        matches!(op, Op::Add | Op::Sub).then_some(Self {
+            subtract: *op == Op::Sub,
+            factors: [a, b],
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MatrixInput {
+    pub slot: usize,
+    pub transposed: bool,
+}
+
+impl MatrixInput {
+    pub fn read(x: &Expr, row: usize, column: usize) -> Option<Self> {
+        let Expr::Element(slot, at) = x else {
+            return None;
+        };
+        let transposed = !super::cell(at, row, column);
+        if transposed && !super::cell(at, column, row) {
+            return None;
+        }
+        Some(Self {
+            slot: *slot,
+            transposed,
+        })
+    }
+}
+
+/// The logical axes describe the computation. Loop order and the
+/// physical layout of each input are independent scheduling choices.
+pub(crate) struct Contraction {
+    pub left: MatrixInput,
+    pub right: MatrixInput,
+    pub subtract: bool,
+    pub symmetric: bool,
+}
+
+impl Contraction {
+    pub fn read(
+        rhs: &Expr,
+        id: usize,
+        at: &[Expr],
+        [row, column, reduce]: [usize; 3],
+        saved: Option<(usize, &Expr)>,
+    ) -> Option<Self> {
+        let mut used = false;
+        let mut layout = |[a, b]: [&Expr; 2]| {
+            let [a, b] = [a, b].map(|x| match (x, saved) {
+                (Expr::Scalar(id), Some((s, value))) if *id == s => {
+                    used = true;
+                    value
+                }
+                _ => x,
+            });
+            let ordered = |x, y| {
+                Some((
+                    MatrixInput::read(x, row, reduce)?,
+                    MatrixInput::read(y, reduce, column)?,
+                ))
+            };
+            ordered(a, b).or_else(|| ordered(b, a))
+        };
+        let (product, other) = if let Some(first) = Product::read(rhs, id, at) {
+            (first, None)
+        } else {
+            // Symmetric rank-two update. Keep both operations in order.
+            let Expr::Binary(op, prior, next) = rhs else {
+                return None;
+            };
+            let first = Product::read(prior, id, at)?;
+            let Expr::Binary(Op::Mul, a, b) = next.as_ref() else {
+                return None;
+            };
+            if !matches!(op, Op::Add | Op::Sub) || first.subtract != (*op == Op::Sub) {
+                return None;
+            }
+            (first, Some([a.as_ref(), b.as_ref()]))
+        };
+        let (left, right) = layout(product.factors)?;
+        if let Some(second) = other {
+            let (u, v) = layout(second)?;
+            if u.slot != right.slot
+                || v.slot != left.slot
+                || u.transposed == right.transposed
+                || v.transposed == left.transposed
+            {
+                return None;
+            }
+        }
+        if saved.is_some() && !used {
+            return None;
+        }
+        Some(Self {
+            left,
+            right,
+            subtract: product.subtract,
+            symmetric: other.is_some(),
+        })
+    }
+}

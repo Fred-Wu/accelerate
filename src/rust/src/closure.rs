@@ -2,7 +2,7 @@
 //! plan. Other eligible closures receive their scalar arguments in R.
 //! We can omit the caller's intermediate bindings only when the helper
 //! cannot inspect promises, reach outside its arguments, or cause effects.
-use super::{DOUBLE, LOGICAL, functions, runtime, syntax::Expr};
+use super::{DOUBLE, LOGICAL, functions, ir::Expr, runtime};
 use crate::syntax::Program;
 use extendr_api::prelude::*;
 use extendr_ffi::SEXP;
@@ -29,23 +29,10 @@ pub struct Site {
 
 impl Site {
     pub fn new(id: usize, args: &[Expr], registry: &Environment) -> Self {
-        // Each bit represents one of the loop parser's 64 variable slots.
-        fn inputs(expr: &Expr) -> u64 {
-            let union = |args: &[Expr]| args.iter().map(inputs).fold(0, |a, b| a | b);
-            match expr {
-                Expr::Literal(..) => 0,
-                Expr::Scalar(i) | Expr::Size(_, i) => 1 << i,
-                Expr::Element(i, subs) => (1 << i) | union(subs),
-                Expr::Unary(_, x) => inputs(x),
-                Expr::Binary(_, x, y) => inputs(x) | inputs(y),
-                Expr::Call(_, args) => union(args),
-                Expr::Stat(_) | Expr::Helper(..) => u64::MAX,
-            }
-        }
         Self {
             id,
             allow_r: false,
-            inputs: args.iter().map(inputs).collect(),
+            inputs: args.iter().map(crate::ir::Reads::bindings).collect(),
             registry: registry.clone(),
         }
     }

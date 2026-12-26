@@ -1,10 +1,10 @@
 //! Complete the dependent rows of a dense triangular update in pivot order.
 //! Each worker owns the same columns for this band and its rectangle.
-use super::super::cell;
 use super::{
     BAND_COLUMNS, DIVIDE, Expr, FUSE, Matrix, Panel, Product, REVERSE, SUB, Stmt, TRANSPOSE_Y,
     VECTOR,
 };
+use crate::ir::{Op, cell};
 use crate::jit::hardware::MAX_BAND;
 use std::ops::Range;
 
@@ -53,9 +53,9 @@ impl Band {
         let Expr::Binary(op, x, y) = rhs else {
             return None;
         };
-        let factor = match op.as_str() {
-            "/" | "*" if pivot(x) => y,
-            "*" if pivot(y) => x,
+        let factor = match *op {
+            Op::Div | Op::Mul if pivot(x) => y,
+            Op::Mul if pivot(y) => x,
             _ => return None,
         };
         let Expr::Element(id, at) = factor.as_ref() else {
@@ -67,7 +67,7 @@ impl Band {
         }
         Some(Band::Scale {
             id: *id,
-            divide: op == "/",
+            divide: *op == Op::Div,
             vector,
         })
     }

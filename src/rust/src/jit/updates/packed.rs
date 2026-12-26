@@ -53,26 +53,18 @@ impl Product {
 
 impl Update<'_> {
     pub(super) fn packed_product(&self) -> Option<Product> {
-        let Stmt::Set(_, _, Expr::Binary(op, lhs, rhs)) = self.store else {
+        let Stmt::Set(dst, at, rhs) = self.store else {
             return None;
         };
-        let cell = |x: &Expr| matches!(x,Expr::Element(id,at) if *id==self.dst && super::cell(at,self.i,self.j));
-        let (term, mut flags) = match op.as_str() {
-            "+" if cell(lhs) => (rhs, 0),
-            "+" if cell(rhs) => (lhs, 0),
-            "-" if cell(lhs) => (rhs, SUB),
-            _ => return None,
-        };
-        let Expr::Binary(op, a, b) = term.as_ref() else {
-            return None;
-        };
-        if op != "*"
-            || ![a, b]
-                .iter()
-                .all(|e| matches!(e.as_ref(), Expr::Element(..) | Expr::Scalar(_)))
+        let product = crate::ir::Product::read(rhs, *dst, at)?;
+        if !product
+            .factors
+            .iter()
+            .all(|e| matches!(e, Expr::Element(..) | Expr::Scalar(_)))
         {
             return None;
         }
+        let mut flags = if product.subtract { SUB } else { 0 };
         // panel_inputs assigned distinct slots for reads of one physical
         // matrix through several axes, including saved scalar inputs.
         let mut x = None;
@@ -121,7 +113,10 @@ impl Emitter<'_, '_> {
         // Testing inactive columns and packing them again costs more than
         // the existing register loop on small ordered triangular sweeps.
         let guarded = sparse && !self.arithmetic.fuse();
-        let minimum = if guarded { 1 << 17 } else { 1 << 14 };
+        use crate::ir::cost::{
+            MIN_PRODUCT_AXIS, MIN_PRODUCT_CELLS, MIN_PRODUCT_DEPTH, MIN_PRODUCT_WORK,
+        };
+        let minimum = if guarded { 1 << 17 } else { MIN_PRODUCT_CELLS };
         let mut ok = self
             .b
             .ins()
@@ -132,10 +127,10 @@ impl Emitter<'_, '_> {
             let depth = self.b.ins().iconst(I64, HOST.depth);
             let useful = self.b.ins().umin(k, depth);
             let work = self.b.ins().imul(cells, useful);
-            let deep = self
-                .b
-                .ins()
-                .icmp_imm_s(I::UnsignedGreaterThanOrEqual, work, 1 << 15);
+            let deep =
+                self.b
+                    .ins()
+                    .icmp_imm_s(I::UnsignedGreaterThanOrEqual, work, MIN_PRODUCT_WORK);
             ok = self.b.ins().bor(ok, deep);
         }
         if guarded {
@@ -148,7 +143,12 @@ impl Emitter<'_, '_> {
             let parallel = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, threads, 1);
             ok = self.b.ins().band(ok, parallel);
         }
-        for (size, min) in [(n, 16), (m, 16), (k, 8)] {
+
+        for (size, min) in [
+            (n, MIN_PRODUCT_AXIS),
+            (m, MIN_PRODUCT_AXIS),
+            (k, MIN_PRODUCT_DEPTH),
+        ] {
             let enough = self
                 .b
                 .ins()
