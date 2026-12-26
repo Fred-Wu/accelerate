@@ -153,6 +153,37 @@ local({
     check(window, h, list(a, x, y), FALSE)
     check(window, h, list(a, wide, rhs))
 
+    # A grouped traversal uses physical row and column bounds, including
+    # through a scalar tail and after a change in direction on a cached call.
+    for (range in alist(1:nrow(x), seq.int(1, nrow(x), by = 1), seq(1L, nrow(x), by = 1L))) {
+        f <- eval(bquote(function(a, x) {
+            for (j in seq_along(a)) {
+                s <- 0
+                for (k in .(range)) s <- s + x[k, j]
+                a[j] <- s / 2
+            }
+            list(a, s, j, k)
+        }))
+        delta <- check(f, accelerate(f), list(double(128L), a[1:7, 1:128]), FALSE)
+        if (paired) stopifnot(delta["simd_elements"] == 128L * 7L)
+    }
+    columns <- function(a, x, first, last, lo, hi) {
+        for (j in first:last) {
+            s <- 0
+            for (k in lo:hi) s <- s + x[k, j]
+            v <- s / k + j
+            a[j] <- v
+        }
+        list(a, s, v, j, k)
+    }
+    h <- accelerate(columns)
+    args <- list(double(n), a)
+    for (limits in list(c(2L, n, 3L, 9L), c(n, 2L, 3L, 9L), c(2L, n, 9L, 3L), c(3L, n, 2L, 8L))) {
+        delta <- check(columns, h, c(args, as.list(limits)), FALSE)
+        if (paired && limits[1L] == 2L && limits[3L] == 3L)
+            stopifnot(delta["simd_elements"] == 128L * 7L)
+    }
+
     # Compare with a larger control to account for single-core hosts.
     simple <- function(x, y) x + y
     more <- function(x, y) (x + y) / (1 + abs(x))
@@ -193,6 +224,33 @@ local({
                   stats(h)["retries"] == before["retries"] + 2)
     }
     dense <- check(plain, h, list(z, x, t(x)))
+
+    # Independent shifts change both the physical bounds and the proof
+    # of symmetry. A shifted read of the destination can overlap a write.
+    for (term in alist(x[i, k] * x[k + 1L, j], x[i, k] * x[j, k + 1L],
+                       x[k + 1L, i - 1L] * y[j - 1L, k], x[i + 1L, k + 1L] * u[k],
+                       u[k + 1L] * x[k, j + 1L], x[i - 1L, k] * y[k + 1L, j - 1L])) {
+        f <- eval(bquote(function(a, x, y, u) {
+            for (j in 2:42)
+                for (i in 2:42) {
+                    s <- 0
+                    for (k in 1:42) s <- s + .(term)
+                    a[i, j] <- s
+                }
+            list(a, s, i, j, k)
+        }))
+        check(f, accelerate(f), list(z, x, matrix(seq_along(x), size), seq_len(size)))
+    }
+    overlap <- function(a, x) {
+        for (j in 2:42)
+            for (i in 2:42) {
+                s <- 0
+                for (k in 1:42) s <- s + a[i - 1L, k + 1L] * x[k, j]
+                a[i, j] <- s / 42
+            }
+        a
+    }
+    check(overlap, accelerate(overlap), list(x, y), FALSE)
 
     # The full square Gram product can mirror a completed triangle.
     # Different row and column limits must keep the rectangular product.

@@ -237,8 +237,11 @@ impl Emitter<'_, '_> {
             Items::Elements(source) => Some(source),
             _ => None,
         };
-        let prefix = if counted && let Some(plan) = self.reduction(id, body, None) {
-            Some(self.reduction_prefix(plan, start, len)?)
+        let prefix = if matches!(items, Items::Indices { .. })
+            && let Some(plan) = self.reduction(id, body, None)
+            && plan.use_prefix(counted)
+        {
+            Some(self.reduction_prefix(plan, items, start, len)?)
         } else if let Some(plan) = self.extremum(id, crate::ir::statements(body), elements) {
             let tail = self.extremum_prefix(plan, items, start, len)?;
             if !matches!(items, Items::Indices { .. }) {

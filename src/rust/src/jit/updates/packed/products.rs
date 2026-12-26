@@ -13,6 +13,7 @@ pub(in crate::jit) struct Nest<'a> {
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
     offsets: [i64; 3],
+    shifts: [[i64; 2]; 2],
     integer_singleton: bool,
     acc: Option<usize>,
     prefix: &'a [Stmt],
@@ -220,10 +221,12 @@ impl Emitter<'_, '_> {
                 y,
                 flags: flags | tx | ty,
                 seed,
+                origins: None,
                 output: None,
             },
             axes,
             offsets,
+            shifts: contraction.shifts,
             integer_singleton,
             order: loops.map(|(id, _)| {
                 if id == i {
@@ -250,6 +253,7 @@ impl Emitter<'_, '_> {
             mut product,
             axes,
             offsets,
+            shifts,
             integer_singleton,
             order,
             acc,
@@ -320,7 +324,8 @@ impl Emitter<'_, '_> {
         );
         self.loop_test(enough, ordinary);
         self.matrix_span(product.dst, bottom, right);
-        for (id, mut rows, mut cols, flag, vector, unit) in [
+        let mut origins = [zero; 2];
+        for (axis, (id, rows, cols, flag, vector, unit)) in [
             (
                 product.x,
                 top..bottom,
@@ -337,25 +342,56 @@ impl Emitter<'_, '_> {
                 VECTOR_Y,
                 ONE_Y,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if product.flags & unit != 0 {
                 continue;
             }
+            let mut translate = |span: std::ops::Range<Value>, shift: i64| {
+                if shift == 0 {
+                    return span;
+                }
+                let start = self.b.ins().iadd_imm_s(span.start, shift);
+                let valid = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(I::SignedGreaterThanOrEqual, start, 0);
+                self.loop_test(valid, ordinary);
+                start..self.b.ins().iadd_imm_s(span.end, shift)
+            };
+            let [mut dr, mut dc] = shifts[axis];
+            let mut rows = translate(rows, dr);
+            let mut cols = translate(cols, dc);
             if product.flags & vector != 0 {
                 self.read(id);
                 let length = self.dim(id, std::mem::offset_of!(super::Slot, len));
+                let (end, shift) = if axis == 0 {
+                    (cols.end, dc)
+                } else {
+                    (rows.end, dr)
+                };
                 let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, length);
                 self.guard(fits);
+                origins[axis] = self.b.ins().iconst(I64, shift);
                 continue;
             }
             if product.flags & flag != 0 {
                 std::mem::swap(&mut rows, &mut cols);
+                std::mem::swap(&mut dr, &mut dc);
             }
             self.matrix_span(id, rows.end, cols.end);
             if id == product.dst {
                 self.disjoint_input([top..bottom, left..right], [rows, cols], ordinary);
             }
+            if dr != 0 || dc != 0 {
+                let pitch = self.dim(id, std::mem::offset_of!(super::Slot, rows));
+                let col = self.b.ins().imul_imm_s(pitch, dc);
+                origins[axis] = self.b.ins().iadd_imm_s(col, dr);
+            }
         }
+        product.origins = Some(origins);
         let mut saved = Vec::new();
         if let Some(output) = output {
             product.output = Some(self.compile_output(

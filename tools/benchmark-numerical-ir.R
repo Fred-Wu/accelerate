@@ -40,6 +40,23 @@ shifted <- function(a, x, y) {
                 a[i + 1L, j + 1L] <- a[i + 1L, j + 1L] + x[i + 1L, k + 1L] * y[k + 1L, j + 1L]
     a
 }
+offset_product <- function(a, x) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in 1:(nrow(x) - 1L)) s <- s + x[i, k] * x[k + 1L, j]
+            a[i, j] <- s / 2
+        }
+    a
+}
+range_columns <- function(a, x) {
+    for (j in 1:length(a)) {
+        s <- 0
+        for (k in 1:nrow(x)) s <- s + x[k, j]
+        a[j] <- s / 2
+    }
+    a
+}
 gram <- function(a, x) {
     for (j in seq_len(ncol(a)))
         for (i in seq_len(nrow(a))) {
@@ -123,6 +140,7 @@ w <- runif(nrow(v))
 b <- runif(ncol(v))
 u <- runif(1000000L)
 r <- runif(length(u))
+thin <- matrix_data(7L, 32768L)
 results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
     rbind(bench("plain", plain, list(a, x, y), z, n),
           bench("scaled", scaled, list(a, x, y), 1.5 * z + 0.5 * a, n),
@@ -140,7 +158,11 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
           bench("triangle", plain, list(a, x, triangle), x %*% triangle, n),
           bench("gram", gram, list(a, x), tcrossprod(x), n),
           bench("shifted_short", shifted, list(a, two, y[1:2, ]), a + two %*% y[1:2, ], n),
-          bench("shifted", shifted, list(a, window_x, window_y), a + window_x %*% window_y, n))
+          bench("shifted", shifted, list(a, window_x, window_y), a + window_x %*% window_y, n),
+          bench("offset_product", offset_product, list(small, small),
+                (small[, -128L] %*% small[-1L, ]) / 2, n),
+          bench("range_columns", range_columns, list(double(ncol(thin)), thin),
+                colSums(thin) / 2, n))
 }))
 print(results, row.names = FALSE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)

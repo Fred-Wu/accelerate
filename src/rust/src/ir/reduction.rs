@@ -365,20 +365,20 @@ impl Factor {
         k: usize,
         shift: i64,
         left: bool,
-    ) -> Option<(Self, Option<i64>)> {
+    ) -> Option<(Self, i64, Option<i64>)> {
         let Some(x) = x else {
-            return Some((Self::One, None));
+            return Some((Self::One, 0, None));
         };
         if let Expr::Element(id, at) = x
             && let [index] = at.as_slice()
             && let (counter, offset) = super::shifted(index)?
             && counter == k
         {
-            return Some((Self::Vector(*id), Some(offset)));
+            return Some((Self::Vector(*id), 0, Some(offset)));
         }
         let (mut input, [d, p]) = MatrixInput::layout(x, axis, k)?;
         input.transposed ^= !left;
-        (shift == d).then_some((Self::Matrix(input), Some(p)))
+        Some((Self::Matrix(input), d - shift, Some(p)))
     }
 }
 
@@ -390,6 +390,9 @@ pub(crate) struct Contraction {
     pub subtract: bool,
     pub symmetric: bool,
     pub offsets: [i64; 3],
+    // Translate the destination row/column and common pass coordinates
+    // independently for each factor, before physical transposition.
+    pub shifts: [[i64; 2]; 2],
 }
 
 impl Contraction {
@@ -411,10 +414,9 @@ impl Contraction {
                 _ => x,
             });
             let ordered = |x, y| {
-                let (x, k) = Factor::read(x, row, reduce, i, true)?;
-                let (y, l) = Factor::read(y, column, reduce, j, false)?;
-                let pass = k.or(l)?;
-                (k.is_none() || l.is_none() || k == l).then_some((x, y, [i, j, pass]))
+                let (x, dx, k) = Factor::read(x, row, reduce, i, true)?;
+                let (y, dy, l) = Factor::read(y, column, reduce, j, false)?;
+                Some((x, y, [[dx, k.or(l)?], [dy, l.or(k)?]]))
             };
             ordered(a, b).or_else(|| ordered(b, a))
         };
@@ -445,7 +447,7 @@ impl Contraction {
                     Some(layout(a, Some(b))?),
                 )
             };
-        let (left, right, offsets) = first;
+        let (left, right, [[dx, k], [dy, l]]) = first;
         if let Some((u, v, other)) = other {
             let [
                 Factor::Matrix(x),
@@ -456,7 +458,7 @@ impl Contraction {
             else {
                 return None;
             };
-            if offsets != other
+            if [[dy, l], [dx, k]] != other
                 || u.slot != y.slot
                 || v.slot != x.slot
                 || u.transposed == y.transposed
@@ -473,7 +475,8 @@ impl Contraction {
             right,
             subtract,
             symmetric: other.is_some(),
-            offsets,
+            offsets: [i, j, k],
+            shifts: [[dx, 0], [l - k, dy]],
         })
     }
 }

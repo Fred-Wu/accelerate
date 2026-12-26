@@ -41,6 +41,7 @@ pub(super) struct Product {
     y: usize,
     flags: usize,
     seed: Option<f64>,
+    origins: Option<[Value; 2]>,
     output: Option<[Value; 2]>,
 }
 
@@ -99,6 +100,7 @@ impl Update<'_> {
             y: y?,
             flags,
             seed: None,
+            origins: None,
             output: None,
         })
     }
@@ -229,9 +231,12 @@ impl Emitter<'_, '_> {
         let [store, bindings] = product
             .output
             .unwrap_or_else(|| [self.b.ins().iconst(I64, 0); 2]);
+        let [dx, dy] = product
+            .origins
+            .unwrap_or_else(|| [self.b.ins().iconst(I64, 0); 2]);
         let args = [
-            self.run, dst, x, y, flags, rows.start, rows.end, cols.start, cols.end, pass.start,
-            pass.end, seed, diagonal, store, bindings,
+            self.run, dst, x, y, dx, dy, flags, rows.start, rows.end, cols.start, cols.end,
+            pass.start, pass.end, seed, diagonal, store, bindings,
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -267,7 +272,7 @@ impl Matrix {
         if self.narrow {
             let x = unsafe {
                 (self.base as *const i32)
-                    .add(i * self.row + j * self.col)
+                    .wrapping_add(i * self.row + j * self.col)
                     .read()
             };
             if x == i32::MIN {
@@ -761,6 +766,8 @@ unsafe extern "C" fn apply(
     dst: usize,
     x: usize,
     y: usize,
+    dx: isize,
+    dy: isize,
     flags: usize,
     top: usize,
     bottom: usize,
@@ -786,7 +793,7 @@ unsafe extern "C" fn apply(
             col: strides[1],
         }
     };
-    let factor = |id, transpose, vector, unit, left: bool| {
+    let factor = |id, offset: isize, transpose, vector, unit, left: bool| {
         if flags & unit != 0 {
             static ONE: f64 = 1.;
             return Matrix {
@@ -797,6 +804,10 @@ unsafe extern "C" fn apply(
             };
         }
         let mut input = matrix(id, flags & transpose != 0);
+        // The logical origin can lie outside the allocation. Only the
+        // independently checked physical spans are ever dereferenced.
+        let bytes = if input.narrow { 4 } else { 8 };
+        input.base = input.base.wrapping_add_signed(offset.wrapping_mul(bytes));
         if flags & vector != 0 {
             input.row = usize::from(!left);
             input.col = usize::from(left);
@@ -819,8 +830,8 @@ unsafe extern "C" fn apply(
         tiles: 0,
         flags,
         dst: target,
-        x: factor(x, TRANSPOSE_X, VECTOR_X, ONE_X, true),
-        y: factor(y, TRANSPOSE_Y, VECTOR_Y, ONE_Y, false),
+        x: factor(x, dx, TRANSPOSE_X, VECTOR_X, ONE_X, true),
+        y: factor(y, dy, TRANSPOSE_Y, VECTOR_Y, ONE_Y, false),
     };
     // Keep a whole group of pivot columns on one worker. The checked
     // tail has already published the final R bindings and pivot values.
@@ -845,6 +856,7 @@ unsafe extern "C" fn apply(
         && flags & RESET != 0
         && output.is_none()
         && x == y
+        && dx == dy
         && top == left
         && bottom == right
         && (flags & TRANSPOSE_X != 0) != (flags & TRANSPOSE_Y != 0);

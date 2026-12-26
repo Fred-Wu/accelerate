@@ -6,6 +6,7 @@ mod ordered;
 mod tiles;
 use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
+    sequence::Items,
 };
 use crate::ir::{Effects, Op, Selectors, Sequence};
 use std::mem::offset_of;
@@ -34,6 +35,17 @@ pub(super) struct Reduction<'a> {
     x: Input,
     y: Option<Input>,
     group: Option<Group<'a>>,
+}
+
+impl Reduction<'_> {
+    // Plain range reductions can unroll up to eight columns together.
+    // Use the four-column store for arithmetic on the completed result.
+    pub(super) fn use_prefix(&self, counted: bool) -> bool {
+        match &self.group {
+            Some(g) => g.result.is_some() || (counted && matches!(g.rows, Sequence::Count(_))),
+            None => counted,
+        }
+    }
 }
 
 impl Emitter<'_, '_> {
@@ -82,11 +94,17 @@ impl Emitter<'_, '_> {
             if store.mirror {
                 return None;
             }
-            let (Expr::Literal(seed, DOUBLE), Sequence::Count(limit)) = (r.seed, r.sequence) else {
+            let Expr::Literal(seed, DOUBLE) = r.seed else {
                 return None;
             };
+            let (from, to) = r.sequence.bounds()?;
+            let effects = Effects::inspect(stmts).with_counter(id);
             let mut selectors = Selectors::default();
-            if !selectors.collect(Effects::inspect(stmts).with_counter(id), limit) {
+            if !r.sequence.unit_step(false, false, |e| {
+                self.integer_expr(e) || matches!(e, Expr::Size(..))
+            }) || !selectors.collect(effects, from)
+                || !selectors.collect(effects, to)
+            {
                 return None;
             }
             let group = Group {
@@ -205,22 +223,42 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // The ordinary traversal resumes by position, whereas grouped
+    // loads, stores and published counters use physical coordinates.
+    fn group_offset(&mut self, items: Items, done: super::Block) -> Option<Value> {
+        let Items::Indices { first, stride, .. } = items else {
+            return None;
+        };
+        let forward = self.b.ins().icmp_imm_s(I::Equal, stride, 1);
+        let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, first, 0);
+        let valid = self.b.ins().band(forward, positive);
+        self.loop_test(valid, done);
+        Some(self.b.ins().iadd_imm_s(first, -1))
+    }
+
     pub(super) fn reduction_prefix(
         &mut self,
         plan: Reduction,
+        items: Items,
         start: Value,
         len: Value,
     ) -> Option<Value> {
         let count = self.b.ins().isub(len, start);
         let width = if plan.group.is_some() { 4 } else { 2 };
-        let (packed, mut limit) = self.full_groups(start, count, width);
-        let elements = if let Some(group) = &plan.group {
-            let rows = self.sequence_len(group.rows)?;
+        let (packed, limit) = self.full_groups(start, count, width);
+        if let Some(group) = &plan.group {
             // A zero-row fold still stores its seed for each column. Let
             // the original column loop do that without reading the inputs.
             let done = self.b.create_block();
             let processed = super::variable(self.b, start);
+            self.loop_test(packed, done);
+            let offset = self.group_offset(items, done)?;
+            let start = self.b.ins().iadd(start, offset);
+            let mut limit = self.b.ins().iadd(limit, offset);
+            let (rows, inner) = self.sequence(group.rows)?;
             self.loop_test(rows, done);
+            let first = self.group_offset(inner, done)?;
+            let end = self.b.ins().iadd(first, rows);
             let (out, _) = self.reduction_base(group.output, limit, None)?;
             // A conflicting count must be re-evaluated by the original
             // column loop. No group stores have executed at this point.
@@ -237,19 +275,19 @@ impl Emitter<'_, '_> {
                 limit = self.b.ins().select(clear, limit, start);
             }
             self.for_range(start, limit, 4, |this, k| {
-                this.reduce_group(&plan, group, rows, k, limit, out)
+                this.reduce_group(&plan, group, first..end, k, limit, out)
             })?;
-            self.b.def_var(processed, limit);
+            let columns = self.b.ins().isub(limit, start);
+            let elements = self.b.ins().imul(rows, columns);
+            self.add_count(self.simd_elements, elements);
+            let next = self.b.ins().isub(limit, offset);
+            self.b.def_var(processed, next);
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
-            limit = self.b.use_var(processed);
-            let columns = self.b.ins().isub(limit, start);
-            self.b.ins().imul(rows, columns)
-        } else {
-            self.reduce_pairs(&plan, start, limit)?;
-            packed
-        };
-        self.add_count(self.simd_elements, elements);
+            return Some(self.b.use_var(processed));
+        }
+        self.reduce_pairs(&plan, start, limit)?;
+        self.add_count(self.simd_elements, packed);
         Some(limit)
     }
 
@@ -345,7 +383,7 @@ impl Emitter<'_, '_> {
         &mut self,
         plan: &Reduction,
         group: &Group,
-        rows: Value,
+        rows: std::ops::Range<Value>,
         k: Value,
         limit: Value,
         out: Value,
@@ -354,7 +392,7 @@ impl Emitter<'_, '_> {
         // once per group, sharing the row load for a fixed input column.
         let mut bases = |input| {
             let (base, stride) =
-                self.reduction_base(input, rows, Some((group.column, k, limit)))?;
+                self.reduction_base(input, rows.end, Some((group.column, k, limit)))?;
             Some(self.column_bases(base, stride))
         };
         let a = bases(plan.x)?;
@@ -366,9 +404,9 @@ impl Emitter<'_, '_> {
         let bytes = self.b.ins().imul_imm_s(k, 8);
         let address = self.b.ins().iadd(out, bytes);
         if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
-            let zero = self.b.ins().iconst(I64, 0);
-            let even = self.b.ins().band_imm_s(rows, -2);
-            let values = self.sum_pairs(zero, even, &[initial; 4], |this, i| {
+            let count = self.b.ins().isub(rows.end, rows.start);
+            let (_, even) = self.full_groups(rows.start, count, 2);
+            let values = self.sum_pairs(rows.start, even, &[initial; 4], |this, i| {
                 Some(
                     (0..4)
                         .map(|j| {
@@ -386,7 +424,7 @@ impl Emitter<'_, '_> {
                 .map(|x| super::variable(self.b, x))
                 .collect::<Vec<_>>();
             let done = self.b.create_block();
-            let odd = self.b.ins().band_imm_s(rows, 1);
+            let odd = self.b.ins().band_imm_s(count, 1);
             self.loop_test(odd, done);
             for (j, &sum) in sums.iter().enumerate() {
                 let term = self.column_term(a[j], b.map(|x| x[j]), even, false);
@@ -399,12 +437,12 @@ impl Emitter<'_, '_> {
             for (j, &sum) in sums.iter().enumerate() {
                 let value = self.b.use_var(sum);
                 self.checked(value, DOUBLE);
-                self.store_column(group, [k, rows, address], j, value)?;
+                self.store_column(group, [k, rows.end, address], j, value)?;
             }
             self.write(group.output.id);
             let last = self.b.use_var(sums[3]);
             self.assign(plan.acc, &[], Number(last, DOUBLE))?;
-            return self.assign_integer(group.row, rows);
+            return self.assign_integer(group.row, rows.end);
         }
         let initial = self.splat_pair(initial);
         let sums = [0, 16].map(|offset| {
@@ -412,8 +450,7 @@ impl Emitter<'_, '_> {
             self.b.def_var(acc.value, initial);
             acc
         });
-        let zero = self.b.ins().iconst(I64, 0);
-        self.nonempty_range(zero, rows, 1, |this, i| {
+        self.nonempty_range(rows.start, rows.end, 1, |this, i| {
             let offset = this.b.ins().imul_imm_s(i, 8);
             for (pair, sum) in sums.into_iter().enumerate() {
                 let mut load = |cols: [Value; 4]| {
@@ -445,7 +482,7 @@ impl Emitter<'_, '_> {
             let packed = self.b.use_var(sum.value);
             for (lane, value) in self.unpack_pair(packed).into_iter().enumerate() {
                 self.checked(value, DOUBLE);
-                self.store_column(group, [k, rows, address], 2 * pair + lane, value)?;
+                self.store_column(group, [k, rows.end, address], 2 * pair + lane, value)?;
             }
         }
         self.write(group.output.id);
@@ -453,6 +490,6 @@ impl Emitter<'_, '_> {
         let last = self.b.use_var(sums[1].value);
         let last = self.b.ins().extractlane(last, 1);
         self.assign(plan.acc, &[], Number(last, DOUBLE))?;
-        self.assign_integer(group.row, rows)
+        self.assign_integer(group.row, rows.end)
     }
 }
