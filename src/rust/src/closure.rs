@@ -52,8 +52,25 @@ impl Site {
 
     pub fn prepare(&self, name: &Symbol, frame: &Environment, delayed: u64) -> Option<Target> {
         let fun = runtime::callback_function(name, frame)?;
-        if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP || fun.is_object() {
+        if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP {
             return None;
+        }
+        // Rstr equality compares interned R strings without interpreting
+        // arbitrary class names as UTF-8. Only our own function class can
+        // proceed to the dispatcher and plan checks below.
+        if fun.is_object() {
+            if !fun.is_s4() {
+                return None;
+            }
+            let class = fun.as_robj().get_attrib("class")?;
+            let package = class.get_attrib("package")?;
+            let expected = Rstr::from("accelerate");
+            for attr in [class, package] {
+                let names = Strings::try_from(attr).ok()?;
+                if names.len() != 1 || names.elt(0) != expected {
+                    return None;
+                }
+            }
         }
         let formals = fun.formals()?;
         if formals.len() != self.inputs.len() {
@@ -109,7 +126,7 @@ impl Site {
             }
             return Some(Target::Inline(program.clone()));
         }
-        if !self.allow_r {
+        if fun.is_object() || !self.allow_r {
             return None;
         }
         let kind = check.result(&body)?;
