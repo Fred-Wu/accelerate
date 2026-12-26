@@ -581,6 +581,33 @@ local({
     }
     stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0, stats(g)["kernels"] == 1)
 
+    # A skipped second traversal leaves each column's own counter intact.
+    for (f in list(
+        function(a, x, n) {
+            for (j in seq_len(ncol(a))) {
+                for (i in seq_len(j)) a[i, j] <- a[i, j] + x[i]
+                if (n > 0L)
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i]
+                a[1L, j] <- i
+            }
+            list(a, i, j)
+        },
+        function(a, x, n) {
+            for (j in seq_len(ncol(a))) {
+                for (i in seq_len(j)) a[i, j] <- a[i, j] + x[i]
+                for (h in seq_len(n))
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] - x[i]
+                a[1L, j] <- i
+            }
+            list(a, i, j, h)
+        }
+    )) {
+        g <- accelerate(f)
+        for (n in c(1L, 0L, 1L))
+            stopifnot(exact(g(a, x, n), f(a, x, n)))
+        stopifnot(stats(g)["runs"] == 3, stats(g)["retries"] == 0, stats(g)["kernels"] == 1)
+    }
+
     # Before processing private rows, verify entry and step alignment.
     start_at <- function(a, x, starts, by) {
         for (j in seq_len(ncol(a))) {

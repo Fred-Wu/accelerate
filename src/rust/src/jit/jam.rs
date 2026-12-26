@@ -595,7 +595,10 @@ impl<'a> Builder<'a> {
             }
             if let Stmt::For(id, seq, inner) = stmt {
                 let enclosing = stable?;
-                if !fixed_sequence(seq, enclosing) {
+                // A nested traversal can be skipped by a branch, an
+                // empty enclosing loop or a transfer. Only an unconditional
+                // phase can replace private counters with one shared value.
+                if self.names[0][*id] != *id || !fixed_sequence(seq, enclosing) {
                     return None;
                 }
                 let saved = std::mem::replace(&mut self.effects, enclosing);
