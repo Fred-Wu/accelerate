@@ -783,17 +783,27 @@ local({
     h <- verify(paired_terms(quote(s)), inputs, split = FALSE, packed = TRUE)
     stopifnot(stats(h)["scratch_bytes"] == 0)
 
-    repeated_sweep <- function(a, x) {
-        for (q in 1:2)
-            for (j in seq_along(a)) {
-                s <- 0
-                for (k in seq_len(nrow(x))) s <- s + x[k, j]
-                a[j] <- a[j] + s
-            }
-        list(a, s, k, j, q)
+    # Direct and indirect addresses cover the same inner domain.
+    # A later assignment cannot change the source of an earlier index.
+    for (store in list(quote(a[j] <- a[j] + s),
+                       quote({ p <- j; a[p] <- a[p] + s; p <- q }),
+                       quote({
+                           if (j <= 25L) u <- j else u <- 51L - j
+                           p <- u
+                           a[p] <- a[p] + s
+                       }))) {
+        repeated_sweep <- eval(bquote(function(a, x) {
+            for (q in 1:2)
+                for (j in seq_along(a)) {
+                    s <- 0
+                    for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                    .(store)
+                }
+            list(a, s, k, j, q)
+        }))
+        h <- verify(repeated_sweep, list(numeric(50L), matrix(1, 256L, 50L)))
+        stopifnot(stats(h)["scratch_bytes"] == 400)
     }
-    h <- verify(repeated_sweep, list(numeric(50L), matrix(1, 256L, 50L)))
-    stopifnot(stats(h)["scratch_bytes"] == 400)
 
     # The standalone entry point publishes the same counters and scalar.
     a <- args[[1L]]

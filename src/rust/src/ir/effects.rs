@@ -62,7 +62,11 @@ impl Effects {
     }
 
     pub(crate) fn writes(&self, id: usize) -> bool {
-        self.written & (1 << id) != 0
+        self.changes(1 << id)
+    }
+
+    pub(crate) fn changes(&self, bindings: u64) -> bool {
+        self.written & bindings != 0
     }
 
     // Indexed writes preserve the dimensions of a native buffer. An
@@ -166,39 +170,96 @@ impl<'a> Selectors<'a> {
     }
 }
 
+// Keep the original address for emission. This mask follows private
+// scalar definitions solely to identify the axes that select the cell.
+pub(crate) struct Store<'a> {
+    pub id: usize,
+    pub at: &'a Vec<Expr>,
+    pub indices: u64,
+}
+
+#[derive(Clone)]
+struct Sources([u64; 64]);
+
+impl Sources {
+    fn resolve(&self, x: &Expr) -> u64 {
+        let mut inputs = Reads::bindings(x);
+        let mut sources = 0;
+        while inputs != 0 {
+            sources |= self.0[inputs.trailing_zeros() as usize];
+            inputs &= inputs - 1;
+        }
+        sources
+    }
+}
+
 // A conditional can supply an output only when both arms write
 // the same location. Count repeated writes along a path, so mutually
 // exclusive assignments still qualify for destination reuse.
 #[derive(Default)]
 pub(crate) struct Stores<'a> {
-    pub guaranteed: Vec<(usize, &'a Vec<Expr>)>,
+    pub guaranteed: Vec<Store<'a>>,
     pub repeated: u64,
     possible: u64,
 }
 
 impl<'a> Stores<'a> {
     pub fn inspect(stmts: &'a [Stmt], reads: &mut Reads) -> Option<Self> {
+        let mut sources = Sources(std::array::from_fn(|id| 1 << id));
+        Self::visit(stmts, reads, &mut sources, 0)
+    }
+
+    fn visit(
+        stmts: &'a [Stmt],
+        reads: &mut Reads,
+        sources: &mut Sources,
+        control: u64,
+    ) -> Option<Self> {
         let mut out = Self::default();
         for stmt in stmts {
             let part = match stmt {
                 Stmt::Set(id, at, value) => {
                     reads.record(value);
                     reads.arguments(at);
-                    Self {
-                        guaranteed: vec![(*id, at)],
+                    let mut part = Self {
                         possible: 1 << id,
-                        repeated: 0,
+                        ..Self::default()
+                    };
+                    if at.is_empty() {
+                        sources.0[*id] = control | sources.resolve(value);
+                    } else {
+                        let indices = at.iter().fold(0, |mask, x| mask | sources.resolve(x));
+                        part.guaranteed.push(Store {
+                            id: *id,
+                            at,
+                            indices,
+                        });
                     }
+                    part
                 }
-                Stmt::Block(body) => Self::inspect(body, reads)?,
+                Stmt::Block(body) => Self::visit(body, reads, sources, control)?,
                 Stmt::If(test, yes, no) => {
                     reads.record(test);
-                    let mut a = Self::inspect(super::statements(yes), reads)?;
-                    let b = Self::inspect(no.as_deref().map_or(&[], super::statements), reads)?;
-                    a.guaranteed.retain(|(id, pos)| {
-                        b.guaranteed
-                            .iter()
-                            .any(|(other, at)| id == other && super::same_cell(pos, at))
+                    let branch = control | sources.resolve(test);
+                    let mut other = sources.clone();
+                    let mut a = Self::visit(super::statements(yes), reads, sources, branch)?;
+                    let b = Self::visit(
+                        no.as_deref().map_or(&[], super::statements),
+                        reads,
+                        &mut other,
+                        branch,
+                    )?;
+                    for (dst, src) in sources.0.iter_mut().zip(other.0) {
+                        *dst |= src;
+                    }
+                    a.guaranteed.retain_mut(|store| {
+                        let Some(matched) = b.guaranteed.iter().find(|other| {
+                            store.id == other.id && super::same_cell(store.at, other.at)
+                        }) else {
+                            return false;
+                        };
+                        store.indices |= matched.indices;
+                        true
                     });
                     a.possible |= b.possible;
                     a.repeated |= b.repeated;

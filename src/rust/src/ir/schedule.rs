@@ -654,17 +654,13 @@ fn schedule(
     let (dst, at, injective) = stores
         .guaranteed
         .into_iter()
-        .filter(|(_, at)| {
-            if at.is_empty() {
-                return false;
-            }
-            // A repeated sweep over the same output only needs the
-            // inner domain. Leave its enclosing loop around both passes.
-            let indices = at.iter().fold(0, |mask, x| mask | Reads::bindings(x));
-            axes.iter().all(|a| indices & (1 << a.id) != 0)
-                || at.iter().any(|e| !changed.invariant(e))
+        // Leave repeated sweeps around the inner schedule. A carried
+        // address can change between visits even without a visible axis.
+        .filter(|store| {
+            changed.changes(store.indices) || axes.iter().all(|a| store.indices & (1 << a.id) != 0)
         })
-        .map(|(dst, at)| {
+        .map(|store| {
+            let (dst, at) = (store.id, store.at);
             let direct = axes
                 .iter()
                 .all(|a| at.iter().any(|e| affine_axis(e) == Some(a.id)))
