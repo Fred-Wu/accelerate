@@ -457,6 +457,47 @@ local({
     }
     verify(invariant, list(numeric(64), -1L))
 
+    # A failed entry test must leave the default argument missing.
+    untouched <- function(a, n, j = 1L) {
+        while (j <= n[1L]) {
+            s <- 0
+            for (k in 1:8) s <- s + k
+            a[j] <- s / 2
+            j <- j + 1L
+        }
+        list(a, missing(j), j)
+    }
+    guarded <- function(a, n, j = 0L) {
+        repeat {
+            if (j >= n[1L]) break
+            j <- j + 1L
+            s <- 0
+            for (k in 1:8) s <- s + k
+            a[j] <- s / 2
+        }
+        list(a, missing(j), j)
+    }
+    for (fun in list(untouched, guarded)) {
+        v <- numeric(10L)
+        h <- verify(fun, list(v, 0L), split = FALSE)
+        stopifnot(same(h(v, 10L), fun(v, 10L)), same(h(v, 0L), fun(v, 0L)),
+                  stats(h)["runs"] == 3, stats(h)["distributed_reductions"] == 1)
+    }
+    # Two ordered rank-one terms share the same reduction axis.
+    paired_terms <- function(a, x, y) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) {
+                    s <- s + x[i, k] * y[j, k]
+                    s <- s + y[i, k] * x[j, k]
+                }
+                a[i, j] <- s / 2
+            }
+        list(a, s, i, j, k)
+    }
+    verify(paired_terms, list(square[[1L]], square[[2L]], t(square[[3L]])), packed = TRUE)
+
     repeated_sweep <- function(a, x) {
         for (q in 1:2)
             for (j in seq_along(a)) {

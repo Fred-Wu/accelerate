@@ -192,11 +192,28 @@ fn distribute(
         if single_use && buffer.slot(slots).len == 0 {
             return;
         }
-        *stmt = Stmt::If(
+        let choice = Stmt::If(
             Expr::Size(Dimension::Length, temp),
             Box::new(replacement),
             Some(Box::new(stmt.clone())),
         );
+        // Only the initialisation of an outer counted loop happens
+        // outside the kernel. Preserve an untouched binding on a failed
+        // entry test, including missing() on a formal with a default.
+        *stmt = match single(stmt) {
+            Stmt::While(Some(test), _) => Stmt::If(test.clone(), Box::new(choice), None),
+            Stmt::While(None, body) => {
+                let Some(test) = statements(body).first().and_then(super::exit_test) else {
+                    return;
+                };
+                Stmt::If(
+                    test.clone(),
+                    Box::new(Stmt::Block(vec![])),
+                    Some(Box::new(choice)),
+                )
+            }
+            _ => choice,
+        };
         buffers.push(buffer);
         return;
     }

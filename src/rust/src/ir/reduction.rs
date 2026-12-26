@@ -75,17 +75,47 @@ pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
     else {
         return None;
     };
-    let (last, defs) = super::statements(inner).split_last()?;
-    if defs.is_empty() {
+    let stmts = super::statements(inner);
+    if stmts.len() < 2 {
         return None;
     }
-    let Stmt::Set(id, at, update) = last else {
+    let start = stmts
+        .iter()
+        .position(|stmt| matches!(stmt,Stmt::Set(id,..) if id==acc))?;
+    let (defs, updates) = stmts.split_at(start);
+    let [Stmt::Set(id, at, update), rest_updates @ ..] = updates else {
         return None;
     };
-    if id != acc || !at.is_empty() {
+    if !at.is_empty() || (!rest_updates.is_empty() && recurrence(update, *acc, at).is_none()) {
         return None;
     }
     let mut value = update.clone();
+    // Join consecutive arithmetic recurrences in source order. No
+    // operation may discard an invalid intermediate or turn a rounded
+    // product from a prior assignment into a fused multiply-add.
+    for stmt in rest_updates {
+        let Stmt::Set(dst, at, rhs) = stmt else {
+            return None;
+        };
+        if dst != acc || !at.is_empty() {
+            return None;
+        }
+        let (op, term) = recurrence(rhs, *acc, at)?;
+        if (super::multiply(&value) && matches!(op, Op::Add | Op::Sub))
+            || super::Reads::bindings(term) & (1 << acc) != 0
+        {
+            return None;
+        }
+        let Expr::Binary(_, left, _) = rhs else {
+            return None;
+        };
+        let (left, right) = if matches!(**left,Expr::Scalar(s) if s==*acc) {
+            (value, term.clone())
+        } else {
+            (term.clone(), value)
+        };
+        value = Expr::Binary(*op, Box::new(left), Box::new(right));
+    }
     let mut seen = 0u64;
     for def in defs.iter().rev() {
         let Stmt::Set(tmp, pos, input) = def else {
