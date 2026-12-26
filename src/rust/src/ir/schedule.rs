@@ -34,6 +34,11 @@ impl Guard {
     }
 }
 
+enum Layout {
+    Physical(Dimension),
+    Logical(Option<i64>),
+}
+
 // Each site gets a private layout. A zero length selects the original
 // traversal before evaluating any R operand. Sequential sites reuse the
 // same allocation and a write-only result needs only the selection flag.
@@ -42,7 +47,7 @@ pub(crate) struct Buffer {
     kind: i32,
     reuse: bool,
     product: bool,
-    axes: Vec<(Sequence, Option<Dimension>)>,
+    axes: Vec<(Sequence, Layout)>,
     guards: Vec<Guard>,
     reduction: Option<Sequence>,
     needs_iteration: bool,
@@ -88,11 +93,11 @@ impl Buffer {
         let mut cells = Some(1u64);
         for (pos, (seq, dim)) in self.axes.iter().enumerate() {
             let capacity = match dim {
-                Some(Dimension::Length) => shape.len,
-                Some(Dimension::Rows) => shape.rows,
-                Some(Dimension::Columns) => shape.cols,
-                None => {
-                    let Some(n) = cost::axis_limit(seq, slots) else {
+                Layout::Physical(Dimension::Length) => shape.len,
+                Layout::Physical(Dimension::Rows) => shape.rows,
+                Layout::Physical(Dimension::Columns) => shape.cols,
+                Layout::Logical(offset) => {
+                    let Some(n) = cost::axis_limit(seq, slots, *offset) else {
                         return slot;
                     };
                     n
@@ -236,16 +241,14 @@ fn distribute(
         // entry test, including missing() on a formal with a default.
         *stmt = match single(stmt) {
             Stmt::While(Some(test), _) => Stmt::If(test.clone(), Box::new(choice), None),
-            Stmt::While(None, body) => {
-                let Some(test) = statements(body).first().and_then(super::exit_test) else {
-                    return;
-                };
-                Stmt::If(
+            Stmt::While(None, body) => match statements(body).first().and_then(super::exit_test) {
+                Some(test) => Stmt::If(
                     test.clone(),
                     Box::new(Stmt::Block(vec![])),
                     Some(Box::new(choice)),
-                )
-            }
+                ),
+                None => choice,
+            },
             _ => choice,
         };
         buffers.push(buffer);
@@ -308,43 +311,53 @@ impl<'a> Axis<'a> {
         if !at.is_empty() || first.storage(types) != Some(INTEGER) {
             return None;
         }
-        let (axis, inner, _) = Self::counted(test.as_ref(), body, types, outer, Some(first))?;
-        (axis.id == *id).then_some((axis, inner))
+        let c = super::Counted::parse(test.as_ref(), body, false)?;
+        if c.id != *id {
+            return None;
+        }
+        Some((Self::counted(&c, types, outer, first)?, c.payload))
     }
 
     // A unit induction has the same visited indices as a count or
-    // a guarded window. Preserve the binding after the final increment.
+    // a guarded window. Preserve the binding after the final step.
     fn counted(
-        test: Option<&'a Expr>,
-        body: &'a Stmt,
+        c: &super::Counted<'a>,
         types: &[i32],
         outer: &[Self],
-        reset: Option<&Expr>,
-    ) -> Option<(Self, &'a [Stmt], f64)> {
-        let c = super::Counted::parse(test, body, false)?;
-        if c.after
-            || !matches!(c.step, (Expr::Literal(1., INTEGER), false))
-            || c.stop.storage(types) != Some(INTEGER)
-            || !matches!(c.enter, Op::Lt | Op::Le)
+        reset: &Expr,
+    ) -> Option<Self> {
+        let (Expr::Literal(1., INTEGER), descending) = c.step else {
+            return None;
+        };
+        if c.stop.storage(types) != Some(INTEGER)
+            || !matches!(
+                (descending, c.enter),
+                (true, Op::Gt | Op::Ge) | (false, Op::Lt | Op::Le) | (_, Op::Ne)
+            )
         {
             return None;
         }
-        let first = if c.leading { 0. } else { 1. };
+        let step = if descending { -1. } else { 1. };
         let adjust =
             |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
-        let from = reset
-            .filter(|x| super::literal(x) != Some(first as i64))
-            .map(|x| {
-                if c.leading {
-                    adjust(Op::Add, x.clone(), 1.)
-                } else {
-                    x.clone()
-                }
-            });
+        // Only an increasing pre-test starting at index one is a
+        // count. All other forms check the actual interval on entry.
+        let canonical = !descending
+            && !c.after
+            && c.enter != Op::Ne
+            && super::literal(reset) == Some(i64::from(!c.leading));
+        let from = (!canonical).then(|| {
+            if c.leading {
+                adjust(Op::Add, reset.clone(), step)
+            } else {
+                reset.clone()
+            }
+        });
         // Evaluate the original bound before adjusting it. Cancelling
         // +/- 1 can hide overflow. A count clamps at its zero-trip
         // boundary. A shifted window uses the original loop if empty.
-        let floor = if c.enter == Op::Le { first - 1. } else { first };
+        let inclusive = matches!(c.enter, Op::Le | Op::Ge);
+        let floor = step * (f64::from(!inclusive) - f64::from(c.leading));
         let proven = match c.stop {
             Expr::Literal(n, _) => *n >= floor,
             Expr::Size(..) => floor <= 0.,
@@ -366,21 +379,24 @@ impl<'a> Axis<'a> {
         let last = if c.leading {
             limit.clone()
         } else {
-            adjust(Op::Add, limit.clone(), 1.)
+            adjust(Op::Add, limit.clone(), step)
         };
         let sequence = match from {
+            Some(from) if descending => Sequence::Seq {
+                from,
+                to: limit,
+                by: Some(Expr::Literal(step, INTEGER)),
+                seq_int: true,
+                order: [0, 1, 2],
+            },
             Some(from) => Sequence::Range(from, limit),
             None => Sequence::Count(limit),
         };
-        Some((
-            Self {
-                id: c.id,
-                sequence: Cow::Owned(sequence),
-                exit: Some(Stmt::Set(c.id, vec![], last)),
-            },
-            c.payload,
-            first,
-        ))
+        Some(Self {
+            id: c.id,
+            sequence: Cow::Owned(sequence),
+            exit: Some(Stmt::Set(c.id, vec![], last)),
+        })
     }
 
     fn wrap(&self, body: Stmt, restore: bool) -> Stmt {
@@ -432,13 +448,19 @@ fn schedule(
     // The R front end passes the outer loop on its own. Its reset
     // happened in R, so check the prepared counter on every invocation.
     if root && let [Stmt::While(test, body)] = region {
-        let (axis, inner, first) = Axis::counted(test.as_ref(), body, &types, &axes, None)?;
-        if slots[axis.id].kind != INTEGER {
+        let c = super::Counted::parse(test.as_ref(), body, false)?;
+        let first = slots[c.id].scalar;
+        if slots[c.id].kind != INTEGER {
             return None;
         }
-        initial = Some((axis.id, first));
-        axes.push(axis);
-        region = inner;
+        initial = Some((c.id, first));
+        axes.push(Axis::counted(
+            &c,
+            &types,
+            &axes,
+            &Expr::Literal(first, INTEGER),
+        )?);
+        region = c.payload;
     }
     while let Some((axis, inner)) = Axis::read(region, &types, &axes) {
         if axes.len() == 2 || axes.iter().any(|a: &Axis| a.id == axis.id) {
@@ -517,8 +539,10 @@ fn schedule(
         .map(|a| a.sequence.as_ref())
         .chain(exit.as_ref().map(|_| r.sequence))
     {
-        if let Sequence::Range(from, to) = seq {
-            guards.push(Guard::Window(from.clone(), to.clone()));
+        match seq {
+            Sequence::Range(from, to) => guards.push(Guard::Window(from.clone(), to.clone())),
+            Sequence::Seq { from, to, .. } => guards.push(Guard::Window(to.clone(), from.clone())),
+            _ => {}
         }
     }
     for axis in &axes {
@@ -564,8 +588,23 @@ fn schedule(
             (dst, at, direct)
         })
         .max_by_key(|(_, _, direct)| *direct)?;
-    let logical =
-        !injective || (axes.len() == 2 && at.iter().any(|x| !matches!(x, Expr::Scalar(_))));
+    // Keep separable physical addresses whenever the producer can
+    // use them directly. A packed contraction needs its own coordinates
+    // only if a factor uses a different offset from the destination.
+    let offsets = match axes.as_slice() {
+        [outer, inner] => {
+            super::Contraction::read(r.update, acc, &[], [inner.id, outer.id, k], None)
+                .map(|c| c.offsets)
+        }
+        _ => None,
+    };
+    let logical = !injective
+        || offsets.is_some_and(|shifts| {
+            axes.iter().rev().zip(shifts).any(|(axis, shift)| {
+                !at.iter()
+                    .any(|x| super::shifted(x) == Some((axis.id, shift)))
+            })
+        });
     let only_store = stores.repeated & (1 << dst) == 0;
     // For an injective store, a read of that very cell cannot see a
     // preceding iteration. A second store could invalidate this proof.
@@ -589,9 +628,7 @@ fn schedule(
     // a single row/column requires a vector, even for matrix output.
     let mut projected = Vec::new();
     let mut layout = Vec::new();
-    let mut ids = Vec::new();
-    let mut project = |axis: &Axis, index: Expr, dimension| {
-        ids.push(axis.id);
+    let mut project = |axis: &Axis, index: Expr, dimension: Option<Dimension>| {
         // A moving triangular endpoint spans the enclosing axis.
         // Use this envelope only for sizing. The emitted sequence
         // retains the original endpoints, direction and step.
@@ -621,12 +658,15 @@ fn schedule(
         if logical && !fixed_sequence(span, Effects::default().with_counter(outer.id)) {
             return None;
         }
-        projected.push(if logical {
-            cost::coordinate(span, axis.id)?
+        let storage = if let Some(dim) = dimension {
+            projected.push(index);
+            Layout::Physical(dim)
         } else {
-            index
-        });
-        layout.push((span.clone(), dimension));
+            let offset = offsets.map(|all| all[layout.len()]);
+            projected.push(cost::coordinate(span, axis.id, offset)?);
+            Layout::Logical(offset)
+        };
+        layout.push((span.clone(), storage));
         Some(())
     };
     if logical {
@@ -650,12 +690,11 @@ fn schedule(
             }
         }
     }
-    let product = matches!(ids.as_slice(),[i,j] if super::Contraction::read(r.update,acc,&[],[*i,*j,k],None).is_some());
     let allocation = Buffer {
         shape: dst,
         kind,
         reuse,
-        product,
+        product: offsets.is_some(),
         axes: layout,
         guards,
         reduction: fixed_exit.then(|| r.sequence.clone()),
@@ -726,7 +765,7 @@ mod tests {
             product: false,
             axes: vec![(
                 Sequence::Count(Expr::Size(Dimension::Rows, 0)),
-                Some(Dimension::Rows),
+                Layout::Physical(Dimension::Rows),
             )],
             guards: Vec::new(),
             reduction: Some(Sequence::Count(Expr::Scalar(1))),

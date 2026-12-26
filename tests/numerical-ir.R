@@ -172,6 +172,43 @@ local({
                   (delta["packed_panels"] > 0) == (paired && start == 3L))
     }
 
+    # Decreasing inductions keep their evaluation order, including
+    # whether the step occurs before or after the reduction update.
+    countdowns <- list(
+        quote(while (k >= 1L) {
+            s <- s + x[i, k] * y[k, j]
+            k <- k - 1L
+        }),
+        quote(repeat {
+            if (k <= 0L) break
+            k <- k - 1L
+            s <- s + x[i, k + 1L] * y[k + 1L, j]
+        }),
+        quote(repeat {
+            s <- s + x[i, k] * y[k, j]
+            k <- k - 1L
+            if (k == 0L) break
+        })
+    )
+    for (loop in countdowns) {
+        reverse <- eval(bquote(function(a, x, y, n) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    s <- 0
+                    k <- n
+                    .(loop)
+                    a[i, j] <- s / 2 + k
+                }
+            list(a, i, j, k, s)
+        }))
+        h <- verify(reverse, c(args[1:3], 37L))
+        # The post-tested equality loop requires a positive start.
+        start <- if (identical(loop[[1L]], as.name("while"))) 0L else 1L
+        inputs <- c(args[1:3], start)
+        stopifnot(same(do.call(h, inputs), do.call(reverse, inputs)),
+                  stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 1)
+    }
+
     # The outer counter arrives from R. Recheck its value on cache hits.
     # seq.int with a unit double step still binds integral indices.
     outer <- function(a, x, y, j) {
@@ -258,6 +295,38 @@ local({
     overlap <- c(values, 38L)
     stopifnot(same(do.call(h, overlap), do.call(flat, overlap)),
               stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 2)
+
+    # Either edge can be the lower bound on a cache hit.
+    reversed_output <- function(a, x, start) {
+        for (i in start:32L) {
+            s <- 0
+            for (k in seq_len(nrow(x))) s <- s + x[k, i]
+            a[41L - i] <- s / 2
+        }
+        list(a, i, k, s)
+    }
+    inputs <- list(numeric(40L), square[[2L]])
+    h <- verify(reversed_output, c(inputs, 1L))
+    for (start in c(39L, 5L)) {
+        before <- stats(h)
+        call <- c(inputs, start)
+        stopifnot(same(do.call(h, call), do.call(reversed_output, call)))
+        delta <- stats(h) - before
+        stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                  delta["distributed_reductions"] == 1,
+                  delta["scratch_bytes"] == 8 * (abs(start - 32L) + 1))
+    }
+
+    aligned <- function(a, x) {
+        for (j in 1:40) for (i in 1:40) {
+            s <- 0
+            for (k in 1:40) s <- s + x[i + 1L, k] * x[k, j + 2L]
+            a[i + 1L, j + 2L] <- s / 2
+        }
+        list(a, i, j, k, s)
+    }
+    h <- verify(aligned, rep(square[1L], 2L), packed = TRUE)
+    stopifnot(stats(h)["scratch_bytes"] == 0)
 
     # Private coordinates start at one. R indices and the returned
     # counters keep their own origins, including a negative start.

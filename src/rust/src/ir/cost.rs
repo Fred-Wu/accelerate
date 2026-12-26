@@ -65,25 +65,16 @@ fn visits(seq: &Sequence, value: impl Fn(&Expr) -> Option<f64>) -> Option<u64> {
     }
 }
 
-// Use a literal edge as the origin when possible. The layout check
-// verifies it is the low edge on every call, including descending ranges.
-fn origin(seq: &Sequence) -> Option<i64> {
-    let (a, b) = seq.bounds()?;
-    [a, b].into_iter().filter_map(super::step_value).min()
-}
-
-pub(crate) fn coordinate(seq: &Sequence, id: usize) -> Option<Expr> {
+// A packed product addresses each axis at the offset of its factors.
+// Other private layouts use the actual lower endpoint, which may vary
+// on every cached call and need not be the literal or the first edge.
+pub(crate) fn coordinate(seq: &Sequence, id: usize, offset: Option<i64>) -> Option<Expr> {
     let counter = Expr::Scalar(id);
     let int = |n: i64| Box::new(Expr::Literal(n as f64, crate::INTEGER));
-    Some(match origin(seq) {
-        Some(1) => counter,
-        Some(start) => {
-            let offset = 1 - start;
-            if offset.abs() > i64::from(i32::MAX) {
-                return None;
-            }
-            Expr::Binary(Op::Add, Box::new(counter), int(offset))
-        }
+    Some(match offset {
+        Some(0) => counter,
+        Some(n) => Expr::Binary(Op::Add, Box::new(counter), int(n)),
+        None if matches!(seq, Sequence::Count(_)) => counter,
         None => {
             let (a, b) = seq.bounds()?;
             let low = Expr::Binary(Op::Min, Box::new(a.clone()), Box::new(b.clone()));
@@ -93,16 +84,15 @@ pub(crate) fn coordinate(seq: &Sequence, id: usize) -> Option<Expr> {
     })
 }
 
-// Logical coordinates are one-based even for zero or negative R counters.
-// Each generated access still checks its actual subscript.
-pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot]) -> Option<i32> {
+pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot], offset: Option<i64>) -> Option<i32> {
     let (a, b) = seq.bounds()?;
     let (a, b) = (prepared_integer(a, slots)?, prepared_integer(b, slots)?);
     let low = a.min(b);
-    if origin(seq).is_some_and(|start| start != low) {
+    let shift = offset.unwrap_or(1 - low);
+    if low + shift < 1 {
         return None;
     }
-    (a.max(b) - low + 1).try_into().ok()
+    (a.max(b) + shift).try_into().ok()
 }
 
 // Only prepared values can prove that a count is positive. Sequence
