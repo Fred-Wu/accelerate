@@ -52,8 +52,16 @@ impl Site {
 
     pub fn prepare(&self, name: &Symbol, frame: &Environment, delayed: u64) -> Option<Target> {
         let fun = runtime::callback_function(name, frame)?;
-        if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP || fun.is_object() {
+        if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP {
             return None;
+        }
+        // Only the package's print class can accompany an inlined plan.
+        // The dispatcher and plan still have to match below.
+        if fun.is_object() {
+            let classes = fun.as_robj().class()?;
+            if fun.is_s4() || !classes.eq(["accelerated_function", "function"]) {
+                return None;
+            }
         }
         let formals = fun.formals()?;
         if formals.len() != self.inputs.len() {
@@ -109,7 +117,7 @@ impl Site {
             }
             return Some(Target::Inline(program.clone()));
         }
-        if !self.allow_r {
+        if fun.is_object() || !self.allow_r {
             return None;
         }
         let kind = check.result(&body)?;

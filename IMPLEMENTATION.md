@@ -2,6 +2,8 @@
 
 `accelerate(f, native = NULL)` accepts a standalone `for` loop, a braced block containing a `for` loop, or an R function. Standalone code runs immediately in the calling environment. For a function, `accelerate()` returns a callable copy and leaves the input unchanged. R evaluates setup, unsupported operations and result construction. `native_register()` supplies session mappings for subsequent calls to `accelerate()`. A named `native` list supplies mappings local to one standalone call or returned function.
 
+Rewritten closures receive the S3 class `accelerated_function` ahead of their existing classes. The print method uses a temporary function to display the signature and a compact `.accelerate` call. It obtains the closure's address at print time because a single function can own multiple plans and kernels. A temporary external pointer protects the closure while R prints it. Function objects stored directly as defaults also appear as addresses. Scalar inlining accepts the exact class pair `accelerated_function`, `function` and verifies the embedded dispatcher and plan as well as the helper's arguments and bindings.
+
 ## Build and run
 
 Source installation requires 64-bit R 4.6 or later, the Rcpp headers, make, a C++17 compiler, a system linker, and Cargo and rustc 1.97 or later. Cranelift 0.138.2 sets the minimum Rust version. The build files come from `rextendr::use_extendr()` at [rextendr revision 98b2897](https://github.com/extendr/rextendr/commit/98b2897f58981626a96ec255ceb200bccdb668e9), which quotes build paths containing spaces. At installation, `configure` or `configure.win` runs `tools/config.R`. It checks the Rust toolchain with `tools/msrv.R` and generates the platform's Makevars from the template in `src`.

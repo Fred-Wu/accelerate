@@ -23,6 +23,10 @@ For a function input, the result is a function with the same argument
 names. Mapped function arguments get
 new defaults. Other mappings are held in a private environment with the
 original enclosing environment as its parent. The input function is unchanged.
+Printing a rewritten function shows its signature and a compact
+\code{.accelerate} call with the function's address in the current R
+process and its argument names. The address identifies the R function,
+which can use several compiled kernels. The call is for display only.
 }
 \description{
 Compiles supported loops and scalar, vector and matrix expressions using

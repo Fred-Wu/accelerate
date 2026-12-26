@@ -30,6 +30,8 @@ accelerate <- function(f, native = NULL) {
     if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
     if (!identical(original, rewritten)) {
         attrs <- attributes(f)
+        if (!inherits(f, "accelerated_function"))
+            attrs$class <- c("accelerated_function", class(f))
         body(f) <- rewritten
         attrs$srcref <- NULL
         attributes(f) <- attrs
@@ -38,6 +40,22 @@ accelerate <- function(f, native = NULL) {
     # preserves promises, function lookup and non-local control flow.
     if (state$r_loop) return(compiler::cmpfun(f))
     f
+}
+
+# Let R print the signature and quote argument names on a display-only copy.
+# A mapped or accelerated default can itself contain a whole function body.
+#' @export
+print.accelerated_function <- function(x, ...) {
+    params <- formals(x)
+    for (i in seq_along(params)) {
+        if (typeof(params[[i]]) == "closure")
+            params[[i]] <- closure_pointer(params[[i]])
+    }
+    inputs <- lapply(names(params), as.name)
+    call <- as.call(c(list(quote(.accelerate), closure_pointer(x)), inputs))
+    display <- as.function(c(params, list(call)), envir = globalenv())
+    print.function(display, ...)
+    invisible(x)
 }
 
 # Inspect syntax before forcing f. A function literal or a function-producing
