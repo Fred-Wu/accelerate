@@ -399,6 +399,64 @@ local({
         list(a, s, k, j)
     }
     verify(varying, list(numeric(50L), rep(1, 50L)))
+    # A bound can overflow before it is compared with the counter.
+    # Compare both conditions in the current R locale.
+    leading <- function(a, n) {
+        for (i in seq_along(a)) {
+            s <- 0
+            k <- 0L
+            while (k <= n[i] - 1L) {
+                k <- k + 1L
+                s <- s + k
+            }
+            a[i] <- s * 2
+        }
+        list(a, k)
+    }
+    trailing <- function(a, n) {
+        for (i in seq_along(a)) {
+            s <- 0
+            k <- 1L
+            while (k < n[i] + 1L) {
+                s <- s + k
+                k <- k + 1L
+            }
+            a[i] <- s * 2
+        }
+        list(a, k)
+    }
+    conditions <- function(fun, n) {
+        force(n)
+        a <- numeric(length(n))
+        warnings <- character()
+        result <- tryCatch(withCallingHandlers(fun(a, n), warning = function(w) {
+            warnings <<- c(warnings, conditionMessage(w))
+            invokeRestart("muffleWarning")
+        }), error = conditionMessage)
+        list(warnings, result)
+    }
+    for (fun in list(leading, trailing)) {
+        h <- verify(fun, list(numeric(3L), c(4L, 0L, -3L)))
+        bound <- if (identical(fun, leading)) -.Machine$integer.max else .Machine$integer.max
+        input <- c(4L, bound)
+        expected <- conditions(fun, input)
+        stopifnot(length(expected[[1L]]) == 1L, is.character(expected[[2L]]),
+                  identical(conditions(h, input), expected), stats(h)["retries"] == 1)
+    }
+    invariant <- function(a, n) {
+        for (i in seq_along(a)) {
+            s <- 0
+            k <- 1L
+            while (k <= n[1L]) {
+                s <- s + k
+                k <- k + 1L
+            }
+            a[i] <- s * 2
+        }
+        list(a, k)
+    }
+    verify(invariant, list(numeric(64), -1L))
+
     repeated_sweep <- function(a, x) {
         for (q in 1:2)
             for (j in seq_along(a)) {

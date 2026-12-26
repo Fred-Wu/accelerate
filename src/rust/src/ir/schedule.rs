@@ -274,50 +274,36 @@ impl<'a> Axis<'a> {
         {
             return None;
         }
-        // The running index starts at one. A leading increment tests
-        // the prior value. A strict test excludes the upper endpoint.
-        let plus_one =
-            |n: Expr| Expr::Binary(Op::Add, Box::new(n), Box::new(Expr::Literal(1., INTEGER)));
+        // Evaluate the original R expression before adjusting the
+        // bound. Cancelling +/- 1 can hide an intermediate overflow.
+        // Clamp at the last zero-trip bound before subtracting it so
+        // even the smallest valid integer limit has a native exit.
         let first = if c.leading { 0. } else { 1. };
-        let (base, shift) = super::split_shift(c.stop);
-        let limit = match (c.leading, c.enter) {
-            (false, Op::Lt) if shift == 1 => base.clone(),
-            (false, Op::Lt) => Expr::Binary(
-                Op::Sub,
-                Box::new(c.stop.clone()),
-                Box::new(Expr::Literal(1., INTEGER)),
-            ),
-            (true, Op::Le) if shift == -1 => base.clone(),
-            (true, Op::Le) => plus_one(c.stop.clone()),
-            _ => c.stop.clone(),
+        let floor = if c.enter == Op::Le { first - 1. } else { first };
+        let proven = match c.stop {
+            Expr::Literal(n, _) => *n >= floor,
+            Expr::Size(..) => floor <= 0.,
+            Expr::Scalar(id) => outer
+                .iter()
+                .any(|a| a.id == *id && matches!(a.sequence.as_ref(), Sequence::Count(_))),
+            _ => false,
+        };
+        let adjust =
+            |op, x: Expr, n| Expr::Binary(op, Box::new(x), Box::new(Expr::Literal(n, INTEGER)));
+        let stop = if proven {
+            c.stop.clone()
+        } else {
+            adjust(Op::Max, c.stop.clone(), floor)
+        };
+        let limit = if floor == 0. {
+            stop
+        } else {
+            adjust(Op::Sub, stop, floor)
         };
         let last = if c.leading {
             limit.clone()
-        } else if c.enter == Op::Lt {
-            c.stop.clone()
         } else {
-            plus_one(c.stop.clone())
-        };
-        // An inner while bound can be negative on some visits. Clamp
-        // only the canonical induction, preserving the reset on exit.
-        // A counter from an enclosing count is already positive.
-        let reads = Reads::bindings(&limit);
-        let varies = outer.iter().any(|a| reads & (1 << a.id) != 0);
-        let positive = outer.iter().any(|a| {
-            matches!(&limit,Expr::Scalar(id) if *id==a.id)
-                && matches!(a.sequence.as_ref(), Sequence::Count(_))
-        });
-        let clamp = |value: Expr, floor: f64| {
-            Expr::Binary(
-                Op::Max,
-                Box::new(value),
-                Box::new(Expr::Literal(floor, INTEGER)),
-            )
-        };
-        let (limit, last) = if varies && !positive {
-            (clamp(limit, 0.), clamp(last, first))
-        } else {
-            (limit, last)
+            adjust(Op::Add, limit.clone(), 1.)
         };
         Some((
             Self {

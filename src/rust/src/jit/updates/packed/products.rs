@@ -181,7 +181,15 @@ impl Emitter<'_, '_> {
             .iter()
             .flat_map(|&(_, from, to)| from.into_iter().chain([to]))
         {
-            let fixed = match split_shift(bound).0 {
+            // Classify the underlying input without rewriting the
+            // expression. run_product still emits every integer guard.
+            let mut input = bound;
+            while let Expr::Binary(Op::Sub | Op::Add | Op::Max, base, n) = input
+                && crate::ir::literal(n).is_some()
+            {
+                input = base;
+            }
+            let fixed = match split_shift(input).0 {
                 Expr::Literal(..) => true,
                 Expr::Size(_, s) => self.locals[*s].buffer.is_some(),
                 Expr::Scalar(s) => {

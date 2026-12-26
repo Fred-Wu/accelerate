@@ -95,6 +95,7 @@ fn estimate(x: &Expr, slots: &[Slot]) -> Option<f64> {
         Op::Sub => a - b,
         Op::Mul => a * b,
         Op::Div => a / b,
+        Op::Max => a.max(b),
         _ => return None,
     };
     n.is_finite().then_some(n)
