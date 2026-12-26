@@ -16,7 +16,7 @@ pub(in crate::jit) struct Nest<'a> {
     prefix: &'a [Stmt],
 }
 
-fn factor(x: &Expr, a: usize, b: usize, transpose: usize) -> Option<(usize, usize)> {
+pub(super) fn factor(x: &Expr, a: usize, b: usize, transpose: usize) -> Option<(usize, usize)> {
     let Expr::Element(id, at) = x else {
         return None;
     };

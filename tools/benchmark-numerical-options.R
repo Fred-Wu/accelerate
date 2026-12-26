@@ -167,6 +167,25 @@ local({
             }
         a
     }
+    forward_dots <- function(a, b) {
+        for (j in seq_len(ncol(b)))
+            for (k in seq_len(nrow(b))) {
+                s <- b[k, j]
+                for (i in seq_len(k - 1L)) s <- s - a[k, i] * b[i, j]
+                b[k, j] <- s / a[k, k]
+            }
+        b
+    }
+    backward_dots <- function(a, b) {
+        n <- nrow(b)
+        for (j in seq_len(ncol(b)))
+            for (k in n:1L) {
+                s <- b[k, j]
+                if (k < n) for (i in n:(k + 1L)) s <- s - a[k, i] * b[i, j]
+                b[k, j] <- s / a[k, k]
+            }
+        b
+    }
     lower <- function(a, b) {
         n <- nrow(a)
         for (j in seq_len(ncol(b)))
@@ -226,7 +245,8 @@ local({
     product <- crossprod(m)
     thin <- a[, 1:4]
     seed <- diag(4L)
-    spd <- product[1:257, 1:257] / n + diag(257L)
+    design <- matrix(rnorm(1000000L), 1000L)
+    spd <- crossprod(design) / nrow(design) + diag(nrow(design))
     xy <- crossprod(m, l)
     half <- z + product
     half[upper.tri(half)] <- 0
@@ -260,6 +280,8 @@ local({
             measure("projection", project, a - v %*% crossprod(v, a), a, v),
             measure("panel", update, z - m %*% l, z, m, l),
             measure("block row", block, cbind(panel, forwardsolve(panel, rhs)), blocks, d),
+            measure("forward dots", forward_dots, forwardsolve(l, m), l, m),
+            measure("backward dots", backward_dots, backsolve(u, m), u, m),
             measure("forward solve", lower, forwardsolve(l, z), l, z),
             measure("transpose solve", transposed, backsolve(scaled, m, transpose = TRUE),
                     scaled, m, scale),

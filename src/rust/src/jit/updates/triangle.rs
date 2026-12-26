@@ -25,7 +25,7 @@ pub(in crate::jit) struct Triangle<'a> {
     shared_diagonal: bool,
 }
 
-fn same_bound(a: &Expr, b: &Expr) -> bool {
+pub(super) fn same_bound(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
         (Expr::Size(f, i), Expr::Size(g, j)) => f == g && i == j,

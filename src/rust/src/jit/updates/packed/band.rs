@@ -37,6 +37,16 @@ impl Product {
         };
         let pivot =
             |e: &Expr| matches!(e, Expr::Element(id, at) if *id == self.dst && cell(at, k, j));
+        Band::from_value(rhs, k, pivot)
+    }
+}
+
+impl Band {
+    pub(in crate::jit::updates) fn from_value(
+        rhs: &Expr,
+        k: usize,
+        pivot: impl Fn(&Expr) -> bool,
+    ) -> Option<Self> {
         if pivot(rhs) {
             return Some(Band::Unit);
         }
@@ -118,13 +128,15 @@ impl Panel {
                 pivots.start + r
             }
         };
+        // The pivot factor is the writable view of the destination. It
+        // may be transposed when the recurrence advances along a row.
         // Keep adjacent right-hand sides in adjacent lanes while each
         // coefficient updates all eight columns.
         let mut scratch = [[0.; BAND_COLUMNS]; MAX_BAND as usize + 1];
         let rows = scratch.get_mut(..height)?;
         for j in cols.step_by(BAND_COLUMNS) {
             for (t, item) in rows.iter_mut().enumerate() {
-                *item = std::array::from_fn(|c| self.dst.get(row(t), j + c));
+                *item = std::array::from_fn(|c| self.y.get(row(t), j + c));
             }
             for t in 0..n {
                 let k = row(t);
@@ -161,7 +173,7 @@ impl Panel {
                     // SAFETY: the planner checked the destination span.
                     // Each entire group belongs to this worker alone.
                     unsafe {
-                        self.dst.at(row(t), j + c).write(value);
+                        self.y.at(row(t), j + c).write(value);
                     }
                 }
             }

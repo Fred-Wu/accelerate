@@ -62,7 +62,7 @@ impl Emitter<'_, '_> {
         };
         // R binds the counter even when there is no first iteration.
         // Branch before body bounds, speculative reads or any stores.
-        let done = if sequence.can_be_empty() {
+        let mut done = if sequence.can_be_empty() {
             let done = self.b.create_block();
             let empty = self.b.create_block();
             let enter = self.b.create_block();
@@ -77,6 +77,15 @@ impl Emitter<'_, '_> {
         };
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
+        let start = if let Some(plan) = self.dot_prefix(id, sequence, body) {
+            let consumed = self.run_dot_prefix(plan, start, len, items)?;
+            let more = self.b.ins().icmp(I::UnsignedLessThan, consumed, len);
+            let end = *done.get_or_insert_with(|| self.b.create_block());
+            self.loop_test(more, end);
+            consumed
+        } else {
+            start
+        };
         let emit = |this: &mut Self| {
             let ordinary = |this: &mut Self| this.emit_for(id, sequence, body, start, len, items);
             if let Some(nest) = this.product_nest(id, sequence, body) {

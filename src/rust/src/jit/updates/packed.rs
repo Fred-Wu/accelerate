@@ -2,6 +2,7 @@
 //! sweep. Pack strided inputs once, then reuse them across output columns.
 //! The generated loop retains the bounds, dependence and exit-state proofs.
 mod band;
+mod prefix;
 mod products;
 
 use band::Band;
@@ -26,6 +27,7 @@ const BAND: usize = 2048;
 const DIVIDE: usize = 4096;
 const MULTIPLY: usize = 8192;
 const VECTOR: usize = 16384;
+const ALL_COLUMNS: usize = 32768;
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -587,7 +589,9 @@ unsafe extern "C" fn apply(
     // tail has already published the final R bindings and pivot values.
     let prepare = flags & BAND != 0;
     let grain = if prepare { BAND_COLUMNS } else { 1 };
-    let band_end = if prepare {
+    let band_end = if flags & ALL_COLUMNS != 0 {
+        right
+    } else if prepare {
         left + (right - left - 1) / BAND_COLUMNS * BAND_COLUMNS
     } else {
         left
