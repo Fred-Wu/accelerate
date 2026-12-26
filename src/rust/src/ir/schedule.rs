@@ -19,6 +19,7 @@ pub(crate) struct Buffer {
     reuse: bool,
     product: bool,
     axes: Vec<(Sequence, Option<Dimension>)>,
+    strides: Vec<Expr>,
     reduction: Option<Sequence>,
     needs_iteration: bool,
     initial: Option<(usize, f64)>,
@@ -34,7 +35,12 @@ impl Buffer {
 
     pub fn slot(&self, slots: &[Slot]) -> Slot {
         let mut slot = self.layout();
-        if self.initial.is_some_and(|(id, n)| slots[id].scalar != n) {
+        if self.initial.is_some_and(|(id, n)| slots[id].scalar != n)
+            || self
+                .strides
+                .iter()
+                .any(|step| !cost::whole_stride(step, slots))
+        {
             return slot;
         }
         let depth = self
@@ -177,10 +183,11 @@ fn distribute(
         // Private layouts and costs use the values prepared on entry.
         // An enclosing write can invalidate them before this site runs.
         if let Some(writes) = enclosing
-            && (buffer
-                .axes
-                .iter()
-                .any(|(seq, _)| !fixed_sequence(seq, writes))
+            && (buffer.strides.iter().any(|step| !writes.invariant(step))
+                || buffer
+                    .axes
+                    .iter()
+                    .any(|(seq, _)| !fixed_sequence(seq, writes))
                 || buffer
                     .reduction
                     .as_ref()
@@ -342,16 +349,24 @@ impl<'a> Axis<'a> {
         }
     }
 
-    fn unique(&self, effects: Effects, types: &[i32]) -> bool {
+    fn unique(&self, effects: Effects, types: &[i32], strides: &mut Vec<Expr>) -> bool {
         // A direct element loop may repeat values. Fractional steps can
         // truncate to one subscript, even when successive values differ.
         let injective = match self.sequence.as_ref() {
             Sequence::Elements(_) => false,
             Sequence::Seq { by: Some(step), .. } => match step_value(step) {
                 Some(n) => n != 0,
-                // A prepared integer stride may vary between calls.
                 // The sequence emitter checks direction, zero and length.
-                None => step.storage(types) == Some(INTEGER),
+                // A double step also needs a per-invocation integrality
+                // proof, even if a triangular layout uses the outer span.
+                None => match step.storage(types) {
+                    Some(INTEGER) => true,
+                    Some(DOUBLE) => {
+                        strides.push(step.clone());
+                        true
+                    }
+                    _ => false,
+                },
             },
             _ => true,
         };
@@ -452,13 +467,16 @@ fn schedule(
     if saves > 0 && !fixed_exit {
         return None;
     }
+    let entry = bounds;
+    let mut strides = Vec::new();
     for axis in &axes {
-        if changed.writes(axis.id) || !axis.unique(bounds, &types) {
+        if changed.writes(axis.id) || !axis.unique(bounds, &types, &mut strides) {
             return None;
         }
         bounds = bounds.without_counter(axis.id);
     }
-    if writes.writes(k)
+    if strides.iter().any(|step| !entry.invariant(step))
+        || writes.writes(k)
         || !fixed_sequence(r.sequence, changed)
         || !step.uses(acc)
         || !step.stable(writes.without_counter(acc))
@@ -579,6 +597,7 @@ fn schedule(
         reuse,
         product,
         axes: layout,
+        strides,
         reduction: fixed_exit.then(|| r.sequence.clone()),
         needs_iteration: saves > 0,
         initial,
@@ -651,6 +670,7 @@ mod tests {
                 Sequence::Count(Expr::Size(Dimension::Rows, 0)),
                 Some(Dimension::Rows),
             )],
+            strides: Vec::new(),
             reduction: Some(Sequence::Count(Expr::Scalar(1))),
             needs_iteration: false,
             initial: None,

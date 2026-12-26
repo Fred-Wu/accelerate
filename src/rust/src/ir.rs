@@ -1,6 +1,8 @@
 //! Numerical IR shared by the R front end, scheduling passes and code generation.
 //! Symbols and argument evaluation stay with the R program. Operands here
 //! refer to slots and retain source order, including lazy boolean operators.
+pub(crate) const MAX_NODES: usize = 512;
+
 pub(crate) mod cost;
 mod effects;
 mod fold;

@@ -187,12 +187,33 @@ local({
         list(a, j, k, s)
     }
     values <- list(numeric(37L), args[[2L]])
-    h <- verify(strided, c(values, 2L))
-    for (step in c(1L, 5L)) {
-        inputs <- c(values, step)
-        stopifnot(same(do.call(h, inputs), do.call(strided, inputs)))
+    for (steps in list(c(2L, 1L, 5L), c(2, 3, 5))) {
+        h <- verify(strided, c(values, steps[1L]))
+        for (step in steps[-1L]) {
+            inputs <- c(values, step)
+            stopifnot(same(do.call(h, inputs), do.call(strided, inputs)))
+        }
+        stopifnot(stats(h)["kernels"] == 1, stats(h)["distributed_reductions"] == 3)
     }
-    stopifnot(stats(h)["kernels"] == 1, stats(h)["distributed_reductions"] == 3)
+    # Scaling the subscript gives whole addresses for fractional steps.
+    # Only whole steps can select the distributed traversal.
+    descending <- function(a, d) {
+        for (i in seq(16L, 1L, by = -d)) {
+            s <- 0
+            for (k in 1:32) s <- s + k
+            a[2 * i] <- s / 2
+        }
+        list(a, i, k, s)
+    }
+    a <- numeric(32L)
+    h <- verify(descending, list(a, 2))
+    for (d in c(0.5, 3, 1.5, 1)) {
+        before <- stats(h)
+        stopifnot(same(h(a, d), descending(a, d)))
+        delta <- stats(h) - before
+        stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                  delta["distributed_reductions"] == as.integer(d == trunc(d)))
+    }
 
     # A logical matrix holds each reduction exactly once. A changed
     # physical pitch can make the consumer revisit earlier output cells.
@@ -251,6 +272,25 @@ local({
     empty <- data(3L, 5L, 0L)[1:3]
     stopifnot(same(do.call(h, empty), do.call(factors, empty)),
               stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 1)
+
+    # The same private index feeds both a nested load and the result.
+    indirect <- function(a, x, ix) {
+        for (i in seq_along(a)) {
+            s <- 0
+            for (k in seq_along(ix)) {
+                p <- ix[k]
+                q <- ix[p]
+                s <- s + x[q, i] - x[p, i]
+            }
+            a[i] <- s / 2 + p
+        }
+        list(a, i, k, p, q, s)
+    }
+    inputs <- list(numeric(37L), args[[2L]], c(39:2, 39L))
+    h <- verify(indirect, inputs)
+    inputs[[3L]][9L] <- NA_integer_
+    stopifnot(same(do.call(h, inputs), do.call(indirect, inputs)),
+              stats(h)["retries"] == 1)
 
     cross <- function(a, x) {
         for (i in seq_len(length(a) - 1L)) {

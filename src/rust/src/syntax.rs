@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         for (tag, arg) in call {
             self.nodes += 1;
-            if self.nodes > 512 || !tag.is_empty() {
+            if self.nodes > crate::ir::MAX_NODES || !tag.is_empty() {
                 return None;
             }
             args.push(arg);
@@ -127,7 +127,7 @@ impl<'a> Parser<'a> {
             self.operator(head);
             let args = functions::match_arguments(x, &["from", "to", "by"], false)?;
             self.nodes += args.iter().flatten().count();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
             let mut order: [usize; 3] = functions::source_order(&args).try_into().ok()?;
@@ -222,7 +222,7 @@ impl<'a> Parser<'a> {
             let magnitude = matches!(function.binding, functions::Binding::Base)
                 && function.name.as_str() == "abs";
             self.nodes += args.len();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
             if function.qualified {
@@ -266,7 +266,7 @@ impl<'a> Parser<'a> {
         }
         if let Some((name, qualified, args)) = functions::intrinsic(x) {
             self.nodes += args.len();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
             let op = Op::parse(name.as_str())?;

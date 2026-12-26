@@ -116,27 +116,33 @@ pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
         };
         value = Expr::Binary(*op, Box::new(left), Box::new(right));
     }
-    let mut seen = 0u64;
-    for def in defs.iter().rev() {
+    let mut unused = 0u64;
+    for def in defs {
         let Stmt::Set(tmp, pos, input) = def else {
             return None;
         };
         if !pos.is_empty()
             || tmp == k
             || tmp == acc
-            || seen & (1 << tmp) != 0
+            || unused & (1 << tmp) != 0
             || super::Reads::bindings(input) & (1 << acc) != 0
         {
             return None;
         }
-        seen |= 1 << tmp;
+        unused |= 1 << tmp;
         // A load can be substituted without changing contraction or
         // rounding boundaries. Keep computed intermediates explicit.
         if !matches!(
             input,
             Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..)
-        ) || !replace_load(&mut value, *tmp, input)
-        {
+        ) {
+            return None;
+        }
+    }
+    if !defs.is_empty() {
+        let mut budget = super::MAX_NODES;
+        forward_loads(&mut value, defs, &mut unused, &mut budget)?;
+        if unused != 0 {
             return None;
         }
     }
@@ -149,21 +155,37 @@ pub(super) fn forward_inputs(body: &[Stmt]) -> Option<(Vec<Stmt>, usize)> {
     Some((rewritten, defs.len()))
 }
 
-fn replace_load(x: &mut Expr, id: usize, input: &Expr) -> bool {
-    match x {
-        Expr::Scalar(slot) if *slot == id => {
-            *x = input.clone();
-            true
+// A chain such as p <- ix[q, q] can duplicate a subscript at each
+// substitution. Bound the expanded expression by the front-end budget.
+fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usize) -> Option<()> {
+    *budget = budget.checked_sub(1)?;
+    let children = match x {
+        Expr::Scalar(slot) => {
+            // An input sees only definitions preceding its assignment.
+            for (i, def) in defs.iter().enumerate() {
+                if let Stmt::Set(id, _, input) = def
+                    && id == slot
+                {
+                    *unused &= !(1 << id);
+                    *x = input.clone();
+                    return forward_loads(x, &defs[..i], unused, budget);
+                }
+            }
+            return Some(());
         }
-        Expr::Unary(_, v) => replace_load(v, id, input),
+        Expr::Unary(_, v) => return forward_loads(v, defs, unused, budget),
         Expr::Binary(op, a, b) if !op.lazy() => {
-            replace_load(a, id, input) | replace_load(b, id, input)
+            forward_loads(a, defs, unused, budget)?;
+            return forward_loads(b, defs, unused, budget);
         }
-        Expr::Call(target, args) if target.reorderable => args
-            .iter_mut()
-            .fold(false, |found, arg| found | replace_load(arg, id, input)),
-        _ => false,
+        Expr::Element(_, indices) => indices,
+        Expr::Call(target, args) if target.reorderable => args,
+        _ => return Some(()),
+    };
+    for child in children {
+        forward_loads(child, defs, unused, budget)?;
     }
+    Some(())
 }
 
 // A register and an indexed cell have the same recurrence relation.
@@ -299,5 +321,30 @@ impl Contraction {
             subtract: product.subtract,
             symmetric: other.is_some(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_subscripts_respect_the_expression_budget() {
+        let defs: Vec<_> = (1..=12)
+            .map(|i| {
+                let prior = Expr::Scalar(i - 1);
+                Stmt::Set(i, vec![], Expr::Element(13, vec![prior.clone(), prior]))
+            })
+            .collect();
+        for (depth, fits) in [(3, true), (12, false)] {
+            let mut value = Expr::Scalar(depth);
+            let mut unused = (2u64 << depth) - 2;
+            let mut budget = crate::ir::MAX_NODES;
+            let result = forward_loads(&mut value, &defs[..depth], &mut unused, &mut budget);
+            assert_eq!(result.is_some(), fits);
+            if fits {
+                assert_eq!(unused, 0);
+            }
+        }
     }
 }

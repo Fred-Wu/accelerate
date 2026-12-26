@@ -86,10 +86,25 @@ pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot]) -> Option<i32> {
 // evaluating R. Generated code checks types, overflow and actual bounds.
 // Standalone compilation still requires directly prepared endpoints.
 fn estimate(x: &Expr, slots: &[Slot]) -> Option<f64> {
+    evaluate(x, slots, false)
+}
+
+pub(crate) fn whole_stride(x: &Expr, slots: &[Slot]) -> bool {
+    evaluate(x, slots, true)
+        .and_then(integer)
+        .is_some_and(|n| n != 0)
+}
+
+fn evaluate(x: &Expr, slots: &[Slot], exact: bool) -> Option<f64> {
     let Expr::Binary(op, a, b) = x else {
         return number(x, slots);
     };
-    let (a, b) = (estimate(a, slots)?, estimate(b, slots)?);
+    // A fused multiply-add can round differently in generated code.
+    // Only use its separate operations for a cost estimate.
+    if exact && matches!(op, Op::Add | Op::Sub) && (super::multiply(a) || super::multiply(b)) {
+        return None;
+    }
+    let (a, b) = (evaluate(a, slots, exact)?, evaluate(b, slots, exact)?);
     let n = match op {
         Op::Add => a + b,
         Op::Sub => a - b,
