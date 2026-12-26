@@ -143,6 +143,40 @@ local({
         list(a, i, s, k)
     }
     verify(diagonal, square[1:2])
+
+    # The active diagonal fits in one vector for either aspect ratio.
+    rectangular <- function(a, x) {
+        for (j in seq_len(ncol(x))) {
+            s <- 0
+            for (k in seq_len(nrow(x))) s <- s + x[k, j]
+            a[j, j] <- s + a[j, j]
+        }
+        list(a, j, k, s)
+    }
+    x <- matrix(sin(seq_len(256L * 50L)), 256L)
+    a <- matrix(0, 1000L, 50L)
+    h <- verify(rectangular, list(a, x))
+    inputs <- list(t(a), x)
+    stopifnot(same(do.call(h, inputs), do.call(rectangular, inputs)),
+              stats(h)["kernels"] == 1, stats(h)["distributed_reductions"] == 2,
+              stats(h)["scratch_bytes"] == 2 * 50 * 8)
+
+    # A write-only result can hold the reduction in either store order.
+    for (first in c(TRUE, FALSE)) {
+        stores <- list(quote(a[j] <- 2 * s), quote(b[j] <- b[j] + s))
+        if (!first) stores <- rev(stores)
+        outputs <- eval(bquote(function(a, b, x) {
+            for (j in seq_len(ncol(x))) {
+                s <- 0
+                for (k in seq_len(nrow(x))) s <- s + x[k, j]
+                .(stores[[1L]])
+                .(stores[[2L]])
+            }
+            list(a, b, j, k, s)
+        }))
+        h <- verify(outputs, list(numeric(50L), cos(1:50), x))
+        stopifnot(stats(h)["scratch_bytes"] == 0)
+    }
     verify(prefix, list(square[[1L]], square[[1L]]), split = FALSE)
 
     counted <- function(a, x, y) {

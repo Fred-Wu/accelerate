@@ -684,46 +684,55 @@ fn schedule(
     if !results.uses(acc) || results.ordered || (results.uses(k) && !fixed_exit && exit.is_none()) {
         return None;
     }
-    // Separable physical indices allow in-place interleaving. For a
-    // flattened or combined index use distinct logical coordinates and
-    // leave every physical read and write in the original consumer order.
-    let (dst, at, injective) = stores
-        .guaranteed
-        .into_iter()
-        // Leave repeated sweeps around the inner schedule. A carried
-        // address can change between visits even without a visible axis.
-        .filter(|store| {
-            changed.changes(store.indices) || axes.iter().all(|a| store.indices & (1 << a.id) != 0)
-        })
-        .map(|store| {
-            let (dst, at) = (store.id, store.at);
-            let direct = axes
-                .iter()
-                .all(|a| at.iter().any(|e| affine_axis(e) == Some(a.id)))
-                && at.iter().all(|e| changed.invariant(e));
-            (dst, at, direct)
-        })
-        .max_by_key(|(_, _, direct)| *direct)?;
-    let logical = !injective || translated(at);
-    let only_store = stores.repeated & (1 << dst) == 0;
-    // For an injective store, a read of that very cell cannot see a
-    // preceding iteration. A second store could invalidate this proof.
-    if !seed.stable(changed)
-        && !(injective
-            && only_store
-            && matches!(r.seed,Expr::Element(id,indices) if *id==dst && super::same_cell(indices,at)))
-    {
-        return None;
-    }
-    // Use the exact accumulator storage type. A mixed-type replacement
-    // is still checked separately by the original consumer assignment.
+    // Use the exact accumulator storage type. The original consumer
+    // assignment still checks a mixed-type replacement separately.
     let kind = r.seed.storage(&types)?;
     if !matches!(kind, DOUBLE | INTEGER | LOGICAL) {
         return None;
     }
-    // Reuse a write-only destination when the consumer cannot observe
-    // the intermediate value and no other store could overwrite it.
-    let reuse = !logical && slots[dst].kind == kind && !results.uses(dst) && only_store;
+    let injective = |at: &[Expr]| {
+        axes.iter()
+            .all(|a| at.iter().any(|e| affine_axis(e) == Some(a.id)))
+            && at.iter().all(|e| changed.invariant(e))
+    };
+    let once = |id: usize| stores.repeated & (1 << id) == 0;
+    // A seed can read its original cell if exactly one injective store
+    // writes that address. Another output can still hold the reduction.
+    if !seed.stable(changed) {
+        let Expr::Element(id, indices) = r.seed else {
+            return None;
+        };
+        if !once(*id)
+            || !injective(indices)
+            || !stores
+                .guaranteed
+                .iter()
+                .any(|s| s.id == *id && super::same_cell(indices, s.at))
+        {
+            return None;
+        }
+    }
+
+    // Prefer a write-only destination of the right type over any
+    // temporary. Keep a physical address when the producer can use it.
+    let multiple = stores.guaranteed.len() > 1;
+    let (dst, at, reuse, logical) = stores
+        .guaranteed
+        .into_iter()
+        // A carried address can change without a visible output axis.
+        .filter(|s| changed.changes(s.indices) || axes.iter().all(|a| s.indices & (1 << a.id) != 0))
+        .map(|s| {
+            let logical = !injective(s.at) || translated(s.at);
+            let reuse = !logical && slots[s.id].kind == kind && !results.uses(s.id) && once(s.id);
+            (s.id, s.at, reuse, logical)
+        })
+        .max_by_key(|(_, _, reuse, logical)| (*reuse, !*logical))?;
+    // A diagonal can project onto either dimension. Size one private
+    // vector from the traversed interval, independently of the matrix
+    // aspect ratio or which of several stores came last.
+    let diagonal =
+        axes.len() == 1 && at.len() == 2 && at.iter().all(|e| affine_axis(e) == Some(axes[0].id));
+    let logical = logical || (!reuse && (diagonal || multiple));
     // Project onto one physical dimension per axis. A diagonal or
     // a single row/column requires a vector, even for matrix output.
     let mut projected = Vec::new();
