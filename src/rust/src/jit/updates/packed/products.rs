@@ -13,6 +13,7 @@ pub(in crate::jit) struct Nest<'a> {
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
     offsets: [i64; 3],
+    integer_singleton: bool,
     acc: Option<usize>,
     prefix: &'a [Stmt],
     output: Option<crate::ir::Output<'a>>,
@@ -78,7 +79,7 @@ impl Emitter<'_, '_> {
         };
         let ((i, row_offset), (j, col_offset)) = (shifted(row)?, shifted(col)?);
         let loops = [(outer, seq), (*mid, middle), (last, end)];
-        let k = loops.iter().find(|(id, _)| *id != i && *id != j)?.0;
+        let &(k, reduction) = loops.iter().find(|(id, _)| *id != i && *id != j)?;
         if i == j
             || self.locals[dst].kind != DOUBLE
             || loops
@@ -167,6 +168,10 @@ impl Emitter<'_, '_> {
         };
         let (mut row, mut col) = (axis(i)?, axis(j)?);
         let pass = axis(k)?;
+        // A short contraction may have a single pass. With an explicit
+        // unit step seq.int can then return a double endpoint. Test only
+        // ambiguous reductions at runtime, keeping the cached longer path.
+        let integer_singleton = reduction.unit_step(false, true, integral);
         let position = |id| loops.iter().position(|(name, _)| *name == id);
         for (id, bound, other, opposite, upper, lower) in [
             (i, &mut row, j, col, UPPER, LOWER),
@@ -234,6 +239,7 @@ impl Emitter<'_, '_> {
             },
             axes,
             offsets,
+            integer_singleton,
             order: loops.map(|(id, _)| {
                 if id == i {
                     0
@@ -259,6 +265,7 @@ impl Emitter<'_, '_> {
             mut product,
             axes,
             offsets,
+            integer_singleton,
             order,
             acc,
             output,
@@ -300,6 +307,11 @@ impl Emitter<'_, '_> {
         }
         let [top, left, begin] = starts;
         let [bottom, right, end] = ends;
+        if !integer_singleton {
+            let length = self.b.ins().isub(end, begin);
+            let distinct = self.b.ins().icmp_imm_s(I::UnsignedGreaterThan, length, 1);
+            self.loop_test(distinct, ordinary);
+        }
         let tri = product.flags & (UPPER | LOWER) != 0;
         if tri || product.flags & SYMMETRIC != 0 {
             for (a, b) in [(top, left), (bottom, right)] {

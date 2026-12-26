@@ -180,9 +180,9 @@ impl super::Sequence {
         }
     }
 
-    // A packed rectangle proves its axes have at least two elements.
-    // A triangular edge can shrink to a singleton. With an explicit
-    // step seq.int returns 'from' on a nonzero tie and 'to' at zero.
+    // A triangular edge or a short reduction can have one element.
+    // With an explicit step seq.int returns 'from' on a nonzero tie
+    // and 'to' at zero.
     pub(crate) fn unit_step(
         &self,
         reverse: bool,

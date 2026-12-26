@@ -36,6 +36,40 @@ local({
         y <- matrix(cos(seq_len(p * n)), p, n)
         check(product, g, list(a, x, y, 0.5), p > 0L)
     }
+    # seq.int returns an endpoint on a tie. Its type matters both to
+    # arithmetic using the counter and to bindings visible after the loop.
+    for (first in list(1, 1L)) {
+        f <- eval(bquote(function(a, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    s <- 0
+                    for (k in seq.int(.(first), ncol(x), by = 1)) s <- s + x[i, k]
+                    v <- k + 1L
+                    a[i, j] <- s / v
+                }
+            list(a, k, v)
+        }))
+        h <- accelerate(f)
+        for (width in c(1L, 3L, 1L)) {
+            data <- matrix(1, m, width)
+            before <- stats(h)
+            stopifnot(same(h(a, data), f(a, data)))
+            delta <- stats(h) - before
+            stopifnot((delta["packed_panels"] > 0) == (paired && (width > 1L || is.integer(first))))
+        }
+    }
+    zero <- function(a, x, end) {
+        for (j in seq_len(ncol(a)))
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                for (k in seq.int(0L, end, by = 1L)) s <- s + x[i, k + 1L]
+                a[i, j] <- s
+            }
+        list(a, k)
+    }
+    h <- accelerate(zero)
+    stopifnot(same(h(a, x, 0), zero(a, x, 0)), same(h(a, x, 1), zero(a, x, 1)))
+
     # Widen integers and logical values only for a double product.
     for (w in list(matrix(seq_len(m * p), m), x > 0)) {
         check(product, g, list(a, w, y, 2))
