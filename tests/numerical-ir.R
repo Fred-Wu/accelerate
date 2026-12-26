@@ -41,7 +41,11 @@ local({
     }
     cached(data(5L, 3L, 0L), FALSE)
     cached(data(39L, 41L, 1L), FALSE)
-    cached(data(8L, 17L, 9L), FALSE)
+    # Below the packing thresholds the inner vector still fits.
+    before <- stats(g)
+    cached(data(8L, 17L, 9L), TRUE)
+    delta <- stats(g) - before
+    stopifnot(delta["packed_panels"] == 0, delta["scratch_bytes"] == 8 * 8)
     cached(data(55L, 46L, 35L), TRUE)
     stopifnot(stats(g)["kernels"] == 1, stats(g)["runs"] == 5)
     bad <- args
@@ -303,6 +307,7 @@ local({
               stats(h)["distributed_reductions"] == 2)
 
     # The outer counter arrives from R. Recheck its value on cache hits.
+    # A changed start can keep the inner split without packing.
     # seq.int with a unit double step still binds integral indices.
     outer <- function(a, x, y, j) {
         while (j < ncol(a)) {
@@ -322,7 +327,7 @@ local({
         stopifnot(same(do.call(h, inputs), do.call(outer, inputs)))
         delta <- stats(h) - before
         stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
-                  delta["distributed_reductions"] == as.integer(start == 0L),
+                  delta["distributed_reductions"] == 1L,
                   (delta["packed_panels"] > 0) == (paired && start == 0L))
     }
     shifted <- function(a, x) {
@@ -615,6 +620,31 @@ local({
         a
     }
     verify(shallow, list(args[[1L]], args[[2L]][, 1:2]), split = FALSE)
+
+    # Reuse the same kernel as the reduction grows from a single
+    # term through a vector traversal to a complete matrix traversal.
+    for (result in list(quote(s + j), quote(s + a[i, j]))) {
+        depth <- eval(bquote(function(a, x) {
+            for (j in seq_len(ncol(a)))
+                for (i in seq_len(nrow(a))) {
+                    s <- 0
+                    for (k in seq_len(nrow(x))) s <- s + x[k, i]
+                    a[i, j] <- .(result)
+                }
+            list(a, i, j, k, s)
+        }))
+        a <- matrix(0, 100L, 5L)
+        h <- verify(depth, list(a, matrix(1, 1L, 100L)), split = FALSE)
+        for (n in c(8L, 40L)) {
+            x <- matrix(sin(seq_len(n * 100L)), n)
+            before <- stats(h)
+            stopifnot(same(h(a, x), depth(a, x)))
+            delta <- stats(h) - before
+            bytes <- if (identical(result, quote(s + j))) 0 else if (n == 8L) 800 else 4000
+            stopifnot(delta["kernels"] == 0, delta["runs"] == 1, delta["retries"] == 0,
+                      delta["scratch_bytes"] == bytes, delta["distributed_reductions"] == 1)
+        }
+    }
 
     # Both branches replace the same cell. The seed and the loop
     # counter must survive a separate pass through the conditional.
@@ -923,13 +953,19 @@ local({
     check_layout(sparse_matrix, matrix(0, 50L, 1000L), matrix(0, 50L, 2L))
 
     # The standalone entry point publishes the same counters and scalar.
-    a <- args[[1L]]
-    x <- args[[2L]]
-    y <- args[[3L]]
-    alpha <- args[[4L]]
-    beta <- args[[5L]]
-    expected <- do.call(product, args)
-    code <- accelerate:::prepare_loop(body(product)[[2L]], NULL, environment())
-    eval(code, envir = environment())
-    stopifnot(same(list(a, i, j, k, s), expected))
+    standalone <- function(f, inputs, bytes) {
+        probe <- function() NULL
+        frame <- list2env(setNames(inputs, names(formals(f))))
+        body(probe) <- accelerate:::prepare_loop(body(f)[[2L]], NULL, frame)
+        eval(body(probe), envir = frame)
+        st <- stats(probe)
+        stopifnot(same(eval(body(f)[[3L]], frame), do.call(f, inputs)),
+                  st["runs"] == 1, st["retries"] == 0, st["scratch_bytes"] == bytes,
+                  st["distributed_reductions"] == as.integer(bytes > 0))
+    }
+    # A small product cannot repay compilation of an inner traversal.
+    # A sparse slice can still use the inner vector on its own.
+    standalone(product, data(5L, 5L, 5L), 0)
+    standalone(product, args, 39 * 41 * 8)
+    standalone(sparse_matrix, list(matrix(0, 50L, 1000L), x), 400)
 })

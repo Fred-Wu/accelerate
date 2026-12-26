@@ -67,6 +67,13 @@ enum Layout {
     Logical(Option<i64>),
 }
 
+// Smaller projections can avoid a layout restriction. They cannot
+// recover the cost of compilation for a short standalone reduction.
+enum Skip {
+    Cost,
+    Layout,
+}
+
 // Each site gets a private layout. A zero length selects the original
 // traversal before evaluating any R operand. Sequential sites reuse the
 // same allocation and a write-only result needs only the selection flag.
@@ -91,11 +98,15 @@ impl Buffer {
     }
 
     pub fn slot(&self, slots: &[Slot]) -> Slot {
+        self.select(slots).unwrap_or_else(|_| self.layout())
+    }
+
+    fn select(&self, slots: &[Slot]) -> Result<Slot, Skip> {
         let mut slot = self.layout();
         if self.initial.is_some_and(|(id, n)| slots[id].scalar != n)
             || self.guards.iter().any(|guard| !guard.holds(slots))
         {
-            return slot;
+            return Err(Skip::Layout);
         }
         let depth = self
             .reduction
@@ -109,13 +120,13 @@ impl Buffer {
                 .as_ref()
                 .is_some_and(|seq| cost::nonempty(seq, slots))
         {
-            return slot;
+            return Err(Skip::Layout);
         }
         let shape = &slots[self.shape];
         if shape.len == 0
             || !cost::worth_distributing(depth, self.product, self.axes.len(), self.reuse)
         {
-            return slot;
+            return Err(Skip::Cost);
         }
         let mut dims = [1; 2];
         let mut cells = Some(1u64);
@@ -125,22 +136,19 @@ impl Buffer {
                 Layout::Physical(Dimension::Rows) => shape.rows,
                 Layout::Physical(Dimension::Columns) => shape.cols,
                 Layout::Logical(offset) => {
-                    let Some(n) = cost::axis_limit(seq, slots, *offset) else {
-                        return slot;
-                    };
-                    n
+                    cost::axis_limit(seq, slots, *offset).ok_or(Skip::Layout)?
                 }
             };
             let visits = cost::footprint(seq, slots);
             cells = cells.zip(visits).map(|(n, m)| n.saturating_mul(m));
             if visits.is_some_and(|n| n == 0 || (self.product && n < cost::MIN_PRODUCT_AXIS as u64))
             {
-                return slot;
+                return Err(Skip::Cost);
             }
             // A slice must not pay for the untouched part of a large
             // destination. Reject sparse or uncertain large footprints.
             if !self.reuse && capacity as u64 > visits.unwrap_or(0).saturating_mul(4).max(256) {
-                return slot;
+                return Err(Skip::Layout);
             }
             dims[pos] = capacity;
         }
@@ -149,14 +157,12 @@ impl Buffer {
             && n < cost::MIN_PRODUCT_CELLS as u64
             && n.saturating_mul(k) < cost::MIN_PRODUCT_WORK as u64
         {
-            return slot;
+            return Err(Skip::Cost);
         }
         if self.reuse {
             slot.len = 1;
         } else {
-            let Some(len) = dims[0].checked_mul(dims[1]) else {
-                return slot;
-            };
+            let len = dims[0].checked_mul(dims[1]).ok_or(Skip::Layout)?;
             // Matching a shifted input can require padding before a
             // panel. Bound padding by one destination and keep repeated
             // sweeps over a smaller output in their original order.
@@ -165,7 +171,7 @@ impl Buffer {
                     || cells.is_none_or(|n| n > shape.len as u64)
                     || len > shape.len.saturating_mul(2))
             {
-                return slot;
+                return Err(Skip::Layout);
             }
             slot.len = len;
             if self.axes.len() == 2 {
@@ -174,7 +180,7 @@ impl Buffer {
                 slot.matrix = 1;
             }
         }
-        slot
+        Ok(slot)
     }
 
     // Private layouts and costs use values prepared on entry.
@@ -186,29 +192,6 @@ impl Buffer {
                 .reduction
                 .as_ref()
                 .is_none_or(|seq| fixed_sequence(seq, writes))
-    }
-
-    // A full physical matrix always fits its destination. A projection
-    // or a sparse slice can fail the allocation checks on a cache hit,
-    // while the inner domain still fits in a vector.
-    fn needs_inner_plan(&self) -> bool {
-        !self.reuse
-            && self.axes.len() == 2
-            && self.axes.iter().any(|(seq, layout)| {
-                let (Layout::Physical(axis), Some((a, b))) = (layout, seq.bounds()) else {
-                    return true;
-                };
-                if let Sequence::Seq { by: Some(by), .. } = seq
-                    && !matches!(step_value(by), Some(1 | -1))
-                {
-                    return true;
-                }
-                let full = |start: &Expr, end: &Expr| {
-                    super::literal(start) == Some(1)
-                        && matches!(end, Expr::Size(dim, id) if *id == self.shape && dim == axis)
-                };
-                !full(a, b) && !full(b, a)
-            })
     }
 
     pub fn requires_storage(&self) -> bool {
@@ -267,6 +250,14 @@ fn flatten(stmt: &mut Stmt) {
     }
 }
 
+fn choice(temp: usize, yes: Stmt, no: Stmt) -> Stmt {
+    Stmt::If(
+        Expr::Size(Dimension::Length, temp),
+        Box::new(yes),
+        Some(Box::new(no)),
+    )
+}
+
 fn distribute(
     stmt: &mut Stmt,
     slots: &[Slot],
@@ -280,24 +271,38 @@ fn distribute(
             *stmt = replacement;
             return;
         };
-        let inner = !single_use && buffer.needs_inner_plan();
-        if enclosing.is_some_and(|writes| !buffer.stable(writes))
-            || (single_use && buffer.slot(slots).len == 0)
-        {
+        if enclosing.is_some_and(|writes| !buffer.stable(writes)) {
             return children(stmt, slots, buffers, enclosing, single_use);
         }
+        if single_use {
+            match buffer.select(slots) {
+                Err(Skip::Cost) => return,
+                Err(Skip::Layout) => return children(stmt, slots, buffers, enclosing, single_use),
+                Ok(_) => {}
+            }
+        }
+        // On a cache hit a smaller reduction can fit the vector cost
+        // threshold even when the complete matrix is unprofitable.
+        let inner = !single_use && buffer.axes.len() == 2;
         // Reserve this site's slot before planning its alternative.
         // A one-shot kernel knows which layout can be used at entry.
         buffers.push(buffer);
         let mut fallback = stmt.clone();
         if inner {
             children(&mut fallback, slots, buffers, enclosing, single_use);
+            // Keep the original nest intact for tiling and SIMD. Test
+            // the vector choice once when it implies outer loop entry.
+            if let Stmt::For(_, seq, body) = &mut fallback
+                && let Stmt::If(Expr::Size(Dimension::Length, id), yes, _) = &**body
+                && *id == temp + 1
+                && (!seq.can_be_empty()
+                    || matches!(seq, Sequence::Count(Expr::Size(_, dst)) if *dst == buffers[*id - slots.len()].shape))
+            {
+                **body = (**yes).clone();
+                fallback = choice(temp + 1, fallback, stmt.clone());
+            }
         }
-        let choice = Stmt::If(
-            Expr::Size(Dimension::Length, temp),
-            Box::new(replacement),
-            Some(Box::new(fallback)),
-        );
+        let choice = choice(temp, replacement, fallback);
         // Only the initialisation of an outer counted loop happens
         // outside the kernel. Preserve an untouched binding on a failed
         // entry test, including missing() on a formal with a default.
