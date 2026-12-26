@@ -8,13 +8,14 @@ use super::{
     DOUBLE, Emitter, Expr, I, I64, InstBuilder, Number, Slot, Stmt, UNBOUND, Value, lanes::Cells,
     sequence::Items,
 };
-use crate::ir::{Effects, Op, Selectors, Sequence};
-use std::mem::offset_of;
+use crate::ir::{Effects, Op, Selectors, Sequence, shifted};
+use std::{mem::offset_of, ops::Range};
 
 #[derive(Clone, Copy)]
 struct Input {
     id: usize,
     column: Option<usize>,
+    shifts: [i64; 2],
 }
 
 struct Group<'a> {
@@ -62,17 +63,25 @@ impl Emitter<'_, '_> {
         if self.locals[id].kind != DOUBLE || self.locals[id].buffer.is_none() {
             return None;
         }
-        let column = match at {
-            [Expr::Scalar(i)] if *i == row => None,
-            [Expr::Scalar(i), Expr::Scalar(j)] if *i == row => {
-                if Some(*j) != group && Some(*j) != outer && self.locals[*j].index.is_none() {
+        let (i, dr) = shifted(at.first()?)?;
+        let (column, dc) = match at {
+            [_] => (None, 0),
+            [_, col] => {
+                let (j, dc) = shifted(col)?;
+                if Some(j) != group && Some(j) != outer && self.locals[j].index.is_none() {
                     return None;
                 }
-                Some(*j)
+                (Some(j), dc)
             }
             _ => return None,
         };
-        Some(Input { id, column })
+        // Only grouped inputs translate. Outputs use the group counter
+        // directly, including when checking dependencies on the destination.
+        let shifts = [dr, dc];
+        if i != row || (group.is_none() && shifts != [0, 0]) {
+            return None;
+        }
+        Some(Input { id, column, shifts })
     }
 
     // The tile planner can inspect a nested reduction before emitting its
@@ -164,15 +173,35 @@ impl Emitter<'_, '_> {
         })
     }
 
-    // Check the complete span before any packed load or store. Dimensions
-    // are invocation data and may change on every use of the same kernel.
+    // The logical span is nonnegative and half-open. A negative shift
+    // can cross the lower bound even when the upper bound still fits.
+    fn reduction_span(&mut self, span: Range<Value>, shift: i64, size: Value) -> Value {
+        if shift < 0 {
+            let valid = self
+                .b
+                .ins()
+                .icmp_imm_s(I::SignedGreaterThanOrEqual, span.start, -shift);
+            self.guard(valid);
+        }
+        let end = self.b.ins().iadd_imm_s(span.end, shift);
+        let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, end, size);
+        self.guard(fits);
+        self.b.ins().iadd_imm_s(span.start, shift)
+    }
+
+    // Bias the base by the row shift so the fold and its final bindings
+    // still use the original R counters.
     fn reduction_base(
         &mut self,
         input: Input,
-        n: Value,
-        group: Option<(usize, Value, Value)>,
+        span: Range<Value>,
+        group: Option<(usize, Range<Value>)>,
     ) -> Option<(Value, Option<Value>)> {
-        let Input { id, column } = input;
+        let Input {
+            id,
+            column,
+            shifts: [dr, dc],
+        } = input;
         self.read(id);
         let dim = if column.is_some() {
             offset_of!(Slot, rows)
@@ -180,18 +209,24 @@ impl Emitter<'_, '_> {
             offset_of!(Slot, len)
         };
         let rows = self.dim(id, dim);
-        let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, n, rows);
-        self.guard(fits);
+        self.reduction_span(span, dr, rows);
         let Some(j) = column else {
-            return Some((self.locals[id].buffer?.0, None));
+            let base = self.locals[id].buffer?.0;
+            return Some((self.b.ins().iadd_imm_s(base, dr * 8), None));
         };
-        let (col, stride) = if let Some((k, first, count)) = group
+        let (col, stride) = if let Some((k, columns)) = group
             && j == k
         {
             let cols = self.dim(id, offset_of!(Slot, cols));
-            let fits = self.b.ins().icmp(I::UnsignedLessThanOrEqual, count, cols);
+            let col = self.reduction_span(columns, dc, cols);
+            (col, Some(self.b.ins().imul_imm_s(rows, 8)))
+        } else if dc != 0 {
+            let index = self.locals[j].index?.one_based;
+            let col = self.b.ins().iadd_imm_s(index, dc - 1);
+            let cols = self.dim(id, offset_of!(Slot, cols));
+            let fits = self.b.ins().icmp(I::UnsignedLessThan, col, cols);
             self.guard(fits);
-            (first, Some(self.b.ins().imul_imm_s(rows, 8)))
+            (col, None)
         } else {
             (
                 self.subscript(&Expr::Scalar(j), id, offset_of!(Slot, cols))?,
@@ -199,6 +234,7 @@ impl Emitter<'_, '_> {
             )
         };
         let start = self.b.ins().imul(col, rows);
+        let start = self.b.ins().iadd_imm_s(start, dr);
         Some((self.element_address(id, start), stride))
     }
 
@@ -257,7 +293,7 @@ impl Emitter<'_, '_> {
             self.loop_test(rows, done);
             let first = self.group_offset(inner, done)?;
             let end = self.b.ins().iadd(first, rows);
-            let (out, _) = self.reduction_base(group.output, limit, None)?;
+            let (out, _) = self.reduction_base(group.output, start..limit, None)?;
             // A conflicting count must be re-evaluated by the original
             // column loop. No group stores have executed at this point.
             for &(id, at) in &group.selectors.0 {
@@ -294,9 +330,9 @@ impl Emitter<'_, '_> {
     fn reduce_pairs(&mut self, plan: &Reduction, start: Value, limit: Value) -> Option<()> {
         let acc = plan.acc;
         self.read(acc);
-        let (a, _) = self.reduction_base(plan.x, limit, None)?;
+        let (a, _) = self.reduction_base(plan.x, start..limit, None)?;
         let b = match plan.y {
-            Some(y) => Some(self.reduction_base(y, limit, None)?.0),
+            Some(y) => Some(self.reduction_base(y, start..limit, None)?.0),
             None => None,
         };
         let scalar = self.locals[acc].scalar;
@@ -382,7 +418,7 @@ impl Emitter<'_, '_> {
         &mut self,
         plan: &Reduction,
         group: &Group,
-        rows: std::ops::Range<Value>,
+        rows: Range<Value>,
         k: Value,
         limit: Value,
         out: Value,
@@ -391,7 +427,7 @@ impl Emitter<'_, '_> {
         // once per group, sharing the row load for a fixed input column.
         let mut bases = |input| {
             let (base, stride) =
-                self.reduction_base(input, rows.end, Some((group.column, k, limit)))?;
+                self.reduction_base(input, rows.clone(), Some((group.column, k..limit)))?;
             Some(self.column_bases(base, stride))
         };
         let a = bases(plan.x)?;
