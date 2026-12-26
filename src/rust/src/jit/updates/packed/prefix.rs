@@ -374,7 +374,7 @@ impl Emitter<'_, '_> {
             .icmp_imm_s(I::UnsignedGreaterThanOrEqual, count, 32);
         self.loop_test(enough, ordinary);
         let (lo, hi) = if let Some(bound) = rows {
-            let n = self.expr(bound)?;
+            let n = self.sequence_value(bound)?;
             let n = self.exact_integer(n)?;
             let enough = self.b.ins().icmp_imm_s(I::SignedGreaterThanOrEqual, n, 16);
             self.loop_test(enough, ordinary);

@@ -286,6 +286,23 @@ local({
     }
     verify(misaligned, args[1:3], split = FALSE)
 
+    # A fixed edge can lie outside either end of the enclosing interval.
+    # The logical layout must include it in both traversal directions.
+    for (extent in list(quote(2:39), quote(39:2))) {
+        for (triangle in list(quote(1:j), quote(j:40))) {
+            shifted_triangle <- eval(bquote(function(a) {
+                for (j in .(extent)) for (i in .(triangle)) {
+                    s <- 0
+                    for (k in 1:40) s <- s + k
+                    a[(j - 1L) * 40L + i] <- s + 1
+                }
+                list(a, i, j, k, s)
+            }))
+            h <- verify(shifted_triangle, list(numeric(1600L)))
+            stopifnot(stats(h)["scratch_bytes"] == 38 * 39 * 8)
+        }
+    }
+
     # The injective assignment reads its own initial value. A reset
     # before the seed is independent of that read.
     seeded <- function(a, x, y) {
@@ -325,6 +342,34 @@ local({
     empty <- data(3L, 5L, 0L)[1:3]
     stopifnot(same(do.call(h, empty), do.call(factors, empty)),
               stats(h)["runs"] == 2, stats(h)["distributed_reductions"] == 1)
+
+    # Separate rounding makes the product equal to 2^54. A fused
+    # subtraction would instead reduce the iteration count to zero.
+    rounded_count <- function(a, x, d) {
+        v <- -3
+        for (i in seq_along(a)) {
+            s <- 0
+            for (k in seq_len(((134217729 * 134217727 - 18014398509481984) + 1) * d)) {
+                v <- x[i]
+                s <- s + v
+            }
+            a[i] <- s + v
+        }
+        list(a, v, k)
+    }
+    a <- numeric(3L)
+    x <- c(1, 2, 3)
+    for (mode in c("ordered", "relaxed", "strict")) {
+        options(accelerate.numeric.mode = mode)
+        h <- verify(rounded_count, list(a, x, 4))
+        for (d in c(0, 1, 4)) {
+            before <- stats(h)
+            stopifnot(same(h(a, x, d), rounded_count(a, x, d)))
+            delta <- stats(h) - before
+            stopifnot(delta["runs"] == 1, delta["kernels"] == 0,
+                      delta["distributed_reductions"] == as.integer(d == 4))
+        }
+    }
 
     # The same private index feeds both a nested load and the result.
     indirect <- function(a, x, ix) {

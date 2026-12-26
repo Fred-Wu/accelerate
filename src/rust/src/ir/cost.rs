@@ -105,32 +105,32 @@ pub(crate) fn axis_limit(seq: &Sequence, slots: &[Slot]) -> Option<i32> {
     (a.max(b) - low + 1).try_into().ok()
 }
 
-// Estimate arithmetic on prepared scalars and dimensions without
-// evaluating R. Generated code checks types, overflow and actual bounds.
-// Standalone compilation still requires directly prepared endpoints.
-fn estimate(x: &Expr, slots: &[Slot]) -> Option<f64> {
-    evaluate(x, slots, false)
-}
-
+// Only prepared values can prove that a count is positive. Sequence
+// operands keep separate rounding in every numeric mode. The generated
+// code still checks the original types, overflow and bounds.
 pub(crate) fn prepared_integer(x: &Expr, slots: &[Slot]) -> Option<i64> {
-    integer(evaluate(x, slots, true)?)
+    integer(evaluate(x, slots)?)
 }
 
-fn evaluate(x: &Expr, slots: &[Slot], exact: bool) -> Option<f64> {
+pub(crate) fn nonempty(seq: &Sequence, slots: &[Slot]) -> bool {
+    match seq {
+        Sequence::Count(n) => prepared_integer(n, slots).is_some_and(|n| n > 0),
+        Sequence::Elements(id) => slots[*id].len > 0,
+        Sequence::Range(..) | Sequence::Seq { .. } => true,
+    }
+}
+
+fn evaluate(x: &Expr, slots: &[Slot]) -> Option<f64> {
     let Expr::Binary(op, a, b) = x else {
         return number(x, slots);
     };
-    // A fused multiply-add can round differently in generated code.
-    // Only use its separate operations for a cost estimate.
-    if exact && matches!(op, Op::Add | Op::Sub) && (super::multiply(a) || super::multiply(b)) {
-        return None;
-    }
-    let (a, b) = (evaluate(a, slots, exact)?, evaluate(b, slots, exact)?);
+    let (a, b) = (evaluate(a, slots)?, evaluate(b, slots)?);
     let n = match op {
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
         Op::Div => a / b,
+        Op::Min => a.min(b),
         Op::Max => a.max(b),
         _ => return None,
     };
@@ -141,9 +141,9 @@ pub(crate) fn footprint(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
     if let Sequence::Count(x) = seq {
         // Nonpositive while limits execute no iterations. Keep the
         // original traversal so it also handles invalid seq_len inputs.
-        return Some(integer(estimate(x, slots)?)?.max(0) as u64);
+        return Some(prepared_integer(x, slots)?.max(0) as u64);
     }
-    visits(seq, |x| estimate(x, slots))
+    visits(seq, |x| evaluate(x, slots))
 }
 
 // Packed products amortise an extra traversal across a panel. A

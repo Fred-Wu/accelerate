@@ -381,6 +381,15 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
+    // Fusing a product into a sum can add or remove an iteration.
+    // Keep sequence operands in R's evaluation order in every mode.
+    pub(super) fn sequence_value(&mut self, expr: &Expr) -> Option<Number> {
+        let mode = std::mem::replace(&mut self.arithmetic, super::Arithmetic::Strict);
+        let result = self.expr(expr);
+        self.arithmetic = mode;
+        result
+    }
+
     pub(super) fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {
         let (n, items) = match sequence {
             Sequence::Count(limit) => {
@@ -389,7 +398,7 @@ impl Emitter<'_, '_> {
                     let offset = op.offset();
                     (self.size(*source, offset), Some((*source, offset)))
                 } else {
-                    let count = self.expr(limit)?;
+                    let count = self.sequence_value(limit)?;
                     (self.exact_integer(count)?, None)
                 };
                 let one = self.b.ins().iconst(I64, 1);
@@ -412,8 +421,8 @@ impl Emitter<'_, '_> {
                 )
             }
             Sequence::Range(from, to) => {
-                let from = self.expr(from)?;
-                let to = self.expr(to)?;
+                let from = self.sequence_value(from)?;
+                let to = self.sequence_value(to)?;
                 self.range(from, to)?
             }
             Sequence::Seq {
@@ -426,14 +435,14 @@ impl Emitter<'_, '_> {
                 let mut values = [None; 3];
                 for &i in order {
                     values[i] = match i {
-                        0 => Some(self.expr(from)?),
-                        1 => Some(self.expr(to)?),
+                        0 => Some(self.sequence_value(from)?),
+                        1 => Some(self.sequence_value(to)?),
                         _ => match by {
                             None => None,
                             Some(arg) if !*seq_int && order[0] != 2 => {
                                 Some(self.lazy_step(values[0]?, values[1]?, arg)?)
                             }
-                            Some(arg) => Some(self.expr(arg)?),
+                            Some(arg) => Some(self.sequence_value(arg)?),
                         },
                     };
                 }
@@ -474,7 +483,7 @@ impl Emitter<'_, '_> {
     // forcing 'by'. A unit stride gives the same singleton on that path.
     fn lazy_step(&mut self, from: Number, to: Number, by: &Expr) -> Option<Number> {
         if matches!(by, Expr::Literal(..)) {
-            return self.expr(by);
+            return self.sequence_value(by);
         }
         let zero = self.b.ins().f64const(0.);
         let a = self.b.ins().fcmp(F::Equal, from.0, zero);
@@ -487,7 +496,7 @@ impl Emitter<'_, '_> {
         self.b.def_var(step, one);
         self.b.ins().brif(skip, done, &[], evaluate, &[]);
         self.b.switch_to_block(evaluate);
-        let Number(value, kind) = self.expr(by)?;
+        let Number(value, kind) = self.sequence_value(by)?;
         self.b.def_var(step, value);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);

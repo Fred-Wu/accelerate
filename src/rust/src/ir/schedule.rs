@@ -70,7 +70,12 @@ impl Buffer {
             .and_then(|seq| cost::footprint(seq, slots));
         // Forwarded inputs are restored at the final reduction index.
         // An empty loop must preserve the incoming bindings.
-        if self.needs_iteration && depth.is_none() {
+        if self.needs_iteration
+            && !self
+                .reduction
+                .as_ref()
+                .is_some_and(|seq| cost::nonempty(seq, slots))
+        {
             return slot;
         }
         let shape = &slots[self.shape];
@@ -593,19 +598,23 @@ fn schedule(
         let outer = &axes[0];
         let span = axis.sequence.as_ref();
         let moving = |x: &Expr| matches!(x,Expr::Scalar(s) if *s==outer.id);
+        let envelope;
         let span = match span.bounds() {
             Some((a, b)) if moving(a) || moving(b) => {
-                // Only a matching edge proves that a private logical
-                // dimension fits inside this enclosing interval.
                 let fixed = if moving(a) { b } else { a };
                 let (lo, hi) = outer.sequence.bounds()?;
-                if logical
-                    && super::literal(fixed) != Some(1)
-                    && ![lo, hi].iter().any(|edge| super::same_index(edge, fixed))
-                {
-                    return None;
+                if logical && ![lo, hi].iter().any(|edge| super::same_index(edge, fixed)) {
+                    // Cover both ends of the enclosing interval and
+                    // the fixed edge, regardless of traversal direction.
+                    let edge = |op| {
+                        let ends = Expr::Binary(op, Box::new(lo.clone()), Box::new(hi.clone()));
+                        Expr::Binary(op, Box::new(ends), Box::new(fixed.clone()))
+                    };
+                    envelope = Sequence::Range(edge(Op::Min), edge(Op::Max));
+                    &envelope
+                } else {
+                    outer.sequence.as_ref()
                 }
-                outer.sequence.as_ref()
             }
             _ => span,
         };

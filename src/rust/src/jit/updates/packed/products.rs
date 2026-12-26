@@ -249,7 +249,7 @@ impl Emitter<'_, '_> {
             let (_, from, to) = axes[axis];
             let offset = offsets[axis];
             if let Some(from) = from {
-                let value = self.expr(from)?;
+                let value = self.sequence_value(from)?;
                 let first = self.endpoint(value)?;
                 starts[axis] = self.b.ins().iadd_imm_s(first, offset - 1);
             } else if offset != 0 {
@@ -262,7 +262,7 @@ impl Emitter<'_, '_> {
                     .icmp_imm_s(I::SignedGreaterThanOrEqual, starts[axis], 0);
                 self.loop_test(valid, ordinary);
             }
-            let value = self.expr(to)?;
+            let value = self.sequence_value(to)?;
             let end = self.endpoint(value)?;
             ends[axis] = self.b.ins().iadd_imm_s(end, offset);
             let forward = self
