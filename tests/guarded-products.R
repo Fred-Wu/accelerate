@@ -337,6 +337,29 @@ local({
         stopifnot(inherits(try(gt(a,x,mask_values,TRUE), silent=TRUE), "try-error"))
         check(f, gt, a, x, abs(y)+2, TRUE)
     }
+    # Direct masks, comparisons and saved numeric conditions have the
+    # same preflight. A skipped final row still publishes its flag.
+    for (rhs in list(quote(m[i]), quote(m[i] == TRUE), quote(m[i]*2))) {
+        f <- eval(bquote(function(a, x, y, m) {
+            for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+                ok <- .(rhs)
+                if (ok) {
+                    s <- 0
+                    for (k in seq_len(ncol(x))) s <- s + x[i,k]*y[k,j]
+                    a[i,j] <- s
+                }
+            }
+            list(a,ok)
+        }))
+        gm <- accelerate(f)
+        for (m in list(rep(TRUE,n),rep(1L,n),rep(1,n))) {
+            check(f,gm,a,x,y,m)
+            m[n] <- 0L
+            check(f,gm,a,x,y,m,pack=FALSE)
+            m[n] <- 1L
+            check(f,gm,a,x,y,m)
+        }
+    }
     # A true left operand can skip the comparison in a disjunction,
     # but the original saved assignment still has to check every read.
     skipped <- function(a,x,y,z,flag) {

@@ -3,7 +3,6 @@
 use super::products::Nest;
 use super::transform::Transform;
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
-use crate::LOGICAL;
 use crate::ir::{
     Effects, Op, Sequence, forward_condition, forward_saved, same_cell, same_index, single,
     statements,
@@ -364,6 +363,7 @@ impl Predicates {
             Stmt::Block(body) => body,
             stmt => vec![stmt],
         };
+        let mut candidates = Vec::new();
         let mut rest = std::mem::take(body).into_iter();
         while let Some(stmt) = rest.next() {
             match stmt {
@@ -389,44 +389,41 @@ impl Predicates {
                     self.collect(&mut nested, stable.without_counter(id), defs.clone())?;
                     body.push(Stmt::For(id, sequence, Box::new(Stmt::Block(nested))));
                 }
-                mut stmt => {
-                    if let Stmt::Set(id, at, rhs) = &mut stmt
+                stmt => {
+                    if let Stmt::Set(id, at, rhs) = &stmt
                         && at.is_empty()
                     {
-                        // A use in a preceding guard belongs to the old
-                        // definition. The new value needs its own use.
-                        self.inputs &= !(1 << *id);
-                        // Resolve the comparison at its assignment point.
-                        // The original definition still records the inputs
-                        // used by the subsequent preflight scan.
-                        let original = Stmt::Set(*id, Vec::new(), rhs.clone());
-                        if matches!(rhs, Expr::Unary(op, _) | Expr::Binary(op, ..)
-                            if op.result(INTEGER, INTEGER) == LOGICAL)
+                        // Each use must refer to the definition in scope at
+                        // that point. Resolve its inputs before adding it.
+                        self.inputs &= !(1 << id);
+                        let mut value = rhs.clone();
+                        if forward_saved(&mut value, &defs, &mut 0).is_some()
+                            && stable.invariant(&value)
                         {
-                            forward_saved(rhs, &defs, &mut 0)?;
+                            candidates.push((body.len(), *id, value));
                         }
-                        defs.push(original);
+                        defs.push(stmt.clone());
                     }
                     body.push(stmt);
                 }
             }
         }
-        // A named comparison used only by a condition has already been
-        // substituted into the scan. Keep its value for the last iteration
-        // without requiring the arithmetic kernel to evaluate comparisons.
-        body.retain(|stmt| {
-            if let Stmt::Set(id, at, x @ (Expr::Unary(op, _) | Expr::Binary(op, ..))) = stmt
-                && at.is_empty()
-                && self.inputs & !self.saved_mask & (1 << id) != 0
-                && op.result(INTEGER, INTEGER) == LOGICAL
-                && stable.invariant(x)
+        // A saved predicate input can be a direct load, an alias or a
+        // computed condition. Remove only definitions consumed solely by
+        // the scan. Work backwards so chains retain their original values.
+        for (index, id, value) in candidates.into_iter().rev() {
+            let bit = 1 << id;
+            if self.inputs & !self.saved_mask & bit != 0
+                && body
+                    .iter_mut()
+                    .enumerate()
+                    .all(|(i, s)| i == index || forward(s, &[], bit).is_some())
             {
-                self.saved_mask |= 1 << id;
-                self.saved.push(stmt.clone());
-                return false;
+                self.saved_mask |= bit;
+                self.saved.push(Stmt::Set(id, Vec::new(), value));
+                body.remove(index);
             }
-            true
-        });
+        }
         Some(())
     }
 }
@@ -565,11 +562,7 @@ impl Emitter<'_, '_> {
                     || path
                         .body
                         .iter_mut()
-                        .any(|s| forward(s, &[], mask).is_none())
-                    || self.locals.iter().enumerate().any(|(id, local)| {
-                        mask & (1 << id) != 0
-                            && (local.index.is_some() || !matches!(local.kind, UNBOUND | LOGICAL))
-                    }))
+                        .any(|s| forward(s, &[], mask).is_none()))
             {
                 continue;
             }
@@ -592,26 +585,25 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let (defs, loops) = path.body.split_at(n);
-            if defs.iter().chain(&scalars).any(|stmt| {
+            let Some(nest) = self.prepared_nest(outer, seq, loops, effects, predicates) else {
+                continue;
+            };
+            let mut kinds = self.locals.iter().map(|l| l.kind).collect::<Vec<_>>();
+            for (axis, ..) in nest.axes {
+                kinds[axis] = INTEGER;
+            }
+            if defs.iter().chain(&scalars).chain(&saved).any(|stmt| {
                 let Stmt::Set(id, _, x) = stmt else {
                     return true;
                 };
                 let kind = self.locals[*id].kind;
-                let value = if matches!(x, Expr::Scalar(i) if *i==outer || matches!(loops.last(), Some(Stmt::For(mid,..)) if i==mid)) {
-                    INTEGER
-                } else {
-                    x.storage(&self.locals.iter().map(|l| l.kind).collect::<Vec<_>>())
-                        .unwrap_or(UNBOUND)
-                };
+                let value = x.storage(&kinds).unwrap_or(UNBOUND);
                 value == UNBOUND
                     || (kind != UNBOUND && kind != value)
                     || self.locals[*id].index.is_some()
             }) {
                 continue;
             }
-            let Some(nest) = self.prepared_nest(outer, seq, loops, effects, predicates) else {
-                continue;
-            };
             let (fallback, done, reads) = exits.get_or_insert_with(|| {
                 (
                     self.b.create_block(),
