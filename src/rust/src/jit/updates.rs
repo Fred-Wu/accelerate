@@ -1206,7 +1206,7 @@ impl Emitter<'_, '_> {
                 for &(id, input) in inputs {
                     plan.pairs.inputs[id] = input;
                 }
-                let values = this.packed_body(&plan.pairs, i, None, false)?;
+                let values = this.packed_body(&plan.pairs, i, None, |_| false)?;
                 let result = this.scalar_value(values[plan.dst]);
                 let addr = this.b.ins().iadd(*base, bytes);
                 this.store_cells(Cells::Pair(addr, 0), result);

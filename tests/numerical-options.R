@@ -598,3 +598,101 @@ local({
         }
     }
 })
+
+# An independent store can accompany a relaxed sum. Cancellation makes
+# the split into independent partial sums observable on SIMD hosts.
+local({
+    old <- options(accelerate.numeric.mode="relaxed", accelerate.threads=1L)
+    on.exit(options(old))
+    paired <- R.version$arch %in% c("x86_64","aarch64","arm64")
+    x <- c(1e16,1,-1e16,1,numeric(13))
+    z <- rep(1,length(x))
+    forward <- function(x,z) {
+        s <- 0
+        for (i in seq_along(x)) {
+            z[i] <- x[i]
+            s <- s + z[i]
+        }
+        list(s,z,i)
+    }
+    reverse <- function(x,z) {
+        s <- 0
+        for (i in length(x):1L) {
+            s <- s + x[i]
+            z[i] <- 2*z[i]
+        }
+        list(s,z,i)
+    }
+    counted <- function(x,z) {
+        s <- 0
+        i <- 1L
+        while (i <= length(x)) {
+            s <- s + x[i]
+            z[i] <- 2*z[i]
+            i <- i+1L
+        }
+        list(s,z,i)
+    }
+    repeated <- function(x,z) {
+        s <- 0
+        i <- 1L
+        repeat {
+            if (i > length(x)) break
+            z[i] <- z[i]+1
+            s <- s + x[i]
+            i <- i+1L
+        }
+        list(s,z,i)
+    }
+    for (f in list(forward,reverse,counted,repeated)) {
+        g <- accelerate(f)
+        for (mode in c("strict","ordered","relaxed")) {
+            options(accelerate.numeric.mode=mode)
+            expected <- f(x,z)
+            if (paired && mode == "relaxed") expected[[1]] <- 2
+            stopifnot(identical(g(x,z),expected))
+        }
+        stats <- Reduce("+",accelerate:::loop_stats(g))
+        stopifnot(stats["runs"] == 3,stats["retries"] == 0)
+        if (paired) stopifnot(stats["simd_elements"] == 48)
+    }
+    # Strided and narrow outputs, two sums and a saved term. Vary the
+    # tail and the alias between the two row indices on a cached call.
+    rows <- function(a,x,u,v,j) {
+        s <- 5
+        t <- 2
+        for (k in seq_along(x)) {
+            a[1,k] <- a[1,k]+x[k]
+            u[k] <- u[k]+1L
+            v[k] <- !v[k]
+            b <- a[j,k]
+            s <- s + b*x[k]
+            t <- t - b
+        }
+        list(a,u,v,s,t,b,k)
+    }
+    g <- accelerate(rows)
+    for (n in c(18L,17L)) for (j in c(1L,2L,1L)) {
+        args <- list(matrix(1,2L,n),as.double(seq_len(n)),seq_len(n),rep(TRUE,n),j)
+        stopifnot(identical(do.call(g,args), do.call(rows,args)))
+    }
+    # Checking the final sum must still retry on missing data. A stored
+    # prefix uses the original order even when other stores are independent.
+    bad <- x
+    bad[4L] <- NA_real_
+    for (v in list(x,bad)) {
+        prefix <- function(x,z) {
+            s <- 0
+            for (i in seq_along(x)) {
+                s <- s + x[i]
+                z[i] <- s
+            }
+            list(s,z)
+        }
+        stopifnot(identical(accelerate(prefix)(v,z),prefix(v,z)),
+                  identical(accelerate(counted)(v,z)[-1L],counted(v,z)[-1L]))
+    }
+    g <- accelerate(counted)
+    stopifnot(identical(g(bad,z),counted(bad,z)),all(z == 1),
+              Reduce("+",accelerate:::loop_stats(g))["retries"] > 0)
+})

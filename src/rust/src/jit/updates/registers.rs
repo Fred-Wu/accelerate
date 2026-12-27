@@ -279,7 +279,7 @@ impl Emitter<'_, '_> {
                     }
                     let prior = this.b.use_var(acc.value);
                     plan.pairs.inputs[plan.dst] = this.packed_input(plan.dst, prior);
-                    let values = this.packed_body(&plan.pairs, zero, None, recurrence)?;
+                    let values = this.packed_body(&plan.pairs, zero, None, |_| recurrence)?;
                     let result = this.scalar_value(values[plan.dst]);
                     this.b.def_var(acc.value, result);
                 }

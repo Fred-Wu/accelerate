@@ -317,7 +317,7 @@ impl Emitter<'_, '_> {
         plan: &Plan,
         delta: Value,
         descending: Option<Value>,
-        propagate: bool,
+        propagates: impl Fn(usize) -> bool,
     ) -> Option<Vec<Local>> {
         let clean = self.b.ins().iconst(I32, 0);
         let empty = self.b.ins().f64const(0.);
@@ -505,7 +505,7 @@ impl Emitter<'_, '_> {
                 let hi = self.b.ins().select(reverse, first, second);
                 result = Number(self.pair(lo, hi), DOUBLE);
             }
-            if plan.selection.is_none() && (plan.scan.is_some() || !propagate) {
+            if plan.selection.is_none() && (plan.scan.is_some() || !propagates(id)) {
                 self.check_lanes(result.0);
             }
             // A store into a double buffer promotes integer data. Only
@@ -527,6 +527,68 @@ impl Emitter<'_, '_> {
         debug_assert!(self.packed_reads.is_empty());
         let packed = std::mem::replace(&mut self.locals, original);
         Some(packed)
+    }
+
+    // Both ordered pairs and independent partial sums commit the same
+    // stores in source order, including the final scalar in a reverse loop.
+    pub(super) fn store_pairs(
+        &mut self,
+        plan: &Plan,
+        packed: &[Local],
+        delta: Value,
+        descending: Value,
+    ) -> Option<()> {
+        for &(register, id, output) in &plan.outputs {
+            let value = self.scalar_value(packed[register]);
+            let kind = packed[register].kind;
+            let stream = match output {
+                Output::Buffer(stream) => stream,
+                Output::Scatter(pos) => {
+                    let [x, y] = plan.indirect[pos].destination?;
+                    let [a, b] = self.unpack_pair(value);
+                    self.store(x, kind, a);
+                    self.store(y, kind, b);
+                    self.write(id);
+                    continue;
+                }
+                Output::Map(base) => Stream {
+                    base,
+                    pitch: (kind != DOUBLE).then(|| self.b.ins().iconst(I64, 4)),
+                },
+                Output::Last => {
+                    let [lo, hi] = self.unpack_pair(value);
+                    let last = self.b.ins().select(descending, lo, hi);
+                    let mask = self.lane_mask.take();
+                    self.assign(id, &[], Number(last, packed[register].kind))?;
+                    self.lane_mask = mask;
+                    continue;
+                }
+            };
+            let cells = stream.cells(self, delta);
+            if kind == DOUBLE {
+                self.store_cells(cells, value);
+            } else {
+                let Cells::Strided(lo, step) = cells else {
+                    return None;
+                };
+                let hi = self.b.ins().iadd(lo, step);
+                let [a, b] = self.unpack_pair(value);
+                self.store(lo, kind, a);
+                self.store(hi, kind, b);
+            }
+            if matches!(plan.selection, Some((_, None))) {
+                self.offsets.invalidate(id);
+                let selected = self.b.use_var(packed[register].dirty);
+                for flag in [self.locals[id].read, self.locals[id].dirty] {
+                    let prior = self.b.use_var(flag);
+                    let changed = self.b.ins().bor(prior, selected);
+                    self.b.def_var(flag, changed);
+                }
+            } else {
+                self.write(id);
+            }
+        }
+        Some(())
     }
 
     // The original scalar loop handles an odd tail and failed proofs.
@@ -575,58 +637,8 @@ impl Emitter<'_, '_> {
                     }
                 }
             }
-            let packed = this.packed_body(&plan, delta, Some(descending), propagate)?;
-            for &(register, id, output) in &plan.outputs {
-                let value = this.scalar_value(packed[register]);
-                let kind = packed[register].kind;
-                let stream = match output {
-                    Output::Buffer(stream) => stream,
-                    Output::Scatter(pos) => {
-                        let [x, y] = plan.indirect[pos].destination?;
-                        let [a, b] = this.unpack_pair(value);
-                        this.store(x, kind, a);
-                        this.store(y, kind, b);
-                        this.write(id);
-                        continue;
-                    }
-                    Output::Map(base) => Stream {
-                        base,
-                        pitch: (kind != DOUBLE).then(|| this.b.ins().iconst(I64, 4)),
-                    },
-                    Output::Last => {
-                        let [lo, hi] = this.unpack_pair(value);
-                        let last = this.b.ins().select(descending, lo, hi);
-                        let mask = this.lane_mask.take();
-                        this.assign(id, &[], Number(last, packed[register].kind))?;
-                        this.lane_mask = mask;
-                        continue;
-                    }
-                };
-                let cells = stream.cells(this, delta);
-                if kind == DOUBLE {
-                    this.store_cells(cells, value);
-                } else {
-                    let Cells::Strided(lo, step) = cells else {
-                        return None;
-                    };
-                    let hi = this.b.ins().iadd(lo, step);
-                    let [a, b] = this.unpack_pair(value);
-                    this.store(lo, kind, a);
-                    this.store(hi, kind, b);
-                }
-                if matches!(plan.selection, Some((_, None))) {
-                    this.offsets.invalidate(id);
-                    let selected = this.b.use_var(packed[register].dirty);
-                    for flag in [this.locals[id].read, this.locals[id].dirty] {
-                        let prior = this.b.use_var(flag);
-                        let changed = this.b.ins().bor(prior, selected);
-                        this.b.def_var(flag, changed);
-                    }
-                } else {
-                    this.write(id);
-                }
-            }
-            Some(())
+            let packed = this.packed_body(&plan, delta, Some(descending), |_| propagate)?;
+            this.store_pairs(&plan, &packed, delta, descending)
         };
         let mut completed = limit;
         if let Some((tail, processed)) = conflict {

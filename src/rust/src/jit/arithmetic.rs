@@ -213,11 +213,12 @@ impl Emitter<'_, '_> {
         self.arithmetic == Arithmetic::Relaxed
             && !plan.folds.is_empty()
             && !plan.uses_prefix
-            && plan
+            // Independent stores can travel with the sums. A scatter
+            // may need to resume mid-loop on a duplicate destination.
+            && !plan
                 .outputs
                 .iter()
-                .all(|(_, _, out)| matches!(out, simd::Output::Last))
-            && plan.forwards.is_empty()
+                .any(|(_, _, out)| matches!(out, simd::Output::Scatter(_)))
             && plan.scan.is_none()
             && plan.selection.is_none()
             && plan.folds.iter().all(|f| {
@@ -253,15 +254,12 @@ impl Emitter<'_, '_> {
             let delta = this.b.ins().imul(i, direction);
             // A shared row load can feed several independent sums. Preserve
             // the last value of such temporaries, including descending loops.
-            let packed = this.packed_body(&plan, delta, None, false)?;
-            for &(reg, id, _) in &plan.outputs {
-                let value = this.scalar_value(packed[reg]);
-                let [lo, hi] = this.unpack_pair(value);
-                let last = this.b.ins().select(descending, lo, hi);
-                let mask = this.lane_mask.take();
-                this.assign(id, &[], super::Number(last, packed[reg].kind))?;
-                this.lane_mask = mask;
-            }
+            // A NaN in an additive term reaches the checked final sum.
+            // Keep individual validity checks on the other assignments.
+            let packed = this.packed_body(&plan, delta, None, |reg| {
+                ids.iter().any(|&(id, ..)| id == reg)
+            })?;
+            this.store_pairs(&plan, &packed, delta, descending)?;
             Some(
                 ids.iter()
                     .map(|&(id, product, subtract)| {

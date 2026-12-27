@@ -108,6 +108,27 @@ pivot <- function(a, x, y) {
         }
     a
 }
+# Share the input between a reduction and independent stores in both
+# contiguous and strided layouts. Exercise nonuniform lengths and odd tails.
+mixed <- function(a,x,y) {
+    s <- 0
+    for (i in seq_along(a)) {
+        a[i] <- a[i] + 2*x[i]
+        s <- s + x[i]*y[i]
+    }
+    list(a,s)
+}
+strided <- function(a,x,y) {
+    for (j in seq_len(nrow(a))) {
+        s <- 0
+        for (i in seq_len(j)) {
+            a[j,i] <- a[j,i] + x[j,i]
+            s <- s - x[j,i]*y[j,i]
+        }
+        a[j,j] <- s
+    }
+    a
+}
 ops <- c("+", "-", "*", "/")
 cases <- expand.grid(update = ops, term = ops, shape = "matrix", stringsAsFactors = FALSE)
 cases <- rbind(cases, expand.grid(update = "+", term = "/", shape = c("vector", "columns", "tile"),
@@ -118,7 +139,11 @@ results <- do.call(rbind, lapply(c("strict", "relaxed"), function(mode) {
     short <- bench("shallow_integer", "+", "*", shallow, matrix(1, 1024L, 1024L),
                    matrix(2L, 1024L, 7L), matrix(3, 7L, 1024L))
     options(accelerate.threads = 1L)
+    v <- rep(1, 524289L)
+    a <- matrix(1, 513L, 513L)
     rbind(do.call(rbind, Map(run, cases$shape, cases$update, cases$term)), short,
+          bench("mixed_contiguous", "+", "*", mixed, v, v, v),
+          bench("mixed_strided", "-", "*", strided, a, a, a),
           bench("fixed", "-", "/", fixed, matrix(1, 3L, 7L),
                 matrix(1 + seq_len(3L * 4097L) %% 7, 3L), matrix(1, 7L, 4097L)),
           bench("fixed_integer", "-", "/", fixed, matrix(1, 3L, 7L),
