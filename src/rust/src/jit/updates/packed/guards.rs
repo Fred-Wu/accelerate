@@ -3,7 +3,7 @@
 use super::products::Nest;
 use super::transform::{Transform, scalar};
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
-use crate::ir::{Effects, Sequence, forward_saved, same_cell, same_index, single, statements};
+use crate::ir::{Effects, Op, Sequence, forward_saved, same_cell, same_index, single, statements};
 use crate::jit::{INTEGER, UNBOUND};
 
 // Bound the number of versions before emitting any machine code.
@@ -152,6 +152,12 @@ fn forward(stmt: &mut Stmt, defs: &[Stmt], mask: u64) -> Option<()> {
     }
 }
 
+fn bound(rhs: &Expr, counters: &[usize], effects: Effects) -> bool {
+    matches!(rhs, Expr::Scalar(i) if counters.contains(i))
+        || (matches!(rhs, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
+            && effects.invariant(rhs))
+}
+
 fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
     let n = body
         .iter()
@@ -164,11 +170,7 @@ fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
             let Stmt::Set(id, _, rhs) = def else {
                 return None;
             };
-            if *id == outer
-                || !matches!(rhs, Expr::Scalar(i) if *i == outer)
-                    && !(matches!(rhs, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
-                        && effects.invariant(rhs))
-            {
+            if *id == outer || !bound(rhs, &[outer], effects) {
                 return None;
             }
             mask |= 1 << *id;
@@ -178,6 +180,76 @@ fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
         }
     }
     Some(n)
+}
+
+// A middle loop can assign the innermost endpoints alongside its
+// factors or reduction seed. Move only definitions used as endpoints,
+// and check the whole nest for any remaining use or conflicting store.
+fn middle_bounds(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<Vec<Stmt>> {
+    let mut defs = Vec::new();
+    let Some(Stmt::For(mid, _, inner)) = body.last_mut() else {
+        return Some(defs);
+    };
+    let Stmt::Block(block) = &mut **inner else {
+        return Some(defs);
+    };
+    let Some(index) = block.iter().position(|s| matches!(s, Stmt::For(..))) else {
+        return Some(defs);
+    };
+    let Stmt::For(_, seq, _) = &block[index] else {
+        return None;
+    };
+    let Some((lo, hi)) = seq.bounds() else {
+        return Some(defs);
+    };
+    let mut mask = 0u64;
+    for stmt in &block[..index] {
+        if let Stmt::Set(id, at, rhs) = stmt
+            && at.is_empty()
+            && [lo, hi]
+                .iter()
+                .any(|x| matches!(x,Expr::Scalar(i) if i == id))
+        {
+            if *id == outer || *id == *mid || !bound(rhs, &[outer, *mid], effects) {
+                return None;
+            }
+            mask |= 1 << id;
+            defs.push(stmt.clone());
+        }
+    }
+    if mask != 0 {
+        forward(&mut block[index], &defs, mask)?;
+        let mut seen = 0;
+        block.retain(|stmt| {
+            seen += 1;
+            seen > index || !matches!(stmt,Stmt::Set(id,..) if mask & (1<<id)!=0)
+        });
+        for stmt in body {
+            forward(stmt, &[], mask)?;
+        }
+    }
+    Some(defs)
+}
+
+// A conjunction may mention all axes even when its individual terms
+// each need at most two. Stop before evaluating a later term if any
+// earlier one failed. A genuinely three-axis scan would duplicate the
+// full product and stays on the ordinary traversal.
+fn preflight(nest: &mut Nest, test: Expr) -> Option<()> {
+    let reads = test.bindings();
+    if nest.axes.iter().all(|(axis, ..)| reads & (1 << axis) != 0) {
+        let Expr::Binary(Op::AndThen | Op::And, left, right) = test else {
+            return None;
+        };
+        preflight(nest, *left)?;
+        preflight(nest, *right)
+    } else {
+        if nest.active.len() >= MAX_PATHS {
+            return None;
+        }
+        nest.active.push(test);
+        Some(())
+    }
 }
 
 // Extract predicates from the selected copy of the nest. Each test
@@ -297,14 +369,9 @@ impl Emitter<'_, '_> {
     ) -> Option<Nest<'a>> {
         let (product, init) = body.split_last()?;
         let mut nest = self.product_nest(outer, seq, product, predicates.inputs)?;
-        // A separate three-axis scan would duplicate the whole product.
-        for test in &predicates.checks {
-            let reads = test.bindings();
-            if nest.axes.iter().all(|(axis, ..)| reads & (1 << axis) != 0) {
-                return None;
-            }
+        for test in predicates.checks {
+            preflight(&mut nest, test)?;
         }
-        nest.active = predicates.checks;
         if init.is_empty() {
             return Some(nest);
         }
@@ -369,10 +436,14 @@ impl Emitter<'_, '_> {
             {
                 continue;
             }
+            let Some(bounds) = middle_bounds(&mut path.body, outer, effects) else {
+                continue;
+            };
             let Some(n) = prepare(&mut path.body, outer, effects) else {
                 continue;
             };
             if n == 0
+                && bounds.is_empty()
                 && path.tests.is_empty()
                 && path.body.len() == 1
                 && predicates.checks.is_empty()
@@ -380,12 +451,12 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let (defs, loops) = path.body.split_at(n);
-            if defs.iter().any(|stmt| {
+            if defs.iter().chain(&bounds).any(|stmt| {
                 let Stmt::Set(id, _, x) = stmt else {
                     return true;
                 };
                 let kind = self.locals[*id].kind;
-                let value = if matches!(x, Expr::Scalar(i) if *i==outer) {
+                let value = if matches!(x, Expr::Scalar(i) if *i==outer || matches!(loops.last(), Some(Stmt::For(mid,..)) if i==mid)) {
                     INTEGER
                 } else {
                     x.storage(&self.locals.iter().map(|l| l.kind).collect::<Vec<_>>())
@@ -423,6 +494,7 @@ impl Emitter<'_, '_> {
             }
             self.emit_product(nest, start, *fallback)?;
             self.block(defs, None)?;
+            self.block(&bounds, None)?;
             self.b.ins().jump(*done, &[]);
             self.b.switch_to_block(next);
             self.restore_product_reads(reads);

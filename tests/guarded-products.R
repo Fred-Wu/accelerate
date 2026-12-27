@@ -374,6 +374,32 @@ local({
     check(layout,gl,a,x,y,c(TRUE,FALSE))
     check(layout,gl,a,x,t(y),c(FALSE,TRUE))
     check(layout,gl,a,x,y,c(TRUE,FALSE))
+    # A guard spanning all three counters can have lower-dimensional
+    # components. The bound is defined alongside a saved factor.
+    separable <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- y[k,j]
+            limit <- nrow(a)
+            for (i in seq_len(limit))
+                if (x[i,k]>0 && y[k,j]>0) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,limit,v,i,j,k)
+    }
+    gs <- accelerate(separable)
+    check(separable,gs,a,xx,yy)
+    check(separable,gs,a,-xx,yy,pack=FALSE)
+    check(separable,gs,a,xx,-yy,pack=FALSE)
+    check(separable,gs,a,xx,yy)
+    local_size <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            n <- ncol(x)
+            s <- 0
+            for (k in seq_len(n)) s <- s+x[i,k]*y[k,j]
+            a[i,j] <- s
+        }
+        list(a,n,s)
+    }
+    check(local_size,accelerate(local_size),a,x,y)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
