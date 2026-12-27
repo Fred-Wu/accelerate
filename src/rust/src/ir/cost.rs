@@ -81,6 +81,12 @@ pub(crate) fn product_depth(order: [usize; 3]) -> i64 {
 pub(crate) const MIN_PRODUCT_CELLS: i64 = 1 << 14;
 pub(crate) const MIN_PRODUCT_WORK: i64 = 1 << 15;
 
+// A versioned region also pays for inspecting its selectors, staging
+// inputs, and running the original loop over the final columns.
+pub(crate) fn region(cols: usize, work: usize) -> bool {
+    cols >= 4 && cols.saturating_mul(work) >= 2 * MIN_PRODUCT_WORK as usize
+}
+
 // Leave room for address arithmetic and polling in grouped loops.
 pub(crate) fn registers(arm64: bool) -> usize {
     if arm64 { 28 } else { 14 }

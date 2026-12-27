@@ -2,7 +2,11 @@
 //! A conditional access can be valid even if the entire range would not
 //! fit. In that case select the ordinary checked loop before executing it.
 use super::{Emitter, Expr, F, F64, I, I64, InstBuilder, Slot, Stmt, Value};
-use crate::{DOUBLE, ir::Sequence, syntax::StatArg};
+use crate::{
+    DOUBLE,
+    ir::{Effects, Sequence},
+    syntax::StatArg,
+};
 #[cfg(test)]
 use crate::{INTEGER, ir::Op};
 use std::mem::offset_of;
@@ -102,11 +106,13 @@ impl Emitter<'_, '_> {
             return emit(self);
         }
         let mark = self.prechecked.len();
+        let effects = Effects::inspect(body).with_counter(counter);
         let mut scan = Scan {
             counter,
             bound,
             accesses: &mut self.prechecked,
             optional: false,
+            region: effects.nested.then_some(effects),
         };
         for stmt in body {
             scan.statement(stmt);
@@ -191,6 +197,7 @@ struct Scan<'a> {
     bound: Option<(usize, usize)>,
     accesses: &'a mut Vec<Access>,
     optional: bool,
+    region: Option<Effects>,
 }
 
 impl Scan<'_> {
@@ -208,6 +215,12 @@ impl Scan<'_> {
             Stmt::If(condition, yes, no) => {
                 self.optional = true;
                 self.expression(condition);
+                // A stable selector may exchange the row and column axes.
+                // Check each arm locally. Requiring both spans here can
+                // disable SIMD for an entire nest on a narrow input.
+                if self.region.is_some_and(|e| e.invariant(condition)) {
+                    return;
+                }
                 self.statement(yes);
                 if let Some(no) = no {
                     self.statement(no);
@@ -329,6 +342,7 @@ mod tests {
             bound: Some((0, offset_of!(Slot, rows))),
             accesses: &mut checks,
             optional: false,
+            region: None,
         };
         scan.statement(&stmt);
         assert!(scan.optional);
@@ -371,6 +385,7 @@ mod tests {
             bound: None,
             accesses: &mut checks,
             optional: false,
+            region: None,
         }
         .statement(&stmt);
         assert_eq!(

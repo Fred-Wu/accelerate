@@ -33,30 +33,68 @@ pub(crate) struct Reduction<'a> {
     inputs: &'a [Stmt],
 }
 
-impl<'a> Reduction<'a> {
-    pub fn read(body: &'a [Stmt], types: impl FnOnce() -> Vec<i32>) -> Option<Self> {
-        let [
-            Stmt::Set(acc, at, seed),
-            Stmt::For(counter, sequence, inner),
-            results @ ..,
-        ] = body
-        else {
+// A common iteration space may carry several distinct reductions.
+// Consumers must still prove independence of their terms and results.
+pub(crate) struct Chains<'a> {
+    pub seeds: &'a [Stmt],
+    pub counter: usize,
+    pub sequence: &'a Sequence,
+    pub inner: &'a Stmt,
+    pub results: &'a [Stmt],
+}
+
+impl<'a> Chains<'a> {
+    pub(crate) fn read(body: &'a [Stmt]) -> Option<Self> {
+        let count = body
+            .iter()
+            .take_while(|s| matches!(s,Stmt::Set(_,at,_) if at.is_empty()))
+            .count();
+        let (seeds, tail) = body.split_at(count);
+        let [Stmt::For(counter, sequence, inner), results @ ..] = tail else {
             return None;
         };
-        if !at.is_empty() || acc == counter || results.is_empty() {
-            return None;
+        let mut defined = 1u64 << counter;
+        for seed in seeds {
+            let Stmt::Set(s, ..) = seed else { return None };
+            let bit = 1u64 << s;
+            if defined & bit != 0 {
+                return None;
+            }
+            defined |= bit;
         }
+        (count != 0 && !results.is_empty()).then_some(Self {
+            seeds,
+            counter: *counter,
+            sequence,
+            inner,
+            results,
+        })
+    }
+}
+
+impl<'a> Reduction<'a> {
+    pub fn read(body: &'a [Stmt], types: impl FnOnce() -> Vec<i32>) -> Option<Self> {
+        let Chains {
+            seeds,
+            counter,
+            sequence,
+            inner,
+            results,
+        } = Chains::read(body)?;
+        let [Stmt::Set(acc, _, seed)] = seeds else {
+            return None;
+        };
         let (update, inputs) = match single(inner) {
             Stmt::Set(id, pos, rhs) if id == acc && pos.is_empty() => (Cow::Borrowed(rhs), &[][..]),
             _ => {
-                let (expr, defs) = forward_inputs(inner, *counter, sequence, *acc, types())?;
+                let (expr, defs) = forward_inputs(inner, counter, sequence, *acc, types())?;
                 (Cow::Owned(expr), defs)
             }
         };
         Some(Self {
             acc: *acc,
             seed,
-            counter: *counter,
+            counter,
             sequence,
             update,
             results,
@@ -293,9 +331,30 @@ pub(crate) fn recurrence<'a>(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<(
     }
 }
 
-pub(crate) fn accumulator_term(rhs: &Expr, id: usize) -> Option<(&Op, &Expr)> {
-    let (op, term) = recurrence(rhs, id, &[])?;
-    (*op != Op::Div).then_some((op, term))
+/// Keep both operators and operand order through scheduling. A product
+/// with an additive recurrence is one possible register implementation.
+pub(crate) struct BinaryUpdate<'a> {
+    pub update: Op,
+    pub combine: Op,
+    pub factors: [&'a Expr; 2],
+}
+
+impl<'a> BinaryUpdate<'a> {
+    pub(crate) fn read(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<Self> {
+        let (op, x) = recurrence(expr, id, at)?;
+        Self::term(*op, x)
+    }
+
+    pub(crate) fn term(update: Op, x: &'a Expr) -> Option<Self> {
+        let Expr::Binary(combine, a, b) = x else {
+            return None;
+        };
+        (update.arithmetic() && combine.arithmetic()).then_some(Self {
+            update,
+            combine: *combine,
+            factors: [a, b],
+        })
+    }
 }
 
 /// A product independent of the layout and of the storage of its sum.
@@ -306,12 +365,17 @@ pub(crate) struct Product<'a> {
 
 impl<'a> Product<'a> {
     pub fn read(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<Self> {
-        let (op, Expr::Binary(Op::Mul, a, b)) = recurrence(expr, id, at)? else {
+        let BinaryUpdate {
+            update,
+            combine: Op::Mul,
+            factors,
+        } = BinaryUpdate::read(expr, id, at)?
+        else {
             return None;
         };
-        matches!(op, Op::Add | Op::Sub).then_some(Self {
-            subtract: *op == Op::Sub,
-            factors: [a, b],
+        matches!(update, Op::Add | Op::Sub).then_some(Self {
+            subtract: update == Op::Sub,
+            factors,
         })
     }
 }

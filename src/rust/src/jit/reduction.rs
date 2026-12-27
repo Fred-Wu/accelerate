@@ -30,8 +30,8 @@ struct Group<'a> {
 
 pub(super) struct Reduction<'a> {
     acc: usize,
-    product: bool,
-    subtract: bool,
+    update: Op,
+    term: Op,
     contract: bool,
     x: Input,
     y: Option<Input>,
@@ -137,7 +137,7 @@ impl Emitter<'_, '_> {
         if kind != DOUBLE && !(kind == UNBOUND && (group.is_some() || outer.is_some())) {
             return None;
         }
-        let (op, term) = crate::ir::accumulator_term(&rhs, acc)?;
+        let (op, term) = crate::ir::recurrence(&rhs, acc, &[])?;
         let column = group.as_ref().map(|g| g.column);
         let input = |expr: &Expr| {
             let Expr::Element(src, at) = expr else {
@@ -148,13 +148,13 @@ impl Emitter<'_, '_> {
             }
             self.reduction_input(*src, at, row, column, outer)
         };
-        let (x, y) = match term {
-            Expr::Binary(op, x, y) if *op == Op::Mul => (input(x)?, Some(input(y)?)),
+        let (x, y, combine) = match term {
+            Expr::Binary(op, x, y) if op.arithmetic() => (input(x)?, Some(input(y)?), *op),
             Expr::Call(target, args) => {
                 let x = input(crate::ir::square(target, args)?)?;
-                (x, Some(x))
+                (x, Some(x), Op::Mul)
             }
-            x => (input(x)?, None),
+            x => (input(x)?, None, Op::Mul),
         };
         let terms = 1 + usize::from(y.is_some());
         if (outer.is_none() && !crate::ir::cost::worth_packing(self.single_span, terms, terms))
@@ -164,8 +164,8 @@ impl Emitter<'_, '_> {
         }
         Some(Reduction {
             acc,
-            product: *op == Op::Mul,
-            subtract: *op == Op::Sub,
+            update: *op,
+            term: combine,
             contract: crate::ir::multiply(term),
             x,
             y,
@@ -250,11 +250,7 @@ impl Emitter<'_, '_> {
     }
 
     fn combine(&mut self, acc: Value, term: Value, plan: &Reduction) -> Value {
-        if plan.product {
-            self.b.ins().fmul(acc, term)
-        } else {
-            self.sum(acc, term, plan.subtract, [false, plan.contract])
-        }
+        self.binary_double(plan.update, acc, term, [false, plan.contract])
     }
 
     // The ordinary traversal resumes by position, whereas grouped
@@ -336,22 +332,27 @@ impl Emitter<'_, '_> {
             None => None,
         };
         let scalar = self.locals[acc].scalar;
-        if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
+        if self.arithmetic == super::Arithmetic::Relaxed && matches!(plan.update, Op::Add | Op::Sub)
+        {
             let seed = self.b.use_var(scalar);
             let result = self.sum_pairs(start, limit, &[seed], |this, i| {
                 Some(vec![(
-                    this.column_term(a, b, i, true),
+                    this.column_term(plan.term, a, b, i, true),
                     plan.contract,
-                    plan.subtract,
+                    plan.update == Op::Sub,
                 )])
             })?[0];
             let result = self.checked(result, DOUBLE);
             return self.assign(acc, &[], result);
         }
         self.for_range(start, limit, 2, |this, i| {
-            let term = this.column_term(a, b, i, true);
+            let term = this.column_term(plan.term, a, b, i, true);
             let mut value = this.b.use_var(scalar);
-            for item in this.ordered_items(term, None, !plan.product && plan.contract) {
+            for item in this.ordered_items(
+                term,
+                None,
+                matches!(plan.update, Op::Add | Op::Sub) && plan.contract,
+            ) {
                 value = this.combine(value, item, plan);
             }
             this.b.def_var(scalar, value);
@@ -364,7 +365,7 @@ impl Emitter<'_, '_> {
         Some(())
     }
 
-    fn column_term(&mut self, a: Value, b: Option<Value>, row: Value, pair: bool) -> Value {
+    fn column_term(&mut self, op: Op, a: Value, b: Option<Value>, row: Value, pair: bool) -> Value {
         let offset = self.b.ins().imul_imm_s(row, 8);
         let mut load = |base| {
             let addr = self.b.ins().iadd(base, offset);
@@ -377,7 +378,7 @@ impl Emitter<'_, '_> {
         let term = load(a);
         if let Some(b) = b {
             let rhs = load(b);
-            self.b.ins().fmul(term, rhs)
+            self.binary_double(op, term, rhs, [false; 2])
         } else {
             term
         }
@@ -438,7 +439,8 @@ impl Emitter<'_, '_> {
         let initial = self.b.ins().f64const(group.seed);
         let bytes = self.b.ins().imul_imm_s(k, 8);
         let address = self.b.ins().iadd(out, bytes);
-        if self.arithmetic == super::Arithmetic::Relaxed && !plan.product {
+        if self.arithmetic == super::Arithmetic::Relaxed && matches!(plan.update, Op::Add | Op::Sub)
+        {
             let count = self.b.ins().isub(rows.end, rows.start);
             let (_, even) = self.full_groups(rows.start, count, 2);
             let values = self.sum_pairs(rows.start, even, &[initial; 4], |this, i| {
@@ -446,9 +448,9 @@ impl Emitter<'_, '_> {
                     (0..4)
                         .map(|j| {
                             (
-                                this.column_term(a[j], b.map(|x| x[j]), i, true),
+                                this.column_term(plan.term, a[j], b.map(|x| x[j]), i, true),
                                 plan.contract,
-                                plan.subtract,
+                                plan.update == Op::Sub,
                             )
                         })
                         .collect(),
@@ -462,7 +464,7 @@ impl Emitter<'_, '_> {
             let odd = self.b.ins().band_imm_s(count, 1);
             self.loop_test(odd, done);
             for (j, &sum) in sums.iter().enumerate() {
-                let term = self.column_term(a[j], b.map(|x| x[j]), even, false);
+                let term = self.column_term(plan.term, a[j], b.map(|x| x[j]), even, false);
                 let prior = self.b.use_var(sum);
                 let value = self.combine(prior, term, plan);
                 self.b.def_var(sum, value);
@@ -501,7 +503,7 @@ impl Emitter<'_, '_> {
                 let mut term = load(a);
                 if let Some(b) = b {
                     let rhs = load(b);
-                    term = this.b.ins().fmul(term, rhs);
+                    term = this.binary_double(plan.term, term, rhs, [false; 2]);
                 }
                 let value = this.b.use_var(sum.value);
                 let updated = this.combine(value, term, plan);

@@ -6,13 +6,16 @@ use super::{
 };
 
 use super::super::hardware::HOST;
+use crate::ir::Op;
 
 pub(in crate::jit) struct Plan<'a> {
     left: Input,
     right: Input,
     group: Group<'a>,
     acc: usize,
-    subtract: bool,
+    update: Op,
+    term: Op,
+    swapped: bool,
     columns: &'a Sequence,
     triangular: bool,
     body: &'a Stmt,
@@ -58,13 +61,13 @@ impl Emitter<'_, '_> {
         let dst = group.output.id;
         // This tile resumes partial sums from the destination. A final
         // expression needs the old cell until the whole sum is ready.
-        if group.result.is_some() || dots.product || group.output.column != Some(j) {
+        if group.result.is_some() || group.output.column != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);
-        let (left, right) = match (x.column, y.column) {
-            (Some(a), Some(b)) if a == *k && b == j => (x, y),
-            (Some(a), Some(b)) if b == *k && a == j => (y, x),
+        let (left, right, swapped) = match (x.column, y.column) {
+            (Some(a), Some(b)) if a == *k && b == j => (x, y, false),
+            (Some(a), Some(b)) if b == *k && a == j => (y, x, true),
             _ => return None,
         };
 
@@ -116,7 +119,9 @@ impl Emitter<'_, '_> {
             right,
             group,
             acc: dots.acc,
-            subtract: dots.subtract,
+            update: dots.update,
+            term: dots.term,
+            swapped,
             columns,
             triangular,
             body: inner,
@@ -291,7 +296,13 @@ impl Emitter<'_, '_> {
             for (c, value) in b.into_iter().enumerate() {
                 let rhs = this.splat_pair(value);
                 for (p, lhs) in pairs.into_iter().enumerate() {
-                    this.accumulate_product(sums[2 * c + p], lhs, rhs, plan.subtract);
+                    let (x, y) = if plan.swapped { (rhs, lhs) } else { (lhs, rhs) };
+                    let sum = sums[2 * c + p];
+                    let term = this.binary_double(plan.term, x, y, [false; 2]);
+                    let acc = this.b.use_var(sum.value);
+                    let next =
+                        this.binary_double(plan.update, acc, term, [false, plan.term == Op::Mul]);
+                    this.b.def_var(sum.value, next);
                 }
             }
             Some(())

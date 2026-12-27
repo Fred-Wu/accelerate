@@ -136,7 +136,7 @@ impl Workers {
         range: Range<usize>,
         threads: usize,
         cost: usize,
-        job: impl Fn(Range<usize>) -> Option<u64> + Copy + Send + 'static,
+        job: impl Fn(Range<usize>) -> Option<u64> + Clone + Send + 'static,
     ) -> (Option<u64>, usize) {
         let n = jobs(range.len(), threads, cost);
         if n == 1 {
@@ -152,7 +152,8 @@ impl Workers {
                 self.0.push(worker);
             }
             let cols = first..first + size;
-            if !self.0[sent].send(Panel::Ready(Box::new(move || job(cols)))) {
+            let task = job.clone();
+            if !self.0[sent].send(Panel::Ready(Box::new(move || task(cols)))) {
                 break;
             }
             sent += 1;
@@ -242,7 +243,7 @@ impl Indexed {
             && id != counter
         {
             let effects = Effects::inspect(statements);
-            let (Op::Add | Op::Sub, term) = crate::ir::accumulator_term(rhs, *id)? else {
+            let (Op::Add | Op::Sub, term) = crate::ir::recurrence(rhs, *id, &[])? else {
                 return None;
             };
             let work = crate::ir::invariant_cost(term, effects)?;
