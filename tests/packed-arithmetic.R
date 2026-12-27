@@ -269,8 +269,7 @@ local({
     }
     h <- accelerate(plain)
     local({
-        # A column split would leave two individual columns on each of
-        # two workers. A row split gives every worker five full groups.
+        # Worker boundaries must preserve all five complete column groups.
         lanes <- if (R.version$arch == "x86_64") 8L else 12L
         tall <- matrix(1, 1009L, 20L)
         lhs <- matrix(as.double(seq_len(1009L * 217L) %% 13L), 1009L)
@@ -278,6 +277,20 @@ local({
         delta <- check(plain, h, list(tall, lhs, rhs))
         if (paired) stopifnot(delta["shared_panels"] == 0,
             delta["reduction_tiles"] == 5L * ceiling(nrow(tall) / lanes) * delta["packed_panels"])
+
+        # Both rectangles qualify for shared packing when split by columns.
+        # Removing one column makes the block taller than wide, so each
+        # worker packs disjoint rows and the shared panel disappears.
+        host <- attr(accelerate:::loop_stats(h)[[1L]], "block_rows")
+        if (paired && host$depth >= 128L && host$packed_cells >= 65536L) {
+            lhs <- matrix(as.double(seq_len(257L * 128L) %% 13L), 257L)
+            rhs <- matrix(seq_len(128L * 257L) %% 5L, 128L)
+            for (cols in c(257L, 256L)) {
+                delta <- check(plain, h, list(matrix(0, 257L, cols), lhs, rhs[, seq_len(cols)]))
+                stopifnot(delta["packed_panels"] == 1,
+                          delta["shared_panels"] == as.integer(cols == 257L))
+            }
+        }
     })
     size <- 43L
     d <- diag(size)
