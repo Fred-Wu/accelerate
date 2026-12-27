@@ -24,11 +24,10 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
             for (take, arm) in [(true, Some(yes.as_ref())), (false, no.as_deref())] {
                 let branches = if let Some(body) = arm {
                     paths(body, effects)?
-                } else if stable {
-                    vec![Path::default()]
                 } else {
-                    // A skipped moving pass can preserve earlier bindings.
-                    continue;
+                    // The continuation may still contain a complete
+                    // product using the value preceding this condition.
+                    vec![Path::default()]
                 };
                 if branches.len() + result.len() > MAX_PATHS {
                     return None;

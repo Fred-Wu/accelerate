@@ -533,6 +533,20 @@ local({
     ge <- accelerate(either)
     check(either,ge,a,xx,yy)
     check(either,ge,a,x,yy,pack=FALSE)
+    # A false condition can leave an earlier factor in place for the
+    # shared update even when the source has no explicit else arm.
+    optional_scale <- function(a,x,y,m) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- y[k,j]
+            if (m[k]>0) v <- 2*v
+            for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    optional <- accelerate(optional_scale)
+    check(optional_scale,optional,a,x,y,numeric(ncol(x)))
+    check(optional_scale,optional,a,x,y,rep(1,ncol(x)))
+    check(optional_scale,optional,a,x,y,rep_len(c(1,0),ncol(x)),pack=FALSE)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
