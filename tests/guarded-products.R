@@ -362,6 +362,18 @@ local({
     check(reassigned,gr,a,x,y,2L,pack=FALSE)
     check(reassigned,gr,a,x,y,1L)
     check(reassigned,gr,a,x,y,2L,pack=FALSE)
+    # An invariant indexed flag can choose either source layout.
+    layout <- function(a,x,y,flags) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            if (flags[1L]) v <- 2*y[k,j] else v <- 2*y[j,k]
+            for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    gl <- accelerate(layout)
+    check(layout,gl,a,x,y,c(TRUE,FALSE))
+    check(layout,gl,a,x,t(y),c(FALSE,TRUE))
+    check(layout,gl,a,x,y,c(TRUE,FALSE))
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

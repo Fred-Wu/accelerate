@@ -1,5 +1,5 @@
 //! Loop unswitching for packed contractions. Split only tests of stable
-//! scalar bindings. The original loop remains the common checked path.
+//! bindings and elements. The original loop remains the common checked path.
 use super::products::Nest;
 use super::transform::{Transform, scalar};
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
@@ -18,7 +18,7 @@ struct Path<'a> {
 
 fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
     match stmt {
-        Stmt::If(test, yes, no) if scalar(test) && effects.invariant(test) => {
+        Stmt::If(test, yes, no) if effects.invariant(test) => {
             let mut result = Vec::new();
             for (take, arm) in [(true, Some(yes.as_ref())), (false, no.as_deref())] {
                 let branches = if let Some(body) = arm {

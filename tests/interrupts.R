@@ -313,13 +313,14 @@ local({
     }
 })
 
-# The guard scan has many more iterations than the output has cells.
+# The guard reads both axes, so the scan visits 65536 * 8192 pairs
+# before the first output store.
 # A caught condition must leave the kernel before the ordinary traversal.
 local({
     f <- function(a, x, y, flags, n) {
         for (j in seq_len(n))
             for (k in seq_along(y))
-                if (flags[j] > 0) {
+                if (flags[j] > 0 && y[k] > 0) {
                     v <- 2 * y[k]
                     for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k] * v
                 }
