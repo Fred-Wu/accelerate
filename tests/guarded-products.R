@@ -654,6 +654,48 @@ local({
     coefficient <- accelerate(aliases)
     check(aliases,coefficient,a,x,y,2)
     check(aliases,coefficient,a,x,y,-0.5)
+    # The rounded product is exactly one. Fusing the subtraction would
+    # make v nonzero, changing both the guard and the saved coefficient.
+    pass_value <- function(a, x, y, b, d, flag) {
+        for (j in seq_len(ncol(a))) {
+            v <- b*d-1
+            if (v == 0 && flag)
+                for (k in seq_len(ncol(x))) for (i in seq_len(nrow(a)))
+                    a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,v)
+    }
+    cell_value <- function(a, x, y, b, d, flag) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            if (flag) v <- b*d-1 else v <- b
+            s <- v
+            for (k in seq_len(ncol(x))) s <- s+x[i,k]*(v*y[k,j])
+            a[i,j] <- s + v
+        }
+        list(a,v,s)
+    }
+    inner_value <- function(a, x, y, b, d, flag) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                if (flag) v <- b*d-1 else v <- 2*b
+                s <- s+x[i,k]*(v*y[k,j])
+            }
+            a[i,j] <- s
+        }
+        list(a,v,s)
+    }
+    for (f in list(pass_value,cell_value,inner_value)) {
+        gi <- accelerate(f)
+        for (mode in c("strict","ordered","relaxed")) {
+            options(accelerate.numeric.mode=mode)
+            args <- list(a*0,x,matrix(1,nrow(y),ncol(y)),1+2^-27,1-2^-27,TRUE)
+            do.call(check,c(list(f,gi),args))
+            stopifnot(identical(do.call(gi,args),do.call(f,args)))
+            if (!identical(f,pass_value)) check(f,gi,a,x,y,2,1,FALSE)
+        }
+    }
+    options(accelerate.numeric.mode="strict")
     # The saved product uses the coefficient before its reassignment.
     saved_scale <- function(a, x, y, scale) {
         for (k in seq_along(y)) {

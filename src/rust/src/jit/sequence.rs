@@ -397,7 +397,15 @@ impl Emitter<'_, '_> {
     // A fused operation can change a bound or select a different cell.
     // Its dependency check must see the same subscript as the bound itself.
     pub(super) fn with_strict_arithmetic<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
-        let mode = std::mem::replace(&mut self.arithmetic, super::Arithmetic::Strict);
+        self.with_arithmetic(super::Arithmetic::Strict, emit)
+    }
+
+    pub(super) fn with_arithmetic<T>(
+        &mut self,
+        arithmetic: super::Arithmetic,
+        emit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mode = std::mem::replace(&mut self.arithmetic, arithmetic);
         let result = emit(self);
         self.arithmetic = mode;
         result

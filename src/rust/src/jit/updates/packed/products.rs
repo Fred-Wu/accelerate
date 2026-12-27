@@ -52,7 +52,7 @@ impl Emitter<'_, '_> {
                 region,
                 || self.locals.iter().map(|l| l.kind).collect(),
                 guard_inputs,
-                |value| Transform::read(value, writes).is_some(),
+                |value| writes.invariant(value) || Transform::read(value, writes).is_some(),
             ) {
             if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
                 return None;
@@ -355,7 +355,7 @@ impl Emitter<'_, '_> {
     ) -> Option<()> {
         let ordinary = self.b.create_block();
         let reads = self.product_reads();
-        self.emit_product(nest, start, ordinary)?;
+        self.emit_product(nest, start, ordinary, self.arithmetic)?;
         self.update_fallback(ordinary, |this| {
             this.restore_product_reads(&reads);
             fallback(this)
@@ -367,6 +367,7 @@ impl Emitter<'_, '_> {
         nest: Nest,
         start: Value,
         ordinary: crate::jit::Block,
+        kernel_mode: crate::jit::Arithmetic,
     ) -> Option<()> {
         let Nest {
             mut product,
@@ -603,7 +604,9 @@ impl Emitter<'_, '_> {
                 product.maps[axis] = Some(self.with_strict_arithmetic(|e| map.emit(e, id))?);
             }
         }
-        self.packed_update(product, top..bottom, left..right, passes, false, None)?;
+        self.with_arithmetic(kernel_mode, |e| {
+            e.packed_update(product, top..bottom, left..right, passes, false, None)
+        })?;
         self.write(product.dst);
         for (((id, _, _), size), offset) in axes.into_iter().zip(ends).zip(offsets) {
             let counter = self.b.ins().iadd_imm_s(size, -offset);

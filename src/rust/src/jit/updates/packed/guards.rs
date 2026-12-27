@@ -633,10 +633,27 @@ impl Emitter<'_, '_> {
                 };
                 self.loop_test(ok, next);
             }
-            self.emit_product(nest, start, next)?;
-            self.block(defs, None)?;
-            self.block(&scalars, None)?;
-            self.with_strict_arithmetic(|e| e.block(&saved, None))?;
+            // Forwarded coefficients must round the same way in a test,
+            // a seed, an output expression and the final scalar bindings.
+            // The dot product itself retains the requested arithmetic.
+            let mode = self.arithmetic;
+            let forwarded = defs.iter().chain(&scalars).any(|s| {
+                matches!(
+                    s,
+                    Stmt::Set(_, _, Expr::Unary(..) | Expr::Binary(..) | Expr::Element(..))
+                )
+            });
+            let capture = if forwarded {
+                crate::jit::Arithmetic::Strict
+            } else {
+                mode
+            };
+            self.with_arithmetic(capture, |e| e.emit_product(nest, start, next, mode))?;
+            self.with_strict_arithmetic(|e| {
+                e.block(defs, None)?;
+                e.block(&scalars, None)?;
+                e.block(&saved, None)
+            })?;
             self.b.ins().jump(*done, &[]);
             self.b.switch_to_block(next);
             self.restore_product_reads(reads);
