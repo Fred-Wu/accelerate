@@ -32,6 +32,7 @@ fn same_arg(a: &Expr, b: &Expr) -> bool {
 pub(super) struct Transform {
     op: Binary,
     arg: Expr,
+    unary: bool,
 }
 
 impl Transform {
@@ -45,6 +46,7 @@ impl Transform {
             return Some((
                 cell,
                 Self {
+                    unary: true,
                     op: Binary::new(operation),
                     arg: Expr::Literal(sign, DOUBLE),
                 },
@@ -68,18 +70,36 @@ impl Transform {
                 Self {
                     op,
                     arg: arg.clone(),
+                    unary: false,
                 },
             )
         })
     }
 
+    // Unary signs and absolute value cannot overflow a nonmissing R
+    // integer. A binary integer operation still needs its overflow guard.
+    pub(super) fn kind(&self, input: i32) -> i32 {
+        if self.unary {
+            input.max(crate::INTEGER)
+        } else {
+            DOUBLE
+        }
+    }
+
     pub(super) fn same(&self, other: &Self) -> bool {
-        self.op.op == other.op.op
+        self.unary == other.unary
+            && self.op.op == other.op.op
             && self.op.reversed == other.op.reversed
             && same_arg(&self.arg, &other.arg)
     }
 
     pub(super) fn emit(self, e: &mut Emitter, input: usize) -> Option<(usize, Value)> {
+        if self.unary && e.locals[input].kind != DOUBLE && matches!(self.arg, Expr::Literal(-1., _))
+        {
+            // Integer negation produces positive zero when widened. Use
+            // 0 - x instead of multiplying the widened value by -1.
+            return Some((3, e.b.ins().iconst(I64, 0)));
+        }
         let Number(value, kind) = e.expr(&self.arg)?;
         if self.op.op.result(e.locals[input].kind, kind) != DOUBLE {
             return None;

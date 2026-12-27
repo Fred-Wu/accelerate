@@ -337,7 +337,11 @@ impl Emitter<'_, '_> {
             });
             let next = self.b.create_block();
             for &(test, positive) in &path.tests {
+                // A speculative condition can be invalid on a skipped
+                // pass. Let the ordinary traversal decide whether it runs.
+                let bail = std::mem::replace(&mut self.bail, *fallback);
                 let test = self.condition(test)?;
+                self.bail = bail;
                 let ok = if positive {
                     test
                 } else {

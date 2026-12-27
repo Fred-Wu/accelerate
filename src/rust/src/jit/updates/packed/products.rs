@@ -135,8 +135,10 @@ impl Emitter<'_, '_> {
             if let Expr::Element(id, ..) = value {
                 Some((value, self.locals[*id].kind))
             } else {
-                let (cell, _) = Transform::read(value, writes)?;
-                Some((cell, DOUBLE))
+                let (cell @ Expr::Element(id, _), map) = Transform::read(value, writes)? else {
+                    return None;
+                };
+                Some((cell, map.kind(self.locals[*id].kind)))
             }
         };
         let mut saved = Vec::new();
@@ -198,10 +200,12 @@ impl Emitter<'_, '_> {
                 if let Expr::Element(..) = value {
                     return Some((value, None));
                 }
-                let (cell, map) = Transform::read(value, writes)?;
+                let (cell @ Expr::Element(src, _), map) = Transform::read(value, writes)? else {
+                    return None;
+                };
                 let kinds: &Vec<_> =
                     types.get_or_insert_with(|| self.locals.iter().map(|l| l.kind).collect());
-                (value.storage(kinds)? == DOUBLE).then_some((cell, Some(map)))
+                (value.storage(kinds)? == map.kind(kinds[*src])).then_some((cell, Some(map)))
             },
         )?;
         let offsets = contraction.offsets;
@@ -227,12 +231,14 @@ impl Emitter<'_, '_> {
             }
         }
         let [left, right] = first;
-        let transforms = [left, right, None];
-        if transforms.iter().all(Option::is_none)
-            && ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE
-        {
+        let kind = |id: usize, map: &Option<Transform>| {
+            let storage = self.locals[id].kind;
+            map.as_ref().map_or(storage, |m| m.kind(storage))
+        };
+        if ops.term.op.result(kind(x, &left), kind(y, &right)) != DOUBLE {
             return None;
         }
+        let transforms = [left, right, None];
         let mut flags = 0;
         if contraction.symmetric {
             flags |= SYMMETRIC;

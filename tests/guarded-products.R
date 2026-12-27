@@ -256,6 +256,34 @@ local({
         check(seeded,g,a,x+0,y,base)
     check(seeded,g,a,matrix(0,n,519L),matrix(1,519L,n),-0)
 
+    # An invalid speculative test is unreachable when every pass skips.
+    inactive <- function(a,x,y,s) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            if (x[j,k] != 0) {
+                if (s/s > 0) v <- y[k,j] else v <- y[j,k]
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*v
+            }
+        a
+    }
+    check(inactive,accelerate(inactive),a,0*x,y,0,pack=FALSE)
+    # Widening a unary integer result preserves the type of a saved
+    # temporary and the positive zero produced by integer negation.
+    for (term in list(quote(abs(x[i,k])),quote(-x[i,k]),quote(+x[i,k]))) {
+        unary <- eval(bquote(function(a,x,y) {
+            for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+                v <- -y[k,j]
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+.(term)*v
+            }
+            list(a,v)
+        }))
+        g <- accelerate(unary)
+        check(unary,g,a,x,y)
+        check(unary,g,a,x>0,y)
+        check(unary,g,a,x+0,y>0)
+        check(unary,g,a,x,y>0,pack=FALSE)
+        check(unary,g,matrix(-0,n,n),matrix(0L,n,19L),matrix(-1,19L,n))
+    }
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {
