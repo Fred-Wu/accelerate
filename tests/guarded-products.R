@@ -348,6 +348,20 @@ local({
         check(f,g,a,xx,yy)
     }
     check(both,accelerate(both),a,0*xx,yy[-19L,],pack=FALSE)
+    # The most recent assignment controls the predicate on each call.
+    reassigned <- function(a,x,y,hint) {
+        for (j in seq_len(ncol(a))) {
+            h <- 1L
+            h <- hint
+            if (h==1L) for (k in seq_len(ncol(x))) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,h)
+    }
+    gr <- accelerate(reassigned)
+    check(reassigned,gr,a,x,y,2L,pack=FALSE)
+    check(reassigned,gr,a,x,y,1L)
+    check(reassigned,gr,a,x,y,2L,pack=FALSE)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

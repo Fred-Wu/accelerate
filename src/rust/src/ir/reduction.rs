@@ -280,8 +280,9 @@ fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usi
     *budget = budget.checked_sub(1)?;
     let children = match x {
         Expr::Scalar(slot) => {
-            // An input sees only definitions preceding its assignment.
-            for (i, def) in defs.iter().enumerate() {
+            // Each read sees the latest preceding assignment. Its own
+            // inputs are resolved relative to that earlier program point.
+            for (i, def) in defs.iter().enumerate().rev() {
                 if let Stmt::Set(id, _, input) = def
                     && id == slot
                 {
