@@ -269,3 +269,60 @@ local({
     }
     check(dependent,accelerate(dependent),a,x,y,pack=FALSE)
 })
+
+local({
+    # Failed preflight must not commit speculative argument reads. The
+    # closure observes the changed binding when the promise is first used.
+    a <- x <- matrix(0,40L,40L)
+    lazy <- function(a,x,flag,limit) {
+        for (j in seq_len(ncol(a)))
+            for (k in seq_len(ncol(x)))
+                if (x[j,k] != 0) {
+                    if (flag) v <- x[j,k] else v <- x[k,j]
+                    for (i in seq_len(limit)) a[i,j] <- a[i,j]+x[i,k]*v
+                }
+        function() list(flag,limit)
+    }
+    g <- accelerate(lazy)
+    b <- TRUE
+    bound <- 40L
+    h <- g(a,x,b,bound)
+    b <- FALSE
+    bound <- 3L
+    stopifnot(identical(h(),list(FALSE,3L)))
+    simple <- function(a,x,limit) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            if (x[j,k] != 0)
+                for (i in seq_len(limit)) a[i,j] <- a[i,j]+x[i,k]*x[k,j]
+        function() limit
+    }
+    g <- accelerate(simple)
+    bound <- 40L
+    h <- g(a,x,bound)
+    bound <- 3L
+    stopifnot(identical(h(),3L))
+    # Clipping the predicate scan matters even when the product succeeds.
+    for (upper in c(FALSE,TRUE)) for (rows in c(FALSE,TRUE)) {
+        row <- if (rows) quote(j) else quote(i)
+        col <- if (rows) quote(i) else quote(j)
+        range <- if (upper) quote(seq_len(j)) else quote(j:nrow(a))
+        test <- if (upper) quote(i<=j) else quote(i>=j)
+        triangular <- eval(bquote(function(a,x,flag) {
+            for (j in seq_len(ncol(a))) for (i in .(range))
+                if (.(test) || flag) {
+                    s <- 0
+                    for (k in seq_len(ncol(x))) s <- s+x[i,k]*x[j,k]
+                    a[.(row),.(col)] <- s
+                }
+            function() flag
+        }))
+        g <- accelerate(triangular)
+        b <- TRUE
+        h <- g(a,x,b)
+        b <- FALSE
+        d <- Reduce("+",accelerate:::loop_stats(g))
+        paired <- R.version$arch %in% c("aarch64","arm64","x86_64")
+        stopifnot(identical(h(),FALSE),d["runs"]==1,d["retries"]==0,
+                  (d["packed_panels"] > 0) == paired)
+    }
+})

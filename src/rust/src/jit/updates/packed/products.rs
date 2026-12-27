@@ -330,8 +330,12 @@ impl Emitter<'_, '_> {
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
         let ordinary = self.b.create_block();
+        let reads = self.product_reads();
         self.emit_product(nest, start, ordinary)?;
-        self.update_fallback(ordinary, fallback)
+        self.update_fallback(ordinary, |this| {
+            this.restore_product_reads(&reads);
+            fallback(this)
+        })
     }
 
     pub(super) fn emit_product(
@@ -429,7 +433,19 @@ impl Emitter<'_, '_> {
                     one_based,
                     bound: None,
                 });
-                this.for_range(starts[middle], ends[middle], 1, |this, p| {
+                // The envelope is rectangular only for scheduling. When
+                // both output axes enclose the predicate, its iteration
+                // space ends (or starts) at the original diagonal.
+                let (from, to) = if tri && axis != 2 && middle != 2 {
+                    if (product.flags & UPPER != 0) == (middle == 0) {
+                        (starts[middle], this.b.ins().iadd_imm_s(pos, 1))
+                    } else {
+                        (pos, ends[middle])
+                    }
+                } else {
+                    (starts[middle], ends[middle])
+                };
+                this.for_range(from, to, 1, |this, p| {
                     let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[middle]);
                     this.locals[b].index = Some(crate::jit::LoopIndex {
                         one_based,

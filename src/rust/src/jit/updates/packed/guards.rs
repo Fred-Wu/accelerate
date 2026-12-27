@@ -209,6 +209,21 @@ fn same_sequence(a: &Sequence, b: &Sequence) -> bool {
 }
 
 impl Emitter<'_, '_> {
+    // A speculative layout, bound or predicate may read a promise that
+    // the selected traversal skips. Commit reads only from the path taken.
+    pub(super) fn product_reads(&mut self) -> Vec<Value> {
+        self.locals
+            .iter()
+            .map(|local| self.b.use_var(local.read))
+            .collect()
+    }
+
+    pub(super) fn restore_product_reads(&mut self, reads: &[Value]) {
+        for (local, &value) in self.locals.iter().zip(reads) {
+            self.b.def_var(local.read, value);
+        }
+    }
+
     fn prepared_nest<'a>(
         &self,
         outer: usize,
@@ -313,8 +328,13 @@ impl Emitter<'_, '_> {
             let Some(nest) = self.prepared_nest(outer, seq, loops, effects) else {
                 continue;
             };
-            let (fallback, done) =
-                *exits.get_or_insert_with(|| (self.b.create_block(), self.b.create_block()));
+            let (fallback, done, reads) = exits.get_or_insert_with(|| {
+                (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.product_reads(),
+                )
+            });
             let next = self.b.create_block();
             for &(test, positive) in &path.tests {
                 let test = self.condition(test)?;
@@ -325,17 +345,19 @@ impl Emitter<'_, '_> {
                 };
                 self.loop_test(ok, next);
             }
-            self.emit_product(nest, start, fallback)?;
+            self.emit_product(nest, start, *fallback)?;
             self.block(defs, None)?;
-            self.b.ins().jump(done, &[]);
+            self.b.ins().jump(*done, &[]);
             self.b.switch_to_block(next);
+            self.restore_product_reads(reads);
             if path.tests.is_empty() {
                 break;
             }
         }
-        if let Some((fallback, done)) = exits {
+        if let Some((fallback, done, reads)) = exits {
             self.b.ins().jump(fallback, &[]);
             self.b.switch_to_block(fallback);
+            self.restore_product_reads(&reads);
             ordinary(self)?;
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(done);
