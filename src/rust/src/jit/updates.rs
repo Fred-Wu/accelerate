@@ -1096,8 +1096,9 @@ impl Emitter<'_, '_> {
         pass: Option<Value>,
     ) -> Option<Value> {
         let value = if source == Source::Scalar {
-            self.read(id);
-            self.scalar_value(self.locals[id])
+            // A surrounding element loop can bind an integer or logical NA.
+            // Check the scalar before widening it into both lanes.
+            self.expr(&Expr::Scalar(id))?.0
         } else {
             let addr = match source {
                 Source::ColumnByPass => self.matrix_address(id, j, pass?),

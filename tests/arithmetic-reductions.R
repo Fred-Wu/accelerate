@@ -215,6 +215,28 @@ local({
               stats(g)["retries"] == before["retries"] + 1)
     check(ratios, g, big$a, big$x, path = "packed_panels")
 
+    # An enclosing element loop can supply a missing broadcast value
+    # after earlier panels have already written the private output.
+    broadcast <- function(a, x, y) {
+        for (u in y)
+            for (k in seq_len(20L))
+                for (j in seq_len(ncol(a)))
+                    for (i in seq_len(nrow(a))) a[i, j] <- a[i, j] + x[i] * u
+        list(a, u, k, j, i)
+    }
+    g <- accelerate(broadcast)
+    for (y in list(c(1L, 2L, 3L), c(TRUE, FALSE, TRUE))) {
+        a <- matrix(1, 8L, 9L)
+        x <- rep(2, nrow(a))
+        check(broadcast, g, a, x, y, path = "update_panels")
+        bad <- y
+        bad[2L] <- NA
+        before <- stats(g)
+        stopifnot(same(g(a, x, bad), broadcast(a, x, bad)),
+                  stats(g)["retries"] == before["retries"] + 1, all(a == 1))
+        check(broadcast, g, a, x, y, path = "update_panels")
+    }
+
     # A scalar seed still sees integer overflow before promotion. The
     # checked loop preserves R's warning and the location of its NA.
     narrow <- function(a, x, y) {
