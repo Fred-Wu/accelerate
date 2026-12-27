@@ -364,6 +364,8 @@ impl Predicates {
             stmt => vec![stmt],
         };
         let mut candidates = Vec::new();
+        let mut defined = 0u64;
+        let mut blocked = 0u64;
         let mut rest = std::mem::take(body).into_iter();
         while let Some(stmt) = rest.next() {
             match stmt {
@@ -393,15 +395,22 @@ impl Predicates {
                     if let Stmt::Set(id, at, rhs) = &stmt
                         && at.is_empty()
                     {
-                        // Each use must refer to the definition in scope at
-                        // that point. Resolve its inputs before adding it.
-                        self.inputs &= !(1 << id);
+                        // A refinement can replace the preceding assignment
+                        // only if that value was checked by an earlier scan
+                        // or the new expression necessarily consumes it.
+                        let bit = 1 << id;
+                        let mut prior = defined & !self.inputs & bit;
                         let mut value = rhs.clone();
-                        if forward_saved(&mut value, &defs, &mut 0).is_some()
+                        if forward_saved(&mut value, &defs, &mut prior).is_some()
+                            && prior == 0
                             && stable.invariant(&value)
                         {
-                            candidates.push((body.len(), *id, value));
+                            candidates.push((*id, value));
+                        } else {
+                            blocked |= bit;
                         }
+                        defined |= bit;
+                        self.inputs &= !bit;
                         defs.push(stmt.clone());
                     }
                     body.push(stmt);
@@ -411,17 +420,17 @@ impl Predicates {
         // A saved predicate input can be a direct load, an alias or a
         // computed condition. Remove only definitions consumed solely by
         // the scan. Work backwards so chains retain their original values.
-        for (index, id, value) in candidates.into_iter().rev() {
+        for (id, value) in candidates.into_iter().rev() {
             let bit = 1 << id;
-            if self.inputs & !self.saved_mask & bit != 0
+            let defines = |s: &Stmt| matches!(s, Stmt::Set(t, at, _) if *t == id && at.is_empty());
+            if self.inputs & !(self.saved_mask | blocked) & bit != 0
                 && body
                     .iter_mut()
-                    .enumerate()
-                    .all(|(i, s)| i == index || forward(s, &[], bit).is_some())
+                    .all(|s| defines(s) || forward(s, &[], bit).is_some())
             {
                 self.saved_mask |= bit;
                 self.saved.push(Stmt::Set(id, Vec::new(), value));
-                body.remove(index);
+                body.retain(|s| !defines(s));
             }
         }
         Some(())

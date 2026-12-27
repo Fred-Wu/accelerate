@@ -360,6 +360,36 @@ local({
             check(f,gm,a,x,y,m)
         }
     }
+    # A refinement reuses the comparison in the same binding. Its
+    # last value must reflect the last visited position on every call.
+    refine_dot <- function(a,x,y,m,flag) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            ok <- m[i] > 0
+            ok <- ok && flag
+            if (ok) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + x[i,k]*y[k,j]
+                a[i,j] <- s
+            }
+        }
+        list(a,ok)
+    }
+    refine_update <- function(a,x,y,m,flag) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            ok <- m[k] > 0
+            ok <- ok && flag
+            if (ok) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,ok)
+    }
+    for (f in list(refine_dot,refine_update)) {
+        gm <- accelerate(f)
+        m <- rep(1,if (identical(f, refine_dot)) nrow(a) else ncol(x))
+        check(f,gm,a,x,y,m,TRUE)
+        check(f,gm,a,x,y,m,FALSE,pack=FALSE)
+        check(f,gm,a,x,y,replace(m,length(m),0),TRUE,pack=FALSE)
+        check(f,gm,a,x,y,m,TRUE)
+    }
     # A true left operand can skip the comparison in a disjunction,
     # but the original saved assignment still has to check every read.
     skipped <- function(a,x,y,z,flag) {
