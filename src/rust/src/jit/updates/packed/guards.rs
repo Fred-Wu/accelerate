@@ -239,28 +239,16 @@ impl Emitter<'_, '_> {
         let [Stmt::For(row, extent, fill)] = init else {
             return None;
         };
-        let Stmt::For(_, _, inner) = product else {
+        // The matched update already proves the destination axes and
+        // shifts. Initialization must cover exactly those cells.
+        let (i, range, cell) = nest.update?;
+        let Stmt::Set(dst, at, seed) = single(fill) else {
             return None;
         };
-        let inner = match single(inner) {
-            Stmt::If(_, yes, None) => &**yes,
-            inner => inner,
-        };
-        let Stmt::For(i, range, store) = statements(inner).last()? else {
-            return None;
-        };
-        let (Stmt::Set(dst, at, seed), Stmt::Set(target, cell, _)) = (single(fill), single(store))
-        else {
-            return None;
-        };
-        // Every initialised cell belongs to precisely one outer iteration.
-        // The packed span proof still excludes any overlapping factor.
-        if row != i
+        if *row != i
             || !same_sequence(extent, range)
-            || dst != target
+            || *dst != nest.product.dst
             || !same_cell(at, cell)
-            || !matches!(at.as_slice(), [Expr::Scalar(a),Expr::Scalar(b)] if (*a,*b)==(*i,outer) || (*a,*b)==(outer,*i))
-            || nest.acc.is_some()
         {
             return None;
         }

@@ -18,9 +18,10 @@ pub(in crate::jit) struct Nest<'a> {
     offsets: [i64; 3],
     shifts: [[i64; 2]; 2],
     integer_singleton: bool,
-    pub(super) acc: Option<usize>,
+    acc: Option<usize>,
+    pub(super) update: Option<(usize, &'a Sequence, &'a [Expr])>,
     prefix: &'a [Stmt],
-    pub(super) active: Option<&'a Expr>,
+    active: Option<Expr>,
     output: Option<crate::ir::Output<'a>>,
 }
 
@@ -60,10 +61,11 @@ impl Emitter<'_, '_> {
         let [Stmt::For(mid, middle, body)] = statements(body) else {
             return None;
         };
-        let (active, region) = match statements(body) {
-            [Stmt::If(test, yes, None)] => (Some(test), statements(yes)),
+        let (mut active, region) = match statements(body) {
+            [Stmt::If(test, yes, None)] => (Some(test.clone()), statements(yes)),
             body => (None, body),
         };
+        let guard_before_prefix = active.is_some();
         let (last, end, mut expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
             crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
         {
@@ -83,10 +85,20 @@ impl Emitter<'_, '_> {
                 store.output,
             )
         } else {
-            let [prefix @ .., Stmt::For(last, end, inner)] = region else {
+            // A pass predicate can surround the loop or just the store.
+            // Keep its position relative to any saved factors.
+            let (tail, prefix) = region.split_last()?;
+            let mut unguard = |stmt: &'a Stmt| match crate::ir::single(stmt) {
+                Stmt::If(test, yes, None) if active.is_none() => {
+                    active = Some(test.clone());
+                    crate::ir::single(yes)
+                }
+                stmt => stmt,
+            };
+            let Stmt::For(last, end, inner) = unguard(tail) else {
                 return None;
             };
-            let Stmt::Set(dst, at, expr) = crate::ir::single(inner) else {
+            let Stmt::Set(dst, at, expr) = unguard(inner) else {
                 return None;
             };
             (
@@ -120,14 +132,6 @@ impl Emitter<'_, '_> {
         let writes = Effects::inspect(region)
             .with_counter(outer)
             .with_counter(*mid);
-        if let Some(test) = active
-            && !writes
-                .without_counter(outer)
-                .without_counter(*mid)
-                .invariant(test)
-        {
-            return None;
-        }
         if prefix.len() > 2 {
             return None;
         }
@@ -162,6 +166,18 @@ impl Emitter<'_, '_> {
                 return None;
             }
             saved.push((*t, rhs));
+        }
+        if let Some(test) = &mut active {
+            if !guard_before_prefix {
+                forward_factors(test, &saved, &mut 0);
+            }
+            if !writes
+                .without_counter(outer)
+                .without_counter(*mid)
+                .invariant(test)
+            {
+                return None;
+            }
         }
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
@@ -333,6 +349,7 @@ impl Emitter<'_, '_> {
             integer_singleton,
             order: crate::ir::cost::product_order(loops.map(|(id, _)| id), i, j),
             acc,
+            update: (acc.is_none() && k == *mid).then_some((last, end, at)),
             active,
             output,
             prefix,
@@ -373,6 +390,7 @@ impl Emitter<'_, '_> {
             active,
             output,
             prefix,
+            ..
         } = nest;
         let fresh = self.b.ins().icmp_imm_s(I::Equal, start, 0);
         self.loop_test(fresh, ordinary);
@@ -470,7 +488,7 @@ impl Emitter<'_, '_> {
                     // A failed predicate reverts to the original traversal.
                     // Interrupt polls at either loop header must still exit.
                     let bail = std::mem::replace(&mut this.bail, ordinary);
-                    let flag = this.condition(test)?;
+                    let flag = this.condition(&test)?;
                     this.bail = bail;
                     this.loop_test(flag, ordinary);
                     this.locals[b].index = None;

@@ -86,6 +86,34 @@ local({
     for (flip in c(FALSE, TRUE)) for (beta in c(0, 2))
         check(dot, g, a, t(x), if (flip) t(y) else y, flip, beta)
 
+    # The same guard before the store or after a saved factor can be
+    # checked per pass. A skipped pass still publishes the saved value.
+    inside <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(x)))
+                if (y[k,j]!=0) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        list(a,i,j,k)
+    }
+    shifted <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(nrow(x))) a[i+1L,j] <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- y[k,j]
+                if (v!=0) for (i in seq_len(nrow(x)))
+                    a[i+1L,j] <- a[i+1L,j]+x[i,k]*v
+            }
+        }
+        list(a,i,j,k,v)
+    }
+    for (f in list(inside,shifted)) {
+        g <- accelerate(f)
+        target <- if (identical(f,shifted)) rbind(7,a) else a
+        check(f,g,target,x,y)
+        omitted <- y
+        omitted[nrow(y),ncol(y)] <- 0
+        check(f,g,target,x,omitted,pack=FALSE)
+        check(f,g,target,x,y)
+    }
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
