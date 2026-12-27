@@ -59,6 +59,24 @@ local({
     options(accelerate.threads = 2L)
     g <- verify(product, deep)
     if (paired) stopifnot(stats(g)["packed_panels"] > 1)
+    # A narrow rectangle can reuse its coefficients past both row limits.
+    # Crossing the depth limit also switches on partial sums. Check the
+    # original destination, local values and panel counts on the same plan.
+    if (paired) {
+        host <- attr(accelerate:::loop_stats(g)[[1L]], "block_rows")
+        boundary <- function(m, k, panels) {
+            args <- data(m, 29L, k)
+            before <- stats(g)
+            stopifnot(same(do.call(g, args), do.call(product, args)))
+            delta <- stats(g) - before
+            stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                      delta["packed_panels"] == panels)
+        }
+        boundary(257L, host$dense_depth, 1L)
+        boundary(257L, host$dense_depth + 1L,
+                 if (host$packed_cells >= 257L * 29L) 2L else 4L)
+        boundary(2049L, 16L, if (host$packed_cells >= 2049L * 29L) 1L else 2L)
+    }
     for (case in list(data(5L, 3L, 0L), data(39L, 41L, 1L), data(8L, 17L, 9L), args)) {
         before <- stats(g)
         stopifnot(same(do.call(g, case), do.call(product, case)))

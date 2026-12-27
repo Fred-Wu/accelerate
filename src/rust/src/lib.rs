@@ -512,6 +512,7 @@ fn stats(ptr: Robj) -> Robj {
         panel = host.panel as i32,
         passes = host.passes as i32,
         depth = host.depth as i32,
+        dense_depth = host.dense_depth as i32,
         packed_cells = host.packed_cells as i32,
         stream = host.stream as i32,
         dots = host.dots as i32,

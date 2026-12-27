@@ -199,7 +199,8 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
                 colSums(thin) / 2, n))
 }))
 results <- rbind(results, dense(192L, 16L, 4096L), dense(4032L, 1536L, 20L), dense(4032L, 512L, 63L),
-                 dense(129L, 321L, 2051L), dense(1024L, 1024L, 1024L))
+                 dense(129L, 321L, 2051L), dense(10080L, 64L, 20L), dense(4603L, 288L, 27L),
+                 dense(2453L, 513L, 25L), dense(1024L, 1024L, 1024L), dense(1536L, 1536L, 1536L))
 print(results, row.names = FALSE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)
 

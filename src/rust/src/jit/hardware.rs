@@ -9,6 +9,7 @@ pub(crate) struct Tuning {
     pub passes: i64,
     pub band: i64,
     pub depth: i64,
+    pub dense_depth: usize,
     pub packed_cells: usize,
     pub columns: i64,
     pub shared_cells: Option<i64>,
@@ -117,9 +118,11 @@ impl Tuning {
             passes: (l1 / 1024).clamp(8, 32),
             // Keep the square coefficient band within half the L1 cache.
             band: (1 << ((l1 / 16).ilog2() / 2)).clamp(8, MAX_BAND),
-            // A tile consumes up to 128 bytes per pass. Keep its two
-            // input strips below half L1 and each packed panel below half L2.
+            // A tile streams at most 128 bytes per pass. Independent
+            // dense products can use the full L1 strip budget. Leave
+            // room for auxiliary data on the other packed schedules.
             depth: (l1 / 256).min(l2 / 1024).clamp(32, 256),
+            dense_depth: (l1 / 128).min(l2 / 1024).clamp(32, 512) as usize,
             // Reserve half of L2 for packed coefficients and share it
             // between jobs on machines reporting a shared cache.
             packed_cells: (l2 / 16).clamp(4096, 1 << 18) as usize,
@@ -141,6 +144,9 @@ mod tests {
     fn cache_budgets() {
         let small = Tuning::new(16384, 131072, 0);
         assert_eq!(small.passes, 16);
+        assert_eq!(small.dense_depth, 128);
+        assert_eq!(Tuning::new(65536, 1 << 18, 0).dense_depth, 256);
+        assert_eq!(Tuning::new(131072, 1 << 22, 0).dense_depth, 512);
         for (l1, band) in [
             (8192, 16),
             (16384, 32),

@@ -49,7 +49,7 @@ local({
             rhs <- matrix(cos(seq_len(cols * depth)), depth)
             delta <- check(product, g, list(out, lhs, rhs, 0.5))
             if (depth < 128L) stopifnot(delta["shared_panels"] == 0)
-            if (paired && host$depth >= 128L && depth == 128L &&
+            if (paired && host$dense_depth >= 128L && depth == 128L &&
                 17L * lanes * depth <= host$packed_cells)
                 stopifnot(delta["shared_panels"] == 1)
             out <- out + 1
@@ -296,7 +296,7 @@ local({
         # Removing one column makes the block taller than wide, so each
         # worker packs disjoint rows and the shared panel disappears.
         host <- attr(accelerate:::loop_stats(h)[[1L]], "block_rows")
-        if (paired && host$depth >= 128L && host$packed_cells >= 65536L) {
+        if (paired && host$dense_depth >= 128L && host$packed_cells >= 65536L) {
             lhs <- matrix(as.double(seq_len(257L * 128L) %% 13L), 257L)
             rhs <- matrix(seq_len(128L * 257L) %% 5L, 128L)
             for (cols in c(257L, 256L)) {

@@ -956,9 +956,6 @@ unsafe extern "C" fn apply(
         left
     };
     let diagonal = (flags & (DIVIDE | MULTIPLY) != 0).then(|| matrix(diagonal, false));
-    let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
-    let depth = HOST.depth as usize / terms;
-    let footprint = terms * depth.min(end - start);
     // Equal axes and one common input prove symmetry only for a fresh
     // scalar seed, before any asymmetric per-cell calculation.
     let gram = flags & (UPPER | LOWER | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
@@ -976,6 +973,13 @@ unsafe extern "C" fn apply(
     let dense = flags & (UPPER | LOWER | SYMMETRIC | BAND | SKIP_ZERO) == 0
         && panel.x.row != 0
         && panel.y.col != 0;
+    let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
+    let depth = if dense {
+        HOST.dense_depth
+    } else {
+        HOST.depth as usize / terms
+    };
+    let footprint = terms * depth.min(end - start);
     let cap = if dense { 1024 } else { 256 };
     let width = (HOST.packed_cells / footprint / run.threads).clamp(64, cap) & !(COLS - 1);
     let columns = 1024.max(width * run.threads);
@@ -990,7 +994,13 @@ unsafe extern "C" fn apply(
         // Bound the interval between polls. Workers finish each batch
         // before R proceeds to the next set of dependent pivots.
         let budget = 64 * 1024 * 1024 * run.threads / (last - first) / terms;
-        let height = (budget / depth.min(end - start)).clamp(64, if split { 256 } else { 2048 });
+        // A narrow block can cover more rows without growing the cache
+        // budget. Keep its coefficients packed across those rows.
+        let mut limit = if split { 256 } else { 2048 };
+        if dense {
+            limit = limit.max(HOST.packed_cells / (last - first));
+        }
+        let height = (budget / depth.min(end - start)).clamp(64, limit);
         // A band alone still needs one job for its dependent rows.
         for i in (top..bottom.max(top + 1)).step_by(height) {
             let stop = (i + height).min(bottom);
