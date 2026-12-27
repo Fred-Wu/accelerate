@@ -115,6 +115,11 @@ fn forward(stmt: &mut Stmt, defs: &[Stmt], mask: u64) -> Option<()> {
                 .rev()
                 .find(|s| matches!(s, Stmt::Set(t, ..) if t == id))
         {
+            // Sequence arithmetic has its own rounding rules. Only
+            // substitute simple, already exact values into endpoints.
+            if !matches!(value, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..)) {
+                return None;
+            }
             *x = value.clone();
         }
         (x.bindings() & mask == 0).then_some(())
@@ -165,10 +170,8 @@ fn forward(stmt: &mut Stmt, defs: &[Stmt], mask: u64) -> Option<()> {
     }
 }
 
-fn bound(rhs: &Expr, counters: &[usize], effects: Effects) -> bool {
-    matches!(rhs, Expr::Scalar(i) if counters.contains(i))
-        || (matches!(rhs, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
-            && effects.invariant(rhs))
+fn stable_scalar(rhs: &Expr, counters: &[usize], effects: Effects) -> bool {
+    matches!(rhs, Expr::Scalar(i) if counters.contains(i)) || effects.invariant(rhs)
 }
 
 // Put pass-local broadcasts alongside the other saved operands of
@@ -193,7 +196,7 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
         let Stmt::Set(id, at, rhs) = stmt else {
             continue;
         };
-        if !at.is_empty() || bound(rhs, &[outer], effects) {
+        if !at.is_empty() || stable_scalar(rhs, &[outer], effects) {
             if at.is_empty() {
                 bounds.push(stmt.clone());
             }
@@ -235,7 +238,7 @@ fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
             let Stmt::Set(id, _, rhs) = def else {
                 return None;
             };
-            if *id == outer || !bound(rhs, &[outer], effects) {
+            if *id == outer || !stable_scalar(rhs, &[outer], effects) {
                 return None;
             }
             mask |= 1 << *id;
@@ -282,7 +285,7 @@ fn middle_scalars(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<V
                 forward_saved(rhs, &defs, &mut 0)?;
             }
             if endpoints & (1 << *id) != 0 || (reduction && !writes.writes(*id)) {
-                if *id == outer || *id == *mid || !bound(rhs, &[outer, *mid], effects) {
+                if *id == outer || *id == *mid || !stable_scalar(rhs, &[outer, *mid], effects) {
                     return None;
                 }
                 mask |= 1 << *id;
@@ -385,14 +388,23 @@ impl Predicates {
                     self.collect(&mut nested, stable.without_counter(id), defs.clone())?;
                     body.push(Stmt::For(id, sequence, Box::new(Stmt::Block(nested))));
                 }
-                stmt => {
-                    if let Stmt::Set(id, at, _) = &stmt
+                mut stmt => {
+                    if let Stmt::Set(id, at, rhs) = &mut stmt
                         && at.is_empty()
                     {
                         // A use in a preceding guard belongs to the old
                         // definition. The new value needs its own use.
-                        self.inputs &= !(1 << id);
-                        defs.push(stmt.clone());
+                        self.inputs &= !(1 << *id);
+                        // Resolve the comparison at its assignment point.
+                        // The original definition still records the inputs
+                        // used by the subsequent preflight scan.
+                        let original = Stmt::Set(*id, Vec::new(), rhs.clone());
+                        if matches!(rhs, Expr::Unary(op, _) | Expr::Binary(op, ..)
+                            if op.result(INTEGER, INTEGER) == LOGICAL)
+                        {
+                            forward_saved(rhs, &defs, &mut 0)?;
+                        }
+                        defs.push(original);
                     }
                     body.push(stmt);
                 }

@@ -304,23 +304,28 @@ local({
     # predicate. Leave a mixed mask or invalid condition to the R loop.
     named_update <- function(a, x, y) {
         for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
-            active <- y[k,j] > 0
-            if (active) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*y[k,j]
+            v <- y[k,j]
+            active <- vtest > 0
+            if (active) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*v
         }
-        list(a, active)
+        list(a, active, v)
     }
     named_dot <- function(a, x, y) {
         for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
             s <- 0
             for (k in seq_len(ncol(x))) {
-                active <- y[k,j] > 0
-                if (active) s <- s + x[i,k]*y[k,j]
+                v <- y[k,j]
+                active <- vtest > 0
+                if (active) s <- s + x[i,k]*v
             }
             a[i,j] <- s
         }
-        list(a, active)
+        list(a, active, v)
     }
-    for (f in list(named_update, named_dot)) {
+    for (template in list(named_update, named_dot)) for (inline in c(TRUE, FALSE)) {
+        f <- template
+        if (inline) body(f) <- do.call(substitute, list(body(f), list(vtest=quote(y[k,j]))))
+        else body(f) <- do.call(substitute, list(body(f), list(vtest=quote(v))))
         gt <- accelerate(f)
         mask_values <- abs(y)+1
         check(f, gt, a, x, mask_values)
@@ -341,8 +346,13 @@ local({
         }
         list(a, b, s)
     }
-    gs <- accelerate(selected)
-    for (flag in c(TRUE, FALSE, TRUE)) check(selected, gs, a, x, y, -2, flag)
+    for (coefficient in list(quote(scale), quote(scale[1L]), quote(2*scale[1L]))) {
+        f <- selected
+        body(f) <- do.call(substitute, list(body(f), list(scale=coefficient)))
+        gs <- accelerate(f)
+        for (flag in c(TRUE, FALSE, TRUE)) check(f, gs, a, x, y, -2, flag)
+        check(f, gs, a, x, y, 0.5, TRUE)
+    }
     # A later scalar definition cannot hide an earlier failing read.
     overwritten <- function(a, x, y, z) {
         for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
