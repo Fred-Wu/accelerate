@@ -149,6 +149,34 @@ impl Emitter<'_, '_> {
         [0, 1].map(|lane| self.b.ins().extractlane(value, lane))
     }
 
+    // Inputs use their R storage width. Widen only after checking
+    // the missing sentinel, including each lane of a strided pair.
+    pub(super) fn load_numeric_cells(&mut self, id: usize, cells: Cells) -> Value {
+        if self.locals[id].kind == super::DOUBLE {
+            return self.load_cells(cells);
+        }
+        let (base, high) = match cells {
+            Cells::Scalar(base, offset) | Cells::Pair(base, offset) => {
+                let lo = self.b.ins().iadd_imm_s(base, i64::from(offset));
+                let hi = matches!(cells, Cells::Pair(..)).then(|| self.b.ins().iadd_imm_s(lo, 4));
+                (lo, hi)
+            }
+            Cells::Strided(base, stride) => (base, Some(self.b.ins().iadd(base, stride))),
+        };
+        let mut load = |addr| {
+            let x = self.load_element(id, addr);
+            self.require_value(x);
+            x.0
+        };
+        let lo = load(base);
+        if let Some(high) = high {
+            let hi = load(high);
+            self.pair(lo, hi)
+        } else {
+            lo
+        }
+    }
+
     pub(super) fn load_cells(&mut self, cells: Cells) -> Value {
         match cells {
             Cells::Scalar(base, offset) | Cells::Pair(base, offset) => {

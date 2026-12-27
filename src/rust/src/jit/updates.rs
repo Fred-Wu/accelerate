@@ -78,8 +78,8 @@ pub(super) struct Update<'a> {
 }
 
 impl Update<'_> {
-    pub(super) fn can_pack(&self) -> bool {
-        self.packed_product().is_some()
+    pub(super) fn can_pack(&self, slots: &[Slot]) -> bool {
+        self.packed_product(slots).is_some()
     }
 
     pub(super) fn has_window(&self) -> bool {
@@ -225,12 +225,18 @@ impl Emitter<'_, '_> {
         let [Stmt::Set(t, at, rhs), rest @ ..] = prefix else {
             return None;
         };
-        if !at.is_empty() || !matches!(self.locals[*t].kind, UNBOUND | DOUBLE) {
+        if !at.is_empty() {
+            return None;
+        }
+        let kind = self.locals[*t].kind;
+        if kind != UNBOUND
+            && rhs.storage(&self.locals.iter().map(|l| l.kind).collect::<Vec<_>>())? != kind
+        {
             return None;
         }
         let fixed = |k: usize| k != i && k != j && k != *t;
         let input = |id: usize, at: &[Expr]| {
-            self.locals[id].kind == DOUBLE
+            self.locals[id].kind != UNBOUND
                 && match at {
                     [] => fixed(id),
                     [Expr::Scalar(c)] => *c == j && id != dst,
@@ -374,7 +380,8 @@ impl Emitter<'_, '_> {
             let k = pass?;
             if !target.is_empty()
                 || [i, j, k, dst, *src].contains(t)
-                || !matches!(self.locals[*t].kind, UNBOUND | DOUBLE)
+                || (self.locals[*t].kind != UNBOUND
+                    && self.locals[*t].kind != self.locals[*src].kind)
                 || self.locals[*t].index.is_some()
                 || !matches!(at.as_slice(), [Expr::Scalar(a), Expr::Scalar(b)]
                      if *a != *id && *b != *id && (*a == k || *b == k))
@@ -472,7 +479,7 @@ impl Emitter<'_, '_> {
                 if id == i
                     || id == j
                     || Some(id) == pass
-                    || (Some(id) != temp && self.locals[id].kind != DOUBLE)
+                    || (Some(id) != temp && self.locals[id].kind == UNBOUND)
                 {
                     return None;
                 }
@@ -881,7 +888,7 @@ impl Emitter<'_, '_> {
         columns: Range<Value>,
         pass: Passes,
     ) -> Option<()> {
-        let packed = if let Some(product) = plan.packed_product() {
+        let packed = if let Some(product) = plan.packed_product(self.initial_slots) {
             let small = self.b.create_block();
             let done = self.b.create_block();
             let ok = self.packable(
@@ -1077,6 +1084,10 @@ impl Emitter<'_, '_> {
         })
     }
 
+    fn packed_input(&self, id: usize, value: Value) -> Input {
+        Input::Packed(super::Number(value, self.locals[id].kind))
+    }
+
     fn column_value(
         &mut self,
         source: Source,
@@ -1095,7 +1106,7 @@ impl Emitter<'_, '_> {
                 Source::Pass => self.element_address(id, pass?),
                 _ => return None,
             };
-            self.load_cells(Cells::Scalar(addr, 0))
+            self.load_numeric_cells(id, Cells::Scalar(addr, 0))
         };
         Some(self.splat_pair(value))
     }
@@ -1128,12 +1139,20 @@ impl Emitter<'_, '_> {
             for (slot, source) in plan.sources.iter().enumerate() {
                 let id = plan.bindings[slot];
                 let input = match *source {
-                    Some(Source::Cell) => Input::Buffer(simd::Stream {
-                        base: self.column_base(id, j),
-                        pitch: None,
-                    }),
+                    Some(Source::Cell) => {
+                        let base = self.column_base(id, j);
+                        if self.locals[id].kind == DOUBLE {
+                            Input::Buffer(simd::Stream { base, pitch: None })
+                        } else {
+                            let pitch = Some(self.b.ins().iconst(I64, 4));
+                            Input::Narrow(simd::Stream { base, pitch }, self.locals[id].kind)
+                        }
+                    }
                     None | Some(Source::Row | Source::RowByPass | Source::PassByRow) => continue,
-                    Some(source) => Input::Packed(self.column_value(source, id, j, pass)?),
+                    Some(source) => {
+                        let value = self.column_value(source, id, j, pass)?;
+                        self.packed_input(id, value)
+                    }
                 };
                 inputs.push((slot, input));
             }
@@ -1167,11 +1186,13 @@ impl Emitter<'_, '_> {
                     Some(Source::PassByRow) => {
                         let addr = this.matrix_address(id, pass?, i);
                         let pitch = this.dim(id, offset_of!(Slot, rows));
-                        Cells::Strided(addr, this.b.ins().imul_imm_s(pitch, 8))
+                        let width = this.element_width(id);
+                        Cells::Strided(addr, this.b.ins().imul_imm_s(pitch, width))
                     }
                     _ => continue,
                 };
-                plan.pairs.inputs[slot] = Input::Packed(this.load_cells(cells));
+                let value = this.load_numeric_cells(id, cells);
+                plan.pairs.inputs[slot] = this.packed_input(id, value);
             }
             for (base, inputs) in &columns {
                 for &(id, input) in inputs {
@@ -1188,7 +1209,8 @@ impl Emitter<'_, '_> {
 
     fn matrix_address(&mut self, id: usize, row: Value, col: Value) -> Value {
         let base = self.column_base(id, col);
-        let bytes = self.b.ins().imul_imm_s(row, 8);
+        let width = self.element_width(id);
+        let bytes = self.b.ins().imul_imm_s(row, width);
         self.b.ins().iadd(base, bytes)
     }
 

@@ -97,7 +97,8 @@ impl Emitter<'_, '_> {
                 if target.is_empty()
                     && ![i, j, k, dst, *id].contains(t)
                     && self.locals[*t].index.is_none()
-                    && matches!(self.locals[*t].kind, UNBOUND | DOUBLE)
+                    && (self.locals[*t].kind == UNBOUND
+                        || self.locals[*t].kind == self.locals[*id].kind)
                     && at.iter().all(|index| {
                         shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
                     }) =>

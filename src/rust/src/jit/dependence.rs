@@ -829,7 +829,7 @@ impl Emitter<'_, '_> {
             {
                 let base = self.element_address(id, span.first);
                 let x = self.load_element(id, base);
-                plan.inputs[reg] = Input::Packed(self.splat_pair(x.0));
+                plan.inputs[reg] = Input::Packed(super::Number(self.splat_pair(x.0), x.1));
                 continue;
             }
             let stream = if unit && a.location.unit() {

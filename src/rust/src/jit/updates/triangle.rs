@@ -158,7 +158,7 @@ impl Emitter<'_, '_> {
                     return diagonal || cell(at, k, j);
                 }
                 !effects.writes(src)
-                    && self.locals[src].kind == DOUBLE
+                    && self.locals[src].buffer.is_some()
                     && (cell(at, k, k) || matches!(at, [Expr::Scalar(r)] if *r == k))
             })
         };
@@ -298,7 +298,7 @@ impl Emitter<'_, '_> {
         };
         // A product can share coefficients even when its entire
         // triangle fits in a single pivot block.
-        let product = plan.packed_product();
+        let product = plan.packed_product(self.initial_slots);
         let band = product
             .filter(|_| !sparse)
             .and_then(|p| p.band_setup(k, plan.j, setup));

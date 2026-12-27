@@ -166,9 +166,7 @@ impl Emitter<'_, '_> {
         })?;
         let x = input.slot;
         let mut flags = if input.transposed { TRANSPOSE_X } else { 0 };
-        if self.locals[x].kind != DOUBLE {
-            return None;
-        }
+        self.locals[x].buffer?;
         if transpose {
             flags |= TRANSPOSE_Y;
         }
@@ -273,7 +271,7 @@ impl Emitter<'_, '_> {
             } else {
                 !matches!(store, Stmt::If(..))
             };
-            if self.locals[id].kind != DOUBLE || (expanding && id == dst && conflict) {
+            if self.locals[id].buffer.is_none() || (expanding && id == dst && conflict) {
                 return None;
             }
         }

@@ -388,28 +388,18 @@ impl Emitter<'_, '_> {
         Some(sums)
     }
 
-    // Widen a logical or integer before mixed arithmetic. NA_INTEGER
-    // is a sentinel, so check it before it can become an ordinary double.
     fn reduction_load(&mut self, id: usize, base: Value, row: Value, pair: bool) -> Value {
         let width = self.element_width(id);
         let offset = self.b.ins().imul_imm_s(row, width);
         let addr = self.b.ins().iadd(base, offset);
-        if width == 8 {
-            return self.load_cells(if pair {
+        self.load_numeric_cells(
+            id,
+            if pair {
                 Cells::Pair(addr, 0)
             } else {
                 Cells::Scalar(addr, 0)
-            });
-        }
-        let lo = self.load_element(id, addr);
-        self.require_value(lo);
-        if !pair {
-            return lo.0;
-        }
-        let addr = self.b.ins().iadd_imm_s(addr, width);
-        let hi = self.load_element(id, addr);
-        self.require_value(hi);
-        self.pair(lo.0, hi.0)
+            },
+        )
     }
 
     fn column_term(

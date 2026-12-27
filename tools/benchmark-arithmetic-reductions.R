@@ -84,6 +84,15 @@ fixed <- function(a, x, y) {
             for (i in seq_len(nrow(a))) a[i, j] <- y[j, k] / x[i, k] - a[i, j]
     a
 }
+prefix <- function(a, x, y) {
+    for (j in seq_len(nrow(a)))
+        for (k in seq_len(ncol(a))) {
+            s <- a[j, k]
+            for (i in seq_len(k - 1L)) s <- s - a[j, i] / x[k, i]
+            a[j, k] <- s
+        }
+    a
+}
 pivot <- function(a, x, y) {
     for (k in seq_len(nrow(a) - 1L))
         for (j in seq_len(ncol(a))) {
@@ -101,6 +110,10 @@ results <- do.call(rbind, lapply(c("strict", "relaxed"), function(mode) {
     rbind(do.call(rbind, Map(run, cases$shape, cases$update, cases$term)),
           bench("fixed", "-", "/", fixed, matrix(1, 3L, 7L),
                 matrix(1 + seq_len(3L * 4097L) %% 7, 3L), matrix(1, 7L, 4097L)),
+          bench("fixed_integer", "-", "/", fixed, matrix(1, 3L, 7L),
+                matrix(1L + seq_len(3L * 4097L) %% 7L, 3L), matrix(1, 7L, 4097L)),
+          bench("prefix_integer", "-", "/", prefix, matrix(1, 113L, 161L),
+                matrix(16L + seq_len(161L * 161L) %% 7L, 161L), NULL),
           bench("mixed", "-", "/", fixed, matrix(1, 129L, 131L),
                 matrix(1L + seq_len(129L * 95L) %% 7L, 129L), matrix(TRUE, 131L, 95L)),
           bench("pivot", "+", "/", pivot, matrix(1, 161L, 113L),

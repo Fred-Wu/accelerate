@@ -91,6 +91,42 @@ local({
         check(f, g, big$a, big$x, big$y, path = "packed_panels")
     }
 
+    # Four-byte inputs use their own row, column and pass strides.
+    # Change the cached layout from fixed to register and panel sizes,
+    # then retry a late missing value and reuse the original kernel.
+    for (tx in c(FALSE, TRUE)) for (ty in c(FALSE, TRUE)) {
+        lhs <- if (tx) quote(x[k, i]) else quote(x[i, k])
+        rhs <- if (ty) quote(y[j, k]) else quote(y[k, j])
+        f <- eval(bquote(function(a, x, y, depth) {
+            for (k in seq_len(depth))
+                for (j in seq_len(ncol(a)))
+                    for (i in seq_len(nrow(a))) a[i, j] <- .(rhs) / .(lhs) - a[i, j]
+            list(a, i, j, k)
+        }))
+        g <- accelerate(f)
+        for (size in list(c(3L, 7L, 17L), c(1L, 7L, 19L), c(2L, 5L, 16L),
+                          c(9L, 17L, 13L), c(41L, 43L, 23L), c(3L, 7L, 4097L))) {
+            m <- size[1L]
+            cols <- size[2L]
+            depth <- size[3L]
+            a <- matrix(1, m, cols)
+            x <- matrix(seq_len(m * depth) %% 7L + 1L, m)
+            y <- matrix(seq_len(cols * depth) %% 3L != 0L, depth)
+            if (tx) x <- t(x)
+            if (ty) y <- t(y)
+            path <- if (m == 3L) "fixed_updates" else if (m <= 2L) "register_columns" else
+                if (m == 41L) "packed_panels" else "update_panels"
+            check(f, g, a, x, y, depth, path = path)
+        }
+        before <- stats(g)
+        bad <- y
+        bad[length(bad)] <- NA
+        stopifnot(same(g(a, x, bad, depth), f(a, x, bad, depth)),
+                  stats(g)["retries"] == before["retries"] + 1)
+        check(f, g, a, x, y, depth, path = "fixed_updates")
+        check(f, g, a, x, y * 1, depth, path = "fixed_updates")
+    }
+
     # A transposed triangular fold uses completed columns as inputs.
     # Both the diagonal band and the rectangle must respect term order.
     across <- function(a, b) {
@@ -126,6 +162,20 @@ local({
         list(b, i, j, k, u)
     }
     check(pivot, accelerate(pivot), coeff, t(rhs), path = "packed_panels")
+    # The dependent band reads original storage in both directions.
+    # The remainder of the panel reads packed doubles.
+    for (f in list(across, backward, pivot)) {
+        g <- accelerate(f)
+        b <- if (identical(f, across)) rhs else t(rhs)
+        for (x in list(matrix(as.integer(coeff), 83L), matrix(TRUE, 83L, 83L))) {
+            check(f, g, x, b, path = "packed_panels")
+            bad <- x
+            bad[if (identical(f, backward)) 83L else 2L, if (identical(f, backward)) 82L else 1L] <- NA
+            before <- stats(g)
+            stopifnot(same(g(bad, b), f(bad, b)), stats(g)["retries"] == before["retries"] + 1)
+            check(f, g, x, b, path = "packed_panels")
+        }
+    }
     guarded <- function(a, b) {
         for (k in seq_len(nrow(b) - 1L))
             for (j in seq_len(ncol(b))) {
@@ -177,6 +227,8 @@ local({
         a
     }
     run <- accelerate(narrow)
+    x <- matrix(1L, n, n)
+    y <- matrix(TRUE, n, n)
     x[n, n] <- .Machine$integer.max
     warnings <- function(f) {
         seen <- character()

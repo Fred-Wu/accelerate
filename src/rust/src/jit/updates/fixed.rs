@@ -24,7 +24,7 @@ struct Product {
 impl Update<'_> {
     // Use the same expression, sign and layout proof at every tile size.
     fn product(&self, slots: &[Slot]) -> Option<Product> {
-        let product = self.packed_product()?;
+        let product = self.packed_product(slots)?;
         let [(x, x_by_column), (y, by_column)] = product.factors();
         let height = prepared_count(self.rows, slots)?;
         let width = prepared_count(self.repeat?.columns, slots)?;
@@ -160,17 +160,17 @@ impl Emitter<'_, '_> {
     }
 
     // Pack consecutive inputs only when both cells belong to this tile.
-    fn tile_inputs(&mut self, base: Value, count: i64, packed: bool) -> Vec<Value> {
+    fn tile_inputs(&mut self, id: usize, base: Value, count: i64, packed: bool) -> Vec<Value> {
         (0..count)
             .step_by(if packed { 2 } else { 1 })
             .map(|i| {
-                let offset = (8 * i) as i32;
+                let offset = (self.element_width(id) * i) as i32;
                 let cells = if packed && i + 1 < count {
                     Cells::Pair(base, offset)
                 } else {
                     Cells::Scalar(base, offset)
                 };
-                self.load_cells(cells)
+                self.load_numeric_cells(id, cells)
             })
             .collect()
     }
@@ -178,8 +178,10 @@ impl Emitter<'_, '_> {
     fn fixed_tile(&mut self, p: &Product, first: Value, width: i64, pass: Passes) -> Option<()> {
         let dst = self.column_base(p.dst, first);
         let sums = self.tile_sums(dst, p.height, width);
-        // y[k,j] advances one double within each column. y[j,k] advances
+        // y[k,j] advances one cell within each column. y[j,k] advances
         // by the width of the whole rectangle, even for a partial tile.
+        let x_bytes = self.element_width(p.x);
+        let y_bytes = self.element_width(p.y);
         let mut bases = Vec::new();
         if p.by_column {
             for j in 0..width {
@@ -212,13 +214,16 @@ impl Emitter<'_, '_> {
         .factor(false);
         let update = |this: &mut Self, k, offset| {
             let x = if p.x_by_column {
-                let bytes = this.b.ins().imul_imm_s(k, 8);
+                let bytes = this.b.ins().imul_imm_s(k, x_bytes);
                 x_columns
                     .chunks(2)
                     .map(|cols| {
                         let mut load = |base| {
                             let address = this.b.ins().iadd(base, bytes);
-                            this.load_cells(Cells::Scalar(address, (8 * offset) as i32))
+                            this.load_numeric_cells(
+                                p.x,
+                                Cells::Scalar(address, (x_bytes * offset) as i32),
+                            )
                         };
                         let a = load(cols[0]);
                         if cols.len() == 1 {
@@ -232,23 +237,27 @@ impl Emitter<'_, '_> {
             } else {
                 let i = this.b.ins().imul_imm_s(k, p.height);
                 let left = this.element_address(p.x, i);
-                let left = this.b.ins().iadd_imm_s(left, offset * p.height * 8);
-                this.tile_inputs(left, p.height, true)
+                let left = this.b.ins().iadd_imm_s(left, offset * p.height * x_bytes);
+                this.tile_inputs(p.x, left, p.height, true)
             };
-            let step = if p.by_column { 8 } else { 8 * p.width };
+            let step = if p.by_column {
+                y_bytes
+            } else {
+                y_bytes * p.width
+            };
             let bytes = this.b.ins().imul_imm_s(k, step);
             let y = if p.by_column {
                 bases
                     .iter()
                     .map(|&base| {
                         let addr = this.b.ins().iadd(base, bytes);
-                        this.load_cells(Cells::Scalar(addr, (offset * step) as i32))
+                        this.load_numeric_cells(p.y, Cells::Scalar(addr, (offset * step) as i32))
                     })
                     .collect()
             } else {
                 let right = this.b.ins().iadd(bases[0], bytes);
                 let right = this.b.ins().iadd_imm_s(right, offset * step);
-                this.tile_inputs(right, width, packed)
+                this.tile_inputs(p.y, right, width, packed)
             };
             for sum in &sums {
                 let a = x[sum.row / 2];

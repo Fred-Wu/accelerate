@@ -63,7 +63,7 @@ impl Product {
 }
 
 impl Update<'_> {
-    pub(super) fn packed_product(&self) -> Option<Product> {
+    pub(super) fn packed_product(&self, slots: &[Slot]) -> Option<Product> {
         let Stmt::Set(dst, at, rhs) = self.store else {
             return None;
         };
@@ -109,10 +109,16 @@ impl Update<'_> {
                 _ => return None,
             }
         }
+        let (x, y) = (x?, y?);
+        // The general SIMD expression retains checked integer arithmetic.
+        // A fixed or packed tile can widen only a double-valued term.
+        if ops.term.op.result(slots[x].kind, slots[y].kind) != crate::DOUBLE {
+            return None;
+        }
         Some(Product {
             dst: self.dst,
-            x: x?,
-            y: y?,
+            x,
+            y,
             flags,
             seed: None,
             origins: None,
@@ -217,7 +223,12 @@ impl Emitter<'_, '_> {
             if matches!(product.ops.term.op, Op::Sub | Op::Div) {
                 flags |= ASYMMETRIC;
             }
-            self.compile_fold(product.ops, sparse, band.is_some())?
+            self.compile_fold(
+                product.ops,
+                sparse,
+                band.is_some(),
+                self.locals[product.x].kind != crate::DOUBLE,
+            )?
         };
         let mut diagonal = 0;
         if let Some(band) = band {
@@ -294,15 +305,16 @@ impl Matrix {
     fn at(self, i: usize, j: usize) -> *mut f64 {
         (self.base as *mut f64).wrapping_add(i * self.row + j * self.col)
     }
+    fn input(self, i: usize, j: usize) -> *const u8 {
+        let bytes = if self.narrow { 4 } else { 8 };
+        (self.base as *const u8).wrapping_add((i * self.row + j * self.col) * bytes)
+    }
+
     fn get(self, i: usize, j: usize) -> f64 {
         // SAFETY: spans have been checked before this job. Inputs are
         // either read-only or owned exclusively by the calling worker.
         if self.narrow {
-            let x = unsafe {
-                (self.base as *const i32)
-                    .wrapping_add(i * self.row + j * self.col)
-                    .read()
-            };
+            let x = unsafe { self.input(i, j).cast::<i32>().read() };
             if x == i32::MIN {
                 f64::NAN
             } else {

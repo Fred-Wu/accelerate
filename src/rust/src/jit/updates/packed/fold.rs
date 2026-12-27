@@ -2,16 +2,21 @@
 //! columns live in registers while the pass index advances in R order.
 use super::{BAND_COLUMNS, COLS, ROWS};
 use crate::ir::FoldOps;
-use crate::jit::{Emitter, F, F64, I, I64, MEM, variable};
+use crate::jit::{Emitter, F, F64, I, I32, I64, MEM, variable};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Value, types::F64X2};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 
-pub(super) type Kernel =
-    unsafe extern "C" fn(*mut f64, *const f64, *const f64, usize, usize, isize);
+pub(super) type Kernel = unsafe extern "C" fn(*mut f64, *const u8, *const f64, usize, usize, isize);
 
 impl Emitter<'_, '_> {
-    pub(super) fn compile_fold(&mut self, ops: FoldOps, sparse: bool, band: bool) -> Option<Value> {
+    pub(super) fn compile_fold(
+        &mut self,
+        ops: FoldOps,
+        sparse: bool,
+        band: bool,
+        narrow: bool,
+    ) -> Option<Value> {
         let mut ctx = self.module.make_context();
         ctx.func
             .signature
@@ -48,7 +53,17 @@ impl Emitter<'_, '_> {
             b.switch_to_block(top);
             let x = b.use_var(coeff);
             let out = b.use_var(row);
-            let scalar = b.ins().load(F64, MEM, x, 0);
+            // Rectangular strips are widened during packing. The band
+            // reads the original storage and propagates NA to its guard.
+            let scalar = if narrow {
+                let v = b.ins().load(I32, MEM, x, 0);
+                let missing = b.ins().icmp_imm_s(I::Equal, v, i32::MIN as i64);
+                let value = b.ins().fcvt_from_sint(F64, v);
+                let nan = b.ins().f64const(f64::NAN);
+                b.ins().select(missing, nan, value)
+            } else {
+                b.ins().load(F64, MEM, x, 0)
+            };
             let lhs = b.ins().splat(F64X2, scalar);
             for (i, rhs) in values.into_iter().enumerate() {
                 let offset = (i * 16) as i32;

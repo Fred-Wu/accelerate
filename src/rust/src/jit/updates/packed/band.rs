@@ -157,10 +157,10 @@ impl Panel {
                 if let Some(kernel) = self.kernel {
                     let rest = &mut rows[t + 1..];
                     if !rest.is_empty() {
-                        debug_assert!(!self.x.narrow);
-                        let step = self.x.row as isize * if upper { -8 } else { 8 };
-                        let first = self.x.at(row(t + 1), k);
-                        // SAFETY: the triangular planner checks the double
+                        let bytes = if self.x.narrow { 4 } else { 8 };
+                        let step = self.x.row as isize * if upper { -bytes } else { bytes };
+                        let first = self.x.input(row(t + 1), k);
+                        // SAFETY: the triangular planner checks the
                         // coefficient span. Each worker owns all remaining
                         // rows of this scratch band in pivot order.
                         unsafe {

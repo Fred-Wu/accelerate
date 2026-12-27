@@ -1,6 +1,6 @@
 //! The same cached function can see different extents on later calls.
 //! Keep small groups in registers for the general arithmetic emitter.
-use super::{COLUMNS, Emitter, I, I64, Input, InstBuilder, Passes, Slot, Source, Update, Value};
+use super::{COLUMNS, Emitter, I, I64, InstBuilder, Passes, Slot, Source, Update, Value};
 use crate::ir::cost::registers;
 use crate::jit::lanes::Cells;
 use std::mem::offset_of;
@@ -72,32 +72,35 @@ impl Emitter<'_, '_> {
 
         self.b.switch_to_block(tail);
         let last = self.b.ins().iadd_imm_s(rows, -1);
-        let bytes = self.b.ins().imul_imm_s(last, 8);
-        self.register_range(plan, pass, full, len, Lanes::Tail(bytes))?;
+        self.register_range(plan, pass, full, len, Lanes::Tail(last))?;
         self.b.ins().jump(finish, &[]);
         self.b.switch_to_block(finish);
         Some(())
     }
 
     fn lane_stride(&mut self, id: usize, lanes: Lanes) -> Value {
+        let width = self.element_width(id);
         match lanes {
             Lanes::Columns => {
                 let rows = self.dim(id, offset_of!(Slot, rows));
-                self.b.ins().imul_imm_s(rows, 8)
+                self.b.ins().imul_imm_s(rows, width)
             }
-            Lanes::Rows => self.b.ins().iconst(I64, 8),
-            Lanes::Tail(bytes) => bytes,
+            Lanes::Rows => self.b.ins().iconst(I64, width),
+            Lanes::Tail(last) => self.b.ins().imul_imm_s(last, width),
         }
     }
 
-    fn shared_rows(&mut self, addr: Value, lanes: Lanes) -> Value {
+    fn shared_rows(&mut self, id: usize, addr: Value, lanes: Lanes) -> Value {
         match lanes {
             Lanes::Columns => {
-                let value = self.load_cells(Cells::Scalar(addr, 0));
+                let value = self.load_numeric_cells(id, Cells::Scalar(addr, 0));
                 self.splat_pair(value)
             }
-            Lanes::Rows => self.load_cells(Cells::Pair(addr, 0)),
-            Lanes::Tail(step) => self.load_cells(Cells::Strided(addr, step)),
+            Lanes::Rows => self.load_numeric_cells(id, Cells::Pair(addr, 0)),
+            Lanes::Tail(_) => {
+                let step = self.lane_stride(id, lanes);
+                self.load_numeric_cells(id, Cells::Strided(addr, step))
+            }
         }
     }
 
@@ -192,18 +195,18 @@ impl Emitter<'_, '_> {
                     let value = match src {
                         Some(Source::Cell) if id != plan.dst => {
                             let cells = self.group_cells(id, row, j, lanes);
-                            self.load_cells(cells)
+                            self.load_numeric_cells(id, cells)
                         }
                         Some(Source::Column) if matches!(lanes, Lanes::Columns) => {
                             let addr = self.element_address(id, j);
-                            self.load_cells(Cells::Pair(addr, 0))
+                            self.load_numeric_cells(id, Cells::Pair(addr, 0))
                         }
                         Some(s @ (Source::Column | Source::Scalar)) => {
                             self.column_value(s, id, j, None)?
                         }
                         Some(Source::Row) => {
                             let addr = self.element_address(id, row);
-                            self.shared_rows(addr, lanes)
+                            self.shared_rows(id, addr, lanes)
                         }
                         _ => continue,
                     };
@@ -214,7 +217,7 @@ impl Emitter<'_, '_> {
             tile.push((row, groups));
         }
 
-        // update_plan admits only NaN-propagating double arithmetic.
+        // Narrow inputs and integer intermediate results have their own checks.
         // If each pass consumes the preceding cell, the final guard
         // covers every pass. A blind store can erase an earlier NaN.
         let recurrence = plan.sources[plan.dst] == Some(Source::Cell);
@@ -228,12 +231,12 @@ impl Emitter<'_, '_> {
                     let value = match src {
                         Some(Source::ColumnByPass) if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, j, k);
-                            this.load_cells(Cells::Pair(addr, 0))
+                            this.load_numeric_cells(id, Cells::Pair(addr, 0))
                         }
                         Some(Source::PassByColumn) if matches!(lanes, Lanes::Columns) => {
                             let addr = this.matrix_address(id, k, j);
                             let step = this.lane_stride(id, lanes);
-                            this.load_cells(Cells::Strided(addr, step))
+                            this.load_numeric_cells(id, Cells::Strided(addr, step))
                         }
                         Some(s @ (Source::ColumnByPass | Source::PassByColumn)) => {
                             this.column_value(s, id, j, Some(k))?
@@ -251,7 +254,7 @@ impl Emitter<'_, '_> {
                         Some(Source::Pass) => this.column_value(Source::Pass, id, zero, Some(k))?,
                         Some(Source::RowByPass) => {
                             let addr = this.matrix_address(id, row, k);
-                            this.shared_rows(addr, lanes)
+                            this.shared_rows(id, addr, lanes)
                         }
                         Some(Source::PassByRow) => {
                             let addr = this.matrix_address(id, k, row);
@@ -259,20 +262,23 @@ impl Emitter<'_, '_> {
                             let pitch = this.dim(id, offset_of!(Slot, rows));
                             let stride = match lanes {
                                 Lanes::Columns => zero,
-                                Lanes::Rows => this.b.ins().imul_imm_s(pitch, 8),
-                                Lanes::Tail(bytes) => this.b.ins().imul(pitch, bytes),
+                                Lanes::Rows | Lanes::Tail(_) => {
+                                    let bytes = this.lane_stride(id, lanes);
+                                    this.b.ins().imul(pitch, bytes)
+                                }
                             };
-                            this.load_cells(Cells::Strided(addr, stride))
+                            this.load_numeric_cells(id, Cells::Strided(addr, stride))
                         }
                         _ => continue,
                     };
-                    plan.pairs.inputs[slot] = Input::Packed(input);
+                    plan.pairs.inputs[slot] = this.packed_input(id, input);
                 }
                 for ((acc, fixed), shared) in groups.iter().zip(&broadcasts) {
                     for &(id, value) in fixed.iter().chain(shared) {
-                        plan.pairs.inputs[id] = Input::Packed(value);
+                        plan.pairs.inputs[id] = this.packed_input(plan.bindings[id], value);
                     }
-                    plan.pairs.inputs[plan.dst] = Input::Packed(this.b.use_var(acc.value));
+                    let prior = this.b.use_var(acc.value);
+                    plan.pairs.inputs[plan.dst] = this.packed_input(plan.dst, prior);
                     let values = this.packed_body(&plan.pairs, zero, None, recurrence)?;
                     let result = this.scalar_value(values[plan.dst]);
                     this.b.def_var(acc.value, result);

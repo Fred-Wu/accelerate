@@ -21,7 +21,7 @@ pub(super) enum Input {
         kind: i32,
     },
     Shared(usize),
-    Packed(Value),
+    Packed(Number),
 }
 
 #[derive(Clone, Copy)]
@@ -415,7 +415,10 @@ impl Emitter<'_, '_> {
                     let hi = next();
                     self.pair(lo, hi)
                 }
-                Input::Packed(value) => value,
+                Input::Packed(Number(value, ty)) => {
+                    kind = ty;
+                    value
+                }
                 Input::Shared(owner) => {
                     kind = self.locals[owner].kind;
                     self.scalar_value(packed[owner])

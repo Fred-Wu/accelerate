@@ -154,7 +154,9 @@ impl Emitter<'_, '_> {
         };
         // Delegate a product only when the update planner proved its
         // actual accesses. Shifted axes can require the contraction path.
-        let packed = plan.as_ref().is_some_and(super::updates::Update::can_pack);
+        let packed = plan
+            .as_ref()
+            .is_some_and(|p| p.can_pack(self.initial_slots));
         let ordinary = |this: &mut Self| {
             let traversal =
                 |this: &mut Self| this.emit_traversal(id, sequence, body, start, len, items);
