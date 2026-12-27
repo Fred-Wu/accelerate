@@ -49,7 +49,7 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (len, items) = self.sequence(sequence)?;
-        let len = if self.split_range {
+        let len = if self.split_range || self.sliced == Some(id) {
             let stop = self.b.ins().load(
                 I64,
                 super::LAYOUT,
@@ -78,6 +78,9 @@ impl Emitter<'_, '_> {
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
         let start = if let Some(plan) = self.dot_prefix(id, sequence, body) {
+            if self.sliced == Some(id) {
+                self.sliced = None;
+            }
             let consumed = self.run_dot_prefix(plan, start, len, items)?;
             let more = self.b.ins().icmp(I::UnsignedLessThan, consumed, len);
             let end = *done.get_or_insert_with(|| self.b.create_block());
@@ -97,6 +100,9 @@ impl Emitter<'_, '_> {
                 // A whole-loop bound would also require the unused column
                 // of a final pivot whose row update is empty.
                 if let Some(plan) = self.triangle(id, sequence, body) {
+                    if self.sliced == Some(id) {
+                        self.sliced = None;
+                    }
                     self.emit_triangle(plan, start, (len, items), |this| {
                         this.bounded_loop(id, block, bound, limits, |this| {
                             this.emit_iterations(id, body, start, len, items)
@@ -156,6 +162,9 @@ impl Emitter<'_, '_> {
             Items::Indices { .. } => self.update_plan(id, sequence, body),
             _ => None,
         };
+        if plan.is_some() && self.sliced == Some(id) {
+            self.sliced = None;
+        }
         // Delegate a product only when the update planner proved its
         // actual accesses. Shifted axes can require the contraction path.
         let packed = plan
@@ -203,6 +212,9 @@ impl Emitter<'_, '_> {
         if sweep.is_none() && exchange.is_none() {
             return ordinary(self);
         }
+        if self.sliced == Some(id) {
+            self.sliced = None;
+        }
         let fallback = self.b.create_block();
         let done = self.b.create_block();
         if let Some(plan) = sweep {
@@ -235,6 +247,9 @@ impl Emitter<'_, '_> {
         let counter = super::variable(self.b, start);
         let end = self.b.create_block();
         let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {
+            if self.sliced == Some(id) {
+                self.sliced = None;
+            }
             Some(self.emit_tiles(plan, start, len)?)
         } else {
             None

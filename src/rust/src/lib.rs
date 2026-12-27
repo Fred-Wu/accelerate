@@ -182,7 +182,7 @@ impl Cache {
         let helper = &call.inlined;
         if let Some(counts) = kernel.run(
             &mut call.slots,
-            program.rmath.as_ref(),
+            program,
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;

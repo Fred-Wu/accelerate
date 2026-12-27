@@ -225,6 +225,7 @@ impl Emitter<'_, '_> {
         sparse: bool,
         band: Option<Band>,
     ) -> Option<()> {
+        self.sliced = None;
         let mut flags = product.flags;
         let kernel = if let Some(subtract) = product.ops.product() {
             if subtract {

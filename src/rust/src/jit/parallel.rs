@@ -1,5 +1,6 @@
 //! Bounded, synchronous jobs on already validated numerical storage.
 //! Only R's calling thread checks options, handles conditions or polls R.
+mod slices;
 use super::updates::Workspace;
 use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt};
 use crate::ir::{Effects, Sequence};
@@ -229,10 +230,11 @@ pub(super) fn independent(body: &Stmt) -> bool {
 // Each iteration must own the same physical index on every access.
 // Check this stronger property separately from adjacent-pair legality.
 pub(super) struct Indexed {
-    counter: usize,
+    pub counter: usize,
     sequence: Sequence,
     sum: Option<usize>,
-    pub weight: usize,
+    weight: usize,
+    pub sliced: bool,
 }
 
 impl Indexed {
@@ -260,11 +262,21 @@ impl Indexed {
                 counter: *counter,
                 sequence: sequence.clone(),
                 sum: Some(*id),
+                sliced: false,
                 weight: stream_weight(work + 1),
             });
         }
         if matches!(sequence, Sequence::Elements(_)) {
             return None;
+        }
+        if Effects::inspect(statements).nested {
+            return Some(Self {
+                counter: *counter,
+                sequence: sequence.clone(),
+                sum: None,
+                weight: 0,
+                sliced: true,
+            });
         }
         // Different axes of a matrix may intersect. Require all accesses
         // to an individual binding to use one partition.
@@ -298,10 +310,24 @@ impl Indexed {
             sequence: sequence.clone(),
             sum: None,
             weight: stream_weight(work),
+            sliced: false,
         })
     }
 
-    pub(super) fn length(&self, slots: &[Slot]) -> Option<usize> {
+    pub(super) fn range(&self, slots: &[Slot], root: &Stmt) -> Option<(usize, usize)> {
+        let length = self.length(slots)?;
+        let weight = if self.sliced {
+            if length < 2 {
+                return None;
+            }
+            slices::weight(root, slots)?
+        } else {
+            self.weight
+        };
+        Some((length, weight))
+    }
+
+    fn length(&self, slots: &[Slot]) -> Option<usize> {
         if slots[self.counter].start != 0 {
             return None;
         }
@@ -368,10 +394,13 @@ impl Run {
             // scheduling order. Negative zero is the additive identity
             // even for a sequence consisting entirely of negative zeros.
             let partial = [const { AtomicU64::new((-0f64).to_bits()) }; 32];
+            // Price the complete logical stream. The scalar publishing
+            // tail still executes on the calling thread after the join.
+            let charged_end = if end == len { self.map_len } else { end };
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
-                (end - start) * weight,
+                (charged_end - start) * weight,
                 |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
@@ -381,6 +410,7 @@ impl Run {
                         threads: 0,
                         condition: nil as _,
                         completed: 0,
+                        visits: 0,
                         counts: Default::default(),
                         panels: Default::default(),
                     };

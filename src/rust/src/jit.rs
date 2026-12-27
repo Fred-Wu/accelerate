@@ -47,6 +47,7 @@ struct Run {
     threads: usize,
     slots: *mut Slot,
     completed: i32,
+    visits: u32,
     condition: extendr_ffi::SEXP,
     counts: Counts,
     panels: parallel::Workers,
@@ -95,7 +96,7 @@ impl Kernel {
     pub fn run(
         &self,
         slots: &mut [Slot],
-        math: Option<&Rmath>,
+        program: &Program,
         helper: Option<&Rmath>,
     ) -> Result<Option<Counts>, extendr_api::Robj> {
         let mut run = Run {
@@ -104,26 +105,35 @@ impl Kernel {
             map_len: slots.last().map_or(0, |s| s.len as usize),
             slots: slots.as_mut_ptr(),
             completed: 0,
+            visits: 0,
             condition: unsafe { extendr_ffi::R_NilValue },
             counts: Counts::default(),
             panels: Default::default(),
         };
-        let length = self.indexed.as_ref().and_then(|plan| plan.length(slots));
-        if self.indexed.is_some() {
-            run.map_len = length.unwrap_or(usize::MAX);
+        let mut weight = self.map_weight;
+        if self.output_kind.is_none() {
+            run.map_len = usize::MAX;
+            if let Some(plan) = &self.indexed
+                && run.threads > 1
+                && let Some((length, cost)) = plan.range(slots, &program.body)
+            {
+                run.map_len = length;
+                weight = cost;
+            }
         }
         let data = std::ptr::from_mut(&mut run).cast();
-        let weight = self
-            .indexed
-            .as_ref()
-            .filter(|_| length.is_some())
-            .map_or(self.map_weight, |p| p.weight);
         unsafe {
             let condition =
                 if parallel::partitions(run.map_len.saturating_mul(weight), run.threads) > 1 {
-                    run.chunks(self.entry, self.indexed.as_ref(), slots.len(), weight);
+                    if let Some(plan) = &self.indexed
+                        && plan.sliced
+                    {
+                        run.slices(self.entry, plan.counter, slots, weight);
+                    } else {
+                        run.chunks(self.entry, self.indexed.as_ref(), slots.len(), weight);
+                    }
                     run.condition
-                } else if let Some(math) = math {
+                } else if let Some(math) = &program.rmath {
                     math.run(self.entry, data, helper)
                 } else {
                     (self.entry)(data)
@@ -219,13 +229,17 @@ pub fn compile(
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
     let indexed = parallel::Indexed::inspect(body, arithmetic, slots);
-    emitter.split_range = indexed.is_some();
+    emitter.split_range = indexed.as_ref().is_some_and(|p| !p.sliced);
+    emitter.sliced = indexed.as_ref().filter(|p| p.sliced).map(|p| p.counter);
     let output_kind = if access.is_empty() {
         emitter.statement(body, None)?;
         None
     } else {
         Some(emitter.map(body, access)?)
     };
+    // Panel schedules manage their own workers and may use whole-loop
+    // spans. Keep their generated range unconstrained on the caller.
+    let indexed = indexed.filter(|p| !p.sliced || emitter.sliced.is_some());
     let map_weight = emitter.map_weight;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
@@ -346,6 +360,7 @@ struct Emitter<'a, 'b> {
     map_weight: usize,
     map_start: Option<Value>,
     split_range: bool,
+    sliced: Option<usize>,
     arithmetic: Arithmetic,
     b: &'a mut FunctionBuilder<'b>,
     // Dimensions observed during compilation are hints only. Every
@@ -456,6 +471,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             map_weight: 0,
             map_start: None,
             split_range: false,
+            sliced: None,
             arithmetic: Arithmetic::default(),
             initial_slots: slots,
             base,
@@ -539,6 +555,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let value = self.b.use_var(count);
                 self.b.ins().store(MEM, value, run, offset as i32);
             }
+        }
+        if self.sliced.is_some() {
+            let visits = self.b.use_var(self.poll_count);
+            self.b
+                .ins()
+                .store(MEM, visits, run, offset_of!(Run, visits) as i32);
         }
         for i in 0..self.locals.len() {
             let slot = self.locals[i];
