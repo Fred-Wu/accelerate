@@ -185,6 +185,7 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
     };
     let writes = Effects::inspect(region).with_counter(*mid);
     let mut factors = Vec::new();
+    let mut bounds = Vec::new();
     let mut moved = 0u64;
     let mut stayed = 0u64;
     for (index, stmt) in setup.iter().enumerate() {
@@ -192,6 +193,9 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
             continue;
         };
         if !at.is_empty() || bound(rhs, &[outer], effects) {
+            if at.is_empty() {
+                bounds.push(stmt.clone());
+            }
             stayed |= 1 << id;
             continue;
         }
@@ -201,7 +205,12 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
             return None;
         }
         moved |= 1 << id;
-        factors.push(stmt.clone());
+        // Resolve stable scalars where this assignment occurs. Later
+        // definitions stay outside the loop and must not reach this use.
+        // Keep references to earlier factors in their original order.
+        let mut captured = rhs.clone();
+        forward_saved(&mut captured, &bounds, &mut 0)?;
+        factors.push(Stmt::Set(*id, vec![], captured));
     }
     if moved & stayed != 0 {
         return None;

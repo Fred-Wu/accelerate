@@ -577,6 +577,20 @@ local({
     coefficient <- accelerate(aliases)
     check(aliases,coefficient,a,x,y,2)
     check(aliases,coefficient,a,x,y,-0.5)
+    # The saved product uses the coefficient before its reassignment.
+    saved_scale <- function(a, x, y, scale) {
+        for (k in seq_along(y)) {
+            b <- scale
+            v <- b * y[k]
+            b <- 3
+            for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j] + x[i,k] * v
+        }
+        list(a, v, b)
+    }
+    gs <- accelerate(saved_scale)
+    check(saved_scale, gs, a, x, rep(1, ncol(x)), 2)
+    check(saved_scale, gs, a, x, rep(1, ncol(x)), -0.5)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
