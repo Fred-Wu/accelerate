@@ -228,6 +228,34 @@ local({
     }
     check(signed_saved,accelerate(signed_saved),a,x,y)
 
+    # A pass-major predicate follows the actual enclosing counters.
+    pass_major <- function(a,x,y) {
+        for (k in seq_len(ncol(x))) for (j in seq_len(ncol(a)))
+            if (y[k,j] != 0) {
+                v <- -y[k,j]
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+abs(x[i,k])*v
+            }
+        list(a,i,j,k,v)
+    }
+    g <- accelerate(pass_major)
+    check(pass_major,g,a,x+0,y)
+    skipped <- y
+    skipped[nrow(y),ncol(y)] <- 0
+    check(pass_major,g,a,x+0,skipped,pack=FALSE)
+    # Capture the seed at every call, before the first depth panel.
+    seeded <- function(a,x,y,base) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(nrow(a))) a[i,j] <- base
+            for (k in seq_len(ncol(x)))
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+(-x[i,k])*y[k,j]
+        }
+        list(a,i,j,k)
+    }
+    g <- accelerate(seeded)
+    for (base in list(2,-0,-3.25,2L))
+        check(seeded,g,a,x+0,y,base)
+    check(seeded,g,a,matrix(0,n,519L),matrix(1,519L,n),-0)
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {

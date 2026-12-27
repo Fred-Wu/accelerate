@@ -1,6 +1,6 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
-use super::transform::Transform;
+use super::transform::{Transform, scalar};
 use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SYMMETRIC,
     Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
@@ -10,6 +10,7 @@ use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
     pub(super) product: Product,
+    pub(super) seed: Option<&'a Expr>,
     pub(super) transforms: [Option<Transform>; 3],
     // Logical output row, output column, reduction index.
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
@@ -120,11 +121,10 @@ impl Emitter<'_, '_> {
             .with_counter(outer)
             .with_counter(*mid);
         if let Some(test) = active
-            && (*mid != k
-                || !writes
-                    .without_counter(outer)
-                    .without_counter(k)
-                    .invariant(test))
+            && !writes
+                .without_counter(outer)
+                .without_counter(*mid)
+                .invariant(test)
         {
             return None;
         }
@@ -166,7 +166,14 @@ impl Emitter<'_, '_> {
         let seed = match init {
             None => None,
             Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
-            Some((_, seed)) => Some(seed.double_literal()?),
+            Some((_, seed)) if scalar(seed) && writes.invariant(seed) => {
+                let kinds: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
+                if seed.storage(&kinds)? != DOUBLE {
+                    return None;
+                }
+                Some(seed)
+            }
+            _ => return None,
         };
         let acc = init.map(|x| x.0);
         if acc.is_some() && k != last {
@@ -296,13 +303,14 @@ impl Emitter<'_, '_> {
                 x,
                 y,
                 flags: flags | tx | ty,
-                seed,
+                seed: None,
                 origins: None,
                 maps: [None; 3],
                 output: None,
                 ops,
             },
             transforms,
+            seed,
             axes,
             offsets,
             shifts: contraction.shifts,
@@ -335,6 +343,7 @@ impl Emitter<'_, '_> {
         let Nest {
             mut product,
             transforms,
+            seed,
             axes,
             offsets,
             shifts,
@@ -411,17 +420,17 @@ impl Emitter<'_, '_> {
             // The original guard may skip a read or preserve a previous
             // temporary. Prove every pass active before requiring any
             // conditionally accessed span, including the destination.
-            let axis = order[0];
+            let [axis, middle, _] = order;
             let a = axes[axis].0;
-            let b = axes[2].0;
+            let b = axes[middle].0;
             self.for_range(starts[axis], ends[axis], 1, |this, pos| {
                 let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
                 this.locals[a].index = Some(crate::jit::LoopIndex {
                     one_based,
                     bound: None,
                 });
-                this.for_range(begin, end, 1, |this, p| {
-                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[2]);
+                this.for_range(starts[middle], ends[middle], 1, |this, p| {
+                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[middle]);
                     this.locals[b].index = Some(crate::jit::LoopIndex {
                         one_based,
                         bound: None,
@@ -509,6 +518,10 @@ impl Emitter<'_, '_> {
         }
         product.origins = Some(origins);
         let mut saved = Vec::new();
+        if let Some(seed) = seed {
+            let value = self.expr(seed)?.for_cell(DOUBLE)?;
+            product.seed = Some(value.0);
+        }
         if let Some(output) = output {
             product.output = Some(self.compile_output(
                 output,

@@ -249,8 +249,8 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        if let Some(value) = seed.double_literal() {
-            nest.product.seed = Some(value);
+        if scalar(seed) && effects.invariant(seed) {
+            nest.seed = Some(seed);
         } else {
             let (Expr::Element(id, pos), map) = Transform::read(seed, effects)? else {
                 return None;

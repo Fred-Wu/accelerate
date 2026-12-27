@@ -36,6 +36,20 @@ pub(super) struct Transform {
 
 impl Transform {
     pub(super) fn read(expr: &Expr, effects: Effects) -> Option<(&Expr, Self)> {
+        if let Expr::Unary(op @ (Op::Add | Op::Sub | Op::Abs), cell) = expr
+            && matches!(cell.as_ref(), Expr::Element(..))
+        {
+            // Multiplication by either sign preserves signed zero.
+            let operation = if *op == Op::Abs { Op::Abs } else { Op::Mul };
+            let sign = if *op == Op::Sub { -1. } else { 1. };
+            return Some((
+                cell,
+                Self {
+                    op: Binary::new(operation),
+                    arg: Expr::Literal(sign, DOUBLE),
+                },
+            ));
+        }
         let Expr::Binary(op, a, b) = expr else {
             return None;
         };
@@ -77,6 +91,7 @@ impl Transform {
             (Op::Mul, _) => 4,
             (Op::Div, false) => 5,
             (Op::Div, true) => 6,
+            (Op::Abs, _) => 7,
             _ => return None,
         };
         Some((code, e.b.ins().bitcast(I64, MEM, value)))
@@ -115,6 +130,7 @@ impl Map {
             4 => x * self.arg,
             5 => x / self.arg,
             6 => self.arg / x,
+            7 => x.abs(),
             _ => x,
         }
     }

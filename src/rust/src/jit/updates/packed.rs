@@ -50,7 +50,7 @@ pub(super) struct Product {
     x: usize,
     y: usize,
     flags: usize,
-    seed: Option<f64>,
+    seed: Option<Value>,
     origins: Option<[Value; 2]>,
     maps: [Option<(usize, Value)>; 3],
     pub(super) ops: FoldOps,
@@ -262,13 +262,12 @@ impl Emitter<'_, '_> {
         if self.arithmetic.fuse() {
             flags |= FUSE;
         }
-        if product.seed.is_some() {
+        let seed = if let Some(value) = product.seed {
             flags |= RESET;
-        }
-        let seed = self
-            .b
-            .ins()
-            .iconst(I64, product.seed.unwrap_or_default().to_bits() as i64);
+            self.b.ins().bitcast(I64, crate::jit::MEM, value)
+        } else {
+            self.b.ins().iconst(I64, 0)
+        };
         let [dst, x, y, flags] =
             [product.dst, product.x, product.y, flags].map(|v| self.b.ins().iconst(I64, v as i64));
         let [store, bindings] = product
