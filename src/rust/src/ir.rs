@@ -5,6 +5,7 @@ pub(crate) const MAX_NODES: usize = 512;
 
 pub(crate) mod cost;
 mod effects;
+pub(crate) mod fill;
 mod fold;
 mod iteration;
 mod ops;

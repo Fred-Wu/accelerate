@@ -172,9 +172,9 @@ impl Emitter<'_, '_> {
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
         let mut seed_map = None;
+        let mut matrix_seed = None;
         let seed = match init {
             None => None,
-            Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
             Some((_, seed)) if writes.invariant(seed) => {
                 let kinds: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
                 if seed.storage(&kinds)? != DOUBLE {
@@ -183,13 +183,23 @@ impl Emitter<'_, '_> {
                 Some(seed)
             }
             Some((_, seed)) => {
-                let (Expr::Element(t, p), map) = Transform::read(seed, writes)? else {
+                let cell = if matches!(seed, Expr::Element(..)) {
+                    seed
+                } else {
+                    let (cell, map) = Transform::read(seed, writes)?;
+                    seed_map = Some(map);
+                    cell
+                };
+                let Expr::Element(t, p) = cell else {
                     return None;
                 };
-                if *t != dst || !crate::ir::same_cell(p, at) {
+                if !crate::ir::same_cell(p, at)
+                    || self.locals[*t].kind != DOUBLE
+                    || (*t != dst && writes.writes(*t))
+                {
                     return None;
                 }
-                seed_map = Some(map);
+                matrix_seed = (*t != dst).then_some(super::Seed::Matrix(*t));
                 None
             }
         };
@@ -326,7 +336,7 @@ impl Emitter<'_, '_> {
                 x,
                 y,
                 flags: flags | tx | ty,
-                seed: None,
+                seed: matrix_seed,
                 origins: None,
                 maps: [None; 3],
                 output: None,
@@ -583,8 +593,9 @@ impl Emitter<'_, '_> {
         product.origins = Some(origins);
         let mut saved = Vec::new();
         if let Some(seed) = seed {
-            let value = self.expr(seed)?.for_cell(DOUBLE)?;
-            product.seed = Some(value.0);
+            product.seed = Some(super::Seed::Scalar(self.expr(seed)?.for_cell(DOUBLE)?.0));
+        } else if let Some(super::Seed::Matrix(id)) = product.seed {
+            self.matrix_span(id, bottom, right);
         }
         if let Some(output) = output {
             product.output = Some(self.compile_output(

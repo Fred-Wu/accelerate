@@ -472,7 +472,7 @@ fn prepare_slot(
     frame: &Environment,
     sym: &Symbol,
     role: u8,
-    sequence_len: Option<f64>,
+    original: &mut Option<Robj>,
     allow_reuse: bool,
 ) -> Option<(Slot, Robj)> {
     let state = binding(sym, frame);
@@ -534,26 +534,15 @@ fn prepare_slot(
             return Some((slot, x));
         }
     }
-    // A successful complete fill initializes every element before commit.
-    // If any guard fails, the private buffer is discarded without being read.
-    let fills = role & FILLS != 0
-        && (role & SEQUENCE_INPUT != 0 || sequence_len == Some(f64::from(slot.len)));
-    // All other writes use a private, materialized buffer.
+    // The coverage proof needs the current dimensions of every input.
+    // Keep the original rooted until all slots have been prepared.
     let mut copy = Robj::alloc_vector(x.sexptype(), x.len());
     if matches!(shape, Shape::Matrix { .. }) {
         copy.set_attrib(dim_symbol(), x.get_attrib(dim_symbol())?)
             .ok()?;
     }
     slot.data = slot.writable_data(&copy);
-    if !fills && slot.len > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ffi::DATAPTR_RO(x.get()).cast::<u8>(),
-                slot.data.cast::<u8>(),
-                slot.byte_len(),
-            );
-        }
-    }
+    *original = Some(x);
     Some((slot, copy))
 }
 
@@ -616,6 +605,8 @@ impl Slot {
 
 pub struct Invocation {
     pub slots: Vec<Slot>,
+    pub copied_bytes: usize,
+    pub skipped_bytes: usize,
     pub layout: Option<Layout>,
     pub inlined: Option<Rc<Program>>,
     roots: Vec<Robj>,
@@ -640,23 +631,78 @@ impl Invocation {
         } else {
             None
         };
-        let mut slots = Vec::with_capacity(program.vars.len());
-        let mut roots = Vec::with_capacity(program.vars.len());
+        let mut slots = Vec::with_capacity(program.roles.len());
+        let mut roots = Vec::with_capacity(program.roles.len());
         // Calls into R can expose a partly written binding. Keep their
         // outputs private until the invocation has completed.
         let allow_reuse = program.rmath.is_none() && program.users.is_empty();
-        let mut sequence_len = None;
-        for (sym, &role) in program.vars.iter().zip(&program.roles) {
-            let (slot, root) = prepare_slot(frame, sym, role, sequence_len, allow_reuse)?;
-            if role & SEQUENCE_INPUT != 0 {
-                sequence_len = Some(if role & VECTOR != 0 {
-                    f64::from(slot.len)
-                } else {
-                    slot.scalar
-                });
+        let mut pending = Vec::new();
+        let mut skipped_bytes = 0;
+        let mut fills = program.fills.iter();
+        for (id, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
+            let fill = if role & FILLS != 0 {
+                Some(fills.next()?)
+            } else {
+                None
+            };
+            let mut original = None;
+            let (slot, root) = prepare_slot(frame, sym, role, &mut original, allow_reuse)?;
+            if slot.reused_zero {
+                skipped_bytes += slot.byte_len();
+            }
+            if original.is_some() || fill.is_some_and(|f| f.borrowed) {
+                pending.push((id, original, fill));
             }
             slots.push(slot);
             roots.push(root);
+        }
+        let mut copied_bytes = 0;
+        for (id, x, fill) in pending {
+            let slot = slots[id];
+            let Some(x) = x else {
+                // A unique zero local still updates in place. Every input
+                // load of this cell precedes its first store, and no other
+                // iteration reads it. Only the owner performs rollback.
+                debug_assert!(slot.reused_zero);
+                slots.push(Slot {
+                    reused_zero: false,
+                    ..slot
+                });
+                continue;
+            };
+            let span = fill
+                .and_then(|f| f.coverage(&program.body, &slots))
+                .unwrap_or_default();
+            let width = if slot.kind == DOUBLE { 8 } else { 4 };
+            let len = slot.len as usize;
+            let borrowed = fill.is_some_and(|f| f.borrowed);
+            skipped_bytes += span.len() * width;
+            copied_bytes += (len - span.len()) * width;
+            if !borrowed && span.len() == len {
+                continue;
+            }
+            let data = unsafe { ffi::DATAPTR_RO(x.get()) };
+            span.gaps(len, |cells| {
+                // SAFETY: the original and private output are disjoint
+                // and the span was checked against this output's shape.
+                unsafe {
+                    let start = cells.start * width;
+                    std::ptr::copy_nonoverlapping(
+                        data.cast::<u8>().add(start),
+                        slot.data.cast::<u8>().add(start),
+                        cells.len() * width,
+                    );
+                }
+            });
+            if borrowed {
+                slots.push(Slot {
+                    data: data.cast_mut(),
+                    object: unsafe { x.get().cast() },
+                    delayed: false,
+                    ..slot
+                });
+                roots.push(x);
+            }
         }
         let mut inlined = None;
         if let Some((id, target)) = helper {
@@ -674,6 +720,8 @@ impl Invocation {
         }
         Some(Self {
             slots,
+            copied_bytes,
+            skipped_bytes,
             layout: None,
             roots,
             inlined,

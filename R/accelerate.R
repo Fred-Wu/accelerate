@@ -254,7 +254,7 @@ loop_stats <- function(f) {
     native <- c(counters, "simd_elements", "update_panels", "register_columns", "compact_kernels",
                 "fixed_updates", "unrolled_by_2", "unrolled_by_4", "reduction_tiles",
                 "jammed_by_2", "jammed_by_4", "jammed_by_8", "workers", "packed_panels",
-                "shared_panels")
+                "shared_panels", "copied_bytes", "skipped_bytes")
     helper <- c(counters, "iterations", "direct", "inlined")
     visit <- function(x) {
         if (!is.call(x)) return(NULL)

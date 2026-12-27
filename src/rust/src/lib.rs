@@ -64,6 +64,8 @@ struct Cache {
     workers: u64,
     packed_panels: u64,
     shared_panels: u64,
+    copied_bytes: u64,
+    skipped_bytes: u64,
     entries: Vec<Entry>,
     single_use: bool,
     runs: u64,
@@ -184,6 +186,8 @@ impl Cache {
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;
+            self.copied_bytes += call.copied_bytes as u64;
+            self.skipped_bytes += call.skipped_bytes as u64;
             self.workers += counts.workers;
             self.packed_panels += counts.packed_panels;
             self.shared_panels += counts.shared_panels;
@@ -504,6 +508,8 @@ fn stats(ptr: Robj) -> Robj {
             cache.workers as f64,
             cache.packed_panels as f64,
             cache.shared_panels as f64,
+            cache.copied_bytes as f64,
+            cache.skipped_bytes as f64,
         ]);
     }
     let mut result = Robj::from(counts);

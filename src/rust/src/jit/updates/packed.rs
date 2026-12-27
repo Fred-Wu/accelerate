@@ -43,6 +43,13 @@ const VECTOR_Y: usize = 1 << 17;
 const ONE_X: usize = 1 << 18;
 const ONE_Y: usize = 1 << 19;
 const ASYMMETRIC: usize = 1 << 20;
+const MATRIX_SEED: usize = 1 << 21;
+
+#[derive(Clone, Copy)]
+enum Seed {
+    Scalar(Value),
+    Matrix(usize),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -50,7 +57,7 @@ pub(super) struct Product {
     x: usize,
     y: usize,
     flags: usize,
-    seed: Option<Value>,
+    seed: Option<Seed>,
     origins: Option<[Value; 2]>,
     maps: [Option<(usize, Value)>; 3],
     pub(super) ops: FoldOps,
@@ -262,11 +269,16 @@ impl Emitter<'_, '_> {
         if self.arithmetic.fuse() {
             flags |= FUSE;
         }
-        let seed = if let Some(value) = product.seed {
-            flags |= RESET;
-            self.b.ins().bitcast(I64, crate::jit::MEM, value)
-        } else {
-            self.b.ins().iconst(I64, 0)
+        let seed = match product.seed {
+            Some(Seed::Scalar(value)) => {
+                flags |= RESET;
+                self.b.ins().bitcast(I64, crate::jit::MEM, value)
+            }
+            Some(Seed::Matrix(id)) => {
+                flags |= MATRIX_SEED;
+                self.b.ins().iconst(I64, id as i64)
+            }
+            None => self.b.ins().iconst(I64, 0),
         };
         let [dst, x, y, flags] =
             [product.dst, product.x, product.y, flags].map(|v| self.b.ins().iconst(I64, v as i64));
@@ -1037,6 +1049,13 @@ unsafe extern "C" fn apply(
         input
     };
     let target = matrix(dst, false);
+    // A borrowed initial value belongs to the first depth panel only.
+    // Later panels continue from their own partial sums.
+    let initial = if flags & MATRIX_SEED != 0 {
+        matrix(seed as usize, false)
+    } else {
+        target
+    };
     let output = store.map(|store| Output {
         store,
         slots: run.slots as usize,
@@ -1234,7 +1253,7 @@ unsafe extern "C" fn apply(
                                 if p != start {
                                     panel.maps[2] = Map::default();
                                 }
-                                panel.source = if p == start { target } else { partial };
+                                panel.source = if p == start { initial } else { partial };
                                 panel.dst = if limit == end { target } else { partial };
                                 panel.output = if limit == end { output } else { None };
                                 panel.flags = if limit == end { flags } else { flags & !MIRROR };

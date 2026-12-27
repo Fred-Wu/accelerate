@@ -1,6 +1,5 @@
 use super::{
-    CALLABLE, FILLS, INDEX, READ_ELEMENTS, SEQUENCE_INPUT, VECTOR, WRITE, closure, functions,
-    runtime,
+    CALLABLE, INDEX, READ_ELEMENTS, SEQUENCE_INPUT, VECTOR, WRITE, closure, functions, runtime,
 };
 use extendr_api::prelude::*;
 mod parse_stats;
@@ -21,6 +20,7 @@ pub struct Program {
     pub scalar: Option<Scalar>,
     pub roles: Vec<u8>,
     pub typed_reuse: bool,
+    pub fills: Vec<crate::ir::fill::Fill>,
 }
 
 impl Program {
@@ -78,6 +78,7 @@ impl<'a> Parser<'a> {
         }
         Program {
             scalar,
+            fills: Vec::new(),
             body,
             vars: self.vars,
             roles: self.roles,
@@ -452,27 +453,7 @@ pub fn parse(x: &Robj, registry: &Environment, allow_helper: bool) -> Option<Pro
             parser.roles[id] |= SEQUENCE_INPUT;
         }
     }
-    // An unconditional y[i] store covers the sequence. Check the actual
-    // length at invocation time, since the same plan serves different sizes.
-    if let Stmt::For(
-        index,
-        Sequence::Count(bound) | Sequence::Range(Expr::Literal(1.0, _), bound),
-        statements,
-    ) = &body
-        && (matches!(bound, Expr::Size(Dimension::Length, _)) || matches!(bound, Expr::Scalar(_)))
-        && !parser
-            .ops
-            .iter()
-            .any(|op| matches!(op.as_str(), "break" | "next"))
-    {
-        for stmt in crate::ir::statements(statements) {
-            if let Stmt::Set(id, indices, _) = stmt
-                && matches!(indices.as_slice(), [Expr::Scalar(i)] if i == index)
-                && parser.roles[*id] & READ_ELEMENTS == 0
-            {
-                parser.roles[*id] |= FILLS;
-            }
-        }
-    }
-    Some(parser.finish(body, None))
+    let mut program = parser.finish(body, None);
+    program.fills = crate::ir::fill::analyse(&mut program.body, &mut program.roles);
+    Some(program)
 }

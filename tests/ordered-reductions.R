@@ -82,7 +82,10 @@ local({
         }
         list(x, s)
     })
-    changed(0L, as.double(1:12))
+    # The original load and the value read after the assignment now
+    # use separate slots. The two sum updates retain their source order.
+    changed(12L, as.double(1:12))
+    changed(length(x), x)
     clipped <- function(x, bound) {
         s <- 0
         for (i in 1L:length(x)) s <- s + min(x[i], bound) / length(x)

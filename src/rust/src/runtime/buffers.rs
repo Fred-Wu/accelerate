@@ -115,6 +115,8 @@ impl Invocation {
         };
         Some(FunctionCall::Compiled(Self {
             slots,
+            copied_bytes: 0,
+            skipped_bytes: 0,
             roots,
             layout,
             inlined: None,
