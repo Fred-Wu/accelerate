@@ -3,10 +3,10 @@
 use super::{
     Emitter, I, I64, InstBuilder, Passes, REGISTER_COLUMNS, Slot, Update, Value, prepared_count,
 };
+use crate::ir::cost::LoopCost;
 use crate::jit::{
     Block,
     lanes::{Accumulator, Cells},
-    range::LoopCost,
 };
 use std::mem::offset_of;
 

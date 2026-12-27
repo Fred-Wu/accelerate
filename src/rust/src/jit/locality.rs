@@ -5,13 +5,11 @@ use super::{
     Block, DOUBLE, Emitter, Expr, F64, I, I64, InstBuilder, Slot, Stmt, Value,
     bounds::shifted,
     counted,
-    dependence::Effects,
     hardware::HOST,
-    jam::{Extent, extent, fixed_sequence, operands},
+    jam::{Extent, extent},
     sequence::Items,
-    updates::statements,
 };
-use crate::syntax::Sequence;
+use crate::ir::{Effects, Op, Sequence, fixed_sequence, operands, statements};
 use std::{borrow::Cow, mem::offset_of};
 
 // One short strip must amortise entering the packed row loop.
@@ -131,11 +129,11 @@ impl Rows {
             .effects
             .with_counter(self.row)
             .with_counter(self.column);
-        for (row, block) in operands(x, "+")? {
+        for (row, block) in operands(x, Op::Add)? {
             if let Some((r, offset)) = shifted(row)
                 && r == self.row
             {
-                for (col, pitch) in operands(block, "*")? {
+                for (col, pitch) in operands(block, Op::Mul)? {
                     if let Some((c, shift)) = shifted(col)
                         && c == self.column
                         && fixed.invariant(pitch)
@@ -204,13 +202,13 @@ impl Emitter<'_, '_> {
         match x {
             Expr::Scalar(id) if *id == row => Some(1),
             Expr::Size(..) => Some(0),
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-") => {
+            Expr::Binary(op, a, b) if matches!(*op, Op::Add | Op::Sub) => {
                 let left = self.endpoint_slope(a, row, effects)?;
                 let right = self.endpoint_slope(b, row, effects)?;
                 if left != 0 && right != 0 {
                     return None;
                 }
-                Some(if op == "+" {
+                Some(if *op == Op::Add {
                     left + right
                 } else {
                     left - right

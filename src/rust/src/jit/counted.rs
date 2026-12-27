@@ -1,138 +1,8 @@
 //! Recognise an integer induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
-use super::dependence::{Effects, Selectors};
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
+use crate::ir::{Counted, Effects, Op, exit_test};
 use crate::{DOUBLE, INTEGER};
-
-fn step(stmt: &Stmt, id: usize) -> Option<(&Expr, bool)> {
-    let Stmt::Set(dest, at, Expr::Binary(op, left, right)) = single(stmt) else {
-        return None;
-    };
-    if *dest != id || !at.is_empty() {
-        return None;
-    }
-    let amount = match (&**left, &**right) {
-        (Expr::Scalar(i), amount) if *i == id => amount,
-        (amount, Expr::Scalar(i)) if *i == id && op == "+" => amount,
-        _ => return None,
-    };
-    let subtract = match op.as_str() {
-        "+" => false,
-        "-" => true,
-        _ => return None,
-    };
-    Some(match amount {
-        Expr::Unary(op, x) if op == "-" => (x, !subtract),
-        Expr::Unary(op, x) if op == "+" => (x, subtract),
-        x => (x, subtract),
-    })
-}
-
-fn single(stmt: &Stmt) -> &Stmt {
-    match stmt {
-        Stmt::Block(stmts) if stmts.len() == 1 => single(&stmts[0]),
-        _ => stmt,
-    }
-}
-
-fn exit_test(stmt: &Stmt) -> Option<&Expr> {
-    match single(stmt) {
-        Stmt::If(test, yes, None) if matches!(single(yes), Stmt::Break) => Some(test),
-        _ => None,
-    }
-}
-
-struct Counted<'a> {
-    id: usize,
-    payload: &'a [Stmt],
-    step: (&'a Expr, bool),
-    leading: bool,
-    after: bool,
-    stop: &'a Expr,
-    enter: I,
-    selectors: Selectors<'a>,
-}
-
-impl<'a> Counted<'a> {
-    fn parse(test: Option<&'a Expr>, body: &'a Stmt, sharing: bool) -> Option<Self> {
-        let Stmt::Block(stmts) = body else {
-            return None;
-        };
-        let (condition, after, stmts) = match test {
-            Some(expr) => (expr, false, stmts.as_slice()),
-            None => {
-                let (first, rest) = stmts.split_first()?;
-                if let Some(expr) = exit_test(first) {
-                    (expr, false, rest)
-                } else {
-                    let (last, rest) = stmts.split_last()?;
-                    (exit_test(last)?, true, rest)
-                }
-            }
-        };
-        let Expr::Binary(cmp, left, right) = condition else {
-            return None;
-        };
-        // Identify the updated operand before normalising the comparison.
-        // Either side can be a scalar and the other can be a computed bound.
-        let candidate = |counter: &Expr, stop, cmp: &str| {
-            let Expr::Scalar(id) = *counter else {
-                return None;
-            };
-            let (first, tail) = stmts.split_first()?;
-            let (delta, leading, payload) = if let Some(delta) = step(first, id) {
-                (delta, true, tail)
-            } else {
-                let (last, prefix) = stmts.split_last()?;
-                (step(last, id)?, false, prefix)
-            };
-            // A repeat guard describes when to exit, a while test when to enter.
-            let enter = match (test.is_some(), cmp) {
-                (true, "<=") | (false, ">") => I::SignedLessThanOrEqual,
-                (true, "<") | (false, ">=") => I::SignedLessThan,
-                (true, ">=") | (false, "<") => I::SignedGreaterThanOrEqual,
-                (true, ">") | (false, "<=") => I::SignedGreaterThan,
-                (true, "!=") | (false, "==") => I::NotEqual,
-                _ => return None,
-            };
-            let effects = Effects::inspect(payload);
-            let bounds = effects.with_counter(id);
-            let mut selectors = Selectors::default();
-            // The shared inner body retains its original test and step.
-            // A transfer owned by this loop can skip a trailing step or
-            // post-test even when a different branch runs a nested loop.
-            if (!sharing
-                && effects.transfer
-                && (after || (!leading && !matches!(delta.0, Expr::Literal(..)))))
-                || effects.writes(id)
-                || !selectors.collect(bounds, stop)
-                || !selectors.collect(bounds, delta.0)
-            {
-                return None;
-            }
-            Some(Self {
-                id,
-                payload,
-                step: delta,
-                leading,
-                after,
-                stop,
-                enter,
-                selectors,
-            })
-        };
-        candidate(left, right, cmp).or_else(|| {
-            let reversed = match cmp.as_str() {
-                "<" => ">",
-                ">" => "<",
-                "<=" => ">=",
-                ">=" => "<=",
-                op => op,
-            };
-            candidate(right, left, reversed)
-        })
-    }
-}
 
 // Use the same inclusive, strict and reachable exits as counted_steps.
 pub(super) fn span(
@@ -142,7 +12,7 @@ pub(super) fn span(
     reset: Option<(&[&Stmt], Effects)>,
 ) -> Option<u64> {
     let p = Counted::parse(test, body, false)?;
-    let n = |x: &Expr| super::range::prepared(x, slots);
+    let n = |x: &Expr| crate::ir::cost::prepared(x, slots);
     let first = match reset {
         None => n(&Expr::Scalar(p.id))?,
         Some((prior, effects)) => {
@@ -168,18 +38,15 @@ pub(super) fn span(
     let distance = n(p.stop)? - first;
     let step = n(p.step.0)?;
     let step = if p.step.1 { -step } else { step };
-    if p.enter == I::NotEqual {
+    if p.enter == Op::Ne {
         let count = distance.checked_div(step)?;
         return (count > 0 && count * step == distance).then_some(count as u64);
     }
-    let ascending = matches!(p.enter, I::SignedLessThan | I::SignedLessThanOrEqual);
+    let ascending = matches!(p.enter, Op::Lt | Op::Le);
     if step == 0 || ascending != (step > 0) {
         return None;
     }
-    let inclusive = matches!(
-        p.enter,
-        I::SignedLessThanOrEqual | I::SignedGreaterThanOrEqual
-    );
+    let inclusive = matches!(p.enter, Op::Le | Op::Ge);
     let span = if ascending { distance } else { -distance } + i64::from(inclusive);
     let count = (span.max(0) as u64).div_ceil(step.unsigned_abs());
     Some(count.max(u64::from(p.after)))
@@ -238,7 +105,7 @@ pub(super) fn inner<'a>(
         step,
         leading: plan.leading,
         limit: plan.stop,
-        enter: plan.enter,
+        enter: plan.enter.integer_cc()?,
         amount: plan.step,
     })
 }
@@ -248,6 +115,7 @@ impl Emitter<'_, '_> {
         let Some(plan) = Counted::parse(test, body, false) else {
             return Some(false);
         };
+        let test_cc = plan.enter.integer_cc()?;
         let Counted {
             id,
             stop,
@@ -298,7 +166,7 @@ impl Emitter<'_, '_> {
             self.loop_test(valid, general);
         }
         if !plan.after {
-            let enter = self.b.ins().icmp(plan.enter, first, limit);
+            let enter = self.b.ins().icmp(test_cc, first, limit);
             self.loop_test(enter, end);
         }
         // Check a cached invocation's actual step before dividing. The
@@ -318,7 +186,7 @@ impl Emitter<'_, '_> {
         } else {
             stride
         };
-        let steps = self.counted_steps(plan.enter, first, limit, stride, general);
+        let steps = self.counted_steps(test_cc, first, limit, stride, general);
         let delta = self.b.ins().imul(steps, stride);
         let last = self.b.ins().iadd(first, delta);
         let final_value = self.b.ins().iadd(last, stride);

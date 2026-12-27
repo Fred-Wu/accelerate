@@ -1,8 +1,10 @@
 //! One packed loop for shape-checked maps and independent indexed loops.
 //! The callers supply the addresses and prove both lanes are in bounds.
 use super::{DOUBLE, Emitter, Expr, F64, I, I32, I64, InstBuilder, Local, Number, Stmt, Value};
-use crate::jit::{lanes::Cells, range::LoopCost};
-use crate::{INTEGER, functions::Target};
+use crate::INTEGER;
+use crate::ir::cost::LoopCost;
+use crate::ir::{Op, arithmetic};
+use crate::jit::lanes::Cells;
 
 #[derive(Clone, Copy)]
 pub(super) enum Input {
@@ -129,8 +131,8 @@ pub(super) struct Plan<'a> {
     pub selection: Option<(&'a Expr, Option<&'a Expr>)>,
     pub invert: bool,
     pub sizes: u64,
-    pub scan: Option<(super::Variable, &'a str, bool)>,
-    pub folds: Vec<super::reduction::Fold<'a>>,
+    pub scan: Option<(super::Variable, &'a Op, bool)>,
+    pub folds: Vec<crate::ir::Fold<'a>>,
     pub uses_prefix: bool,
     pub forwards: Vec<(usize, usize, Alias)>,
     pub inputs: Vec<Input>,
@@ -139,73 +141,6 @@ pub(super) struct Plan<'a> {
     reads: Vec<usize>,
     pub(super) statements: Vec<(usize, &'a Expr)>,
     pub(super) operations: usize,
-}
-
-pub(super) fn square<'a>(target: &Target, args: &'a [Expr]) -> Option<&'a Expr> {
-    match args {
-        [base, Expr::Literal(2., DOUBLE | INTEGER)] if target.power => Some(base),
-        _ => None,
-    }
-}
-
-// Only operations that propagate a missing double through every enclosing
-// expression can defer the validity check to the next assignment.
-// Count the numeric operations while proving that every access is safe.
-pub(super) fn arithmetic_cost(
-    expr: &Expr,
-    access: &mut impl FnMut(usize, &[Expr]) -> bool,
-) -> Option<usize> {
-    arithmetic(expr, None, access)
-}
-
-// Only move packed terms past definitions that cannot change their
-// inputs, including every subscript and the base of a square.
-pub(super) fn unchanged(expr: &Expr, writes: super::dependence::Effects) -> bool {
-    arithmetic(expr, Some(&mut 0), &mut |id, at| {
-        !writes.writes(id) && at.iter().all(|x| writes.invariant(x))
-    })
-    .is_some()
-}
-
-// These operations can discard a NaN. Check inputs before using them.
-pub(super) fn tests_values(op: &str) -> bool {
-    matches!(
-        op,
-        "min" | "max" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "xor"
-    )
-}
-
-pub(super) fn arithmetic(
-    expr: &Expr,
-    mut sizes: Option<&mut u64>,
-    access: &mut impl FnMut(usize, &[Expr]) -> bool,
-) -> Option<usize> {
-    match expr {
-        Expr::Literal(_, kind) if sizes.is_some() || *kind == DOUBLE => Some(0),
-        Expr::Size(_, id) => {
-            *sizes? |= 1 << id;
-            Some(0)
-        }
-        Expr::Scalar(id) => access(*id, &[]).then_some(0),
-        Expr::Element(id, at) => access(*id, at).then_some(0),
-        Expr::Call(target, args) => Some(1 + arithmetic(square(target, args)?, sizes, access)?),
-        Expr::Unary(op, x)
-            if matches!(op.as_str(), "+" | "-" | "abs") || (sizes.is_some() && op == "!") =>
-        {
-            Some(1 + arithmetic(x, sizes.as_deref_mut(), access)?)
-        }
-        Expr::Binary(op, x, y)
-            if matches!(op.as_str(), "+" | "-" | "*" | "/")
-                || (sizes.is_some() && tests_values(op)) =>
-        {
-            // Allow less duplication for a high-latency packed divide.
-            let cost = if op == "/" { 4 } else { 1 };
-            Some(
-                cost + arithmetic(x, sizes.as_deref_mut(), access)? + arithmetic(y, sizes, access)?,
-            )
-        }
-        _ => None,
-    }
 }
 
 impl<'a> Plan<'a> {
@@ -283,7 +218,7 @@ impl<'a> Plan<'a> {
             && !ordered
             && self.forwards.is_empty()
             && cost.operations + cost.loads <= 32
-            && cost.live + 2 * cost.loads + 3 <= super::range::registers(true)
+            && cost.live + 2 * cost.loads + 3 <= crate::ir::cost::registers(true)
             && self.statements.len() == self.outputs.len()
             && self
                 .outputs
@@ -547,7 +482,7 @@ impl Emitter<'_, '_> {
             }
             if let Some((sum, op, reversed)) = plan.scan {
                 let reverse = descending?;
-                let product = super::arithmetic::multiply(rhs) && matches!(op, "+" | "-");
+                let product = crate::ir::multiply(rhs) && matches!(op, Op::Add | Op::Sub);
                 let [first, second] = self.ordered_items(result.0, Some(reverse), product);
                 let mut acc = self.b.use_var(sum);
                 let mut step = |x| {

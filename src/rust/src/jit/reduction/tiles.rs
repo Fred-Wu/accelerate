@@ -1,15 +1,15 @@
 //! Block the common rows of independent column dot products. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
-    Cells, DOUBLE, Effects, Emitter, Expr, Group, I, I64, InstBuilder, Selectors, Sequence, Slot,
+    Cells, Effects, Emitter, Expr, Group, I, I64, Input, InstBuilder, Selectors, Sequence, Slot,
     Stmt, Value, offset_of,
 };
 
 use super::super::hardware::HOST;
 
 pub(in crate::jit) struct Plan<'a> {
-    left: usize,
-    right: usize,
+    left: Input,
+    right: Input,
     group: Group<'a>,
     acc: usize,
     subtract: bool,
@@ -25,7 +25,7 @@ impl Plan<'_> {
     pub(in crate::jit) fn independent_rectangle(&self) -> bool {
         !self.triangular
             && self.selectors.0.is_empty()
-            && ![self.left, self.right].contains(&self.group.output.id)
+            && ![self.left.id, self.right.id].contains(&self.group.output.id)
     }
 }
 
@@ -39,10 +39,7 @@ pub(in crate::jit) struct Tiles<'a> {
 
 impl Emitter<'_, '_> {
     pub(in crate::jit) fn tile_plan<'a>(&self, j: usize, body: &'a Stmt) -> Option<Plan<'a>> {
-        let stmts = match body {
-            Stmt::Block(stmts) => stmts.as_slice(),
-            stmt => std::slice::from_ref(stmt),
-        };
+        let stmts = crate::ir::statements(body);
         let [
             Stmt::For(k, columns @ Sequence::Count(count), inner),
             rest @ ..,
@@ -53,19 +50,21 @@ impl Emitter<'_, '_> {
         // The tile covers the dot products only. An independent reduction
         // following the tile has its own extent and packing decision.
         let visits = self.visits_for(&stmts[0]).or(self.single_span);
-        if !super::super::range::worth_packing(visits, 2, 2) {
+        if !crate::ir::cost::worth_packing(visits, 2, 2) {
             return None;
         }
         let dots = self.reduction(*k, inner, Some(j))?;
         let group = dots.group?;
         let dst = group.output.id;
-        if dots.product || group.output.column != Some(j) {
+        // This tile resumes partial sums from the destination. A final
+        // expression needs the old cell until the whole sum is ready.
+        if group.result.is_some() || dots.product || group.output.column != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);
         let (left, right) = match (x.column, y.column) {
-            (Some(a), Some(b)) if a == *k && b == j => (x.id, y.id),
-            (Some(a), Some(b)) if b == *k && a == j => (y.id, x.id),
+            (Some(a), Some(b)) if a == *k && b == j => (x, y),
+            (Some(a), Some(b)) if b == *k && a == j => (y, x),
             _ => return None,
         };
 
@@ -75,14 +74,16 @@ impl Emitter<'_, '_> {
         let mut extra = None;
         if !rest.is_empty() {
             let [
-                Stmt::Set(v, at, Expr::Literal(_, DOUBLE)),
+                Stmt::Set(v, at, seed),
                 Stmt::For(r, Sequence::Count(n), update),
                 Stmt::Set(out, indices, Expr::Scalar(result)),
             ] = rest
             else {
                 return None;
             };
-            if !at.is_empty() || v != result || *v == dots.acc || [left, right].contains(out) {
+            seed.double_literal()?;
+            if !at.is_empty() || v != result || *v == dots.acc || [left.id, right.id].contains(out)
+            {
                 return None;
             }
             let last = self.reduction(*r, update, Some(j))?;
@@ -151,9 +152,16 @@ impl Emitter<'_, '_> {
         let rows = self.sequence_len(plan.group.rows)?;
         self.loop_test(rows, done);
         let out = plan.group.output.id;
-        self.matrix_span(plan.left, rows, width);
-        self.matrix_span(plan.right, rows, len);
-        self.matrix_span(out, width, len);
+        let mut layout = |input: Input, height, width| {
+            let (base, step) =
+                self.reduction_base(input, zero..height, Some((input.column?, zero..width)))?;
+            Some((base, step?))
+        };
+        let matrices = [
+            layout(plan.left, rows, width)?,
+            layout(plan.right, rows, len)?,
+            layout(plan.group.output, width, len)?,
+        ];
 
         // In an upper triangle, columns 4..7 share rows 1..4, columns
         // 8..11 share rows 1..8, and so on. Never touch the lower triangle.
@@ -187,7 +195,7 @@ impl Emitter<'_, '_> {
             };
             for &(slot, at) in &plan.selectors.0 {
                 if slot == id {
-                    let pos = self.element_index(id, at)?;
+                    let pos = self.sequence_index(id, at)?;
                     let offset = self.b.ins().isub(pos, base);
                     let clear = self
                         .b
@@ -214,7 +222,7 @@ impl Emitter<'_, '_> {
                 let limit = this.b.ins().band_imm_s(count, -4);
                 this.nonempty_range(zero, limit, 4, |this, k| {
                     this.count_one(this.reduction_tiles);
-                    this.dot_tile(&plan, j, k, begin, end)
+                    this.dot_tile(&plan, matrices, j, k, begin, end)
                 })
             })
         })?;
@@ -230,27 +238,25 @@ impl Emitter<'_, '_> {
         })
     }
 
-    fn four_columns(&mut self, id: usize, column: Value, row: Value) -> [Value; 4] {
-        let stride = self.dim(id, offset_of!(Slot, rows));
-        let start = self.b.ins().imul(stride, column);
-        let start = self.b.ins().iadd(start, row);
-        let step = self.b.ins().imul_imm_s(stride, 8);
-        let base = self.element_address(id, start);
-        self.column_bases(base, Some(step))
-    }
-
     fn dot_tile(
         &mut self,
         plan: &Plan,
+        [left, right, output]: [(Value, Value); 3],
         j: Value,
         k: Value,
         begin: Value,
         end: Value,
     ) -> Option<()> {
-        let zero = self.b.ins().iconst(I64, 0);
-        let x = self.four_columns(plan.left, k, zero);
-        let y = self.four_columns(plan.right, j, zero);
-        let out = self.four_columns(plan.group.output.id, j, k);
+        let bytes = self.b.ins().imul_imm_s(k, 8);
+        let dst = self.b.ins().iadd(output.0, bytes);
+        let mut columns = |(base, step), column| {
+            let offset = self.b.ins().imul(step, column);
+            let start = self.b.ins().iadd(base, offset);
+            self.column_bases(start, Some(step))
+        };
+        let x = columns(left, k);
+        let y = columns(right, j);
+        let out = columns((dst, output.1), j);
         let sums: [_; 8] = std::array::from_fn(|idx| {
             self.accumulator(Cells::Pair(out[idx / 2], (idx % 2 * 16) as i32))
         });

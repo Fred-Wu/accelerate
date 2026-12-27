@@ -99,7 +99,7 @@ fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
             initial_reads(x, inputs);
         }
         Expr::Binary(op, a, b) => {
-            if initial_reads(a, inputs) && !matches!(op.as_str(), "&&" | "||") {
+            if initial_reads(a, inputs) && !op.lazy() {
                 initial_reads(b, inputs);
             }
         }

@@ -77,7 +77,9 @@ impl Emitter<'_, '_> {
 
         // Every linear input has the output length.
         let start = if let Some(plan) = self.map_plan(body, access, &recycled) {
-            self.parallel_map = super::parallel::independent(body);
+            if super::parallel::independent(body) {
+                self.map_weight = super::parallel::stream_weight(plan.operations);
+            }
             let one = self.b.ins().iconst(I64, 1);
             self.simd_prefix(plan, len, one, false)?
         } else {

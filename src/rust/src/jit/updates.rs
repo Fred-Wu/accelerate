@@ -4,15 +4,11 @@ mod fixed;
 mod packed;
 mod registers;
 mod triangle;
-
 use super::sequence::Items;
 use super::simd::{self, Input};
 use super::{DOUBLE, Emitter, Expr, I, I64, InstBuilder, LoopIndex, Slot, Stmt, UNBOUND, Value};
-use crate::jit::{
-    dependence::{Effects, Selectors},
-    lanes::Cells,
-};
-use crate::syntax::Sequence;
+use crate::ir::{Effects, Selectors, Sequence, cell, statements};
+use crate::jit::lanes::Cells;
 use std::{mem::offset_of, ops::Range};
 
 use super::hardware::HOST;
@@ -81,20 +77,13 @@ pub(super) struct Update<'a> {
 }
 
 impl Update<'_> {
+    pub(super) fn can_pack(&self) -> bool {
+        self.packed_product().is_some()
+    }
+
     pub(super) fn has_window(&self) -> bool {
         self.repeat.is_some_and(|r| r.window)
     }
-}
-
-pub(super) fn statements(stmt: &Stmt) -> &[Stmt] {
-    match stmt {
-        Stmt::Block(stmts) => stmts,
-        _ => std::slice::from_ref(stmt),
-    }
-}
-
-fn cell(at: &[Expr], i: usize, j: usize) -> bool {
-    matches!(at, [Expr::Scalar(r), Expr::Scalar(c)] if *r == i && *c == j)
 }
 
 struct UpdateShape {
@@ -167,7 +156,7 @@ fn count_limit(seq: &Sequence) -> Option<&Expr> {
 // Estimate from prepared values only. Evaluating a computed bound here
 // would duplicate work and could change R's evaluation order.
 fn prepared_count(seq: &Sequence, slots: &[Slot]) -> Option<u64> {
-    super::range::prepared(count_limit(seq)?, slots)?
+    crate::ir::cost::prepared(count_limit(seq)?, slots)?
         .try_into()
         .ok()
 }
@@ -249,7 +238,7 @@ impl Emitter<'_, '_> {
                 }
         };
         let mut block_rows = true;
-        simd::arithmetic_cost(rhs, &mut |id, at| {
+        crate::ir::arithmetic_cost(rhs, &mut |id, at| {
             block_rows &= id != dst;
             input(id, at)
         })?;
@@ -260,7 +249,7 @@ impl Emitter<'_, '_> {
             if *out != dst || at.len() != 2 || !input(*out, at) {
                 return None;
             }
-            simd::arithmetic_cost(value, &mut |id, at| id == *t || input(id, at))?;
+            crate::ir::arithmetic_cost(value, &mut |id, at| id == *t || input(id, at))?;
             block_rows = false;
         }
         Some((Some(*t), block_rows))
@@ -310,7 +299,7 @@ impl Emitter<'_, '_> {
             let window = !prefix.is_empty() || axes.iter().any(|(_, s)| count_limit(s).is_none());
             if window {
                 for (_, s) in axes {
-                    if !super::jam::fixed_sequence(s, effects)
+                    if !crate::ir::fixed_sequence(s, effects)
                         || matches!(s, Sequence::Elements(_))
                         || matches!(s, Sequence::Seq { by: Some(by), .. } if super::bounds::literal(by) != Some(1))
                     {
@@ -344,7 +333,7 @@ impl Emitter<'_, '_> {
             let moved = k != outer;
             // A relocated outer count must still describe the same
             // rectangle. Only replay invariant, side-effect-free bounds.
-            if moved && (!selectors.0.is_empty() || !super::jam::fixed_sequence(seq, effects)) {
+            if moved && (!selectors.0.is_empty() || !crate::ir::fixed_sequence(seq, effects)) {
                 return None;
             }
             (
@@ -894,7 +883,14 @@ impl Emitter<'_, '_> {
         let packed = if let Some(product) = plan.packed_product() {
             let small = self.b.create_block();
             let done = self.b.create_block();
-            let ok = self.packable(product, rows.clone(), columns.clone(), pass, false);
+            let ok = self.packable(
+                product,
+                rows.clone(),
+                columns.clone(),
+                pass,
+                false,
+                crate::ir::cost::MIN_UPDATE_DEPTH,
+            );
             self.loop_test(ok, small);
             self.packed_update(product, rows.clone(), columns.clone(), pass, false, None);
             self.b.ins().jump(done, &[]);

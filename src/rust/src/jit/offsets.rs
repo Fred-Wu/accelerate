@@ -1,6 +1,7 @@
 //! Reuse validated dynamic offsets along one straight-line execution path.
 //! The table holds Cranelift values during compilation, never R data.
-use super::{Block, Emitter, Expr, InstBuilder, Value, bounds, size_offset};
+use super::{Block, Emitter, Expr, InstBuilder, Value, bounds};
+use crate::ir::Op;
 use crate::{DOUBLE, INTEGER};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +83,7 @@ impl Emitter<'_, '_> {
     // of tests in the current iteration. Do not evaluate the tests again.
     pub(super) fn assume_bounds(&mut self, test: &Expr, truth: bool) {
         let Expr::Binary(op, a, b) = test else { return };
-        if !matches!((truth, op.as_str()), (true, "&&") | (false, "||")) {
+        if !matches!((truth, *op), (true, Op::AndThen) | (false, Op::OrElse)) {
             return;
         }
         for (low, high) in [(a, b), (b, a)] {
@@ -94,19 +95,17 @@ impl Emitter<'_, '_> {
             else {
                 continue;
             };
-            let Some(dimension) = size_offset(name) else {
-                continue;
-            };
+            let dimension = name.offset();
             let positive = matches!(
-                (truth, lo.as_str(), bounds::literal(n)),
-                (true, ">", Some(0))
-                    | (true, ">=", Some(1))
-                    | (false, "<=", Some(0))
-                    | (false, "<", Some(1))
+                (truth, *lo, bounds::literal(n)),
+                (true, Op::Gt, Some(0))
+                    | (true, Op::Ge, Some(1))
+                    | (false, Op::Le, Some(0))
+                    | (false, Op::Lt, Some(1))
             );
             let bounded = matches!(
-                (truth, hi.as_str()),
-                (true, "<=" | "<") | (false, ">" | ">=")
+                (truth, *hi),
+                (true, Op::Le | Op::Lt) | (false, Op::Gt | Op::Ge)
             );
             if id != other || !positive || !bounded {
                 continue;

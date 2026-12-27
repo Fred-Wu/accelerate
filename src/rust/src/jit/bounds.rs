@@ -2,10 +2,9 @@
 //! A conditional access can be valid even if the entire range would not
 //! fit. In that case select the ordinary checked loop before executing it.
 use super::{Emitter, Expr, F, F64, I, I64, InstBuilder, Slot, Stmt, Value};
-use crate::{
-    DOUBLE, INTEGER,
-    syntax::{Sequence, StatArg},
-};
+use crate::{DOUBLE, ir::Sequence, syntax::StatArg};
+#[cfg(test)]
+use crate::{INTEGER, ir::Op};
 use std::mem::offset_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,40 +29,7 @@ pub(super) enum Limits {
     },
 }
 
-pub(super) fn literal(expr: &Expr) -> Option<i64> {
-    match expr {
-        Expr::Literal(n, INTEGER | DOUBLE) if n.abs() <= i32::MAX as f64 && n.fract() == 0.0 => {
-            Some(*n as i64)
-        }
-        _ => None,
-    }
-}
-
-// Match a single addition/subtraction only. Collapsing several operations
-// could mask an intermediate integer overflow.
-pub(super) fn split_shift(expr: &Expr) -> (&Expr, i64) {
-    if let Expr::Binary(op, a, b) = expr {
-        if let Some(n) = literal(b) {
-            match op.as_str() {
-                "+" => return (a, n),
-                "-" => return (a, -n),
-                _ => {}
-            }
-        } else if op == "+"
-            && let Some(n) = literal(a)
-        {
-            return (b, n);
-        }
-    }
-    (expr, 0)
-}
-
-pub(super) fn shifted(expr: &Expr) -> Option<(usize, i64)> {
-    let (Expr::Scalar(i), shift) = split_shift(expr) else {
-        return None;
-    };
-    Some((*i, shift))
-}
+pub(super) use crate::ir::{literal, shifted, split_shift};
 
 impl Emitter<'_, '_> {
     pub(super) fn matrix_span(&mut self, id: usize, rows: Value, cols: Value) {
@@ -284,7 +250,7 @@ impl Scan<'_> {
             Expr::Element(id, indices) => self.subscripts(*id, indices),
             Expr::Unary(_, arg) => self.expression(arg),
             Expr::Binary(op, a, b) => {
-                if matches!(op.as_str(), "&&" | "||") {
+                if op.lazy() {
                     self.optional = true;
                 }
                 self.expression(a);
@@ -341,16 +307,20 @@ mod tests {
 
     #[test]
     fn conditional_matrix_shifts_keep_separate_bounds() {
-        let at = |op: &str| {
+        let at = |op: Op| {
             Expr::Binary(
-                op.into(),
+                op,
                 Box::new(Expr::Scalar(1)),
                 Box::new(Expr::Literal(1., INTEGER)),
             )
         };
         let stmt = Stmt::If(
             Expr::Scalar(2),
-            Box::new(Stmt::Set(0, vec![at("-"), at("+")], Expr::Scalar(3))),
+            Box::new(Stmt::Set(
+                0,
+                vec![at(Op::Sub), at(Op::Add)],
+                Expr::Scalar(3),
+            )),
             None,
         );
         let mut checks = Vec::new();
@@ -390,7 +360,7 @@ mod tests {
         let y = 3;
         let row = || Expr::Element(rows, vec![Expr::Scalar(k)]);
         let rhs = Expr::Binary(
-            "+".into(),
+            Op::Add,
             Box::new(Expr::Element(y, vec![row()])),
             Box::new(Expr::Element(values, vec![Expr::Scalar(k)])),
         );

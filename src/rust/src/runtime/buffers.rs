@@ -5,8 +5,8 @@ use super::{
     DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, UNBOUND, VALUE, binding, ffi,
     literal, peek, value,
 };
-use crate::shape::Access;
-use crate::syntax::Stmt;
+use crate::ir::Stmt;
+use crate::ir::shape::Access;
 use crate::{DOUBLE, INTEGER, LOGICAL};
 use extendr_api::prelude::*;
 use extendr_ffi::SEXPTYPE;

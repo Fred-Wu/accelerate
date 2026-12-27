@@ -31,6 +31,15 @@ verify("Rcpp", packageVersion("Rcpp"), rcpp_min)
 verify("rustc", strsplit(rust[1], " ")[[1]][2], rust_min)
 verify("cargo", strsplit(cargo[1], " ")[[1]][2], rust_min)
 
+# Both Cargo commands must share dependency fingerprints after rextendr
+# regenerates the templates.
+for (template in c("src/Makevars.in", "src/Makevars.win.in")) {
+    commands <- grep('RUSTFLAGS="[^"]*" cargo (build|run) ', readLines(template), value = TRUE)
+    flags <- sub('.*RUSTFLAGS="([^"]*)".*', '\\1', commands)
+    if (length(flags) != 2L || flags[1L] != flags[2L])
+        stop("Expected matching Rust flags for the library and wrapper generator in ", template)
+}
+
 # The generated Makevars uses both files for offline builds. Standalone
 # Cargo tests use a separate target outside the source tree.
 stopifnot(file.exists("src/rust/vendor.tar.xz"), file.exists("src/rust/vendor-config.toml"))

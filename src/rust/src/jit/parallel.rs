@@ -1,7 +1,7 @@
 //! Bounded, synchronous jobs on already validated numerical storage.
 //! Only R's calling thread checks options, handles conditions or polls R.
-use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt, dependence::Effects};
-use crate::syntax::Sequence;
+use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt};
+use crate::ir::{Effects, Op, Sequence};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     ops::Range,
@@ -101,8 +101,33 @@ impl Drop for Workers {
     }
 }
 
-fn partitions(len: usize, threads: usize, cost: usize) -> usize {
-    threads.min(len).min(cost / (1 << 19)).max(1)
+// Charge a streaming loop for reading and writing a chunk of elements.
+// Matrix jobs supply the equivalent cost from their own tile shape.
+const STREAM_GRAIN: usize = 1 << 19;
+
+pub(super) fn stream_weight(ops: usize) -> usize {
+    // Four cheap operations can share the cost of streaming one element.
+    // Cap the weight so small, expensive expressions still run locally.
+    ops.div_ceil(4).clamp(1, 4)
+}
+
+pub(super) fn partitions(len: usize, threads: usize) -> usize {
+    threads.min(len / STREAM_GRAIN).max(1)
+}
+
+fn jobs(len: usize, threads: usize, cost: usize) -> usize {
+    partitions(cost, threads).min(len).max(1)
+}
+
+pub(super) fn panel_cost(cells: usize, depth: usize, dependent: bool, output: bool) -> usize {
+    // A band reuses the workers for successive pivots. An independent
+    // dense product needs enough work to cover startup. Shallow products
+    // spend most of their time on the destination and final arithmetic.
+    if dependent {
+        cells * depth
+    } else {
+        (cells * depth / 4).max(if output { cells * 4 } else { cells * 2 })
+    }
 }
 
 impl Workers {
@@ -113,7 +138,7 @@ impl Workers {
         cost: usize,
         job: impl Fn(Range<usize>) -> Option<u64> + Copy + Send + 'static,
     ) -> (Option<u64>, usize) {
-        let n = partitions(range.len(), threads, cost);
+        let n = jobs(range.len(), threads, cost);
         if n == 1 {
             return (job(range), 0);
         }
@@ -151,7 +176,7 @@ pub(super) fn split(
     cost: usize,
     job: impl Fn(usize, Range<usize>) -> bool + Sync,
 ) -> (bool, usize) {
-    let n = partitions(range.len(), threads, cost);
+    let n = jobs(range.len(), threads, cost);
     if n < 2 {
         return (job(0, range), 0);
     }
@@ -180,28 +205,7 @@ pub(super) fn split(
     })
 }
 
-fn pure(x: &Expr) -> bool {
-    worker_expr(x, false)
-}
-
-// Inspect the whole expression, including selectors and scalar tails.
-// In particular is.nan(double) calls R_IsNaN on the R thread.
-fn worker_expr(x: &Expr, indexed: bool) -> bool {
-    let allowed = |x| worker_expr(x, indexed);
-    match x {
-        Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
-        Expr::Unary(op, x) => {
-            matches!(
-                op.as_str(),
-                "+" | "-" | "!" | "abs" | "is.na" | "is.finite" | "is.infinite"
-            ) && allowed(x)
-        }
-        Expr::Binary(op, a, b) => !matches!(op.as_str(), "&&" | "||") && allowed(a) && allowed(b),
-        Expr::Call(target, args) => super::simd::square(target, args).is_some_and(allowed),
-        Expr::Element(_, at) => indexed && at.iter().all(pure),
-        _ => false,
-    }
-}
+use crate::ir::{pure, worker_expr};
 
 // Only arithmetic and dimension reads can run in a worker. A scalar tail
 // may call R even when a packed version of the expression exists.
@@ -220,6 +224,7 @@ pub(super) struct Indexed {
     counter: usize,
     sequence: Sequence,
     sum: Option<usize>,
+    pub weight: usize,
 }
 
 impl Indexed {
@@ -227,7 +232,7 @@ impl Indexed {
         let Stmt::For(counter, sequence, body) = stmt else {
             return None;
         };
-        let statements = super::updates::statements(body);
+        let statements = crate::ir::statements(body);
         // Only relaxed sums can be partitioned. Each job reads the accumulator
         // as the running sum, including in all bounds and subscripts.
         if mode == Arithmetic::Relaxed
@@ -237,19 +242,18 @@ impl Indexed {
             && id != counter
         {
             let effects = Effects::inspect(statements);
-            let ("+" | "-", term) = super::arithmetic::accumulator_term(rhs, *id)? else {
+            let (Op::Add | Op::Sub, term) = crate::ir::accumulator_term(rhs, *id)? else {
                 return None;
             };
-            if !super::jam::fixed_sequence(sequence, effects)
-                || !super::simd::unchanged(term, effects)
-                || !worker_expr(term, true)
-            {
+            let work = crate::ir::invariant_cost(term, effects)?;
+            if !crate::ir::fixed_sequence(sequence, effects) || !worker_expr(term, true) {
                 return None;
             }
             return Some(Self {
                 counter: *counter,
                 sequence: sequence.clone(),
                 sum: Some(*id),
+                weight: stream_weight(work + 1),
             });
         }
         if matches!(sequence, Sequence::Elements(_)) {
@@ -275,7 +279,7 @@ impl Indexed {
             if !access(*id, at) {
                 return None;
             }
-            work += super::simd::arithmetic(rhs, Some(&mut 0), &mut |src, at| {
+            work += crate::ir::arithmetic(rhs, Some(&mut 0), &mut |src, at| {
                 at.is_empty() || access(src, at)
             })?;
             if !worker_expr(rhs, true) {
@@ -286,6 +290,7 @@ impl Indexed {
             counter: *counter,
             sequence: sequence.clone(),
             sum: None,
+            weight: stream_weight(work),
         })
     }
 
@@ -296,7 +301,7 @@ impl Indexed {
         // Split by sequence position. Positive integral endpoints and an
         // integral stride give distinct subscripts in either direction.
         // prepared only reads literals, signs, slots and dimensions.
-        let value = |x| super::range::prepared(x, slots);
+        let value = |x| crate::ir::cost::prepared(x, slots);
         let n = match &self.sequence {
             Sequence::Count(x) => value(x)?,
             Sequence::Range(from, to) | Sequence::Seq { from, to, .. } => {
@@ -330,7 +335,13 @@ impl Run {
         }
     }
 
-    pub(super) fn chunks(&mut self, entry: Entry, indexed: Option<&Indexed>, slots_len: usize) {
+    pub(super) fn chunks(
+        &mut self,
+        entry: Entry,
+        indexed: Option<&Indexed>,
+        slots_len: usize,
+        weight: usize,
+    ) {
         let counter = indexed.map(|plan| plan.counter);
         let sum = indexed.and_then(|plan| plan.sum);
         let slots = self.slots as usize;
@@ -353,7 +364,7 @@ impl Run {
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
-                end - start,
+                (end - start) * weight,
                 |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
@@ -426,6 +437,17 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_account_for_compute_and_store_work() {
+        let threads = |cells, k, output| partitions(panel_cost(cells, k, false, output), 8);
+        assert_eq!(threads(128 * 128, 128, false), 1);
+        assert_eq!(threads(512 * 512, 3, true), 2);
+        assert_eq!(threads(512 * 512, 512, false), 8);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(1), 4), 1);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(6), 4), 2);
+        assert_eq!(partitions(STREAM_GRAIN * stream_weight(20), 2), 2);
+    }
 
     #[test]
     fn panels_reuse_workers_and_drain_failures() {

@@ -8,50 +8,7 @@ mod scalar;
 pub use parse_stats::{StatArg, StatCall};
 pub use scalar::{Scalar, parse_scalar};
 
-#[derive(Clone)]
-pub enum Expr {
-    Literal(f64, i32),
-    Scalar(usize),
-    Element(usize, Vec<Expr>),
-    Size(String, usize),
-    Call(Box<functions::Target>, Vec<Expr>),
-    Stat(Box<StatCall>),
-    Helper(usize, Vec<Expr>),
-    Unary(String, Box<Expr>),
-    Binary(String, Box<Expr>, Box<Expr>),
-}
-
-#[derive(Clone)]
-pub enum Sequence {
-    Count(Expr),
-    Elements(usize),
-    Range(Expr, Expr),
-    Seq {
-        from: Expr,
-        to: Expr,
-        by: Option<Expr>,
-        seq_int: bool,
-        order: [usize; 3],
-    },
-}
-
-impl Sequence {
-    pub(crate) fn can_be_empty(&self) -> bool {
-        matches!(self, Self::Count(_) | Self::Elements(_))
-    }
-}
-
-#[derive(Clone)]
-pub enum Stmt {
-    Block(Vec<Stmt>),
-    Output(Expr),
-    Set(usize, Vec<Expr>, Expr),
-    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
-    For(usize, Sequence, Box<Stmt>),
-    While(Option<Expr>, Box<Stmt>),
-    Break,
-    Next,
-}
+use crate::ir::{Dimension, Expr, Op, Sequence, Stmt};
 
 pub struct Program {
     pub body: Stmt,
@@ -152,7 +109,7 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         for (tag, arg) in call {
             self.nodes += 1;
-            if self.nodes > 512 || !tag.is_empty() {
+            if self.nodes > crate::ir::MAX_NODES || !tag.is_empty() {
                 return None;
             }
             args.push(arg);
@@ -170,7 +127,7 @@ impl<'a> Parser<'a> {
             self.operator(head);
             let args = functions::match_arguments(x, &["from", "to", "by"], false)?;
             self.nodes += args.iter().flatten().count();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
             let mut order: [usize; 3] = functions::source_order(&args).try_into().ok()?;
@@ -197,7 +154,7 @@ impl<'a> Parser<'a> {
         let depth = depth + 1;
         Some(match (op.as_str(), args.as_slice()) {
             ("seq_along", [arg]) => {
-                Sequence::Count(Expr::Size("length".into(), self.var(arg, VECTOR)?))
+                Sequence::Count(Expr::Size(Dimension::Length, self.var(arg, VECTOR)?))
             }
             ("seq_len", [n]) => Sequence::Count(self.expr(n, depth)?),
             (":", [from, to]) => Sequence::Range(self.expr(from, depth)?, self.expr(to, depth)?),
@@ -265,7 +222,7 @@ impl<'a> Parser<'a> {
             let magnitude = matches!(function.binding, functions::Binding::Base)
                 && function.name.as_str() == "abs";
             self.nodes += args.len();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
             if function.qualified {
@@ -303,16 +260,16 @@ impl<'a> Parser<'a> {
             // Keep the usual operator and argument checks. Only the base
             // primitive can use the same sign-bit operation as SIMD.
             if magnitude && args.len() == 1 {
-                return Some(Expr::Unary("abs".into(), Box::new(args.pop()?)));
+                return Some(Expr::Unary(Op::Abs, Box::new(args.pop()?)));
             }
             return Some(Expr::Call(Box::new(function.target), args));
         }
         if let Some((name, qualified, args)) = functions::intrinsic(x) {
             self.nodes += args.len();
-            if depth > 64 || self.nodes > 512 {
+            if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
             }
-            let op = name.as_str().to_owned();
+            let op = Op::parse(name.as_str())?;
             self.operator(if qualified {
                 Symbol::from_string("::")
             } else {
@@ -347,15 +304,24 @@ impl<'a> Parser<'a> {
                     self.measured |= 1 << id;
                     id
                 };
-                Expr::Size(op, id)
+                Expr::Size(
+                    match op.as_str() {
+                        "length" => Dimension::Length,
+                        "nrow" => Dimension::Rows,
+                        _ => Dimension::Columns,
+                    },
+                    id,
+                )
             }
-            ("+" | "-" | "!", [arg]) => Expr::Unary(op, Box::new(self.expr(arg, depth)?)),
+            ("+" | "-" | "!", [arg]) => {
+                Expr::Unary(Op::parse(&op)?, Box::new(self.expr(arg, depth)?))
+            }
             (
                 "+" | "-" | "*" | "/" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "&&"
                 | "||",
                 [a, b],
             ) => Expr::Binary(
-                op,
+                Op::parse(&op)?,
                 Box::new(self.expr(a, depth)?),
                 Box::new(self.expr(b, depth)?),
             ),
@@ -384,11 +350,17 @@ impl<'a> Parser<'a> {
         let (op, args) = self.call(x, depth)?;
         let depth = depth + 1;
         Some(match (op.as_str(), args.as_slice()) {
-            ("{", _) => Stmt::Block(
-                args.iter()
-                    .map(|arg| self.statement(arg, depth))
-                    .collect::<Option<_>>()?,
-            ),
+            ("{", _) => {
+                // Nested braces share one R scope and statement order.
+                let mut body = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.statement(&arg, depth)? {
+                        Stmt::Block(items) => body.extend(items),
+                        item => body.push(item),
+                    }
+                }
+                Stmt::Block(body)
+            }
             ("<-" | "=", [lhs, rhs]) => {
                 let (id, indices) = if lhs.is_symbol() {
                     (self.var(lhs, SCALAR | WRITE)?, Vec::new())
@@ -487,18 +459,13 @@ pub fn parse(x: &Robj, registry: &Environment, allow_helper: bool) -> Option<Pro
         Sequence::Count(bound) | Sequence::Range(Expr::Literal(1.0, _), bound),
         statements,
     ) = &body
-        && (matches!(bound, Expr::Size(op, _) if op == "length")
-            || matches!(bound, Expr::Scalar(_)))
+        && (matches!(bound, Expr::Size(Dimension::Length, _)) || matches!(bound, Expr::Scalar(_)))
         && !parser
             .ops
             .iter()
             .any(|op| matches!(op.as_str(), "break" | "next"))
     {
-        let statements = match statements.as_ref() {
-            Stmt::Block(stmts) => stmts.as_slice(),
-            stmt => std::slice::from_ref(stmt),
-        };
-        for stmt in statements {
+        for stmt in crate::ir::statements(statements) {
             if let Stmt::Set(id, indices, _) = stmt
                 && matches!(indices.as_slice(), [Expr::Scalar(i)] if i == index)
                 && parser.roles[*id] & READ_ELEMENTS == 0

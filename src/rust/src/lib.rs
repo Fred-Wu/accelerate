@@ -1,9 +1,10 @@
 mod closure;
 mod functions;
+mod ir;
 mod jit;
 mod native_registry;
 mod runtime;
-mod shape;
+use ir::shape;
 mod syntax;
 
 use extendr_api::prelude::*;
@@ -437,8 +438,7 @@ fn seek(ptr: Robj, frame: Environment, start: i32, end: i32) -> Robj {
         return start.into();
     };
     let program = &plan.program;
-    let syntax::Stmt::For(index, syntax::Sequence::Count(syntax::Expr::Size(_, input)), _) =
-        &program.body
+    let ir::Stmt::For(index, ir::Sequence::Count(ir::Expr::Size(_, input)), _) = &program.body
     else {
         return start.into();
     };

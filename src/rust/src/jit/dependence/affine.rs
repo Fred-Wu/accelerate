@@ -2,10 +2,8 @@
 //! factor. Check both endpoints of each intermediate expression so integer
 //! overflow or rounding cannot invalidate the linear progression.
 use super::{Block, Effects, Emitter, Expr, I, I64, InstBuilder, Slot, Value};
-use crate::{
-    DOUBLE, INTEGER,
-    jit::{bounds, size_offset},
-};
+use crate::ir::Op;
+use crate::{DOUBLE, INTEGER, jit::bounds};
 use std::mem::offset_of;
 
 // Terms name immutable expressions, including the definition visible at
@@ -141,20 +139,18 @@ impl Terms {
                 }
                 Axis::Element(*id, location)
             }
-            Expr::Size(op, id) if e.locals[*id].buffer.is_some() => {
-                Axis::Size(*id, size_offset(op)?)
-            }
+            Expr::Size(op, id) if e.locals[*id].buffer.is_some() => Axis::Size(*id, op.offset()),
             Expr::Literal(..) => Axis::Constant(bounds::literal(x)?),
-            Expr::Unary(op, x) if op == "+" => return self.parse(e, x),
-            Expr::Unary(op, x) if op == "-" => {
+            Expr::Unary(op, x) if *op == Op::Add => return self.parse(e, x),
+            Expr::Unary(op, x) if *op == Op::Sub => {
                 Axis::Sub(self.intern(Axis::Constant(0)), self.parse(e, x)?)
             }
             Expr::Binary(op, x, y) => {
                 let (a, b) = (self.parse(e, x)?, self.parse(e, y)?);
-                match op.as_str() {
-                    "+" => Axis::Add(a, b),
-                    "-" => Axis::Sub(a, b),
-                    "*" if a.fixed || b.fixed => Axis::Mul(a, b),
+                match *op {
+                    Op::Add => Axis::Add(a, b),
+                    Op::Sub => Axis::Sub(a, b),
+                    Op::Mul if a.fixed || b.fixed => Axis::Mul(a, b),
                     _ => return None,
                 }
             }

@@ -2,8 +2,9 @@
 //! beats the incumbent, then visit winning groups in source order.
 use super::super::{
     DOUBLE, Emitter, Expr, F, I, I64, INTEGER, InstBuilder, Number, Slot, Stmt, Value,
-    lanes::Cells, sequence::Items, updates::statements, variable,
+    lanes::Cells, sequence::Items, variable,
 };
+use crate::ir::{Op, statements};
 use std::mem::offset_of;
 
 pub(in crate::jit) struct Extremum<'a> {
@@ -36,14 +37,14 @@ impl Emitter<'_, '_> {
         if *best == id || !at.is_empty() {
             return None;
         }
-        let gt = match op.as_str() {
-            ">" | ">=" => true,
-            "<" | "<=" => false,
+        let gt = match *op {
+            Op::Gt | Op::Ge => true,
+            Op::Lt | Op::Le => false,
             _ => return None,
         };
         for (candidate, incumbent, greater) in [(a, b, gt), (b, a, !gt)] {
             let (x, magnitude) = match candidate.as_ref() {
-                Expr::Unary(op, x) if op == "abs" => (x, true),
+                Expr::Unary(op, x) if *op == Op::Abs => (x, true),
                 _ => (candidate, false),
             };
             let (source, left) = match (x.as_ref(), elements) {
@@ -66,7 +67,7 @@ impl Emitter<'_, '_> {
             let indexed = elements.is_none() && matches!(rhs, Expr::Scalar(i) if *i == id);
             if indexed {
                 let other = match incumbent.as_ref() {
-                    Expr::Unary(op, y) if magnitude && op == "abs" => y.as_ref(),
+                    Expr::Unary(op, y) if magnitude && *op == Op::Abs => y.as_ref(),
                     y if !magnitude => y,
                     _ => continue,
                 };
@@ -78,19 +79,19 @@ impl Emitter<'_, '_> {
                     || source != *t
                     || left.len() != right.len()
                     || !matches!(right[axis], Expr::Scalar(j) if j == *best)
-                    || fixed.is_some_and(|(i, x)| !super::ordered::same_index(x, &right[i]))
+                    || fixed.is_some_and(|(i, x)| !crate::ir::same_index(x, &right[i]))
                 {
                     continue;
                 }
             } else if self.locals[*best].kind == super::super::UNBOUND
                 || !matches!(incumbent.as_ref(), Expr::Scalar(t) if t == best)
-                || !super::ordered::same_index(candidate, rhs)
+                || !crate::ir::same_index(candidate, rhs)
             {
                 continue;
             }
             // Strict comparisons keep the first tie. Inclusive ones
             // keep the last, including the sign of a zero value.
-            let (better, reject) = match (greater, op.ends_with('=')) {
+            let (better, reject) = match (greater, matches!(op, Op::Ge | Op::Le)) {
                 (true, false) => (F::GreaterThan, F::LessThanOrEqual),
                 (true, true) => (F::GreaterThanOrEqual, F::LessThan),
                 (false, false) => (F::LessThan, F::GreaterThanOrEqual),
