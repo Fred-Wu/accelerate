@@ -20,7 +20,7 @@ pub(in crate::jit) struct Nest<'a> {
     integer_singleton: bool,
     acc: Option<usize>,
     pub(super) update: Option<(usize, &'a Sequence, &'a [Expr])>,
-    prefix: &'a [Stmt],
+    prefix: [&'a [Stmt]; 2],
     active: Option<Expr>,
     output: Option<crate::ir::Output<'a>>,
 }
@@ -69,6 +69,8 @@ impl Emitter<'_, '_> {
             .with_counter(outer)
             .with_counter(*mid);
         let guard_before_prefix = active.is_some();
+        let mut before_guard = 0;
+        let mut inside = false;
         let (last, end, mut expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
             crate::ir::Reduction::read_with(
                 region,
@@ -79,6 +81,7 @@ impl Emitter<'_, '_> {
             if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
                 return None;
             }
+            inside = !guard_before_prefix && active.is_some();
             let store = r.store(&[outer, *mid])?;
             (
                 r.counter,
@@ -88,24 +91,28 @@ impl Emitter<'_, '_> {
                 store.at,
                 Some((r.acc, r.seed)),
                 store.mirror,
-                &[][..],
+                [&[][..]; 2],
                 store.output,
             )
         } else {
             // A pass predicate can surround the loop or just the store.
             // Keep its position relative to any saved factors.
             let (tail, prefix) = region.split_last()?;
-            let mut unguard = |stmt: &'a Stmt| match crate::ir::single(stmt) {
+            let mut unguard = |stmt: &'a Stmt, saved, inner| match crate::ir::single(stmt) {
                 Stmt::If(test, yes, None) if active.is_none() => {
                     active = Some(test.clone());
+                    before_guard = saved;
+                    inside = inner;
                     crate::ir::single(yes)
                 }
                 stmt => stmt,
             };
-            let Stmt::For(last, end, inner) = unguard(tail) else {
+            let Stmt::For(last, end, inner) = unguard(tail, prefix.len(), false) else {
                 return None;
             };
-            let Stmt::Set(dst, at, expr) = unguard(inner) else {
+            let inner = unguard(inner, prefix.len(), true);
+            let (store, local) = statements(inner).split_last()?;
+            let Stmt::Set(dst, at, expr) = unguard(store, prefix.len() + local.len(), true) else {
                 return None;
             };
             (
@@ -116,7 +123,7 @@ impl Emitter<'_, '_> {
                 at.as_slice(),
                 None,
                 false,
-                prefix,
+                [prefix, local],
                 None,
             )
         };
@@ -134,11 +141,8 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        // A saved factor can depend only on the two outer counters. Its
-        // final assignment can be replayed after proving disjointness.
-        if prefix.len() > 2 {
-            return None;
-        }
+        // A saved factor may use only counters in scope at its original
+        // assignment. Replay the final assignments in that same order.
         let factor_value = |value: &'a Expr| {
             if let Expr::Element(id, ..) = value {
                 Some((value, self.locals[*id].kind))
@@ -150,10 +154,11 @@ impl Emitter<'_, '_> {
             }
         };
         let mut saved = Vec::new();
-        for stmt in prefix {
+        for (index, stmt) in prefix.into_iter().flatten().enumerate() {
             let Stmt::Set(t, target, rhs) = stmt else {
                 return None;
             };
+            let inner = index >= prefix[0].len();
             let (value, kind) = factor_value(rhs)?;
             let Expr::Element(id, at) = value else {
                 return None;
@@ -164,7 +169,9 @@ impl Emitter<'_, '_> {
                 || saved.iter().any(|(s, _)| s == t)
                 || (self.locals[*t].kind != UNBOUND && self.locals[*t].kind != kind)
                 || !at.iter().all(|index| {
-                    shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
+                    shifted(index).is_some_and(|(axis, _)| {
+                        [outer, *mid].contains(&axis) || (inner && axis == last)
+                    })
                 })
             {
                 return None;
@@ -172,14 +179,16 @@ impl Emitter<'_, '_> {
             saved.push((*t, rhs));
         }
         if let Some(test) = &mut active {
-            if !guard_before_prefix {
-                forward_factors(test, &saved, &mut 0);
-            }
-            if !writes
-                .without_counter(outer)
-                .without_counter(*mid)
-                .invariant(test)
-            {
+            forward_factors(test, &saved[..before_guard], &mut 0);
+            let stable = writes.without_counter(outer).without_counter(*mid);
+            let stable = if inside {
+                stable.without_counter(last)
+            } else {
+                stable
+            };
+            // Scanning all three axes would duplicate the full traversal.
+            let reads = test.bindings();
+            if !stable.invariant(test) || loops.iter().all(|(id, _)| reads & (1 << id) != 0) {
                 return None;
             }
         }
@@ -463,45 +472,62 @@ impl Emitter<'_, '_> {
             // The original guard may skip a read or preserve a previous
             // temporary. Prove every pass active before requiring any
             // conditionally accessed span, including the destination.
-            let [axis, middle, _] = order;
-            let a = axes[axis].0;
-            let b = axes[middle].0;
-            self.for_range(starts[axis], ends[axis], 1, |this, pos| {
-                let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
-                this.locals[a].index = Some(crate::jit::LoopIndex {
-                    one_based,
-                    bound: None,
-                });
-                // The envelope is rectangular only for scheduling. When
-                // both output axes enclose the predicate, its iteration
-                // space ends (or starts) at the original diagonal.
-                let (from, to) = if tri && axis != 2 && middle != 2 {
-                    if (product.flags & UPPER != 0) == (middle == 0) {
-                        (starts[middle], this.b.ins().iadd_imm_s(pos, 1))
-                    } else {
-                        (pos, ends[middle])
-                    }
-                } else {
-                    (starts[middle], ends[middle])
-                };
-                this.for_range(from, to, 1, |this, p| {
-                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[middle]);
-                    this.locals[b].index = Some(crate::jit::LoopIndex {
+            let check = |this: &mut Self| {
+                // Only condition failures can resume the original traversal.
+                // Header polls still return interrupts to the caller.
+                let bail = std::mem::replace(&mut this.bail, ordinary);
+                let flag = this.condition(&test)?;
+                this.bail = bail;
+                this.loop_test(flag, ordinary);
+                Some(())
+            };
+            let reads = test.bindings();
+            let mut scan = order
+                .into_iter()
+                .filter(|&axis| reads & (1 << axes[axis].0) != 0);
+            if let Some(axis) = scan.next() {
+                let a = axes[axis].0;
+                let second = scan.next();
+                self.for_range(starts[axis], ends[axis], 1, |this, pos| {
+                    let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
+                    this.locals[a].index = Some(crate::jit::LoopIndex {
                         one_based,
                         bound: None,
                     });
-                    // A failed predicate reverts to the original traversal.
-                    // Interrupt polls at either loop header must still exit.
-                    let bail = std::mem::replace(&mut this.bail, ordinary);
-                    let flag = this.condition(&test)?;
-                    this.bail = bail;
-                    this.loop_test(flag, ordinary);
-                    this.locals[b].index = None;
+                    let Some(middle) = second else {
+                        check(this)?;
+                        this.locals[a].index = None;
+                        return Some(());
+                    };
+                    let b = axes[middle].0;
+                    // The envelope is rectangular only for scheduling. When
+                    // both output axes enclose the predicate, its iteration
+                    // space ends (or starts) at the original diagonal.
+                    let (from, to) = if tri && axis != 2 && middle != 2 {
+                        if (product.flags & UPPER != 0) == (middle == 0) {
+                            (starts[middle], this.b.ins().iadd_imm_s(pos, 1))
+                        } else {
+                            (pos, ends[middle])
+                        }
+                    } else {
+                        (starts[middle], ends[middle])
+                    };
+                    this.for_range(from, to, 1, |this, p| {
+                        let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[middle]);
+                        this.locals[b].index = Some(crate::jit::LoopIndex {
+                            one_based,
+                            bound: None,
+                        });
+                        check(this)?;
+                        this.locals[b].index = None;
+                        Some(())
+                    })?;
+                    this.locals[a].index = None;
                     Some(())
                 })?;
-                this.locals[a].index = None;
-                Some(())
-            })?;
+            } else {
+                check(self)?;
+            }
         }
         self.matrix_span(product.dst, bottom, right);
         let mut origins = [zero; 2];
@@ -601,7 +627,9 @@ impl Emitter<'_, '_> {
             let counter = self.b.ins().iadd_imm_s(size, -offset);
             self.assign_integer(id, counter)?;
         }
-        self.block(prefix, None)?;
+        for defs in prefix {
+            self.block(defs, None)?;
+        }
         if let Some([_, bindings]) = product.output {
             for (id, kind) in saved {
                 let value =

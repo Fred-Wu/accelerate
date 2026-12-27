@@ -175,6 +175,35 @@ local({
         check(mixed,gi,a,real,ints,pack=FALSE)
     }
     options(accelerate.numeric.mode="strict")
+    # Visit the axes read by the predicate, including the depth axis.
+    # A skipped last term must still leave the correct saved bindings.
+    masked_dot <- function(a,x,y,m) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) if (m[k]!=0) s <- s+x[i,k]*y[k,j]
+            a[i,j] <- s
+        }
+        list(a,i,j,k,s)
+    }
+    local_factor <- function(a,x,y,m) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            u <- y[k,j]
+            for (i in seq_len(nrow(x))) {
+                v <- 2*x[i,k]
+                if (m[i,k]!=0) a[i,j] <- a[i,j]+v*u
+            }
+        }
+        list(a,i,j,k,v,u)
+    }
+    for (f in list(masked_dot,local_factor)) {
+        g <- accelerate(f)
+        m <- if (identical(f,masked_dot)) rep(1,ncol(x)) else matrix(1,n,ncol(x))
+        check(f,g,a,x,y,m)
+        m[length(m)] <- 0
+        check(f,g,a,x,y,m,pack=FALSE)
+        m[length(m)] <- 1
+        check(f,g,a,x,y,m)
+    }
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
