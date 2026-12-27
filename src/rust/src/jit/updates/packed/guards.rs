@@ -417,20 +417,39 @@ impl Predicates {
                 }
             }
         }
-        // A saved predicate input can be a direct load, an alias or a
-        // computed condition. Remove only definitions consumed solely by
-        // the scan. Work backwards so chains retain their original values.
+        // A group of predicate aliases can refer to earlier values of
+        // each other. Keep every binding needed by the arithmetic, then
+        // propagate that requirement to its dependencies until stable.
+        let mut removable = self.inputs & defined & !(self.saved_mask | blocked);
+        let selected = |s: &Stmt, mask: u64| matches!(s, Stmt::Set(id, at, _) if at.is_empty() && mask & (1 << id) != 0);
+        loop {
+            let before = removable;
+            for stmt in &mut *body {
+                if !selected(stmt, removable) && forward(stmt, &[], removable).is_none() {
+                    let mut bits = removable;
+                    while bits != 0 {
+                        let bit = 1u64 << bits.trailing_zeros();
+                        if forward(stmt, &[], bit).is_none() {
+                            removable &= !bit;
+                        }
+                        bits &= !bit;
+                    }
+                }
+            }
+            if removable == 0 {
+                return Some(());
+            }
+            if before == removable {
+                break;
+            }
+        }
+        body.retain(|s| !selected(s, removable));
         for (id, value) in candidates.into_iter().rev() {
             let bit = 1 << id;
-            let defines = |s: &Stmt| matches!(s, Stmt::Set(t, at, _) if *t == id && at.is_empty());
-            if self.inputs & !(self.saved_mask | blocked) & bit != 0
-                && body
-                    .iter_mut()
-                    .all(|s| defines(s) || forward(s, &[], bit).is_some())
-            {
+            if removable & bit != 0 {
                 self.saved_mask |= bit;
                 self.saved.push(Stmt::Set(id, Vec::new(), value));
-                body.retain(|s| !defines(s));
+                removable &= !bit;
             }
         }
         Some(())

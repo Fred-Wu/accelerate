@@ -390,6 +390,31 @@ local({
         check(f,gm,a,x,y,replace(m,length(m),0),TRUE,pack=FALSE)
         check(f,gm,a,x,y,m,TRUE)
     }
+    # The second definition of b depends on the first through ok.
+    # Both flags remain observable when a cached call changes branch.
+    for (dot in c(FALSE,TRUE)) {
+        contraction <- if (dot) quote({
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s+x[i,k]*y[k,j]
+            a[i,j] <- s
+        }) else quote(for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*y[k,j])
+        f <- eval(bquote(function(a,x,y,m,flag) {
+            for (j in seq_len(ncol(a))) for (p in seq_len(.(if (dot) quote(nrow(a)) else quote(ncol(x))))) {
+                b <- m[p] > 0
+                ok <- b
+                b <- ok && flag
+                if (b) .(contraction)
+            }
+            list(a,ok,b)
+        }))
+        body(f) <- do.call(substitute, list(body(f), list(p=if (dot) quote(i) else quote(k))))
+        gm <- accelerate(f)
+        m <- rep(1,if (dot) nrow(a) else ncol(x))
+        check(f,gm,a,x,y,m,TRUE)
+        check(f,gm,a,x,y,m,FALSE,pack=FALSE)
+        check(f,gm,a,x,y,replace(m,length(m),0),TRUE,pack=FALSE)
+        check(f,gm,a,x,y,m,TRUE)
+    }
     # A true left operand can skip the comparison in a disjunction,
     # but the original saved assignment still has to check every read.
     skipped <- function(a,x,y,z,flag) {
