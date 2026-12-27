@@ -3,6 +3,7 @@
 use super::products::Nest;
 use super::transform::Transform;
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
+use crate::LOGICAL;
 use crate::ir::{Effects, Op, Sequence, forward_saved, same_cell, same_index, single, statements};
 use crate::jit::{INTEGER, UNBOUND};
 
@@ -246,10 +247,10 @@ fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
     Some(n)
 }
 
-// A middle loop can assign the innermost endpoints alongside its
-// factors or reduction seed. Move only definitions used as endpoints,
-// and check the whole nest for any remaining use or conflicting store.
-fn middle_bounds(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<Vec<Stmt>> {
+// Keep the reduction seed beside its loop. Other stable scalars can
+// supply endpoints, coefficients and the final store. Check the whole
+// nest for uses before their definition and conflicting stores.
+fn middle_scalars(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<Vec<Stmt>> {
     let mut defs = Vec::new();
     let Some(Stmt::For(mid, _, inner)) = body.last_mut() else {
         return Some(defs);
@@ -266,23 +267,33 @@ fn middle_bounds(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<Ve
     let Some((lo, hi)) = seq.bounds() else {
         return Some(defs);
     };
+    let endpoints = [lo, hi].iter().fold(0u64, |bits, x| match x {
+        Expr::Scalar(id) => bits | (1 << id),
+        _ => bits,
+    });
+    let reduction = index + 1 < block.len();
+    let writes = Effects::inspect(&block[index..]);
     let mut mask = 0u64;
-    for stmt in &block[..index] {
+    for stmt in &mut block[..index] {
         if let Stmt::Set(id, at, rhs) = stmt
             && at.is_empty()
-            && [lo, hi]
-                .iter()
-                .any(|x| matches!(x,Expr::Scalar(i) if i == id))
         {
-            if *id == outer || *id == *mid || !bound(rhs, &[outer, *mid], effects) {
-                return None;
+            if rhs.bindings() & mask != 0 {
+                forward_saved(rhs, &defs, &mut 0)?;
             }
-            mask |= 1 << id;
-            defs.push(stmt.clone());
+            if endpoints & (1 << *id) != 0 || (reduction && !writes.writes(*id)) {
+                if *id == outer || *id == *mid || !bound(rhs, &[outer, *mid], effects) {
+                    return None;
+                }
+                mask |= 1 << *id;
+                defs.push(stmt.clone());
+            }
         }
     }
     if mask != 0 {
-        forward(&mut block[index], &defs, mask)?;
+        for stmt in &mut block[index..] {
+            forward(stmt, &defs, mask)?;
+        }
         let mut seen = 0;
         block.retain(|stmt| {
             seen += 1;
@@ -332,6 +343,8 @@ fn preflight(nest: &mut Nest, test: Expr) -> Option<()> {
 struct Predicates {
     checks: Vec<Expr>,
     inputs: u64,
+    saved: Vec<Stmt>,
+    saved_mask: u64,
 }
 
 impl Predicates {
@@ -385,6 +398,22 @@ impl Predicates {
                 }
             }
         }
+        // A named comparison used only by a condition has already been
+        // substituted into the scan. Keep its value for the last iteration
+        // without requiring the arithmetic kernel to evaluate comparisons.
+        body.retain(|stmt| {
+            if let Stmt::Set(id, at, x @ (Expr::Unary(op, _) | Expr::Binary(op, ..))) = stmt
+                && at.is_empty()
+                && self.inputs & !self.saved_mask & (1 << id) != 0
+                && op.result(INTEGER, INTEGER) == LOGICAL
+                && stable.invariant(x)
+            {
+                self.saved_mask |= 1 << id;
+                self.saved.push(stmt.clone());
+                return false;
+            }
+            true
+        });
         Some(())
     }
 }
@@ -516,10 +545,25 @@ impl Emitter<'_, '_> {
             {
                 continue;
             }
+            let saved = std::mem::take(&mut predicates.saved);
+            let mask = predicates.saved_mask;
+            if mask != 0
+                && (mask & (1 << outer) != 0
+                    || path
+                        .body
+                        .iter_mut()
+                        .any(|s| forward(s, &[], mask).is_none())
+                    || self.locals.iter().enumerate().any(|(id, local)| {
+                        mask & (1 << id) != 0
+                            && (local.index.is_some() || !matches!(local.kind, UNBOUND | LOGICAL))
+                    }))
+            {
+                continue;
+            }
             let Some(moved) = pass_factors(&mut path.body, outer, effects) else {
                 continue;
             };
-            let Some(bounds) = middle_bounds(&mut path.body, outer, effects) else {
+            let Some(scalars) = middle_scalars(&mut path.body, outer, effects) else {
                 continue;
             };
             let Some(n) = prepare(&mut path.body, outer, effects) else {
@@ -527,7 +571,7 @@ impl Emitter<'_, '_> {
             };
             if n == 0
                 && !moved
-                && bounds.is_empty()
+                && scalars.is_empty()
                 && path.tests.is_empty()
                 && path.body.len() == 1
                 && predicates.checks.is_empty()
@@ -535,7 +579,7 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let (defs, loops) = path.body.split_at(n);
-            if defs.iter().chain(&bounds).any(|stmt| {
+            if defs.iter().chain(&scalars).any(|stmt| {
                 let Stmt::Set(id, _, x) = stmt else {
                     return true;
                 };
@@ -578,7 +622,8 @@ impl Emitter<'_, '_> {
             }
             self.emit_product(nest, start, next)?;
             self.block(defs, None)?;
-            self.block(&bounds, None)?;
+            self.block(&scalars, None)?;
+            self.with_strict_arithmetic(|e| e.block(&saved, None))?;
             self.b.ins().jump(*done, &[]);
             self.b.switch_to_block(next);
             self.restore_product_reads(reads);

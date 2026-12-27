@@ -300,6 +300,61 @@ local({
         check(f,g,a,x,y,FALSE,pack=FALSE)
         check(f,g,a,x,y,TRUE)
     }
+    # A saved comparison can guard the same operation as an inline
+    # predicate. Leave a mixed mask or invalid condition to the R loop.
+    named_update <- function(a, x, y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            active <- y[k,j] > 0
+            if (active) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*y[k,j]
+        }
+        list(a, active)
+    }
+    named_dot <- function(a, x, y) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                active <- y[k,j] > 0
+                if (active) s <- s + x[i,k]*y[k,j]
+            }
+            a[i,j] <- s
+        }
+        list(a, active)
+    }
+    for (f in list(named_update, named_dot)) {
+        gt <- accelerate(f)
+        mask_values <- abs(y)+1
+        check(f, gt, a, x, mask_values)
+        mask_values[length(mask_values)] <- -1
+        check(f, gt, a, x, mask_values, pack=FALSE)
+        mask_values[length(mask_values)] <- NA_real_
+        stopifnot(inherits(try(gt(a,x,mask_values), silent=TRUE), "try-error"))
+        check(f, gt, a, x, abs(y)+2)
+    }
+    # A selected scalar may precede the reduction seed and supply a
+    # coefficient to the product. Reuse the same compiled function.
+    selected <- function(a, x, y, scale, flag) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            if (flag) b <- scale else b <- 1
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i,k]*(b*y[k,j])
+            a[i,j] <- s
+        }
+        list(a, b, s)
+    }
+    gs <- accelerate(selected)
+    for (flag in c(TRUE, FALSE, TRUE)) check(selected, gs, a, x, y, -2, flag)
+    # A later scalar definition cannot hide an earlier failing read.
+    overwritten <- function(a, x, y, z) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            b <- z[i,j]
+            b <- 1
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i,k]*(b*y[k,j])
+            a[i,j] <- s
+        }
+        list(a, b)
+    }
+    stopifnot(inherits(try(accelerate(overwritten)(a,x,y,a[,1:2]), silent=TRUE), "try-error"))
     # A saved recurrence input is the penultimate value of the final
     # destination, which cannot be reconstructed by loading the result.
     previous <- function(a,x) {
