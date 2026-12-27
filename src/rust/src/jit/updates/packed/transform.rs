@@ -5,14 +5,13 @@ use super::{Emitter, Expr, I64, InstBuilder, Op, Value};
 use crate::ir::{Binary, Effects};
 use crate::jit::{DOUBLE, MEM, Number};
 
-#[derive(Clone, Copy)]
-pub(super) struct Transform<'a> {
+pub(super) struct Transform {
     op: Binary,
-    arg: &'a Expr,
+    arg: Expr,
 }
 
-impl<'a> Transform<'a> {
-    pub(super) fn read(expr: &'a Expr, effects: Effects) -> Option<(&'a Expr, Self)> {
+impl Transform {
+    pub(super) fn read(expr: &Expr, effects: Effects) -> Option<(&Expr, Self)> {
         let Expr::Binary(op, a, b) = expr else {
             return None;
         };
@@ -27,20 +26,28 @@ impl<'a> Transform<'a> {
         };
         (matches!(arg, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
             && effects.invariant(arg))
-        .then_some((cell, Self { op, arg }))
+        .then(|| {
+            (
+                cell,
+                Self {
+                    op,
+                    arg: arg.clone(),
+                },
+            )
+        })
     }
 
-    pub(super) fn same(self, other: Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         self.op.op == other.op.op
             && self.op.reversed == other.op.reversed
-            && match (self.arg, other.arg) {
+            && match (&self.arg, &other.arg) {
                 (Expr::Literal(a, k), Expr::Literal(b, l)) => a.to_bits() == b.to_bits() && k == l,
                 (a, b) => crate::ir::same_index(a, b),
             }
     }
 
     pub(super) fn emit(self, e: &mut Emitter, input: usize) -> Option<(usize, Value)> {
-        let Number(value, kind) = e.expr(self.arg)?;
+        let Number(value, kind) = e.expr(&self.arg)?;
         if self.op.op.result(e.locals[input].kind, kind) != DOUBLE {
             return None;
         }

@@ -93,3 +93,23 @@ print(rbind(measure("broadcast", broadcast, list(a,x,v,2), a + drop(x %*% (2*v))
             measure("row rank", row_rank, list(a,x,b,1.25),
                     a + tcrossprod(b/1.25, x) + tcrossprod(x/1.25, b))),
       row.names = FALSE)
+
+inline <- function(a, x, y, scale) {
+    for (j in seq_len(ncol(a)))
+        for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j] + (x[i,k] - scale) * (scale / y[k,j])
+    a
+}
+nested <- function(a, x, y, scale, flip) {
+    for (j in seq_len(ncol(a)))
+        for (k in seq_len(ncol(x)))
+            if (x[j,k] != 0) {
+                if (flip) v <- scale * y[j,k] else v <- scale * y[k,j]
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k] * v
+            }
+    a
+}
+print(rbind(measure("inline", inline, list(a,x,y+1,2), a + (x-2) %*% (2/(y+1))),
+            measure("nested", nested, list(a,x,t(y),2,TRUE), a + x %*% (2*y))),
+      row.names = FALSE)

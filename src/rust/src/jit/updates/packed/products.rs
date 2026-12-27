@@ -10,7 +10,7 @@ use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
     pub(super) product: Product,
-    pub(super) transforms: [Option<Transform<'a>>; 3],
+    pub(super) transforms: [Option<Transform>; 3],
     // Logical output row, output column, reduction index.
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
@@ -97,7 +97,6 @@ impl Emitter<'_, '_> {
         }
         // A saved factor can depend only on the two outer counters. Its
         // final assignment can be replayed after proving disjointness.
-        let mut saved_maps = [None; 2];
         let writes = Effects::inspect(region)
             .with_counter(outer)
             .with_counter(*mid);
@@ -113,22 +112,20 @@ impl Emitter<'_, '_> {
         if prefix.len() > 2 {
             return None;
         }
+        let factor_value = |value: &'a Expr| {
+            if let Expr::Element(id, ..) = value {
+                Some((value, self.locals[*id].kind))
+            } else {
+                let (cell, _) = Transform::read(value, writes)?;
+                Some((cell, DOUBLE))
+            }
+        };
         let mut saved = Vec::new();
         for stmt in prefix {
             let Stmt::Set(t, target, rhs) = stmt else {
                 return None;
             };
-            let (value, kind) = if let Expr::Element(id, ..) = rhs {
-                (rhs, self.locals[*id].kind)
-            } else {
-                let (cell, map) = Transform::read(rhs, writes)?;
-                let types: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
-                if rhs.storage(&types)? != DOUBLE {
-                    return None;
-                }
-                saved_maps[saved.len()] = Some(map);
-                (cell, DOUBLE)
-            };
+            let (value, kind) = factor_value(rhs)?;
             let Expr::Element(id, at) = value else {
                 return None;
             };
@@ -143,7 +140,7 @@ impl Emitter<'_, '_> {
             {
                 return None;
             }
-            saved.push((*t, value));
+            saved.push((*t, rhs));
         }
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
@@ -157,14 +154,34 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
+        let mut used = 0u64;
+        let mut types = None;
         let contraction = crate::ir::Contraction::read(
             &expr,
             id,
             target,
             [i, j, k],
             [row_offset, col_offset],
-            &saved,
+            |operand| {
+                let value = match operand {
+                    Expr::Scalar(s) => {
+                        used |= 1 << *s;
+                        saved.iter().find(|(t, _)| t == s)?.1
+                    }
+                    _ => operand,
+                };
+                if let Expr::Element(..) = value {
+                    return Some((value, None));
+                }
+                let (cell, map) = Transform::read(value, writes)?;
+                let kinds: &Vec<_> =
+                    types.get_or_insert_with(|| self.locals.iter().map(|l| l.kind).collect());
+                (value.storage(kinds)? == DOUBLE).then_some((cell, Some(map)))
+            },
         )?;
+        if saved.iter().any(|(s, _)| used & (1 << *s) == 0) {
+            return None;
+        }
         let offsets = contraction.offsets;
         let factor = |input, transpose, vector, unit| match input {
             Factor::Matrix(m) => Some((m.slot, if m.transposed { transpose } else { 0 })),
@@ -177,11 +194,9 @@ impl Emitter<'_, '_> {
         // Division promotes both operands. Other integer terms need
         // their overflow check before they reach the double accumulator.
         let ops = contraction.ops;
-        let [first, second] = contraction
-            .saved
-            .map(|term| term.map(|pos| pos.and_then(|i| saved_maps[i])));
+        let [first, second] = contraction.maps;
         if contraction.symmetric {
-            for (a, b) in first.into_iter().zip(second) {
+            for (a, b) in first.iter().zip(&second) {
                 match (a, b) {
                     (None, None) => (),
                     (Some(a), Some(b)) if a.same(b) => (),
@@ -189,7 +204,8 @@ impl Emitter<'_, '_> {
                 }
             }
         }
-        let transforms = [first[0], first[1], None];
+        let [left, right] = first;
+        let transforms = [left, right, None];
         if transforms.iter().all(Option::is_none)
             && ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE
         {
@@ -486,8 +502,12 @@ impl Emitter<'_, '_> {
                 &mut saved,
             )?);
         }
-        for (axis, id) in [product.x, product.y, product.dst].into_iter().enumerate() {
-            if let Some(map) = transforms[axis] {
+        for (axis, (id, map)) in [product.x, product.y, product.dst]
+            .into_iter()
+            .zip(transforms)
+            .enumerate()
+        {
+            if let Some(map) = map {
                 product.maps[axis] = Some(map.emit(self, id)?);
             }
         }

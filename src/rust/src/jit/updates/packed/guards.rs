@@ -9,7 +9,7 @@ use crate::jit::{INTEGER, UNBOUND};
 // Bound the number of versions before emitting any machine code.
 const MAX_PATHS: usize = 64;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Path<'a> {
     tests: Vec<(&'a Expr, bool)>,
     body: Vec<Stmt>,
@@ -46,6 +46,16 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
             }
             Some(result)
         }
+        Stmt::If(test, yes, None) => {
+            // Keep a moving pass guard in every version. The selected
+            // body still requires a complete preflight before any store.
+            let mut result = paths(yes, effects)?;
+            for path in &mut result {
+                let body = Stmt::Block(std::mem::take(&mut path.body));
+                path.body.push(Stmt::If(test.clone(), Box::new(body), None));
+            }
+            Some(result)
+        }
         Stmt::For(id, seq, inner) => {
             let mut result = paths(inner, effects)?;
             for path in &mut result {
@@ -61,16 +71,28 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
                 if result.len() * next.len() > MAX_PATHS {
                     return None;
                 }
-                let mut paths = Vec::new();
-                for a in result {
-                    for b in &next {
-                        paths.push(Path {
-                            tests: [a.tests.as_slice(), &b.tests].concat(),
-                            body: [a.body.as_slice(), &b.body].concat(),
-                        });
+                // Clone a prefix only if a branch needs another version.
+                // The common straight-line case moves each statement once.
+                let mut branches = next.into_iter();
+                let last = branches.next_back()?;
+                let mut extra = Vec::new();
+                for b in branches {
+                    for a in &result {
+                        let mut path = a.clone();
+                        path.tests.extend_from_slice(&b.tests);
+                        path.body.extend_from_slice(&b.body);
+                        extra.push(path);
                     }
                 }
-                result = paths;
+                let mut prefixes = result.iter_mut();
+                let tail = prefixes.next_back()?;
+                for a in prefixes {
+                    a.tests.extend_from_slice(&last.tests);
+                    a.body.extend_from_slice(&last.body);
+                }
+                tail.tests.extend(last.tests);
+                tail.body.extend(last.body);
+                result.extend(extra);
             }
             Some(result)
         }

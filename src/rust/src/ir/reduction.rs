@@ -392,46 +392,49 @@ impl Factor {
 
 /// The logical axes describe the computation. Loop order and the
 /// physical layout of each input are independent scheduling choices.
-pub(crate) struct Contraction {
+pub(crate) struct Contraction<T> {
     pub left: Factor,
     pub right: Factor,
     pub ops: FoldOps,
     pub symmetric: bool,
-    // Index in the saved expressions, by term then physical factor.
-    pub saved: [[Option<usize>; 2]; 2],
+    // Source transformations follow the physical operand, even when
+    // the term is reversed to resolve a broadcast or transposed input.
+    pub maps: [[Option<T>; 2]; 2],
     pub offsets: [i64; 3],
     // Translate the destination row/column and common pass coordinates
     // independently for each factor, before physical transposition.
     pub shifts: [[i64; 2]; 2],
 }
 
-impl Contraction {
-    pub fn read(
-        rhs: &Expr,
+impl<T> Contraction<T> {
+    pub fn read<'a>(
+        rhs: &'a Expr,
         id: usize,
         at: &[Expr],
         [row, column, reduce]: [usize; 3],
         [i, j]: [i64; 2],
-        saved: &[(usize, &Expr)],
+        mut resolve: impl FnMut(&'a Expr) -> Option<(&'a Expr, Option<T>)>,
     ) -> Option<Self> {
-        let layout = |op: Op, a: &Expr, b: Option<&Expr>| {
-            let [(a, sa), (b, sb)] = [Some(a), b].map(|x| {
-                if let Some(Expr::Scalar(id)) = x
-                    && let Some(index) = saved.iter().position(|(s, _)| s == id)
-                {
-                    return (Some(saved[index].1), Some(index));
-                }
-                (x, None)
-            });
+        let mut layout = |op: Op, a: &'a Expr, b: Option<&'a Expr>| {
+            let (a, sa) = resolve(a)?;
+            let a = Some(a);
+            let (b, sb) = if let Some(b) = b {
+                let (cell, map) = resolve(b)?;
+                (Some(cell), map)
+            } else {
+                (None, None)
+            };
             let ordered = |x, y| {
                 let (x, dx, k) = Factor::read(x, row, reduce, i, true)?;
                 let (y, dy, l) = Factor::read(y, column, reduce, j, false)?;
                 Some((x, y, [[dx, k.or(l)?], [dy, l.or(k)?]]))
             };
             let term = Binary::new(op);
-            ordered(a, b)
-                .map(|pair| (term, (pair, [sa, sb])))
-                .or_else(|| ordered(b, a).map(|pair| (term.swapped(), (pair, [sb, sa]))))
+            if let Some(pair) = ordered(a, b) {
+                Some((term, (pair, [sa, sb])))
+            } else {
+                Some((term.swapped(), (ordered(b, a)?, [sb, sa])))
+            }
         };
         let (update, (term, first), other) = if let Some((update, term)) = recurrence(rhs, id, at) {
             let terms = match term {
@@ -458,8 +461,8 @@ impl Contraction {
             )
         };
         let ((left, right, [[dx, k], [dy, l]]), inputs) = first;
-        let positions = [inputs, other.map_or([None; 2], |pair| pair.1)];
-        if let Some(((u, v, other), _)) = other {
+        let symmetric = other.is_some();
+        let second = if let Some(((u, v, other), maps)) = other {
             let [
                 Factor::Matrix(x),
                 Factor::Matrix(y),
@@ -477,16 +480,16 @@ impl Contraction {
             {
                 return None;
             }
-        }
-        if (0..saved.len()).any(|index| !positions.iter().flatten().any(|&i| i == Some(index))) {
-            return None;
-        }
+            maps
+        } else {
+            [None, None]
+        };
         Some(Self {
             left,
             right,
             ops: FoldOps { term, update },
-            symmetric: other.is_some(),
-            saved: positions,
+            symmetric,
+            maps: [inputs, second],
             offsets: [i, j, k],
             shifts: [[dx, 0], [l - k, dy]],
         })

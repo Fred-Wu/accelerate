@@ -135,6 +135,52 @@ local({
     }
     check(sideways, accelerate(sideways), a, x, t(y), -1.25)
 
+    # Unswitch the stable branch inside the moving guard. The zero pass
+    # must preserve the temporary from the previous iteration.
+    nested <- function(a, x, y, flip) {
+        for (j in seq_len(ncol(a)))
+            for (k in seq_len(ncol(x)))
+                if (x[j,k] != 0) {
+                    if (flip) v <- 2*y[j,k] else v <- 2*y[k,j]
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*v
+                }
+        list(a, i, j, k, v)
+    }
+    g <- accelerate(nested)
+    for (flip in c(TRUE, FALSE)) {
+        right <- if (flip) t(y) else y
+        check(nested, g, a, x + 1L, right, flip)
+        skipped <- x + 1L
+        skipped[n, ncol(x)] <- 0L
+        check(nested, g, a, skipped, right, flip, pack = FALSE)
+    }
+    # Both physical operands can carry arithmetic in the expression
+    # itself. The same storage and integer overflow rules apply.
+    for (op in c("+", "-", "*", "/")) {
+        left <- call(op, quote(scale), quote(x[i,k]))
+        right <- call(op, quote(y[k,j]), quote(scale))
+        inline <- eval(bquote(function(a,x,y,scale) {
+            for (j in seq_len(ncol(a)))
+                for (k in seq_len(ncol(x)))
+                    for (i in seq_len(nrow(a)))
+                        a[i,j] <- a[i,j] - .(right) * .(left)
+            list(a,i,j,k)
+        }))
+        g <- accelerate(inline)
+        check(inline, g, a, x + 1L, y, -2.25)
+        check(inline, g, a, x + 1L, y, 2L, pack = op == "/")
+    }
+    inline_dot <- function(a,x,y,c) {
+        for (i in seq_len(nrow(a)))
+            for (j in seq_len(ncol(a))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + (x[i,k] - c) * (y[k,j] / c)
+                a[i,j] <- s
+            }
+        list(a,i,j,k,s)
+    }
+    check(inline_dot, accelerate(inline_dot), a, x, y, 3.5)
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {
