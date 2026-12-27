@@ -277,7 +277,16 @@ fn forward_inputs<'a>(
 // substitution. Bound the expanded expression by the front-end budget.
 pub(crate) fn forward_saved(x: &mut Expr, defs: &[Stmt], unused: &mut u64) -> Option<()> {
     let mut budget = super::MAX_NODES;
-    forward_loads(x, defs, defs.len(), unused, &mut budget)
+    forward_loads(x, defs, defs.len(), unused, &mut budget, None)
+}
+
+// The selected branch can run only if its full test succeeds. Count
+// just the saved inputs that every successful evaluation must read.
+pub(crate) fn forward_condition(test: &mut Expr, defs: &[Stmt]) -> Option<u64> {
+    let mut budget = super::MAX_NODES;
+    let mut unused = u64::MAX;
+    forward_loads(test, defs, defs.len(), &mut unused, &mut budget, Some(true))?;
+    Some(!unused)
 }
 
 fn forward_loads(
@@ -286,6 +295,7 @@ fn forward_loads(
     end: usize,
     unused: &mut u64,
     budget: &mut usize,
+    required: Option<bool>,
 ) -> Option<()> {
     *budget = budget.checked_sub(1)?;
     let children = match x {
@@ -305,27 +315,37 @@ fn forward_loads(
                         *unused &= !(1 << id);
                     }
                     *x = input.clone();
-                    return forward_loads(x, defs, i, unused, budget);
+                    return forward_loads(x, defs, i, unused, budget, required);
                 }
             }
             return Some(());
         }
-        Expr::Unary(_, v) => return forward_loads(v, defs, end, unused, budget),
+        Expr::Unary(op, v) => {
+            let needed = required.filter(|_| *op == Op::Not).map(|v| !v);
+            return forward_loads(v, defs, end, unused, budget, needed);
+        }
         Expr::Binary(op, a, b) => {
-            forward_loads(a, defs, end, unused, budget)?;
-            // Keep the short circuit in the expression tree. Its right
-            // operand alone cannot prove the original assignment ran.
-            if op.lazy() {
-                return forward_loads(b, defs, end, &mut 0, budget);
+            // A true conjunction or a false disjunction requires both
+            // operands. In every other lazy case the right side may be
+            // skipped, including when only the left side fixes the result.
+            let needed = match (*op, required) {
+                (Op::AndThen | Op::And, Some(true)) | (Op::OrElse | Op::Or, Some(false)) => {
+                    required
+                }
+                _ => None,
+            };
+            forward_loads(a, defs, end, unused, budget, needed)?;
+            if op.lazy() && needed.is_none() {
+                return forward_loads(b, defs, end, &mut 0, budget, None);
             }
-            return forward_loads(b, defs, end, unused, budget);
+            return forward_loads(b, defs, end, unused, budget, needed);
         }
         Expr::Element(_, indices) => indices,
         Expr::Call(target, args) if target.reorderable => args,
         _ => return Some(()),
     };
     for child in children {
-        forward_loads(child, defs, end, unused, budget)?;
+        forward_loads(child, defs, end, unused, budget, None)?;
     }
     Some(())
 }

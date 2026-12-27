@@ -4,7 +4,10 @@ use super::products::Nest;
 use super::transform::Transform;
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
 use crate::LOGICAL;
-use crate::ir::{Effects, Op, Sequence, forward_saved, same_cell, same_index, single, statements};
+use crate::ir::{
+    Effects, Op, Sequence, forward_condition, forward_saved, same_cell, same_index, single,
+    statements,
+};
 use crate::jit::{INTEGER, UNBOUND};
 
 // Bound the number of versions before emitting any machine code.
@@ -368,12 +371,10 @@ impl Predicates {
                     if self.checks.len() >= MAX_PATHS {
                         return None;
                     }
-                    let mut unused = u64::MAX;
-                    forward_saved(&mut test, &defs, &mut unused)?;
+                    self.inputs |= forward_condition(&mut test, &defs)?;
                     if !stable.invariant(&test) {
                         return None;
                     }
-                    self.inputs |= !unused;
                     self.checks.push(test);
                     // The selected arm and its continuation form one
                     // straight-line sequence after a successful scan.

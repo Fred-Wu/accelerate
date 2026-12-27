@@ -302,39 +302,51 @@ local({
     }
     # A saved comparison can guard the same operation as an inline
     # predicate. Leave a mixed mask or invalid condition to the R loop.
-    named_update <- function(a, x, y) {
+    named_update <- function(a, x, y, flag) {
         for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
             v <- y[k,j]
             active <- vtest > 0
-            if (active) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*v
+            if (condition) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*v
         }
         list(a, active, v)
     }
-    named_dot <- function(a, x, y) {
+    named_dot <- function(a, x, y, flag) {
         for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
             s <- 0
             for (k in seq_len(ncol(x))) {
                 v <- y[k,j]
                 active <- vtest > 0
-                if (active) s <- s + x[i,k]*v
+                if (condition) s <- s + x[i,k]*v
             }
             a[i,j] <- s
         }
         list(a, active, v)
     }
-    for (template in list(named_update, named_dot)) for (inline in c(TRUE, FALSE)) {
+    guards <- list(quote(active), quote(flag && active), quote(!(!flag || !active)))
+    for (template in list(named_update, named_dot)) for (test in guards) {
         f <- template
-        if (inline) body(f) <- do.call(substitute, list(body(f), list(vtest=quote(y[k,j]))))
-        else body(f) <- do.call(substitute, list(body(f), list(vtest=quote(v))))
+        read <- if (identical(test, quote(active))) quote(y[k,j]) else quote(v)
+        body(f) <- do.call(substitute, list(body(f), list(vtest=read, condition=test)))
         gt <- accelerate(f)
         mask_values <- abs(y)+1
-        check(f, gt, a, x, mask_values)
+        check(f, gt, a, x, mask_values, TRUE)
+        if (!identical(test, quote(active))) check(f, gt, a, x, mask_values, FALSE, pack=FALSE)
         mask_values[length(mask_values)] <- -1
-        check(f, gt, a, x, mask_values, pack=FALSE)
+        check(f, gt, a, x, mask_values, TRUE, pack=FALSE)
         mask_values[length(mask_values)] <- NA_real_
-        stopifnot(inherits(try(gt(a,x,mask_values), silent=TRUE), "try-error"))
-        check(f, gt, a, x, abs(y)+2)
+        stopifnot(inherits(try(gt(a,x,mask_values,TRUE), silent=TRUE), "try-error"))
+        check(f, gt, a, x, abs(y)+2, TRUE)
     }
+    # A true left operand can skip the comparison in a disjunction,
+    # but the original saved assignment still has to check every read.
+    skipped <- function(a,x,y,z,flag) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            active <- z[k,j] > 0
+            if (flag || active) for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,active)
+    }
+    stopifnot(inherits(try(accelerate(skipped)(a,x,y,y[,1:2],TRUE), silent=TRUE), "try-error"))
     # A selected scalar may precede the reduction seed and supply a
     # coefficient to the product. Reuse the same compiled function.
     selected <- function(a, x, y, scale, flag) {
