@@ -200,8 +200,7 @@ fn forward_inputs<'a>(
             }
             // Only these preceding definitions reach the predicate.
             let mut test = test.clone();
-            let mut budget = super::MAX_NODES;
-            forward_loads(&mut test, defs, &mut 0, &mut budget)?;
+            forward_saved(&mut test, defs, &mut 0)?;
             *guard = Some(test);
             super::statements(single(yes))
         }
@@ -244,7 +243,7 @@ fn forward_inputs<'a>(
     if !defs.is_empty() {
         kinds[*k] = seq.index_kind(&kinds)?;
     }
-    for def in defs {
+    for (index, def) in defs.iter().enumerate() {
         let Stmt::Set(tmp, pos, input) = def else {
             return None;
         };
@@ -268,14 +267,18 @@ fn forward_inputs<'a>(
             Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => {}
             Expr::Unary(Op::Add | Op::Sub | Op::Abs, _) if exact => {}
             Expr::Binary(op, ..) if op.arithmetic() && exact => {}
-            _ if mapped(input) => {}
-            _ => return None,
+            _ => {
+                let mut operand = input.clone();
+                forward_saved(&mut operand, &defs[..index], &mut 0)?;
+                if !mapped(&operand) {
+                    return None;
+                }
+            }
         }
         kinds[*tmp] = kind;
     }
     if !defs.is_empty() {
-        let mut budget = super::MAX_NODES;
-        forward_loads(&mut value, defs, &mut unused, &mut budget)?;
+        forward_saved(&mut value, defs, &mut unused)?;
         if unused != 0 {
             return None;
         }
@@ -285,6 +288,11 @@ fn forward_inputs<'a>(
 
 // A chain such as p <- ix[q, q] can duplicate a subscript at each
 // substitution. Bound the expanded expression by the front-end budget.
+pub(crate) fn forward_saved(x: &mut Expr, defs: &[Stmt], unused: &mut u64) -> Option<()> {
+    let mut budget = super::MAX_NODES;
+    forward_loads(x, defs, unused, &mut budget)
+}
+
 fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usize) -> Option<()> {
     *budget = budget.checked_sub(1)?;
     let children = match x {

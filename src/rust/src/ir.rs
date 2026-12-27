@@ -16,7 +16,7 @@ pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
 pub(crate) use ops::{Binary, Op};
 pub(crate) use reduction::{
-    Contraction, Factor, FoldOps, MatrixInput, Output, Reduction, recurrence,
+    Contraction, Factor, FoldOps, MatrixInput, Output, Reduction, forward_saved, recurrence,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

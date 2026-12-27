@@ -5,7 +5,7 @@ use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SYMMETRIC,
     Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
-use crate::ir::{Effects, Factor, Sequence, shifted, statements};
+use crate::ir::{Effects, Factor, Sequence, forward_saved, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
@@ -25,25 +25,6 @@ pub(in crate::jit) struct Nest<'a> {
     output: Option<crate::ir::Output<'a>>,
 }
 
-// Forward only the uses in the arithmetic expression. The original
-// assignments still publish the final temporaries after the packed call.
-fn forward_factors(x: &mut Expr, saved: &[(usize, &Expr)], used: &mut u64) {
-    match x {
-        Expr::Scalar(id) => {
-            if let Some((_, value)) = saved.iter().find(|(t, _)| t == id) {
-                *used |= 1 << *id;
-                *x = (*value).clone();
-            }
-        }
-        Expr::Binary(_, a, b) => {
-            forward_factors(a, saved, used);
-            forward_factors(b, saved, used);
-        }
-        Expr::Unary(_, x) => forward_factors(x, saved, used),
-        _ => (),
-    }
-}
-
 impl Emitter<'_, '_> {
     pub(in crate::jit) fn product_nest<'a>(
         &self,
@@ -58,12 +39,20 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let [Stmt::For(mid, middle, body)] = statements(body) else {
+        let (mut active, nest) = match crate::ir::single(body) {
+            Stmt::If(test, yes, None) => (Some(test.clone()), crate::ir::single(yes)),
+            stmt => (None, stmt),
+        };
+        let outer_guard = active.is_some();
+        let Stmt::For(mid, middle, body) = nest else {
             return None;
         };
-        let (mut active, region) = match statements(body) {
-            [Stmt::If(test, yes, None)] => (Some(test.clone()), statements(yes)),
-            body => (None, body),
+        let region = match crate::ir::single(body) {
+            Stmt::If(test, yes, None) if !outer_guard => {
+                active = Some(test.clone());
+                statements(yes)
+            }
+            body => statements(body),
         };
         let writes = Effects::inspect(region)
             .with_counter(outer)
@@ -143,30 +132,30 @@ impl Emitter<'_, '_> {
         }
         // A saved factor may use only counters in scope at its original
         // assignment. Replay the final assignments in that same order.
-        let factor_value = |value: &'a Expr| {
-            if let Expr::Element(id, ..) = value {
-                Some((value, self.locals[*id].kind))
-            } else {
-                let (cell @ Expr::Element(id, _), map) = Transform::read(value, writes)? else {
-                    return None;
-                };
-                Some((cell, map.kind(self.locals[*id].kind)))
-            }
-        };
         let mut saved = Vec::new();
+        let mut unused = 0u64;
         for (index, stmt) in prefix.into_iter().flatten().enumerate() {
             let Stmt::Set(t, target, rhs) = stmt else {
                 return None;
             };
             let inner = index >= prefix[0].len();
-            let (value, kind) = factor_value(rhs)?;
+            let mut operand = rhs.clone();
+            forward_saved(&mut operand, &saved, &mut 0)?;
+            let (value, kind) = if let Expr::Element(id, ..) = &operand {
+                (&operand, self.locals[*id].kind)
+            } else {
+                let (cell @ Expr::Element(id, _), map) = Transform::read(&operand, writes)? else {
+                    return None;
+                };
+                (cell, map.kind(self.locals[*id].kind))
+            };
             let Expr::Element(id, at) = value else {
                 return None;
             };
             if !target.is_empty()
                 || [i, j, k, dst, *id].contains(t)
                 || self.locals[*t].index.is_some()
-                || saved.iter().any(|(s, _)| s == t)
+                || unused & (1 << t) != 0
                 || (self.locals[*t].kind != UNBOUND && self.locals[*t].kind != kind)
                 || !at.iter().all(|index| {
                     shifted(index).is_some_and(|(axis, _)| {
@@ -176,11 +165,17 @@ impl Emitter<'_, '_> {
             {
                 return None;
             }
-            saved.push((*t, rhs));
+            unused |= 1 << t;
+            saved.push(stmt.clone());
         }
         if let Some(test) = &mut active {
-            forward_factors(test, &saved[..before_guard], &mut 0);
-            let stable = writes.without_counter(outer).without_counter(*mid);
+            forward_saved(test, &saved[..before_guard], &mut 0)?;
+            let stable = writes.without_counter(outer);
+            let stable = if outer_guard {
+                stable
+            } else {
+                stable.without_counter(*mid)
+            };
             let stable = if inside {
                 stable.without_counter(last)
             } else {
@@ -222,9 +217,8 @@ impl Emitter<'_, '_> {
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
         if !saved.is_empty() {
-            let mut used = 0u64;
-            forward_factors(expr.to_mut(), &saved, &mut used);
-            if saved.iter().any(|(s, _)| used & (1 << *s) == 0) {
+            forward_saved(expr.to_mut(), &saved, &mut unused)?;
+            if unused != 0 {
                 return None;
             }
         }

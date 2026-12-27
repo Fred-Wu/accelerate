@@ -243,6 +243,36 @@ local({
         check(saved_dot,gd,a,xx,yy,0,pack=FALSE)
     }
     options(accelerate.numeric.mode="strict")
+    # A pass guard may enclose both output axes. Forward only earlier
+    # saved factors and publish the final values in source order.
+    outer_mask <- function(a,x,y,m) {
+        for (k in seq_len(ncol(x))) if (m[k]!=0)
+            for (j in seq_len(ncol(a))) {
+                v <- y[k,j]
+                w <- 2*v
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*w
+            }
+        list(a,v,w,i,j,k)
+    }
+    saved_chain <- function(a,x,y,m) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- y[k,j]
+                w <- 2*v
+                if (m[k]!=0) s <- s+x[i,k]*w
+            }
+            a[i,j] <- s
+        }
+        list(a,v,w,i,j,k)
+    }
+    for (f in list(outer_mask,saved_chain)) {
+        g <- accelerate(f)
+        m <- rep(1,ncol(x))
+        check(f,g,a,x,y,m)
+        m[length(m)] <- 0
+        check(f,g,a,x,y,m,pack=FALSE)
+    }
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
