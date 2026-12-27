@@ -5,19 +5,6 @@ use super::{Emitter, Expr, I64, InstBuilder, Op, Value};
 use crate::ir::{Binary, Effects};
 use crate::jit::{DOUBLE, MEM, Number};
 
-// Index equality treats both zeros as the same subscript. Coefficients
-// must preserve the sign of every literal, including inside a calculation.
-fn same_arg(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (Expr::Literal(x, k), Expr::Literal(y, l)) => x.to_bits() == y.to_bits() && k == l,
-        (Expr::Unary(op, x), Expr::Unary(other, y)) => op == other && same_arg(x, y),
-        (Expr::Binary(op, x, y), Expr::Binary(other, u, v)) => {
-            op == other && same_arg(x, u) && same_arg(y, v)
-        }
-        (a, b) => crate::ir::same_index(a, b),
-    }
-}
-
 pub(super) struct Transform(Vec<Step>);
 
 struct Step {
@@ -97,7 +84,7 @@ impl Transform {
                 a.unary == b.unary
                     && a.op.op == b.op.op
                     && a.op.reversed == b.op.reversed
-                    && same_arg(&a.arg, &b.arg)
+                    && crate::ir::same_index(&a.arg, &b.arg)
             })
     }
 

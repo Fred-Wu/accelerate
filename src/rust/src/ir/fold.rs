@@ -23,7 +23,9 @@ pub(crate) fn same_index(a: &Expr, b: &Expr) -> bool {
         (Expr::Scalar(i), Expr::Scalar(j)) => i == j,
         (Expr::Element(i, at), Expr::Element(j, other)) => i == j && same_cell(at, other),
         (Expr::Unary(op, x), Expr::Unary(other, y)) => op == other && same_index(x, y),
-        (Expr::Literal(x, k), Expr::Literal(y, l)) => k == l && x == y,
+        // An enclosing operation can observe the sign of zero, even
+        // deep inside a sequence bound or a coefficient subscript.
+        (Expr::Literal(x, k), Expr::Literal(y, l)) => k == l && x.to_bits() == y.to_bits(),
         (Expr::Size(op, i), Expr::Size(other, j)) => op == other && i == j,
         (Expr::Binary(op, x, y), Expr::Binary(other, u, v)) => {
             op == other && same_index(x, u) && same_index(y, v)

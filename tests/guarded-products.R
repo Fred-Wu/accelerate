@@ -654,6 +654,32 @@ local({
     coefficient <- accelerate(aliases)
     check(aliases,coefficient,a,x,y,2)
     check(aliases,coefficient,a,x,y,-0.5)
+    # Substitute a literal negative zero. Both signs have the same
+    # printed form but can select different rows and coefficient cells.
+    signed_bound <- eval(substitute(function(a, x, y, flag) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(nrow(a)-(1/z < 0))) a[i,j] <- 2
+            if (flag) for (k in seq_len(ncol(x)))
+                for (i in seq_len(nrow(a)-(1/0 < 0))) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,i,j,k)
+    }, list(z=-0)))
+    signed_coeff <- eval(substitute(function(a, x, y, flag) {
+        b <- c(2,3)
+        for (j in seq_len(ncol(a))) if (flag)
+            for (k in seq_len(ncol(x))) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j] + x[i,k]*(b[1L+(1/z < 0)]*y[j,k]) +
+                    y[i,k]*(b[1L+(1/0 < 0)]*x[j,k])
+        a
+    }, list(z=-0)))
+    unit <- matrix(1,48L,48L)
+    for (f in list(signed_bound,signed_coeff)) {
+        gi <- accelerate(f)
+        for (mode in c("strict","ordered","relaxed")) {
+            options(accelerate.numeric.mode=mode)
+            check(f,gi,unit*0,unit,unit,TRUE,pack=FALSE)
+        }
+    }
     # The rounded product is exactly one. Fusing the subtraction would
     # make v nonzero, changing both the guard and the saved coefficient.
     pass_value <- function(a, x, y, b, d, flag) {
