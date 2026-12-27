@@ -58,6 +58,24 @@ local({
     y[n] <- 2
     reduce(dot,x,y,list(2*n,n),FALSE)
 
+    # Changing the placement of the same partial sums cannot change the
+    # result, even when cancellation makes their grouping observable.
+    cancel <- accelerate(function(x,y) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + (x[i] + y[i])
+        s
+    })
+    v <- numeric(n)
+    v[c(1L,n%/%2L+1L,n%/%2L+9L)] <- c(1e16,-1e16,1)
+    copy <- v + 0
+    stopifnot(identical(v,copy))
+    expected <- cancel(v,v)
+    reduce(cancel,v,copy,expected,FALSE)
+    reduce(cancel,v,v,expected,parallel)
+    options(accelerate.numeric.mode="strict")
+    stopifnot(identical(cancel(v,v),2),identical(cancel(v,copy),2))
+    options(accelerate.numeric.mode="relaxed")
+
     check <- function(f,g,...,workers=parallel) {
         args <- list(...)
         expected <- do.call(f,args)

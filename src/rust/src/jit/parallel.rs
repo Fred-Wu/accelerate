@@ -119,23 +119,6 @@ pub(super) fn stream_weight(ops: usize) -> usize {
     ops.div_ceil(4).clamp(1, 4)
 }
 
-// A cheap sum over several large buffers is limited by read bandwidth.
-// Require twice the work before starting a worker. Check the current
-// buffers because two arguments can share storage on a cached call.
-pub(super) fn pair_weight(indexed: Option<&Indexed>, slots: &[Slot], weight: usize) -> usize {
-    if weight == 1 && indexed.is_some_and(|plan| plan.sum.is_some()) {
-        let mut inputs = slots
-            .iter()
-            .filter(|s| !s.data.is_null() && s.len >= STREAM_GRAIN as i32);
-        if let Some(first) = inputs.next()
-            && inputs.any(|s| s.data != first.data)
-        {
-            return 1;
-        }
-    }
-    2 * weight
-}
-
 pub(super) fn partitions(len: usize, threads: usize) -> usize {
     threads.min(len / STREAM_GRAIN).max(1)
 }
@@ -194,35 +177,52 @@ impl Workers {
     }
 }
 
-// The caller owns the last chunk. If the OS declines a worker, process
-// its range here. Every worker has joined before a failed guard escapes.
-pub(super) fn split(
+// Fix the numerical partitions before assigning them to participants.
+// Sharing an input can change the worker count on a cached invocation,
+// but the sum must combine the same ranges in the same order.
+fn split(
     range: Range<usize>,
     threads: usize,
     cost: usize,
+    bandwidth_bound: bool,
     job: impl Fn(usize, Range<usize>) -> bool + Sync,
 ) -> (bool, usize) {
-    let n = jobs(range.len(), threads, cost);
-    if n < 2 {
+    let parts = jobs(range.len(), threads, cost);
+    if parts == 1 {
         return (job(0, range), 0);
     }
-    let size = range.len().div_ceil(n);
+    let participants = if bandwidth_bound {
+        partitions(cost / 2, parts)
+    } else {
+        parts
+    };
+    let size = range.len().div_ceil(parts);
+    let work = |worker: usize| {
+        let mut ok = true;
+        for index in worker * parts / participants..(worker + 1) * parts / participants {
+            let first = range.start + index * size;
+            if first < range.end {
+                ok &= job(index, first..(first + size).min(range.end));
+            }
+        }
+        ok
+    };
+    if participants == 1 {
+        return (work(0), 0);
+    }
+    // The caller handles the final group and any failed thread starts.
+    // Always join all helpers before reporting a failed guard.
     thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut ok = true;
-        let mut first = range.start;
-        let mut index = 0;
-        let work = &job;
-        while first + size < range.end {
-            let end = first + size;
-            match thread::Builder::new().spawn_scoped(scope, move || work(index, first..end)) {
+        let run = &work;
+        for worker in 0..participants - 1 {
+            match thread::Builder::new().spawn_scoped(scope, move || run(worker)) {
                 Ok(handle) => handles.push(handle),
-                Err(_) => ok &= work(index, first..end),
+                Err(_) => ok &= work(worker),
             }
-            first = end;
-            index += 1;
         }
-        ok &= job(index, first..range.end);
+        ok &= work(participants - 1);
         let workers = handles.len();
         for handle in handles {
             ok &= handle.join().unwrap_or(false);
@@ -255,6 +255,21 @@ pub(super) struct Indexed {
 }
 
 impl Indexed {
+    // A cheap sum over several large buffers is limited by read bandwidth.
+    // Require twice the work before starting a worker. Check the current
+    // buffers because two arguments can share storage on a cached call.
+    pub(super) fn bandwidth_bound(&self, slots: &[Slot]) -> bool {
+        if self.weight != 1 || self.sum.is_none() {
+            return false;
+        }
+        let mut inputs = slots
+            .iter()
+            .filter(|s| !s.data.is_null() && s.len >= STREAM_GRAIN as i32);
+        inputs
+            .next()
+            .is_some_and(|first| inputs.any(|s| s.data != first.data))
+    }
+
     pub(super) fn inspect(stmt: &Stmt, mode: Arithmetic, slots: &[Slot]) -> Option<Self> {
         let Stmt::For(counter, sequence, body) = stmt else {
             return None;
@@ -390,7 +405,8 @@ impl Run {
         entry: Entry,
         indexed: Option<&Indexed>,
         slots_len: usize,
-        pair_weight: usize,
+        weight: usize,
+        bandwidth_bound: bool,
     ) {
         let counter = indexed.map(|plan| plan.counter);
         let sum = indexed.and_then(|plan| plan.sum);
@@ -417,7 +433,8 @@ impl Run {
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
-                (charged_end - start) * pair_weight / 2,
+                (charged_end - start) * weight,
+                bandwidth_bound,
                 |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
@@ -519,9 +536,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_budget_preserves_reduction_ranges() {
+        for parts in 2..=7 {
+            for limited in [false, true] {
+                let seen = [const { AtomicU64::new(0) }; 101];
+                let (ok, helpers) = split(
+                    5..106,
+                    parts,
+                    parts * STREAM_GRAIN,
+                    limited,
+                    |index, range| {
+                        for i in range {
+                            seen[i - 5].fetch_add(index as u64 + 1, Ordering::Relaxed);
+                        }
+                        index != 0
+                    },
+                );
+                assert!(!ok);
+                assert_eq!(helpers, if limited { parts / 2 } else { parts } - 1);
+                for (i, value) in seen.into_iter().enumerate() {
+                    assert_eq!(
+                        value.into_inner(),
+                        (i / 101usize.div_ceil(parts) + 1) as u64
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn jobs_cover_disjoint_ranges_and_join_after_guard_failure() {
         let visits = [const { AtomicU64::new(0) }; 11];
-        let (ok, workers) = split(0..visits.len(), 2, 1 << 20, |_, range| {
+        let (ok, workers) = split(0..visits.len(), 2, 1 << 20, false, |_, range| {
             let accepted = !range.contains(&1);
             for i in range {
                 visits[i].fetch_add(1, Ordering::Relaxed);
@@ -531,6 +577,6 @@ mod tests {
         assert!(!ok);
         assert_eq!(workers, 1);
         assert!(visits.into_iter().all(|n| n.into_inner() == 1));
-        assert_eq!(split(0..11, 2, 100, |_, _| true), (true, 0));
+        assert_eq!(split(0..11, 2, 100, false, |_, _| true), (true, 0));
     }
 }

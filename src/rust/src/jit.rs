@@ -131,8 +131,8 @@ impl Kernel {
                         run.slices(self.entry, plan.counter, slots, weight);
                     } else {
                         let indexed = self.indexed.as_ref();
-                        let per_pair = parallel::pair_weight(indexed, slots, weight);
-                        run.chunks(self.entry, indexed, slots.len(), per_pair);
+                        let bound = indexed.is_some_and(|plan| plan.bandwidth_bound(slots));
+                        run.chunks(self.entry, indexed, slots.len(), weight, bound);
                     }
                     run.condition
                 } else if let Some(math) = &program.rmath {
