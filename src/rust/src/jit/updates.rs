@@ -52,6 +52,7 @@ struct Repeat<'a> {
     moved: bool,
     inner: usize,
     axes: [(usize, &'a Sequence); 3],
+    minimum_depth: i64,
     window: bool,
 }
 
@@ -343,6 +344,7 @@ impl Emitter<'_, '_> {
             if moved && (!selectors.0.is_empty() || !crate::ir::fixed_sequence(seq, effects)) {
                 return None;
             }
+            let order = crate::ir::cost::product_order(axes.map(|(id, _)| id), i, j);
             (
                 axis(i)?,
                 Some(Repeat {
@@ -352,6 +354,7 @@ impl Emitter<'_, '_> {
                     moved,
                     inner: *id,
                     axes,
+                    minimum_depth: crate::ir::cost::product_depth(order),
                     window,
                 }),
             )
@@ -833,7 +836,11 @@ impl Emitter<'_, '_> {
             self.loop_test(forward, ordinary);
             let positive = self.b.ins().icmp_imm_s(I::SignedGreaterThan, first, 0);
             self.loop_test(positive, ordinary);
-            let min = if id == k { PASS_BATCH } else { COLUMNS };
+            let min = if id == k {
+                plan.repeat?.minimum_depth
+            } else {
+                COLUMNS
+            };
             let enough = self
                 .b
                 .ins()
@@ -897,7 +904,7 @@ impl Emitter<'_, '_> {
                 columns.clone(),
                 pass,
                 false,
-                crate::ir::cost::MIN_UPDATE_DEPTH,
+                plan.repeat?.minimum_depth,
             );
             self.loop_test(ok, small);
             self.packed_update(product, rows.clone(), columns.clone(), pass, false, None)?;

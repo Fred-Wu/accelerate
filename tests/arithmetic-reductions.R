@@ -73,6 +73,48 @@ local({
             list(a, i, j, k)
         }))
         check(f, accelerate(f), big$a, x, y, n, path = "packed_panels")
+
+        # Changing the depth on a cached call must retain the same
+        # packing decision for each physical loop order and input type.
+        depth <- switch(paste0(order, collapse = ""), ijk = 1L, jik = 1L,
+                        ikj = 2L, jki = 4L, kji = 4L, kij = 8L)
+        body <- quote(a[i, j] <- a[i, j] + x[i, k] * y[k, j])
+        for (id in rev(order)) {
+            count <- if (id == "k") quote(seq_len(d)) else quote(seq_len(m))
+            body <- call("for", as.name(id), count, body)
+        }
+        f <- eval(bquote(function(a, x, y, m, d) {
+            .(body)
+            list(a, i, j, k)
+        }))
+        g <- accelerate(f)
+        m <- 128L
+        for (type in list(2L, TRUE, 2)) {
+            a <- matrix(1, m, m)
+            lhs <- matrix(type, m, 8L)
+            rhs <- matrix(3, 8L, m)
+            for (d in unique(c(8L, max(1L, depth - 1L), depth, 7L))) {
+                delta <- check(f, g, a, lhs, rhs, m, d)
+                stopifnot((delta["packed_panels"] > 0) == (paired && d >= depth))
+            }
+        }
+    }
+
+    # A saved factor with a shifted row origin also goes through the
+    # rectangular planner. The first row must stay untouched.
+    window <- function(a, x, y, d) {
+        for (j in seq_len(ncol(a)))
+            for (k in seq_len(d)) {
+                v <- y[k, j]
+                for (i in 2L:nrow(a)) a[i, j] <- a[i, j] + v * x[i, k]
+            }
+        list(a, v, i, j, k)
+    }
+    g <- accelerate(window)
+    for (d in c(4L, 3L, 7L)) {
+        delta <- check(window, g, matrix(0, 129L, 128L), matrix(2, 129L, 7L),
+                       matrix(seq_len(7L * 128L), 7L), d)
+        stopifnot((delta["packed_panels"] > 0) == (paired && d >= 4L))
     }
 
     # The same indexed expression uses a short fixed tile and a packed

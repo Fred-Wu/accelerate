@@ -66,9 +66,21 @@ fn visits(seq: &Sequence, value: impl Fn(&Expr) -> Option<f64>) -> Option<u64> {
 }
 
 pub(crate) const MIN_PRODUCT_AXIS: i64 = 16;
-// A register sweep can update several columns directly for short depths.
-// For shifted accesses the fallback depends on the innermost axis.
 pub(crate) const MIN_UPDATE_DEPTH: i64 = 8;
+
+// Both rectangular updates and shifted contractions use the original
+// loop order to estimate the cost of the unpacked traversal.
+pub(crate) fn product_order(axes: [usize; 3], row: usize, column: usize) -> [usize; 3] {
+    axes.map(|id| {
+        if id == row {
+            0
+        } else if id == column {
+            1
+        } else {
+            2
+        }
+    })
+}
 
 pub(crate) fn product_depth(order: [usize; 3]) -> i64 {
     match order {

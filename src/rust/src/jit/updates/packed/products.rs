@@ -224,15 +224,7 @@ impl Emitter<'_, '_> {
             offsets,
             shifts: contraction.shifts,
             integer_singleton,
-            order: loops.map(|(id, _)| {
-                if id == i {
-                    0
-                } else if id == j {
-                    1
-                } else {
-                    2
-                }
-            }),
+            order: crate::ir::cost::product_order(loops.map(|(id, _)| id), i, j),
             acc,
             output,
             prefix,

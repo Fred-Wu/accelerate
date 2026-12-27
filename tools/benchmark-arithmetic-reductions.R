@@ -31,7 +31,8 @@ bench <- function(shape, update, term, f, a, x, y) {
     data.frame(mode, shape, update, term, first_ms = first,
                compile_ms = 1000 * before[["compile_seconds"]], median_ms = median(elapsed),
                simd = d[["simd_elements"]], tiles = d[["reduction_tiles"]],
-               panels = d[["packed_panels"]], fixed = d[["fixed_updates"]])
+               panels = d[["packed_panels"]], fixed = d[["fixed_updates"]],
+               workers = d[["workers"]])
 }
 
 run <- function(shape, update, term) {
@@ -93,6 +94,12 @@ prefix <- function(a, x, y) {
         }
     a
 }
+shallow <- function(a, x, y) {
+    for (j in seq_len(ncol(a)))
+        for (i in seq_len(nrow(a)))
+            for (k in seq_len(ncol(x))) a[i, j] <- a[i, j] + x[i, k] * y[k, j]
+    a
+}
 pivot <- function(a, x, y) {
     for (k in seq_len(nrow(a) - 1L))
         for (j in seq_len(ncol(a))) {
@@ -107,7 +114,11 @@ cases <- rbind(cases, expand.grid(update = "+", term = "/", shape = c("vector", 
                                   stringsAsFactors = FALSE))
 results <- do.call(rbind, lapply(c("strict", "relaxed"), function(mode) {
     options(accelerate.numeric.mode = mode)
-    rbind(do.call(rbind, Map(run, cases$shape, cases$update, cases$term)),
+    options(accelerate.threads = 4L)
+    short <- bench("shallow_integer", "+", "*", shallow, matrix(1, 1024L, 1024L),
+                   matrix(2L, 1024L, 7L), matrix(3, 7L, 1024L))
+    options(accelerate.threads = 1L)
+    rbind(do.call(rbind, Map(run, cases$shape, cases$update, cases$term)), short,
           bench("fixed", "-", "/", fixed, matrix(1, 3L, 7L),
                 matrix(1 + seq_len(3L * 4097L) %% 7, 3L), matrix(1, 7L, 4097L)),
           bench("fixed_integer", "-", "/", fixed, matrix(1, 3L, 7L),
