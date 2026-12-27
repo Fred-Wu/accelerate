@@ -560,6 +560,23 @@ local({
     gb <- accelerate(saved_broadcast)
     check(saved_broadcast,gb,a,x,rep(2,ncol(x)))
     check(saved_broadcast,gb,a,x,c(rep(2,ncol(x)-1L),-1),pack=FALSE)
+    # Stable aliases can feed the coefficient at every loop depth.
+    aliases <- function(a,x,y,scale) {
+        for (j in seq_len(ncol(a))) {
+            b <- scale
+            for (k in seq_len(ncol(x))) if (y[k,j]!=0) {
+                d <- b
+                for (i in seq_len(nrow(a))) {
+                    e <- d
+                    a[i,j] <- a[i,j]+x[i,k]*(e*y[k,j])
+                }
+            }
+        }
+        list(a,b,d,e)
+    }
+    coefficient <- accelerate(aliases)
+    check(aliases,coefficient,a,x,y,2)
+    check(aliases,coefficient,a,x,y,-0.5)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

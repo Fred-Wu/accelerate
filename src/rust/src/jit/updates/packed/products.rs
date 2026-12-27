@@ -127,32 +127,41 @@ impl Emitter<'_, '_> {
                 return None;
             }
             forward_saved(&mut operand, &saved, &mut prior)?;
-            let (value, kind) = if let Expr::Element(id, ..) = &operand {
-                (&operand, self.locals[*id].kind)
+            let kind = if writes.invariant(&operand) {
+                operand.storage(&self.locals.iter().map(|l| l.kind).collect::<Vec<_>>())?
             } else {
-                let (cell @ Expr::Element(id, _), map) = Transform::read(&operand, writes)? else {
+                let (value, kind) = if let Expr::Element(id, ..) = &operand {
+                    (&operand, self.locals[*id].kind)
+                } else {
+                    let (cell @ Expr::Element(id, _), map) = Transform::read(&operand, writes)?
+                    else {
+                        return None;
+                    };
+                    (cell, map.kind(self.locals[*id].kind))
+                };
+                let Expr::Element(id, at) = value else {
                     return None;
                 };
-                (cell, map.kind(self.locals[*id].kind))
+                // Replaying the previous destination after the panel
+                // would load the new value. Other reads need disjoint spans.
+                if (*id == dst && crate::ir::same_cell(at, destination))
+                    || id == t
+                    || !at.iter().all(|index| {
+                        shifted(index).is_some_and(|(axis, _)| {
+                            [outer, *mid].contains(&axis) || (inner && axis == last)
+                        })
+                    })
+                {
+                    return None;
+                }
+                kind
             };
-            let Expr::Element(id, at) = value else {
-                return None;
-            };
-            // A saved recurrence input exposes the cell before the last
-            // store. Replaying it after the panel would load the new value.
-            // Other reads from this matrix still require disjoint spans.
-            if (*id == dst && crate::ir::same_cell(at, destination))
-                || !target.is_empty()
-                || [i, j, k, dst, *id].contains(t)
+            if !target.is_empty()
+                || [i, j, k, dst].contains(t)
                 || self.locals[*t].index.is_some()
                 || prior != 0
                 || (kinds[*t] != UNBOUND && kinds[*t] != kind)
                 || (self.locals[*t].kind != UNBOUND && self.locals[*t].kind != kind)
-                || !at.iter().all(|index| {
-                    shifted(index).is_some_and(|(axis, _)| {
-                        [outer, *mid].contains(&axis) || (inner && axis == last)
-                    })
-                })
             {
                 return None;
             }

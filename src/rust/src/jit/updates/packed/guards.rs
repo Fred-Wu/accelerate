@@ -146,10 +146,17 @@ fn forward(stmt: &mut Stmt, defs: &[Stmt], mask: u64) -> Option<()> {
             forward(inner, defs, mask)
         }
         Stmt::Block(body) => body.iter_mut().try_for_each(|s| forward(s, defs, mask)),
-        Stmt::Set(id, at, x)
-            if mask & (1 << *id | x.bindings()) == 0
-                && at.iter().all(|v| v.bindings() & mask == 0) =>
-        {
+        Stmt::Set(id, at, x) if mask & (1 << *id) == 0 => {
+            // A stable scalar may supply both an endpoint and a factor.
+            // Substitution leaves the original assignment for final replay.
+            for value in at.iter_mut().chain([x]) {
+                if value.bindings() & mask != 0 {
+                    forward_saved(value, defs, &mut 0)?;
+                    if value.bindings() & mask != 0 {
+                        return None;
+                    }
+                }
+            }
             Some(())
         }
         Stmt::If(test, yes, None) if test.bindings() & mask == 0 => forward(yes, defs, mask),
@@ -180,7 +187,7 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
     let mut factors = Vec::new();
     let mut moved = 0u64;
     let mut stayed = 0u64;
-    for stmt in setup.iter() {
+    for (index, stmt) in setup.iter().enumerate() {
         let Stmt::Set(id, at, rhs) = stmt else {
             continue;
         };
@@ -189,7 +196,7 @@ fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<
             continue;
         }
         let mut value = rhs.clone();
-        forward_saved(&mut value, &factors, &mut 0)?;
+        forward_saved(&mut value, &setup[..index], &mut 0)?;
         if *id == outer || writes.writes(*id) || !effects.without_counter(outer).invariant(&value) {
             return None;
         }
