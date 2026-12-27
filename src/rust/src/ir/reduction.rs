@@ -129,7 +129,7 @@ impl<'a> Reduction<'a> {
             })?;
             Some(expr.bindings())
         };
-        for def in self.inputs.iter().chain(defs) {
+        for (index, def) in self.inputs.iter().chain(defs).enumerate() {
             let Stmt::Set(id, pos, rhs) = def else {
                 return None;
             };
@@ -138,7 +138,8 @@ impl<'a> Reduction<'a> {
             if !pos.is_empty()
                 || axes.contains(id)
                 || [self.acc, self.counter, *dst].contains(id)
-                || (locals | inputs) & bit != 0
+                || inputs & bit != 0
+                || (index >= self.inputs.len() && locals & bit != 0)
             {
                 return None;
             }
@@ -229,13 +230,16 @@ fn forward_inputs<'a>(
         let Stmt::Set(tmp, pos, input) = def else {
             return None;
         };
-        if !pos.is_empty()
-            || tmp == k
-            || tmp == acc
-            || unused & (1 << tmp) != 0
-            || input.bindings() & (1 << acc) != 0
-        {
+        if !pos.is_empty() || tmp == k || tmp == acc || input.bindings() & (1 << acc) != 0 {
             return None;
+        }
+        if unused & (1 << tmp) != 0 {
+            let mut prior = 1 << tmp;
+            let mut operand = input.clone();
+            forward_saved(&mut operand, &defs[..index], &mut prior)?;
+            if prior != 0 || input.storage(&kinds)? != kinds[*tmp] || !mapped(&operand) {
+                return None;
+            }
         }
         unused |= 1 << tmp;
         // Integer arithmetic retains its intermediate overflow guards.

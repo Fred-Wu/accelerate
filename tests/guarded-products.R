@@ -415,6 +415,33 @@ local({
     check(alternatives,ga,a,-xx,yy,c(NA_real_,3))
     check(alternatives,ga,a,x,yy,c(2,3),pack=FALSE)
     check(alternatives,ga,a,xx,yy,c(-1,3))
+    # A factor can be overwritten by a transformation of its own value
+    # within the same iteration. A skipped bound need not be integral.
+    in_place <- function(a,x,y,b,limit) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- y[k,j]
+            v <- b*v
+            if (v>0) for (i in seq_len(limit)) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    inplace_dot <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- y[k,j]
+                v <- b*v
+                if (v>0) s <- s+x[i,k]*v
+            }
+            a[i,j] <- s
+        }
+        list(a,v,s)
+    }
+    gi <- accelerate(in_place)
+    check(in_place,gi,a,xx,yy,2,as.double(n))
+    check(in_place,gi,a,xx,-yy,2,n+0.5,pack=FALSE)
+    check(in_place,gi,a,xx,yy,2,as.double(n))
+    check(inplace_dot,accelerate(inplace_dot),a,xx,yy,2)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

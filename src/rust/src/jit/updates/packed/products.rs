@@ -107,13 +107,26 @@ impl Emitter<'_, '_> {
         let destination = at;
         let mut saved = Vec::new();
         let mut unused = 0u64;
+        let mut kinds = [UNBOUND; 64];
         for (index, stmt) in prefix.into_iter().flatten().enumerate() {
             let Stmt::Set(t, target, rhs) = stmt else {
                 return None;
             };
             let inner = index >= prefix[0].len();
             let mut operand = rhs.clone();
-            forward_saved(&mut operand, &saved, &mut 0)?;
+            let mut prior = unused & (1 << t);
+            // An in-place transform must consume a definition from the
+            // current iteration. An outer value updated inside the inner
+            // loop would instead be a recurrence across that loop.
+            if inner
+                && prior != 0
+                && !saved[prefix[0].len()..]
+                    .iter()
+                    .any(|s| matches!(s,Stmt::Set(id,..) if id==t))
+            {
+                return None;
+            }
+            forward_saved(&mut operand, &saved, &mut prior)?;
             let (value, kind) = if let Expr::Element(id, ..) = &operand {
                 (&operand, self.locals[*id].kind)
             } else {
@@ -132,7 +145,8 @@ impl Emitter<'_, '_> {
                 || !target.is_empty()
                 || [i, j, k, dst, *id].contains(t)
                 || self.locals[*t].index.is_some()
-                || unused & (1 << t) != 0
+                || prior != 0
+                || (kinds[*t] != UNBOUND && kinds[*t] != kind)
                 || (self.locals[*t].kind != UNBOUND && self.locals[*t].kind != kind)
                 || !at.iter().all(|index| {
                     shifted(index).is_some_and(|(axis, _)| {
@@ -143,6 +157,7 @@ impl Emitter<'_, '_> {
                 return None;
             }
             unused |= 1 << t;
+            kinds[*t] = kind;
             saved.push(stmt.clone());
         }
         // A dot product may start with the old destination cell. The
@@ -366,6 +381,9 @@ impl Emitter<'_, '_> {
         let mut ends = [zero; 3];
         // Visit bounds in R order. An empty or descending interval keeps
         // the original traversal, including any unevaluated inner bounds.
+        // A moving predicate can skip a bound entirely. A speculative
+        // endpoint failure must leave its evaluation to the native loop.
+        let bail = std::mem::replace(&mut self.bail, ordinary);
         for axis in order {
             let (_, from, to) = axes[axis];
             let offset = offsets[axis];
@@ -392,6 +410,7 @@ impl Emitter<'_, '_> {
                 .icmp(I::SignedGreaterThan, ends[axis], starts[axis]);
             self.loop_test(forward, ordinary);
         }
+        self.bail = bail;
         let [top, left, begin] = starts;
         let [bottom, right, end] = ends;
         if !integer_singleton {
