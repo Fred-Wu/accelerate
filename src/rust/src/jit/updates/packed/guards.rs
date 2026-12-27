@@ -244,11 +244,20 @@ fn middle_bounds(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<Ve
 fn preflight(nest: &mut Nest, test: Expr) -> Option<()> {
     let reads = test.bindings();
     if nest.axes.iter().all(|(axis, ..)| reads & (1 << axis) != 0) {
-        let Expr::Binary(Op::AndThen | Op::And, left, right) = test else {
-            return None;
+        let (left, right) = match test {
+            Expr::Binary(Op::AndThen | Op::And, left, right) => (*left, *right),
+            // A false disjunction requires both operands to be false.
+            Expr::Unary(Op::Not, x) => match *x {
+                Expr::Binary(Op::OrElse | Op::Or, left, right) => {
+                    (Expr::Unary(Op::Not, left), Expr::Unary(Op::Not, right))
+                }
+                Expr::Unary(Op::Not, inner) => return preflight(nest, *inner),
+                _ => return None,
+            },
+            _ => return None,
         };
-        preflight(nest, *left)?;
-        preflight(nest, *right)
+        preflight(nest, left)?;
+        preflight(nest, right)
     } else {
         if nest.active.len() >= MAX_PATHS {
             return None;
@@ -281,7 +290,7 @@ impl Predicates {
         let mut rest = std::mem::take(body).into_iter();
         while let Some(stmt) = rest.next() {
             match stmt {
-                Stmt::If(mut test, yes, None) if rest.len() == 0 => {
+                Stmt::If(mut test, yes, None) => {
                     if self.checks.len() >= MAX_PATHS {
                         return None;
                     }
@@ -292,7 +301,11 @@ impl Predicates {
                     }
                     self.inputs |= !unused;
                     self.checks.push(test);
-                    rest = block(*yes).into_iter();
+                    // The selected arm and its continuation form one
+                    // straight-line sequence after a successful scan.
+                    let mut selected = block(*yes);
+                    selected.extend(rest);
+                    rest = selected.into_iter();
                 }
                 Stmt::For(id, sequence, inner) => {
                     let mut nested = block(*inner);

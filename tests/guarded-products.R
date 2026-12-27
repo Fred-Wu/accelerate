@@ -492,6 +492,30 @@ local({
         check(f,g,a,x,y,matrix(1,1L,1L))
         check(f,g,a,x,y,matrix(-3,1L,1L))
     }
+    # A pass can select the factor for a shared update. A false
+    # disjunction is the conjunction of the two negative checks.
+    chosen <- function(a,x,y,m) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            if (m[k]>0) v <- 2*y[k,j] else v <- 3*y[j,k]
+            for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    choice <- accelerate(chosen)
+    check(chosen,choice,a,xx,yy,rep(1,ncol(xx)))
+    check(chosen,choice,a,xx,t(yy),rep(-1,ncol(xx)))
+    check(chosen,choice,a,xx,a,rep_len(c(1,-1),ncol(xx)),pack=FALSE)
+    either <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(a))) {
+                if (x[i,k]<=0 || y[k,j]<=0) a[i,j] <- a[i,j]-x[i,k]*y[k,j]
+                else a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+            }
+        a
+    }
+    ge <- accelerate(either)
+    check(either,ge,a,xx,yy)
+    check(either,ge,a,x,yy,pack=FALSE)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
