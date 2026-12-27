@@ -23,6 +23,25 @@ pub(in crate::jit) struct Nest<'a> {
     output: Option<crate::ir::Output<'a>>,
 }
 
+// Forward only the uses in the arithmetic expression. The original
+// assignments still publish the final temporaries after the packed call.
+fn forward_factors(x: &mut Expr, saved: &[(usize, &Expr)], used: &mut u64) {
+    match x {
+        Expr::Scalar(id) => {
+            if let Some((_, value)) = saved.iter().find(|(t, _)| t == id) {
+                *used |= 1 << *id;
+                *x = (*value).clone();
+            }
+        }
+        Expr::Binary(_, a, b) => {
+            forward_factors(a, saved, used);
+            forward_factors(b, saved, used);
+        }
+        Expr::Unary(_, x) => forward_factors(x, saved, used),
+        _ => (),
+    }
+}
+
 impl Emitter<'_, '_> {
     pub(in crate::jit) fn product_nest<'a>(
         &self,
@@ -44,7 +63,7 @@ impl Emitter<'_, '_> {
             [Stmt::If(test, yes, None)] => (Some(test), statements(yes)),
             body => (None, body),
         };
-        let (last, end, expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
+        let (last, end, mut expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
             crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
         {
             if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
@@ -154,7 +173,13 @@ impl Emitter<'_, '_> {
             return None;
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
-        let mut used = 0u64;
+        if !saved.is_empty() {
+            let mut used = 0u64;
+            forward_factors(expr.to_mut(), &saved, &mut used);
+            if saved.iter().any(|(s, _)| used & (1 << *s) == 0) {
+                return None;
+            }
+        }
         let mut types = None;
         let contraction = crate::ir::Contraction::read(
             &expr,
@@ -162,14 +187,7 @@ impl Emitter<'_, '_> {
             target,
             [i, j, k],
             [row_offset, col_offset],
-            |operand| {
-                let value = match operand {
-                    Expr::Scalar(s) => {
-                        used |= 1 << *s;
-                        saved.iter().find(|(t, _)| t == s)?.1
-                    }
-                    _ => operand,
-                };
+            |value| {
                 if let Expr::Element(..) = value {
                     return Some((value, None));
                 }
@@ -179,9 +197,6 @@ impl Emitter<'_, '_> {
                 (value.storage(kinds)? == DOUBLE).then_some((cell, Some(map)))
             },
         )?;
-        if saved.iter().any(|(s, _)| used & (1 << *s) == 0) {
-            return None;
-        }
         let offsets = contraction.offsets;
         let factor = |input, transpose, vector, unit| match input {
             Factor::Matrix(m) => Some((m.slot, if m.transposed { transpose } else { 0 })),

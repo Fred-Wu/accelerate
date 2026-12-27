@@ -204,6 +204,30 @@ local({
         check(one, accelerate(one), a, x, y, 2.5)
     }
 
+    # Invariant arithmetic, signs and predicates apply to both saved
+    # and directly indexed factors. Publish v before its inline scaling.
+    for (predicate in list(quote(is.finite(s)),quote(s > -1),quote(abs(s + 1) > 0))) {
+        signed <- eval(bquote(function(a,x,y,s) {
+            for (j in seq_len(ncol(a)))
+                for (k in seq_len(ncol(x))) {
+                    if (.(predicate)) v <- y[k,j] else v <- y[j,k]
+                    for (i in seq_len(nrow(a)))
+                        a[i,j] <- a[i,j] + (-2*x[i,k]) * ((s - 1) * v)
+                }
+            list(a,v,i,j,k)
+        }))
+        check(signed, accelerate(signed), a, x, y, 2.25)
+    }
+    signed_saved <- function(a,x,y) {
+        for (j in seq_len(ncol(a)))
+            for (k in seq_len(ncol(x))) {
+                v <- -2*y[k,j]
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*v
+            }
+        list(a,v)
+    }
+    check(signed_saved,accelerate(signed_saved),a,x,y)
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {

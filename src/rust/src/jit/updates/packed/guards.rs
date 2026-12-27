@@ -1,8 +1,8 @@
 //! Loop unswitching for packed contractions. Split only tests of stable
 //! scalar bindings. The original loop remains the common checked path.
 use super::products::Nest;
-use super::transform::Transform;
-use super::{Emitter, Expr, I, InstBuilder, Op, Stmt, Value};
+use super::transform::{Transform, scalar};
+use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
 use crate::ir::{Effects, Sequence, same_cell, same_index, single, statements};
 use crate::jit::{INTEGER, UNBOUND};
 
@@ -15,20 +15,9 @@ struct Path<'a> {
     body: Vec<Stmt>,
 }
 
-fn scalar_test(x: &Expr) -> bool {
-    match x {
-        Expr::Scalar(_) | Expr::Literal(..) => true,
-        Expr::Unary(Op::Not, x) => scalar_test(x),
-        Expr::Binary(op, a, b) if op.tests_values() || op.lazy() => {
-            scalar_test(a) && scalar_test(b)
-        }
-        _ => false,
-    }
-}
-
 fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
     match stmt {
-        Stmt::If(test, yes, no) if scalar_test(test) && effects.invariant(test) => {
+        Stmt::If(test, yes, no) if scalar(test) && effects.invariant(test) => {
             let mut result = Vec::new();
             for (take, arm) in [(true, Some(yes.as_ref())), (false, no.as_deref())] {
                 let branches = if let Some(body) = arm {

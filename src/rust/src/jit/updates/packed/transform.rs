@@ -5,6 +5,30 @@ use super::{Emitter, Expr, I64, InstBuilder, Op, Value};
 use crate::ir::{Binary, Effects};
 use crate::jit::{DOUBLE, MEM, Number};
 
+// Only scalar expression trees can move to the preheader. The caller
+// also verifies that none of the referenced bindings changes in the nest.
+pub(super) fn scalar(x: &Expr) -> bool {
+    match x {
+        Expr::Literal(..) | Expr::Scalar(_) | Expr::Size(..) => true,
+        Expr::Unary(_, x) => scalar(x),
+        Expr::Binary(_, x, y) => scalar(x) && scalar(y),
+        _ => false,
+    }
+}
+
+// Index equality treats both zeros as the same subscript. Coefficients
+// must preserve the sign of every literal, including inside a calculation.
+fn same_arg(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Literal(x, k), Expr::Literal(y, l)) => x.to_bits() == y.to_bits() && k == l,
+        (Expr::Unary(op, x), Expr::Unary(other, y)) => op == other && same_arg(x, y),
+        (Expr::Binary(op, x, y), Expr::Binary(other, u, v)) => {
+            op == other && same_arg(x, u) && same_arg(y, v)
+        }
+        (a, b) => crate::ir::same_index(a, b),
+    }
+}
+
 pub(super) struct Transform {
     op: Binary,
     arg: Expr,
@@ -24,9 +48,7 @@ impl Transform {
             (arg, x @ Expr::Element(..)) => (x, arg, op.swapped()),
             _ => return None,
         };
-        (matches!(arg, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
-            && effects.invariant(arg))
-        .then(|| {
+        (scalar(arg) && effects.invariant(arg)).then(|| {
             (
                 cell,
                 Self {
@@ -40,10 +62,7 @@ impl Transform {
     pub(super) fn same(&self, other: &Self) -> bool {
         self.op.op == other.op.op
             && self.op.reversed == other.op.reversed
-            && match (&self.arg, &other.arg) {
-                (Expr::Literal(a, k), Expr::Literal(b, l)) => a.to_bits() == b.to_bits() && k == l,
-                (a, b) => crate::ir::same_index(a, b),
-            }
+            && same_arg(&self.arg, &other.arg)
     }
 
     pub(super) fn emit(self, e: &mut Emitter, input: usize) -> Option<(usize, Value)> {
