@@ -109,6 +109,30 @@ pivot <- function(a, b) {
     b
 }
 
+panel <- function(x, y, z, alpha) {
+    for (j in seq_len(ncol(z))) for (k in seq_len(ncol(x))) {
+        t <- alpha * y[k,j]
+        for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + t * x[i,k]
+    }
+    z
+}
+
+gather <- function(a, z, forward) {
+    m <- nrow(z)
+    first <- if (forward) 1L else m
+    last <- if (forward) m else 1L
+    for (j in seq_len(ncol(z))) for (k in first:last) {
+        u <- z[k,j]
+        if (forward) {
+            for (i in seq_len(k-1L)) u <- u - a[i,k] * z[i,j]
+        } else if (k < m) {
+            for (i in (k + 1L):m) u <- u - a[i,k] * z[i,j]
+        }
+        z[k,j] <- u / a[k,k]
+    }
+    z
+}
+
 columns <- function(a, b) {
     for (j in seq_len(ncol(b))) {
         lo <- 1L
@@ -217,6 +241,10 @@ sparse <- y
 sparse[17L,23L] <- 0
 rhs <- y[,1:64]
 v <- sin(seq_len(1048576L))
+tall <- matrix(sin(seq_len(397L * 64L)), 397L)
+wide <- matrix(cos(seq_len(64L * 251L)), 64L)
+panel.output <- matrix(-0, 397L, 251L)
+coeff <- matrix(sin(seq_len(397L^2)) / 397, 397L) + diag(397L)
 ops <- c("+", "-", "*", "/")
 results <- do.call(rbind, lapply(c("strict", "ordered", "relaxed"), function(mode) {
     options(accelerate.numeric.mode = mode)
@@ -228,6 +256,12 @@ results <- do.call(rbind, lapply(c("strict", "ordered", "relaxed"), function(mod
           measure("two sums", two, list(x, y, z)),
           measure("mixed", sweep, list(a, x, z, 1.25)),
           measure("pivot", pivot, list(a, rhs)),
+          measure("short depth", panel, list(tall, wide, panel.output, -0.7)),
+          measure("long depth", panel, list(t(tall), tall, matrix(0,64L,64L), 0.5)),
+          measure("long gather", gather, list(coeff, tall, TRUE)),
+          measure("reverse gather", gather, list(coeff, tall, FALSE)),
+          measure("long scatter", pivot, list(coeff, tall)),
+          measure("shared rows", sweep, list(coeff, tall, tall, 1.25)),
           measure("columns", columns, list(a, t(rhs))),
           measure("narrow", narrow, list(x[,1L,drop = FALSE], z, FALSE)),
           measure("uniform", fold, list(v, 2)),

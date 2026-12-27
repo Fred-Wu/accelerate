@@ -19,6 +19,35 @@ impl Mask {
             Self::Split(_) => k != j,
         })
     }
+
+    // If every first predicate is true, even a short-circuit OR cannot
+    // mask a term. A zero or missing first operand needs the ordered checks.
+    fn dense(
+        self,
+        inputs: &Buffers,
+        axis: crate::ir::region::Axis,
+        passes: Range<usize>,
+        cols: [usize; COLS],
+    ) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nonzero(m, _) => {
+                let a = inputs.bind(m);
+                passes.into_iter().all(|p| {
+                    let k = axis.at(p);
+                    cols.into_iter().all(|col| {
+                        let v = a.get(k, col);
+                        !v.is_nan() && v != 0.
+                    })
+                })
+            }
+            Self::Split(_) => {
+                let a = axis.at(passes.start);
+                let b = axis.at(passes.end - 1);
+                cols.into_iter().all(|j| j < a.min(b) || j > a.max(b))
+            }
+        }
+    }
 }
 
 impl Seed {
@@ -41,25 +70,36 @@ impl Seed {
 }
 
 impl Output {
-    fn get(&self, sums: &[Tile], r: usize, c: usize, old: impl Fn() -> f64, fuse: bool) -> f64 {
-        let value = |id: Option<usize>| id.map_or_else(&old, |id| sums[id][c][r]);
+    // A full strip and a scalar fringe share exactly the same arithmetic,
+    // including the rounding points at the end of each reduction.
+    fn get<const N: usize>(
+        &self,
+        value: impl Fn(Option<usize>) -> [f64; N],
+        fuse: bool,
+    ) -> [f64; N] {
         let (first, scale, _) = self.items[0];
         let initial = value(first);
-        let mut result = scale.map_or(initial, |a| a * initial);
+        let mut result = scale.map_or(initial, |a| initial.map(|v| a * v));
         for (pos, &(id, factor, op)) in self.items.iter().enumerate().skip(1) {
             let x = value(id);
             let sub = op == Op::Sub;
-            result = match (factor, scale) {
-                (Some(a), _) if fuse => (if sub { -a } else { a }).mul_add(x, result),
-                (None, Some(a)) if fuse && pos == 1 => a.mul_add(initial, if sub { -x } else { x }),
-                _ => {
-                    let y = factor.map_or(x, |a| a * x);
-                    if sub { result - y } else { result + y }
+            result = std::array::from_fn(|r| {
+                let v = match (factor, scale) {
+                    (Some(a), _) if fuse => (if sub { -a } else { a }).mul_add(x[r], result[r]),
+                    (None, Some(a)) if fuse && pos == 1 => {
+                        a.mul_add(initial[r], if sub { -x[r] } else { x[r] })
+                    }
+                    _ => {
+                        let y = factor.map_or(x[r], |a| a * x[r]);
+                        if sub { result[r] - y } else { result[r] + y }
+                    }
+                };
+                if pos < self.integer_prefix {
+                    checked(v)
+                } else {
+                    v
                 }
-            };
-            if pos < self.integer_prefix {
-                result = checked(result);
-            }
+            });
         }
         result
     }
@@ -260,6 +300,7 @@ impl Product {
         let (width, depth) = crate::ir::cost::panel_shape(
             self.terms.len(),
             self.passes.len,
+            host.depth as usize,
             cols.len(),
             host.packed_cells,
             ROWS,
@@ -277,13 +318,22 @@ impl Product {
             .map(|t| inputs.bind(t.x))
             .collect::<Vec<_>>();
         let mut a = vec![[0.; ROWS]; depth * self.terms.len()];
-        let mut b = Vec::new();
+        let mut b = Vec::with_capacity(width / COLS * depth * self.terms.len());
         let mut holes = Vec::new();
         let mut offsets = Vec::new();
         let mut tiles = 0;
         let mut elements = 0;
         let mut sums = vec![[[0.; ROWS]; COLS]; chains];
         let mut partial = Vec::new();
+        let wide = outputs.iter().all(|(m, _)| !m.narrow);
+        let seed = self
+            .seed
+            .iter()
+            .map(|s| match *s {
+                Seed::Old(m, b) => Some((inputs.bind(m), b)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         for start in (cols.clone()).step_by(width) {
             let end = (start + width).min(cols.end);
             let groups = (end - start).div_ceil(COLS);
@@ -322,6 +372,46 @@ impl Product {
                     let take = COLS.min(end - j);
                     for chain in 0..chains {
                         offsets.push(holes.len());
+                        let extent = |col: usize| match self.shape {
+                            Shape::All => bottom - top,
+                            Shape::Upper => (col + 1).min(bottom).saturating_sub(top),
+                            Shape::Lower => bottom.saturating_sub(col.max(top)),
+                        };
+                        // Resolve each view once per strip and interleave
+                        // successive terms in the original update order.
+                        if take == COLS {
+                            let cols = std::array::from_fn(|c| self.columns.at(j + c));
+                            if self.mask.dense(inputs, self.passes, from..to, cols) {
+                                let first = b.len();
+                                b.resize(first + len, [0.; COLS]);
+                                for s in 0..steps {
+                                    let t = self.terms[chain * steps + s];
+                                    let y = inputs.bind(t.y);
+                                    let views = cols.map(|col| match self.mask {
+                                        Mask::Split(other) if self.passes.at(from) > col => {
+                                            inputs.bind(other)
+                                        }
+                                        _ => y,
+                                    });
+                                    let scale = t.scale.unwrap_or(1.);
+                                    let scale = if t.ordinary() && t.update == Op::Sub {
+                                        -scale
+                                    } else {
+                                        scale
+                                    };
+                                    for (right, p) in
+                                        b[first + s..].iter_mut().step_by(steps).zip(from..to)
+                                    {
+                                        let k = self.passes.at(p);
+                                        *right = std::array::from_fn(|c| {
+                                            views[c].get(k, cols[c]) * scale
+                                        });
+                                    }
+                                }
+                                elements += (cols.map(extent).iter().sum::<usize>() * len) as u64;
+                                continue;
+                            }
+                        }
                         for p in from..to {
                             let k = self.passes.at(p);
                             let mut mask = 0u8;
@@ -329,12 +419,7 @@ impl Product {
                                 let col = self.columns.at(j + c);
                                 if self.mask.active(inputs, k, col)? {
                                     mask |= 1 << c;
-                                    let height = match self.shape {
-                                        Shape::All => bottom - top,
-                                        Shape::Upper => (col + 1).min(bottom).saturating_sub(top),
-                                        Shape::Lower => bottom.saturating_sub(col.max(top)),
-                                    };
-                                    elements += (height * steps) as u64
+                                    elements += (extent(col) * steps) as u64
                                 }
                             }
                             for s in 0..steps {
@@ -399,9 +484,33 @@ impl Product {
                         {
                             continue;
                         }
+                        let full = height == ROWS
+                            && self.rows.step == 1
+                            && match self.shape {
+                                Shape::All => true,
+                                Shape::Upper => start_row + ROWS <= lo.min(hi) + 1,
+                                Shape::Lower => start_row >= lo.max(hi),
+                            };
                         let base = (block * groups + g) * chains;
                         for (chain, tile) in sums.iter_mut().enumerate() {
-                            if from == 0 {
+                            if from != 0 {
+                                *tile = partial[base + chain];
+                            } else if let Seed::Constant(n, _) = self.seed[chain] {
+                                *tile = [[n; ROWS]; COLS];
+                            } else if full
+                                && let Some((m, scale)) = seed[chain]
+                                && m.row == 1
+                                && !m.narrow
+                            {
+                                for (c, column) in tile.iter_mut().enumerate().take(take) {
+                                    let j = self.columns.at(j + c);
+                                    // SAFETY: the entire contiguous column belongs to the checked tile.
+                                    *column = unsafe { m.at(start_row, j).cast::<Left>().read() };
+                                    if let Some(a) = scale {
+                                        *column = column.map(|v| a * v)
+                                    }
+                                }
+                            } else {
                                 for (c, col) in tile.iter_mut().enumerate().take(take) {
                                     let j = self.columns.at(j + c);
                                     for (r, v) in col.iter_mut().enumerate().take(height) {
@@ -411,8 +520,6 @@ impl Product {
                                         }
                                     }
                                 }
-                            } else {
-                                *tile = partial[base + chain];
                             }
                             let pos = g * chains + chain;
                             *tile = masked(
@@ -431,16 +538,46 @@ impl Product {
                         if to < self.passes.len {
                             continue;
                         }
-                        for c in 0..take {
-                            let col = self.columns.at(j + c);
-                            for r in 0..height {
-                                let row = self.rows.at(i + r);
+                        if full && wide {
+                            for (c, j) in (j..j + take).enumerate() {
+                                let col = self.columns.at(j);
+                                for (dst, out) in &outputs {
+                                    let ptr = dst.at(start_row, col).cast::<Left>();
+                                    // SAFETY: all rows of this contiguous double
+                                    // column belong to this job's checked tile.
+                                    let column = out.get(
+                                        |id| match id {
+                                            Some(id) => sums[id][c],
+                                            None => unsafe { ptr.read() },
+                                        },
+                                        self.fuse,
+                                    );
+                                    if column.iter().any(|x| x.is_nan()) {
+                                        return None;
+                                    }
+                                    // SAFETY: same private range as the optional read.
+                                    unsafe { ptr.write(column) };
+                                }
+                            }
+                            continue;
+                        }
+                        for (c, j) in (j..j + take).enumerate() {
+                            let col = self.columns.at(j);
+                            for (r, i) in (i..i + height).enumerate() {
+                                let row = self.rows.at(i);
                                 if !self.active(row, col) {
                                     continue;
                                 }
                                 for (dst, out) in &outputs {
-                                    let result =
-                                        out.get(&sums, r, c, || dst.get(row, col), self.fuse);
+                                    let [result] = out.get(
+                                        |id| {
+                                            [id.map_or_else(
+                                                || dst.get(row, col),
+                                                |id| sums[id][c][r],
+                                            )]
+                                        },
+                                        self.fuse,
+                                    );
                                     if result.is_nan() {
                                         return None;
                                     }

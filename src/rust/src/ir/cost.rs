@@ -101,11 +101,10 @@ pub(crate) fn region_block(
     if area < strip * lanes {
         return None;
     }
-    let height = if area / rows >= 4 * lanes {
-        rows
-    } else {
-        ((4 * area.isqrt() / strip).max(1) * strip).min(rows)
-    };
+    // Limit the number of times each worker must repack a tall left
+    // operand while keeping the conditional right panel in use longer.
+    let target = (2 * area.isqrt() / strip).max(1) * strip;
+    let height = rows.min(target.min(area / lanes / strip * strip));
     let width = area / height / lanes * lanes;
     Some((height, width))
 }
@@ -116,14 +115,17 @@ pub(crate) fn region_block(
 pub(crate) fn panel_shape(
     terms: usize,
     passes: usize,
+    strip_depth: usize,
     cols: usize,
     cells: usize,
     rows: usize,
     lanes: usize,
 ) -> (usize, usize) {
+    // Each logical pass may interleave several terms. Both strips must
+    // fit in L1 and the complete right panel must fit its L2 allowance.
     let budget = cells / terms;
-    let target = cols.div_ceil(lanes).clamp(1, 16) * lanes;
-    let depth = passes.min((budget / (rows + target)).max(1));
+    let target = cols.div_ceil(lanes).clamp(1, 32) * lanes;
+    let depth = passes.min((strip_depth / terms).min(budget / (rows + target)).max(1));
     let width = ((budget / depth).saturating_sub(rows) / lanes).max(1) * lanes;
     (width.min(target), depth)
 }
@@ -172,6 +174,24 @@ pub(crate) fn worth_packing(visits: Option<u64>, operations: usize, streams: usi
 #[cfg(test)]
 mod tests {
     use super::LoopCost;
+
+    #[test]
+    fn region_panels_respect_poll_and_cache_budgets() {
+        for strip in [8, 12] {
+            let poll = 1 << 24;
+            for depth in [12, 64, 1000, 2000, poll / (strip * 4)] {
+                let (h, w) = super::region_block(1000, depth, poll, strip, 4).unwrap();
+                assert!(h <= 1000 && (h == 1000 || h % strip == 0));
+                assert!(w >= 4 && w % 4 == 0 && h * w * depth <= poll);
+            }
+            assert!(super::region_block(1000, poll, poll, strip, 4).is_none());
+            for terms in [1, 2, 3, 9] {
+                let (w, d) = super::panel_shape(terms, 511, 256, 243, 32768, strip, 4);
+                assert!(w >= 4 && w % 4 == 0 && d >= 1);
+                assert!(terms * d <= 256 && terms * d * (w + strip) <= 32768);
+            }
+        }
+    }
 
     #[test]
     fn code_size_and_register_pressure_can_independently_limit_unrolling() {

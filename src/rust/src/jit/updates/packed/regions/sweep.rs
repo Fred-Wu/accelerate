@@ -1,13 +1,18 @@
 use super::*;
-use crate::ir::region::sweep::{Sweep, Value};
+use crate::ir::region::sweep::{Gather, Sweep, Value};
 const WIDTH: usize = 8;
 type Lanes = [f64; WIDTH];
+
+// Three independent gathers and three factors use 24 paired
+// registers on AArch64. Leave the rest for streaming inputs.
+const GROUP: usize = 3;
+type Block = [Lanes; GROUP];
 
 struct SharedRows<'a> {
     a: Matrix,
     z: &'a mut [Lanes],
     x: &'a [Lanes],
-    pivots: [usize; 2],
+    pivots: [usize; GROUP],
 }
 
 impl Sweep {
@@ -105,8 +110,7 @@ impl Sweep {
                 0
             }
         ];
-        let mut regs = vec![[0.; WIDTH]; self.setup.len() + 1];
-        let mut second = regs.clone();
+        let mut registers = vec![vec![[0.; WIDTH]; self.setup.len() + 1]; GROUP];
         let mut strips = 0;
         for j in (cols.clone()).step_by(WIDTH) {
             let width = WIDTH.min(cols.end - j);
@@ -124,132 +128,159 @@ impl Sweep {
                     }
                 }
             }
-            let pair = width == WIDTH
-                && !self.guard
-                && self.before != self.reverse
-                && self.scatter.is_some()
-                && self.gather.is_some_and(|g| g.rhs.is_some());
-            for p in (0..self.rows).step_by(if pair { 2 } else { 1 }) {
-                let k = if self.reverse { self.rows - 1 - p } else { p };
-                // A pivot is a condition before it is an operand. Its
-                // value may be overwritten by the first active statement.
-                if self.guard && z[k][..width].iter().any(|x| x.is_nan()) {
-                    return None;
-                }
-                regs[0] = z[k];
-                let active = std::array::from_fn(|c| c < width && (!self.guard || z[k][c] != 0.));
-                if !active.iter().any(|&a| a) {
-                    continue;
-                }
-                self.eval(inputs, &mut regs, 0..self.split, k, j..j + width, &active)?;
-                let range = self.range(k);
-                if pair && p + 1 < self.rows {
-                    let next = if self.reverse { k - 1 } else { k + 1 };
-                    second[0] = z[next];
-                    self.eval(
-                        inputs,
-                        &mut second,
-                        0..self.split,
-                        next,
-                        j..j + width,
-                        &active,
-                    )?;
-                    let mut rows = SharedRows {
-                        a: coefficients,
-                        z: &mut z,
-                        x: &x,
-                        pivots: [k, next],
-                    };
-                    let regs_pair = [&mut regs[..], &mut second[..]];
-                    if self.fuse {
-                        self.shared::<true>(&mut rows, regs_pair);
-                    } else {
-                        self.shared::<false>(&mut rows, regs_pair);
-                    }
-                    let sum = self.gather?.sum;
-                    for (index, r) in [(k, &mut regs), (next, &mut second)] {
-                        if r[sum].iter().any(|v| v.is_nan()) {
-                            return None;
-                        }
-                        self.eval(
-                            inputs,
-                            r,
-                            self.split..self.setup.len(),
-                            index,
-                            j..j + width,
-                            &active,
-                        )?;
-                        z[index] = r[self.output];
-                    }
-                    // The second scatter touches the first pivot after
-                    // the latter has published its completed value.
-                    let sc = self.scatter?;
-                    let a = coefficients.get(k, next);
-                    let a = if sc.subtract { -a } else { a };
-                    for (v, &b) in z[k].iter_mut().zip(&second[sc.factor]) {
-                        *v = if self.fuse {
-                            a.mul_add(b, *v)
-                        } else {
-                            *v + a * b
-                        };
-                    }
-                    elements += ((2 * range.len() + 1) * WIDTH) as u64;
-                    strips += 1 + u64::from(!range.is_empty());
-                    continue;
-                }
-                if !range.is_empty() {
-                    let full = active.iter().all(|&a| a);
-                    match (self.fuse, full) {
-                        (true, true) => {
-                            self.apply::<true, true>(coefficients, &mut regs, &mut z, &x, k, active)
-                        }
-                        (true, false) => self.apply::<true, false>(
-                            coefficients,
-                            &mut regs,
-                            &mut z,
-                            &x,
-                            k,
-                            active,
-                        ),
-                        (false, true) => self.apply::<false, true>(
-                            coefficients,
-                            &mut regs,
-                            &mut z,
-                            &x,
-                            k,
-                            active,
-                        ),
-                        (false, false) => self.apply::<false, false>(
-                            coefficients,
-                            &mut regs,
-                            &mut z,
-                            &x,
-                            k,
-                            active,
-                        ),
-                    }
-                    elements += (active.iter().filter(|a| **a).count() * range.len()) as u64;
-                    if let Some(g) = self.gather
-                        && regs[g.sum]
-                            .iter()
-                            .zip(active)
-                            .any(|(x, on)| on && x.is_nan())
-                    {
+            // A scatter to future pivots must publish each diagonal update
+            // before preparing the next pivot. A gather from solved rows
+            // can share a prefix, but never move a suffix before the diagonal.
+            let independent = self.before != self.reverse;
+            let group = self.gather.is_none()
+                || (!self.guard
+                    && (self.scatter.is_none() || independent)
+                    && (self.before
+                        || !self.reverse
+                        || self.gather.is_some_and(|g| g.rhs.is_some())));
+            let mut p = 0;
+            while p < self.rows {
+                let pivot = |n| if self.reverse { self.rows - 1 - n } else { n };
+                let count = if group && p + GROUP <= self.rows {
+                    GROUP
+                } else {
+                    1
+                };
+                let pivots = std::array::from_fn(|i| pivot(p + i.min(count - 1)));
+                p += count;
+                let low = pivots[0].min(pivots[count - 1]);
+                let high = pivots[0].max(pivots[count - 1]) + 1;
+                let outside = if count == 1 {
+                    0..0
+                } else if self.before {
+                    0..low
+                } else {
+                    high..self.rows
+                };
+                let mut block = SharedRows {
+                    a: coefficients,
+                    z: &mut z,
+                    x: &x,
+                    pivots,
+                };
+                let mut active = [[false; WIDTH]; GROUP];
+                let mut factors = [[0.; WIDTH]; GROUP];
+                let mut sums = [[0.; WIDTH]; GROUP];
+                // Scatter-only groups can complete their diagonal immediately.
+                // With a gather, prepare all seeds before the shared traversal.
+                for (r, regs) in registers.iter_mut().enumerate().take(count) {
+                    let k = pivots[r];
+                    if self.guard && block.z[k][..width].iter().any(|x| x.is_nan()) {
                         return None;
                     }
-                    strips += 1;
+                    regs[0] = block.z[k];
+                    active[r] =
+                        std::array::from_fn(|c| c < width && (!self.guard || block.z[k][c] != 0.));
+                    let lanes = active[r].iter().filter(|&&v| v).count();
+                    if lanes == 0 {
+                        continue;
+                    }
+                    let range = self.range(k);
+                    elements += (lanes * range.len()) as u64;
+                    strips += u64::from(!range.is_empty());
+                    self.eval(inputs, regs, 0..self.split, k, j..j + width, &active[r])?;
+                    if let Some(s) = self.scatter {
+                        factors[r] = regs[s.factor].map(|v| if s.subtract { -v } else { v });
+                    }
+                    let local = if count == 1 {
+                        range
+                    } else if self.before {
+                        low..k
+                    } else {
+                        k + 1..high
+                    };
+                    if let Some(g) = self.gather {
+                        sums[r] = regs[g.sum];
+                        // Local rows precede the shared suffix. Any scatter
+                        // to these rows waits until their pivots are complete.
+                        if !self.before && count > 1 {
+                            self.local(&mut block, r, local, Some(&mut sums[r]), None, active[r]);
+                        }
+                    } else {
+                        self.local(&mut block, r, local, None, Some(factors[r]), active[r]);
+                        self.finish(inputs, regs, k, j..j + width, &active[r], &mut block.z[k])?;
+                    }
                 }
-                self.eval(
-                    inputs,
-                    &mut regs,
-                    self.split..self.setup.len(),
-                    k,
-                    j..j + width,
-                    &active,
-                )?;
-                for (c, &on) in active.iter().enumerate() {
-                    if on {
-                        z[k][c] = regs[self.output][c]
+                if !outside.is_empty() {
+                    // Ignore unused lanes in a short strip. A genuine hole
+                    // must preserve the previous value even for -0 and NaN.
+                    let dense =
+                        !self.guard || active.iter().all(|a| a[..width].iter().all(|&on| on));
+                    if dense {
+                        if self.fuse {
+                            block.run::<true>(self, outside, &mut sums, &factors);
+                        } else {
+                            block.run::<false>(self, outside, &mut sums, &factors);
+                        }
+                    } else {
+                        // Guarded groups contain only scatters. The pivots
+                        // already contain every update from this group.
+                        for r in 0..GROUP {
+                            if active[r].iter().any(|&on| on) {
+                                self.local(
+                                    &mut block,
+                                    r,
+                                    outside.clone(),
+                                    None,
+                                    Some(factors[r]),
+                                    active[r],
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(g) = self.gather {
+                    for (r, regs) in registers.iter_mut().enumerate().take(count) {
+                        if !active[r].iter().any(|&on| on) {
+                            continue;
+                        }
+                        let k = pivots[r];
+                        let local = if count == 1 {
+                            self.range(k)
+                        } else if self.before {
+                            low..k
+                        } else {
+                            k + 1..high
+                        };
+                        if count == 1 && self.scatter.is_none() {
+                            // A dependency between pivots still permits SIMD
+                            // across independent right-hand sides. Only the
+                            // active lanes are checked and committed below.
+                            let one = std::array::from_mut(&mut sums[r]);
+                            if self.fuse {
+                                block.gather::<true, 1>(g, local, one);
+                            } else {
+                                block.gather::<false, 1>(g, local, one);
+                            }
+                        } else if count == 1 || self.before || self.scatter.is_some() {
+                            let sum = if count == 1 || self.before {
+                                Some(&mut sums[r])
+                            } else {
+                                None
+                            };
+                            self.local(
+                                &mut block,
+                                r,
+                                local,
+                                sum,
+                                self.scatter.map(|_| factors[r]),
+                                active[r],
+                            );
+                        }
+                        regs[g.sum] = sums[r];
+                        if regs[g.sum]
+                            .iter()
+                            .zip(active[r])
+                            .any(|(x, on)| on && x.is_nan())
+                        {
+                            return None;
+                        }
+                        self.finish(inputs, regs, k, j..j + width, &active[r], &mut block.z[k])?;
                     }
                 }
             }
@@ -267,81 +298,148 @@ impl Sweep {
         Some((strips, elements))
     }
 
-    // The two scatters run in pivot order. The gathers use a separate
-    // read-only stream. Its extra diagonal neighbour belongs to the
-    // beginning or end of the second reduction, depending on direction.
-    fn shared<const FUSE: bool>(&self, rows: &mut SharedRows, [first, second]: [&mut [Lanes]; 2]) {
-        let [k, next] = rows.pivots;
-        let g = self.gather.unwrap();
-        let s = self.scatter.unwrap();
-        let factor = |v: Lanes| v.map(|b| if s.subtract { -b } else { b });
-        let [a, b] = [factor(first[s.factor]), factor(second[s.factor])];
-        let [mut u, mut v] = [first[g.sum], second[g.sum]];
-        let add = |c: f64, l: f64, r: f64| if FUSE { l.mul_add(r, c) } else { c + l * r };
-        let gather = |sum: &mut Lanes, x: &Lanes, value: f64| {
-            let value = if g.subtract { -value } else { value };
-            for c in 0..WIDTH {
-                sum[c] = add(sum[c], value, x[c]);
-            }
-        };
-        let extra = rows.a.get(k, next);
-        if !self.before {
-            gather(&mut v, &rows.x[k], extra)
-        }
-        for i in self.range(k) {
-            let l = rows.a.get(i, k);
-            let r = rows.a.get(i, next);
-            let x = &rows.x[i];
-            gather(&mut u, x, l);
-            gather(&mut v, x, r);
-            let row = &mut rows.z[i];
-            for c in 0..WIDTH {
-                row[c] = add(add(row[c], a[c], l), b[c], r);
+    fn finish(
+        &self,
+        inputs: &Buffers,
+        regs: &mut [Lanes],
+        k: usize,
+        columns: Range<usize>,
+        active: &[bool; WIDTH],
+        row: &mut Lanes,
+    ) -> Option<()> {
+        self.eval(
+            inputs,
+            regs,
+            self.split..self.setup.len(),
+            k,
+            columns,
+            active,
+        )?;
+        for (c, &on) in active.iter().enumerate() {
+            if on {
+                row[c] = regs[self.output][c]
             }
         }
-        if self.before {
-            gather(&mut v, &rows.x[k], extra)
-        }
-        first[g.sum] = u;
-        second[g.sum] = v;
+        Some(())
     }
 
-    fn apply<const FUSE: bool, const FULL: bool>(
+    fn local(
         &self,
-        coefficients: Matrix,
-        regs: &mut [Lanes],
-        z: &mut [Lanes],
-        x: &[Lanes],
-        k: usize,
+        block: &mut SharedRows,
+        r: usize,
+        range: Range<usize>,
+        mut sum: Option<&mut Lanes>,
+        factor: Option<Lanes>,
         active: [bool; WIDTH],
     ) {
-        let mut sum = self.gather.map_or([0.; WIDTH], |g| regs[g.sum]);
-        let v = self.scatter.map_or([0.; WIDTH], |s| {
-            regs[s.factor].map(|u| if s.subtract { -u } else { u })
-        });
-        let add = |a: f64, b: f64, c: f64| if FUSE { a.mul_add(b, c) } else { c + a * b };
-        for i in self.range(k) {
-            let a = coefficients.get(i, k);
-            let row = &mut z[i];
-            if let Some(g) = self.gather {
-                let u = if g.rhs.is_some() { x[i] } else { *row };
-                let a = if g.subtract { -a } else { a };
+        let add = |a: f64, b: f64, c: f64| {
+            if self.fuse {
+                a.mul_add(b, c)
+            } else {
+                c + a * b
+            }
+        };
+        for i in range {
+            let coeff = block.a.get(i, block.pivots[r]);
+            let row = &mut block.z[i];
+            if let Some(s) = sum.as_deref_mut() {
+                let g = self.gather.unwrap();
+                let values = if g.rhs.is_some() { block.x[i] } else { *row };
+                let a = if g.subtract { -coeff } else { coeff };
                 for c in 0..WIDTH {
-                    if FULL || active[c] {
-                        sum[c] = add(a, u[c], sum[c])
+                    if active[c] {
+                        s[c] = add(a, values[c], s[c]);
                     }
                 }
             }
-            if self.scatter.is_some() {
+            if let Some(v) = factor {
                 for c in 0..WIDTH {
-                    if FULL || active[c] {
-                        row[c] = add(v[c], a, row[c])
+                    if active[c] {
+                        row[c] = add(coeff, v[c], row[c]);
                     }
                 }
             }
         }
-        if let Some(g) = self.gather {
-            regs[g.sum] = sum
+    }
+}
+
+impl SharedRows<'_> {
+    fn run<const FUSE: bool>(
+        &mut self,
+        sweep: &Sweep,
+        range: Range<usize>,
+        sums: &mut Block,
+        factors: &Block,
+    ) {
+        let Some(g) = sweep.gather else {
+            return self.scatter::<FUSE, false>(sweep, range, sums, factors);
+        };
+        if sweep.scatter.is_some() {
+            self.scatter::<FUSE, true>(sweep, range, sums, factors);
+        } else {
+            self.gather::<FUSE, GROUP>(g, range, sums)
+        }
+    }
+
+    fn gather<const FUSE: bool, const N: usize>(
+        &self,
+        g: Gather,
+        range: Range<usize>,
+        sums: &mut [Lanes; N],
+    ) {
+        let src = if g.rhs.is_some() { self.x } else { &*self.z };
+        let mut acc = *sums;
+        for (n, values) in src[range.clone()].iter().enumerate() {
+            for (sum, &k) in acc.iter_mut().zip(&self.pivots) {
+                let a = self.a.get(range.start + n, k);
+                let a = if g.subtract { -a } else { a };
+                for (s, &x) in sum.iter_mut().zip(values) {
+                    *s = if FUSE { a.mul_add(x, *s) } else { *s + a * x };
+                }
+            }
+        }
+        *sums = acc;
+    }
+
+    #[inline(never)]
+    fn scatter<const FUSE: bool, const GATHER: bool>(
+        &mut self,
+        sweep: &Sweep,
+        range: Range<usize>,
+        sums: &mut Block,
+        factors: &Block,
+    ) {
+        let add = |a: f64, b: f64, c: f64| if FUSE { a.mul_add(b, c) } else { c + a * b };
+        let mut acc = *sums;
+        let rhs = sweep.gather.is_some_and(|g| g.rhs.is_some());
+        let subtract = sweep.gather.is_some_and(|g| g.subtract);
+        let factors = *factors;
+        let rows = &mut self.z[range.clone()];
+        // Prove both spans before the loop. Paired gathers always use
+        // a separate, read-only input, so each row is loaded just once.
+        let input = if rhs { &self.x[range.clone()] } else { &[] };
+        let base = self.pivots;
+        for (n, row) in rows.iter_mut().enumerate() {
+            let coeff = base.map(|k| self.a.get(range.start + n, k));
+            if GATHER {
+                let values = input[n];
+                for r in 0..GROUP {
+                    let a = if subtract { -coeff[r] } else { coeff[r] };
+                    for (s, &x) in acc[r].iter_mut().zip(&values) {
+                        *s = add(a, x, *s);
+                    }
+                }
+            }
+            let mut out = *row;
+            for r in 0..GROUP {
+                for (v, &b) in out.iter_mut().zip(&factors[r]) {
+                    *v = add(coeff[r], b, *v);
+                }
+            }
+            *row = out;
+        }
+        if GATHER {
+            *sums = acc;
         }
     }
 }

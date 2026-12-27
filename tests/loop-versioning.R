@@ -353,6 +353,31 @@ local({
     z[,n] <- -0
     for (upper in c(FALSE, TRUE)) check(rank, g, list(x, y, z, upper, -0.7))
     check(rank, g, list(x[,1:2], y[,1:2], z, TRUE, -0.7), FALSE, TRUE)
+    # A full set of register rows, both ends of the triangle, and two
+    # depth boundaries. Reuse the kernel with a newly inactive term.
+    deep <- values(41L, 275L)
+    other <- 0.5 + deep
+    for (upper in c(FALSE, TRUE)) {
+        check(rank, g, list(deep, other, matrix(-0, 41L, 41L), upper, 0.75))
+        deep[17L, 130L] <- other[17L, 130L] <- 0
+    }
+    # Full and partial tiles must preserve disjoint destinations and
+    # independently scaled seeds across the same depth panels.
+    block <- function(x, y, z, w, a) {
+        for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+            s <- a * z[i,j]
+            u <- w[i,j]
+            for (k in seq_len(ncol(x))) {
+                s <- s + x[i,k] * y[j,k]
+                u <- u - y[i,k] * x[j,k]
+            }
+            z[i,j] <- s - a * u
+            w[i,j] <- a * s + w[i,j] - u
+        }
+        list(z, w, i, j, k, s, u)
+    }
+    out <- values(41L, 39L)
+    check(block, accelerate(block), list(deep, other, out, out, -0.75))
     # A long run of entirely skipped columns resumes the ordinary
     # interruptible loop. The only active pass defines the exit locals.
     zeros <- matrix(0, 129L, 513L)
@@ -479,6 +504,50 @@ local({
         list(z, i, j, k, u, v)
     }
     check(mixed, accelerate(mixed), list(a, b, b, 0.8))
+    # A reverse sweep reads the local rows before the common suffix,
+    # and publishes each diagonal before its next scatter.
+    back <- function(a, b, z) {
+        m <- nrow(z)
+        for (j in seq_len(ncol(z))) for (k in m:1L) {
+            t <- b[k,j]
+            u <- z[k,j]
+            if (k < m) for (i in (k + 1L):m) {
+                z[i,j] <- z[i,j] + t * a[k,i]
+                u <- u - a[k,i] * b[i,j]
+            }
+            z[k,j] <- u / a[k,k]
+        }
+        list(z, i, j, k, t, u)
+    }
+    # A solve gathers from previously completed pivots. A reverse solve
+    # must consume its local dependency before the rest of that suffix.
+    gather <- function(a, z, forward) {
+        m <- nrow(z)
+        first <- if (forward) 1L else m
+        last <- if (forward) m else 1L
+        for (j in seq_len(ncol(z))) for (k in first:last) {
+            u <- z[k,j]
+            if (forward) {
+                for (i in seq_len(k-1L)) u <- u - a[i,k] * z[i,j]
+            } else if (k < m) {
+                for (i in (k + 1L):m) u <- u - a[i,k] * z[i,j]
+            }
+            z[k,j] <- u / a[k,k]
+        }
+        list(z, i, j, k, u)
+    }
+    agg <- accelerate(gather)
+    reverse.sweep <- accelerate(back)
+    for (rows in 52:54) {
+        aa <- values(rows, rows) + diag(rows)
+        bb <- values(rows, 55L)
+        for (forward in c(FALSE, TRUE)) check(gather, agg, list(aa, bb, forward))
+        check(back, reverse.sweep, list(aa, bb, bb))
+        # Partial masks at every position, including the short final strip.
+        bb[rows - 0:2, c(1L, 9L, 52L)] <- diag(3L)
+        bb[, 14L] <- -0
+        check(pivot, accelerate(pivot), list(aa, bb, FALSE, 1))
+    }
     # The peeled column is the ordinary Cranelift reference, including
     # on hosts without FMA. Products saved in locals have already rounded.
     finish <- function(x, y, z, a) {

@@ -37,18 +37,18 @@ library(accelerate)
 
 Pass a function to `accelerate()`, then call the returned function with the same arguments. You can also pass a `for` loop directly to `accelerate()` at the R console.
 
-### Vector and matrix benchmark — accelerate 0.0.13 (27 December 2026)
+### Vector and matrix benchmark — accelerate 0.0.13 (28 December 2026)
 
 We used vectors of 1,000,000 doubles and 1,000 × 1,000 matrices on an Apple M1 Max with R 4.6.1 and Apple’s vecLib BLAS. We accelerated R loops for the dot product, column sums and Cholesky factorisation. The other three operations use the base R expressions shown below.
 
 | Operation                          | Base R expression       | Base R median | accelerate first call | accelerate cached median |
 | ---------------------------------- | ----------------------- | ------------: | --------------------: | -----------------------: |
-| Vector addition                    | `x + y`                 |  **0.419 ms** |              4.930 ms |                 0.453 ms |
-| Vector multiply-add                | `x * y + 1`             |      0.765 ms |              1.372 ms |             **0.427 ms** |
-| Dot product                        | `drop(crossprod(x, y))` |      1.727 ms |              3.315 ms |             **0.336 ms** |
-| Element-wise matrix multiplication | `a * b`                 |  **0.373 ms** |              1.437 ms |                 0.451 ms |
-| Matrix column sums                 | `colSums(a)`            |      0.833 ms |              4.410 ms |             **0.136 ms** |
-| Cholesky factorisation             | `chol(spd)`             |  **2.761 ms** |             21.104 ms |                 9.855 ms |
+| Vector addition                    | `x + y`                 |  **0.388 ms** |              4.847 ms |                 0.442 ms |
+| Vector multiply-add                | `x * y + 1`             |      0.747 ms |              1.353 ms |             **0.410 ms** |
+| Dot product                        | `drop(crossprod(x, y))` |      1.684 ms |              3.204 ms |             **0.329 ms** |
+| Element-wise matrix multiplication | `a * b`                 |  **0.356 ms** |              1.481 ms |                 0.432 ms |
+| Matrix column sums                 | `colSums(a)`            |      0.809 ms |              4.361 ms |             **0.132 ms** |
+| Cholesky factorisation             | `chol(spd)`             |  **2.756 ms** |             20.983 ms |                 9.397 ms |
 
 The first call includes `accelerate()` and JIT compilation. In the default `"relaxed"` mode, **accelerate** used two threads for Cholesky and one for each other operation. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
 
@@ -112,7 +112,7 @@ upper <- cholesky_fast(spd)
 
 </details>
 
-### OLS benchmark — accelerate 0.0.13 (27 December 2026)
+### OLS benchmark — accelerate 0.0.13 (28 December 2026)
 
 We ran the benchmark on an Apple M1 Max running macOS with R 4.6.1 and RcppArmadillo 15.6.2.1. R used the vecLib BLAS implementation in Apple’s Accelerate framework.
 
@@ -120,14 +120,14 @@ Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 column
 
 | Method                                                  | Numeric mode      | First fit | Cached median |
 | ------------------------------------------------------- | ----------------- | --------: | ------------: |
-| `ols()` with `qr_factor()`                              | —                 | 157.616 s |             — |
-| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.743 s |       0.693 s |
-| Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.957 s |       0.909 s |
-| `ols()` with RcppArmadillo QR                           | —                 |   3.083 s |             — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.643 s |       0.632 s |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.656 s |       0.636 s |
-| Base R `qr.solve()`                                     | —                 |   0.866 s |             — |
-| `stats::lm.fit()`                                       | —                 |   0.861 s |             — |
+| `ols()` with `qr_factor()`                              | —                 | 158.188 s |             — |
+| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.749 s |       0.694 s |
+| Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.956 s |       0.906 s |
+| `ols()` with RcppArmadillo QR                           | —                 |   3.051 s |             — |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.646 s |       0.629 s |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.652 s |       0.638 s |
+| Base R `qr.solve()`                                     | —                 |   0.852 s |             — |
+| `stats::lm.fit()`                                       | —                 |   0.863 s |             — |
 
 Each fit recomputes QR. First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Timings exclude data generation and compilation of the Rcpp export.
 
