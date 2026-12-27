@@ -277,42 +277,55 @@ fn forward_inputs<'a>(
 // substitution. Bound the expanded expression by the front-end budget.
 pub(crate) fn forward_saved(x: &mut Expr, defs: &[Stmt], unused: &mut u64) -> Option<()> {
     let mut budget = super::MAX_NODES;
-    forward_loads(x, defs, unused, &mut budget)
+    forward_loads(x, defs, defs.len(), unused, &mut budget)
 }
 
-fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usize) -> Option<()> {
+fn forward_loads(
+    x: &mut Expr,
+    defs: &[Stmt],
+    end: usize,
+    unused: &mut u64,
+    budget: &mut usize,
+) -> Option<()> {
     *budget = budget.checked_sub(1)?;
     let children = match x {
         Expr::Scalar(slot) => {
             // Each read sees the latest preceding assignment. Its own
             // inputs are resolved relative to that earlier program point.
-            for (i, def) in defs.iter().enumerate().rev() {
+            for (i, def) in defs[..end].iter().enumerate().rev() {
                 if let Stmt::Set(id, _, input) = def
                     && id == slot
                 {
-                    *unused &= !(1 << id);
+                    // An alias can reach an older definition. It cannot
+                    // account for a newer assignment of the same name.
+                    if !defs[end..]
+                        .iter()
+                        .any(|s| matches!(s,Stmt::Set(later,..) if later==id))
+                    {
+                        *unused &= !(1 << id);
+                    }
                     *x = input.clone();
-                    return forward_loads(x, &defs[..i], unused, budget);
+                    return forward_loads(x, defs, i, unused, budget);
                 }
             }
             return Some(());
         }
-        Expr::Unary(_, v) => return forward_loads(v, defs, unused, budget),
+        Expr::Unary(_, v) => return forward_loads(v, defs, end, unused, budget),
         Expr::Binary(op, a, b) => {
-            forward_loads(a, defs, unused, budget)?;
+            forward_loads(a, defs, end, unused, budget)?;
             // Keep the short circuit in the expression tree. Its right
             // operand alone cannot prove the original assignment ran.
             if op.lazy() {
-                return forward_loads(b, defs, &mut 0, budget);
+                return forward_loads(b, defs, end, &mut 0, budget);
             }
-            return forward_loads(b, defs, unused, budget);
+            return forward_loads(b, defs, end, unused, budget);
         }
         Expr::Element(_, indices) => indices,
         Expr::Call(target, args) if target.reorderable => args,
         _ => return Some(()),
     };
     for child in children {
-        forward_loads(child, defs, unused, budget)?;
+        forward_loads(child, defs, end, unused, budget)?;
     }
     Some(())
 }
@@ -561,8 +574,7 @@ mod tests {
         for (depth, fits) in [(3, true), (12, false)] {
             let mut value = Expr::Scalar(depth);
             let mut unused = (2u64 << depth) - 2;
-            let mut budget = crate::ir::MAX_NODES;
-            let result = forward_loads(&mut value, &defs[..depth], &mut unused, &mut budget);
+            let result = forward_saved(&mut value, &defs[..depth], &mut unused);
             assert_eq!(result.is_some(), fits);
             if fits {
                 assert_eq!(unused, 0);

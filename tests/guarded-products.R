@@ -468,8 +468,25 @@ local({
         })
         list(value,warnings)
     }
-    expected <- with_warnings(overflow_after)
-    stopifnot(length(expected[[2L]])==n,identical(with_warnings(accelerate(overflow_after)),expected))
+    # Referencing the old v through another name cannot consume the
+    # second definition of v. Both the values and warnings are observable.
+    overflow_alias <- function(a,z) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(z))) {
+                v <- z[k,j]
+                w <- v
+                v <- v+1L
+                s <- s+z[i,k]*1.0*w
+            }
+            a[i,j] <- s
+        }
+        list(a,v,w)
+    }
+    for (f in list(overflow_after, overflow_alias)) {
+        expected <- with_warnings(f)
+        stopifnot(length(expected[[2L]])==n,identical(with_warnings(accelerate(f)),expected))
+    }
     # Indexed invariant seeds are loaded once, including on cached calls.
     element_seed <- function(a,x,y,z) {
         for (j in seq_len(ncol(a))) {
