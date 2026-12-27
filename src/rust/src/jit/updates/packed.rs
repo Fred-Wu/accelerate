@@ -2,6 +2,7 @@
 //! sweep. Pack strided inputs once, then reuse them across output columns.
 //! The generated loop retains the bounds, dependence and exit-state proofs.
 mod band;
+mod fold;
 mod output;
 mod prefix;
 mod products;
@@ -9,6 +10,7 @@ mod products;
 use band::Band;
 
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
+use crate::ir::{FoldOps, Op};
 use crate::jit::{AbiParam, Run};
 use cranelift_codegen::ir::Signature;
 use std::{
@@ -37,6 +39,7 @@ const VECTOR_X: usize = 1 << 16;
 const VECTOR_Y: usize = 1 << 17;
 const ONE_X: usize = 1 << 18;
 const ONE_Y: usize = 1 << 19;
+const ASYMMETRIC: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
 pub(super) struct Product {
@@ -46,6 +49,7 @@ pub(super) struct Product {
     flags: usize,
     seed: Option<f64>,
     origins: Option<[Value; 2]>,
+    pub(super) ops: FoldOps,
     output: Option<[Value; 2]>,
 }
 
@@ -56,10 +60,6 @@ impl Product {
             (self.y, self.flags & TRANSPOSE_Y == 0),
         ]
     }
-
-    pub(super) fn subtract(self) -> bool {
-        self.flags & SUB != 0
-    }
 }
 
 impl Update<'_> {
@@ -67,15 +67,26 @@ impl Update<'_> {
         let Stmt::Set(dst, at, rhs) = self.store else {
             return None;
         };
-        let product = crate::ir::Product::read(rhs, *dst, at)?;
-        if !product
-            .factors
-            .iter()
-            .all(|e| matches!(e, Expr::Element(..) | Expr::Scalar(_)))
-        {
-            return None;
+        let (mut ops, [lhs, rhs]) = FoldOps::read(rhs, *dst, at)?;
+        // The layout proof below supplies precisely one row and one
+        // column input. A saved scalar has the source of its original load.
+        let row = |e: &Expr| match e {
+            Expr::Element(_, at) => Some(
+                at.iter()
+                    .any(|x| matches!(x,Expr::Scalar(id) if *id == self.i)),
+            ),
+            Expr::Scalar(id) => Some(matches!(
+                self.sources[*id]?,
+                Source::RowByPass | Source::PassByRow
+            )),
+            _ => None,
+        };
+        match (row(lhs)?, row(rhs)?) {
+            (true, false) => (),
+            (false, true) => ops.term = ops.term.swapped(),
+            _ => return None,
         }
-        let mut flags = if product.subtract { SUB } else { 0 };
+        let mut flags = 0;
         // panel_inputs assigned distinct slots for reads of one physical
         // matrix through several axes, including saved scalar inputs.
         let mut x = None;
@@ -105,6 +116,7 @@ impl Update<'_> {
             flags,
             seed: None,
             origins: None,
+            ops,
             output: None,
         })
     }
@@ -194,8 +206,19 @@ impl Emitter<'_, '_> {
         pass: Passes,
         sparse: bool,
         band: Option<Band>,
-    ) {
+    ) -> Option<()> {
         let mut flags = product.flags;
+        let kernel = if let Some(subtract) = product.ops.product() {
+            if subtract {
+                flags |= SUB;
+            }
+            self.b.ins().iconst(I64, 0)
+        } else {
+            if matches!(product.ops.term.op, Op::Sub | Op::Div) {
+                flags |= ASYMMETRIC;
+            }
+            self.compile_fold(product.ops, sparse, band.is_some())?
+        };
         let mut diagonal = 0;
         if let Some(band) = band {
             flags |= BAND;
@@ -240,7 +263,7 @@ impl Emitter<'_, '_> {
             .unwrap_or_else(|| [self.b.ins().iconst(I64, 0); 2]);
         let args = [
             self.run, dst, x, y, dx, dy, flags, rows.start, rows.end, cols.start, cols.end,
-            pass.start, pass.end, seed, diagonal, store, bindings,
+            pass.start, pass.end, seed, diagonal, store, bindings, kernel,
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -254,6 +277,7 @@ impl Emitter<'_, '_> {
             let extra = self.b.ins().iadd_imm_s(ok, -1);
             self.add_count(self.simd_elements, extra);
         }
+        Some(())
     }
 }
 
@@ -309,6 +333,7 @@ struct Panel {
     tiles: u64,
     source: Matrix,
     output: Option<Output>,
+    kernel: Option<fold::Kernel>,
     dst: Matrix,
     x: Matrix,
     y: Matrix,
@@ -803,6 +828,26 @@ impl Panel {
         b: &[[f64; N]],
         mut active: Range<usize>,
     ) -> [[f64; ROWS]; N] {
+        if let Some(kernel) = self.kernel {
+            // Only additive products can skip zero strips. Other operations
+            // consume every pass, including zero denominators and factors.
+            let mut sums = seeds;
+            debug_assert!(N == 1 || N == COLS);
+            debug_assert!(!a.is_empty() && a.len() == b.len());
+            // SAFETY: the synchronous worker owns N columns of ROWS cells.
+            // Each nonempty pass has ROWS inputs and N coefficients.
+            unsafe {
+                kernel(
+                    sums.as_mut_ptr().cast(),
+                    a.as_ptr().cast(),
+                    b.as_ptr().cast(),
+                    a.len(),
+                    N,
+                    0,
+                )
+            };
+            return sums;
+        }
         loop {
             let x = &a[active.clone()];
             let y = &b[active.clone()];
@@ -891,6 +936,7 @@ unsafe extern "C" fn apply(
     diagonal: usize,
     store: Option<Store>,
     bindings: usize,
+    kernel: Option<fold::Kernel>,
 ) -> usize {
     let matrix = |id, transpose| {
         let slot = unsafe { &*run.slots.add(id) };
@@ -936,6 +982,7 @@ unsafe extern "C" fn apply(
         end,
     });
     let panel = Panel {
+        kernel,
         source: target,
         output: None,
         seed: None,
@@ -958,14 +1005,15 @@ unsafe extern "C" fn apply(
     let diagonal = (flags & (DIVIDE | MULTIPLY) != 0).then(|| matrix(diagonal, false));
     // Equal axes and one common input prove symmetry only for a fresh
     // scalar seed, before any asymmetric per-cell calculation.
-    let gram = flags & (UPPER | LOWER | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
-        && flags & RESET != 0
-        && output.is_none()
-        && x == y
-        && dx == dy
-        && top == left
-        && bottom == right
-        && (flags & TRANSPOSE_X != 0) != (flags & TRANSPOSE_Y != 0);
+    let gram =
+        flags & (UPPER | LOWER | ASYMMETRIC | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
+            && flags & RESET != 0
+            && output.is_none()
+            && x == y
+            && dx == dy
+            && top == left
+            && bottom == right
+            && (flags & TRANSPOSE_X != 0) != (flags & TRANSPOSE_Y != 0);
     let flags = if gram { flags | UPPER | MIRROR } else { flags };
     let triangular = flags & (UPPER | LOWER) != 0;
     // Triangles have varying row spans, guarded pivots can skip a read,

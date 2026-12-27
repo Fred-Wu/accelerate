@@ -2,7 +2,7 @@
 //! Only R's calling thread checks options, handles conditions or polls R.
 use super::updates::Workspace;
 use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt};
-use crate::ir::{Effects, Op, Sequence};
+use crate::ir::{Effects, Sequence};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     ops::Range,
@@ -250,9 +250,8 @@ impl Indexed {
             && id != counter
         {
             let effects = Effects::inspect(statements);
-            let (Op::Add | Op::Sub, term) = crate::ir::accumulator_term(rhs, *id)? else {
-                return None;
-            };
+            let (op, term) = crate::ir::recurrence(rhs, *id, at)?;
+            op.additive()?;
             let work = crate::ir::invariant_cost(term, effects)?;
             if !crate::ir::fixed_sequence(sequence, effects) || !worker_expr(term, true) {
                 return None;

@@ -1,4 +1,4 @@
-//! Block the common rows of independent column dot products. Complete
+//! Block the common rows of independent column reductions. Complete
 //! 4 x 4 tiles run first, then the original loops cover the boundaries.
 use super::{
     Cells, Effects, Emitter, Expr, Group, I, I64, Input, InstBuilder, Selectors, Sequence, Slot,
@@ -6,13 +6,14 @@ use super::{
 };
 
 use super::super::hardware::HOST;
+use crate::ir::FoldOps;
 
 pub(in crate::jit) struct Plan<'a> {
     left: Input,
     right: Input,
     group: Group<'a>,
     acc: usize,
-    subtract: bool,
+    ops: FoldOps,
     columns: &'a Sequence,
     triangular: bool,
     body: &'a Stmt,
@@ -58,13 +59,13 @@ impl Emitter<'_, '_> {
         let dst = group.output.id;
         // This tile resumes partial sums from the destination. A final
         // expression needs the old cell until the whole sum is ready.
-        if group.result.is_some() || dots.product || group.output.column != Some(j) {
+        if group.result.is_some() || group.output.column != Some(j) {
             return None;
         }
         let (x, y) = (dots.x, dots.y?);
-        let (left, right) = match (x.column, y.column) {
-            (Some(a), Some(b)) if a == *k && b == j => (x, y),
-            (Some(a), Some(b)) if b == *k && a == j => (y, x),
+        let (left, right, term) = match (x.column, y.column) {
+            (Some(a), Some(b)) if a == *k && b == j => (x, y, dots.term),
+            (Some(a), Some(b)) if b == *k && a == j => (y, x, dots.term.swapped()),
             _ => return None,
         };
 
@@ -116,7 +117,10 @@ impl Emitter<'_, '_> {
             right,
             group,
             acc: dots.acc,
-            subtract: dots.subtract,
+            ops: FoldOps {
+                term,
+                update: dots.update,
+            },
             columns,
             triangular,
             body: inner,
@@ -280,18 +284,13 @@ impl Emitter<'_, '_> {
         self.b.switch_to_block(ready);
 
         self.nonempty_range(begin, end, 1, |this, i| {
-            let bytes = this.b.ins().imul_imm_s(i, 8);
-            let mut load = |p| {
-                let addr = this.b.ins().iadd(p, bytes);
-                this.load_cells(Cells::Scalar(addr, 0))
-            };
-            let a = x.map(&mut load);
-            let b = y.map(load);
+            let a = x.map(|p| this.reduction_load(plan.left.id, p, i, false));
+            let b = y.map(|p| this.reduction_load(plan.right.id, p, i, false));
             let pairs = [0, 2].map(|c| this.pair(a[c], a[c + 1]));
             for (c, value) in b.into_iter().enumerate() {
                 let rhs = this.splat_pair(value);
                 for (p, lhs) in pairs.into_iter().enumerate() {
-                    this.accumulate_product(sums[2 * c + p], lhs, rhs, plan.subtract);
+                    this.accumulate(sums[2 * c + p], lhs, rhs, plan.ops);
                 }
             }
             Some(())

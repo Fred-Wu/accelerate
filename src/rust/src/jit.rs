@@ -25,7 +25,7 @@ mod unwind;
 mod updates;
 
 use super::ir::shape::Access;
-use super::ir::{Expr, Op, Stmt};
+use super::ir::{Binary, Expr, Op, Stmt};
 use super::runtime::{Entry, Rmath};
 use super::{DOUBLE, INDEX, INTEGER, LOGICAL, Slot, UNBOUND, VECTOR, WRITE};
 use crate::syntax::Program;
@@ -767,8 +767,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
         Some(index)
     }
 
+    fn element_width(&self, id: usize) -> i64 {
+        if self.locals[id].kind == DOUBLE { 8 } else { 4 }
+    }
+
     fn element_address(&mut self, id: usize, index: Value) -> Value {
-        let width = if self.locals[id].kind == DOUBLE { 8 } else { 4 };
+        let width = self.element_width(id);
         let offset = self.b.ins().imul_imm_s(index, width);
         let data = self.locals[id].buffer.unwrap().0;
         self.b.ins().iadd(data, offset)
@@ -855,12 +859,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let inline = [crate::ir::multiply(a), crate::ir::multiply(b)];
             let a = self.map_value(a)?.0;
             let b = self.map_value(b)?.0;
-            let value = match *op {
-                Op::Add => self.sum(a, b, false, inline),
-                Op::Sub => self.sum(a, b, true, inline),
-                Op::Mul => self.b.ins().fmul(a, b),
-                _ => return None,
-            };
+            let value = Binary::new(*op).emit(self.b, self.arithmetic, a, b, inline);
             Some(Number(value, DOUBLE))
         } else {
             self.expr_value(x, true)
@@ -1024,12 +1023,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
         let (x, y) = (a.0, b.0);
         let kind = op.result(a.1, b.1);
         let value = match op {
-            Op::Add if kind == DOUBLE => self.sum(x, y, false, inline),
-            Op::Sub if kind == DOUBLE => self.sum(x, y, true, inline),
-            Op::Add => self.b.ins().fadd(x, y),
-            Op::Sub => self.b.ins().fsub(x, y),
-            Op::Mul => self.b.ins().fmul(x, y),
-            Op::Div => self.b.ins().fdiv(x, y),
+            op if op.arithmetic() => {
+                let inline = if kind == DOUBLE { inline } else { [false; 2] };
+                Binary::new(*op).emit(self.b, self.arithmetic, x, y, inline)
+            }
             Op::Min | Op::Max => {
                 let cc = if *op == Op::Min {
                     F::LessThan

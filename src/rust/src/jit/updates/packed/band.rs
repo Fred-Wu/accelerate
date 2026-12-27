@@ -154,6 +154,28 @@ impl Panel {
                 if self.flags & SUB != 0 {
                     u = u.map(|x| -x);
                 }
+                if let Some(kernel) = self.kernel {
+                    let rest = &mut rows[t + 1..];
+                    if !rest.is_empty() {
+                        debug_assert!(!self.x.narrow);
+                        let step = self.x.row as isize * if upper { -8 } else { 8 };
+                        let first = self.x.at(row(t + 1), k);
+                        // SAFETY: the triangular planner checks the double
+                        // coefficient span. Each worker owns all remaining
+                        // rows of this scratch band in pivot order.
+                        unsafe {
+                            kernel(
+                                rest.as_mut_ptr().cast(),
+                                first,
+                                u.as_ptr(),
+                                rest.len(),
+                                BAND_COLUMNS,
+                                step,
+                            )
+                        };
+                    }
+                    continue;
+                }
                 for (offset, item) in rows[t + 1..].iter_mut().enumerate() {
                     let coeff = self.x.get(row(t + 1 + offset), k);
                     for c in 0..BAND_COLUMNS {

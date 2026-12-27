@@ -1,8 +1,8 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
 use super::{
-    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SUB,
-    SYMMETRIC, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
+    Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SYMMETRIC,
+    Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
 };
 use crate::ir::{Effects, Factor, Sequence, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
@@ -135,12 +135,13 @@ impl Emitter<'_, '_> {
         };
         let (x, tx) = factor(contraction.left, TRANSPOSE_X, VECTOR_X, ONE_X)?;
         let (y, ty) = factor(contraction.right, TRANSPOSE_Y, VECTOR_Y, ONE_Y)?;
-        // Widening an integer factor is exact. An integer product needs
-        // its original overflow check before addition to a double sum.
-        if self.locals[x].kind != DOUBLE && self.locals[y].kind != DOUBLE {
+        // Division promotes both operands. Other integer terms need
+        // their overflow check before they reach the double accumulator.
+        let ops = contraction.ops;
+        if ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE {
             return None;
         }
-        let mut flags = if contraction.subtract { SUB } else { 0 };
+        let mut flags = 0;
         if contraction.symmetric {
             flags |= SYMMETRIC;
         }
@@ -216,6 +217,7 @@ impl Emitter<'_, '_> {
                 seed,
                 origins: None,
                 output: None,
+                ops,
             },
             axes,
             offsets,
@@ -395,7 +397,7 @@ impl Emitter<'_, '_> {
                 &mut saved,
             )?);
         }
-        self.packed_update(product, top..bottom, left..right, passes, false, None);
+        self.packed_update(product, top..bottom, left..right, passes, false, None)?;
         self.write(product.dst);
         for (((id, _, _), size), offset) in axes.into_iter().zip(ends).zip(offsets) {
             let counter = self.b.ins().iadd_imm_s(size, -offset);

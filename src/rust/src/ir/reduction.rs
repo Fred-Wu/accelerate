@@ -1,7 +1,7 @@
 //! Separate the value carried on a reduction edge from its uses after
 //! the loop. An output can consume the value more than once, use it in
 //! further assignments, or store it without any intervening arithmetic.
-use super::{Expr, Op, Sequence, Stmt, same_cell, single};
+use super::{Binary, Expr, Op, Sequence, Stmt, same_cell, single};
 
 use std::borrow::Cow;
 
@@ -185,20 +185,17 @@ fn forward_inputs<'a>(
             return None;
         }
         let (op, term) = recurrence(rhs, *acc, at)?;
-        if (super::multiply(&value) && matches!(op, Op::Add | Op::Sub))
+        if (super::multiply(&value) && matches!(op.op, Op::Add | Op::Sub))
             || term.bindings() & (1 << acc) != 0
         {
             return None;
         }
-        let Expr::Binary(_, left, _) = rhs else {
-            return None;
-        };
-        let (left, right) = if matches!(**left,Expr::Scalar(s) if s==*acc) {
-            (value, term.clone())
-        } else {
+        let (left, right) = if op.reversed {
             (term.clone(), value)
+        } else {
+            (value, term.clone())
         };
-        value = Expr::Binary(*op, Box::new(left), Box::new(right));
+        value = Expr::Binary(op.op, Box::new(left), Box::new(right));
     }
     let mut unused = 0u64;
     if !defs.is_empty() {
@@ -275,44 +272,55 @@ fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usi
     Some(())
 }
 
-// A register and an indexed cell have the same recurrence relation.
-// Retain the order of non-commutative operands and of successive updates.
-pub(crate) fn recurrence<'a>(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<(&'a Op, &'a Expr)> {
+pub(crate) fn recurrence<'a>(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<(Binary, &'a Expr)> {
     let Expr::Binary(op, a, b) = expr else {
         return None;
     };
+    if !op.arithmetic() {
+        return None;
+    }
     let prior = |x: &Expr| match x {
         Expr::Scalar(s) => *s == id && at.is_empty(),
         Expr::Element(s, p) => *s == id && same_cell(p, at),
         _ => false,
     };
-    match *op {
-        Op::Add | Op::Sub | Op::Mul | Op::Div if prior(a) => Some((op, b)),
-        Op::Add | Op::Mul if prior(b) => Some((op, a)),
-        _ => None,
+    let op = Binary::new(*op);
+    if prior(a) {
+        Some((op, b))
+    } else if prior(b) {
+        Some((op.swapped(), a))
+    } else {
+        None
     }
 }
 
-pub(crate) fn accumulator_term(rhs: &Expr, id: usize) -> Option<(&Op, &Expr)> {
-    let (op, term) = recurrence(rhs, id, &[])?;
-    (*op != Op::Div).then_some((op, term))
+/// Two ordered operations on three values, independent of where the
+/// inputs and the running value are stored.
+#[derive(Clone, Copy)]
+pub(crate) struct FoldOps {
+    pub term: Binary,
+    pub update: Binary,
 }
 
-/// A product independent of the layout and of the storage of its sum.
-pub(crate) struct Product<'a> {
-    pub subtract: bool,
-    pub factors: [&'a Expr; 2],
-}
-
-impl<'a> Product<'a> {
-    pub fn read(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<Self> {
-        let (op, Expr::Binary(Op::Mul, a, b)) = recurrence(expr, id, at)? else {
+impl FoldOps {
+    pub fn read<'a>(expr: &'a Expr, id: usize, at: &[Expr]) -> Option<(Self, [&'a Expr; 2])> {
+        let (update, Expr::Binary(op, a, b)) = recurrence(expr, id, at)? else {
             return None;
         };
-        matches!(op, Op::Add | Op::Sub).then_some(Self {
-            subtract: *op == Op::Sub,
-            factors: [a, b],
-        })
+        op.arithmetic().then_some((
+            Self {
+                term: Binary::new(*op),
+                update,
+            },
+            [a, b],
+        ))
+    }
+
+    pub fn product(self) -> Option<bool> {
+        if self.term.op != Op::Mul {
+            return None;
+        }
+        self.update.additive()
     }
 }
 
@@ -387,7 +395,7 @@ impl Factor {
 pub(crate) struct Contraction {
     pub left: Factor,
     pub right: Factor,
-    pub subtract: bool,
+    pub ops: FoldOps,
     pub symmetric: bool,
     pub offsets: [i64; 3],
     // Translate the destination row/column and common pass coordinates
@@ -405,7 +413,7 @@ impl Contraction {
         saved: Option<(usize, &Expr)>,
     ) -> Option<Self> {
         let mut used = false;
-        let mut layout = |a: &Expr, b: Option<&Expr>| {
+        let mut layout = |op: Op, a: &Expr, b: Option<&Expr>| {
             let [a, b] = [Some(a), b].map(|x| match (x, saved) {
                 (Some(Expr::Scalar(id)), Some((s, value))) if *id == s => {
                     used = true;
@@ -418,35 +426,35 @@ impl Contraction {
                 let (y, dy, l) = Factor::read(y, column, reduce, j, false)?;
                 Some((x, y, [[dx, k.or(l)?], [dy, l.or(k)?]]))
             };
-            ordered(a, b).or_else(|| ordered(b, a))
+            let term = Binary::new(op);
+            ordered(a, b)
+                .map(|pair| (term, pair))
+                .or_else(|| ordered(b, a).map(|pair| (term.swapped(), pair)))
         };
-        let (subtract, first, other) =
-            if let Some((op @ (Op::Add | Op::Sub), term)) = recurrence(rhs, id, at) {
-                let terms = if let Expr::Binary(Op::Mul, a, b) = term {
-                    layout(a, Some(b))?
-                } else {
-                    layout(term, None)?
-                };
-                (*op == Op::Sub, terms, None)
-            } else {
-                // Symmetric rank-two update. Keep both operations in order.
-                let Expr::Binary(op, prior, next) = rhs else {
-                    return None;
-                };
-                let first = Product::read(prior, id, at)?;
-                let Expr::Binary(Op::Mul, a, b) = next.as_ref() else {
-                    return None;
-                };
-                if !matches!(op, Op::Add | Op::Sub) || first.subtract != (*op == Op::Sub) {
-                    return None;
-                }
-                let [x, y] = first.factors;
-                (
-                    first.subtract,
-                    layout(x, Some(y))?,
-                    Some(layout(a, Some(b))?),
-                )
+        let (update, (term, first), other) = if let Some((update, term)) = recurrence(rhs, id, at) {
+            let terms = match term {
+                Expr::Binary(op, a, b) if op.arithmetic() => layout(*op, a, Some(b))?,
+                _ => layout(Op::Mul, term, None)?,
             };
+            (update, terms, None)
+        } else {
+            // Symmetric rank-two update. Keep both operations in order.
+            let Expr::Binary(op, prior, next) = rhs else {
+                return None;
+            };
+            let (first, [x, y]) = FoldOps::read(prior, id, at)?;
+            let Expr::Binary(Op::Mul, a, b) = next.as_ref() else {
+                return None;
+            };
+            if !matches!(op, Op::Add | Op::Sub) || first.product()? != (*op == Op::Sub) {
+                return None;
+            }
+            (
+                Binary::new(*op),
+                layout(Op::Mul, x, Some(y))?,
+                Some(layout(Op::Mul, a, Some(b))?.1),
+            )
+        };
         let (left, right, [[dx, k], [dy, l]]) = first;
         if let Some((u, v, other)) = other {
             let [
@@ -473,7 +481,7 @@ impl Contraction {
         Some(Self {
             left,
             right,
-            subtract,
+            ops: FoldOps { term, update },
             symmetric: other.is_some(),
             offsets: [i, j, k],
             shifts: [[dx, 0], [l - k, dy]],

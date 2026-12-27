@@ -640,7 +640,7 @@ impl Emitter<'_, '_> {
                 } else {
                     left..right
                 };
-                this.packed_update(product, top_row..bottom_row, cols, pass, sparse, band);
+                this.packed_update(product, top_row..bottom_row, cols, pass, sparse, band)?;
                 this.b.ins().jump(done, &[]);
                 this.b.switch_to_block(done);
             }

@@ -1,8 +1,9 @@
 //! Numeric modes control contraction and reassociation. Only independent sums can be
 //! split across lanes. Scans and intermediate stores expose prefix values.
 use super::{DOUBLE, Emitter, I64, InstBuilder, Value, simd, variable};
-use crate::ir::{Op, multiply};
+use crate::ir::{Binary, FoldOps, Op, multiply};
 use cranelift_codegen::ir::{Opcode, ValueDef};
+use cranelift_frontend::FunctionBuilder;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Arithmetic {
@@ -33,18 +34,79 @@ impl Arithmetic {
     }
 }
 
-impl Emitter<'_, '_> {
-    fn product(&self, value: Value) -> Option<[Value; 2]> {
-        let dfg = &self.b.func.dfg;
-        let ValueDef::Result(inst, _) = dfg.value_def(value) else {
-            return None;
-        };
-        if dfg.insts[inst].opcode() != Opcode::Fmul {
-            return None;
-        }
-        dfg.inst_args(inst).try_into().ok()
+fn product(b: &FunctionBuilder, value: Value) -> Option<[Value; 2]> {
+    let dfg = &b.func.dfg;
+    let ValueDef::Result(inst, _) = dfg.value_def(value) else {
+        return None;
+    };
+    if dfg.insts[inst].opcode() != Opcode::Fmul {
+        return None;
     }
+    dfg.inst_args(inst).try_into().ok()
+}
 
+impl Binary {
+    // The same instructions operate on a scalar, a pair of terms or
+    // independent results in the register tile. Only inline products
+    // of doubles can contract with an adjacent addition or subtraction.
+    pub(in crate::jit) fn emit(
+        self,
+        b: &mut FunctionBuilder,
+        mode: Arithmetic,
+        x: Value,
+        y: Value,
+        inline: [bool; 2],
+    ) -> Value {
+        let (x, y, inline) = if self.reversed {
+            (y, x, [inline[1], inline[0]])
+        } else {
+            (x, y, inline)
+        };
+        let subtract = match self.op {
+            Op::Mul => return b.ins().fmul(x, y),
+            Op::Div => return b.ins().fdiv(x, y),
+            Op::Add => false,
+            Op::Sub => true,
+            _ => unreachable!("expected an arithmetic operator"),
+        };
+        if mode.fuse() {
+            if inline[1]
+                && let Some([u, v]) = product(b, y)
+            {
+                let u = if subtract { b.ins().fneg(u) } else { u };
+                return b.ins().fma(u, v, x);
+            }
+            if inline[0]
+                && let Some([u, v]) = product(b, x)
+            {
+                let y = if subtract { b.ins().fneg(y) } else { y };
+                return b.ins().fma(u, v, y);
+            }
+        }
+        if subtract {
+            b.ins().fsub(x, y)
+        } else {
+            b.ins().fadd(x, y)
+        }
+    }
+}
+
+impl FoldOps {
+    pub(in crate::jit) fn emit(
+        self,
+        b: &mut FunctionBuilder,
+        mode: Arithmetic,
+        prior: Value,
+        lhs: Value,
+        rhs: Value,
+    ) -> Value {
+        let value = self.term.emit(b, mode, lhs, rhs, [false; 2]);
+        self.update
+            .emit(b, mode, prior, value, [false, self.term.op == Op::Mul])
+    }
+}
+
+impl Emitter<'_, '_> {
     pub(super) fn ordered_items(
         &mut self,
         value: Value,
@@ -64,7 +126,7 @@ impl Emitter<'_, '_> {
         };
         if contract
             && self.arithmetic.fuse()
-            && let Some([a, b]) = self.product(value)
+            && let Some([a, b]) = product(self.b, value)
         {
             let x = unpack(self, a);
             let y = unpack(self, b);
@@ -74,25 +136,8 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn sum(&mut self, x: Value, y: Value, subtract: bool, inline: [bool; 2]) -> Value {
-        if self.arithmetic.fuse() {
-            if inline[1]
-                && let Some([a, b]) = self.product(y)
-            {
-                let a = if subtract { self.b.ins().fneg(a) } else { a };
-                return self.b.ins().fma(a, b, x);
-            }
-            if inline[0]
-                && let Some([a, b]) = self.product(x)
-            {
-                let y = if subtract { self.b.ins().fneg(y) } else { y };
-                return self.b.ins().fma(a, b, y);
-            }
-        }
-        if subtract {
-            self.b.ins().fsub(x, y)
-        } else {
-            self.b.ins().fadd(x, y)
-        }
+        let op = if subtract { Op::Sub } else { Op::Add };
+        Binary::new(op).emit(self.b, self.arithmetic, x, y, inline)
     }
 
     // Unroll across independent chains, sharing the packed traversal
@@ -179,8 +224,7 @@ impl Emitter<'_, '_> {
                 // indexed_prefix has already isolated any fixed cell in
                 // a private local, after checking for conflicting reads.
                 f.steps.len() == 1
-                    && (*f.steps[0].op == Op::Add
-                        || (*f.steps[0].op == Op::Sub && !f.steps[0].reversed))
+                    && f.steps[0].update.additive().is_some()
                     && f.saves.is_empty()
                     && self.locals[f.id].kind == DOUBLE
             })
@@ -197,7 +241,7 @@ impl Emitter<'_, '_> {
         for fold in plan.folds.drain(..) {
             let (_, rhs) = plan.statements.iter_mut().find(|(id, _)| *id == fold.id)?;
             *rhs = fold.steps[0].term;
-            ids.push((fold.id, multiply(rhs), *fold.steps[0].op == Op::Sub));
+            ids.push((fold.id, multiply(rhs), fold.steps[0].update.additive()?));
             seeds.push(self.scalar_value(self.locals[fold.id]));
         }
         let zero = self.b.ins().iconst(I64, 0);

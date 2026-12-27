@@ -4,7 +4,7 @@
 use super::super::{Items, triangle::same_bound};
 use super::{
     ALL_COLUMNS, BAND_COLUMNS, Band, Emitter, Expr, HOST, I, I64, InstBuilder, LOWER, Passes,
-    Product, SUB, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
+    Product, Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, Value,
 };
 use crate::ir::{Effects, Op, Sequence, cell, statements};
 use crate::jit::{
@@ -150,8 +150,7 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let product = crate::ir::Product::read(rhs, s, &[])?;
-        let [a, b] = product.factors;
+        let (mut ops, [a, b]) = crate::ir::FoldOps::read(rhs, s, &[])?;
         let factors = |a: &Expr, b: &Expr| {
             let Expr::Element(id, at) = b else {
                 return None;
@@ -161,7 +160,10 @@ impl Emitter<'_, '_> {
             }
             crate::ir::MatrixInput::read(a, k, i)
         };
-        let input = factors(a, b).or_else(|| factors(b, a))?;
+        let input = factors(a, b).or_else(|| {
+            ops.term = ops.term.swapped();
+            factors(b, a)
+        })?;
         let x = input.slot;
         let mut flags = if input.transposed { TRANSPOSE_X } else { 0 };
         if self.locals[x].kind != DOUBLE {
@@ -169,9 +171,6 @@ impl Emitter<'_, '_> {
         }
         if transpose {
             flags |= TRANSPOSE_Y;
-        }
-        if product.subtract {
-            flags |= SUB;
         }
         let (left, _) = seq.bounds()?;
         let effects = Effects::inspect(statements(body)).with_counter(j);
@@ -286,6 +285,7 @@ impl Emitter<'_, '_> {
                 flags,
                 seed: None,
                 origins: None,
+                ops,
                 output: None,
             },
             scale,
@@ -466,7 +466,8 @@ impl Emitter<'_, '_> {
             let (out_rows, out_cols) = if transpose {
                 panel.x = product.y;
                 panel.y = product.x;
-                panel.flags &= SUB;
+                panel.flags = 0;
+                panel.ops.term = panel.ops.term.swapped();
                 if product.flags & TRANSPOSE_X == 0 {
                     panel.flags |= TRANSPOSE_Y;
                 }
@@ -489,7 +490,7 @@ impl Emitter<'_, '_> {
                 },
                 false,
                 None,
-            );
+            )?;
             let width = this.b.ins().isub(bottom, top);
             let cols = this.b.ins().isub(end, columns);
             let mut cells = this.b.ins().imul(width, cols);
@@ -557,7 +558,7 @@ impl Emitter<'_, '_> {
                 },
                 false,
                 Some(scale),
-            );
+            )?;
             this.b.ins().jump(done, &[]);
             this.b.switch_to_block(done);
             Some(())

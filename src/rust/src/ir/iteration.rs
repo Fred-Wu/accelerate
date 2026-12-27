@@ -7,11 +7,7 @@ fn step(stmt: &Stmt, id: usize) -> Option<(&Expr, bool)> {
         return None;
     }
     let (op, amount) = super::recurrence(rhs, id, at)?;
-    let subtract = match *op {
-        Op::Add => false,
-        Op::Sub => true,
-        _ => return None,
-    };
+    let subtract = op.additive()?;
     Some(match amount {
         Expr::Unary(op, x) if *op == Op::Sub => (x, !subtract),
         Expr::Unary(op, x) if *op == Op::Add => (x, subtract),

@@ -160,8 +160,11 @@ local({
     n <- 65L
     y <- as.double(seq_len(n))
     for (cell in list(quote(x[i]), quote(x[i, 2L]), quote(x[2L, i]))) {
-        for (op in list(quote(s - term), quote(term + s), quote(term - s))) {
-            term <- substitute(X * y[i], list(X = cell))
+        for (op in list(quote(s - term), quote(term + s), quote(term - s),
+                        quote(s * term), quote(s / term), quote(term / s))) {
+            # Keep the divisor positive even with FALSE inputs.
+            term <- if (op[[1L]] == as.name("/")) substitute(X + y[i], list(X = cell)) else
+                substitute(X * y[i], list(X = cell))
             step <- substitute(s <- OP, list(OP = do.call(substitute, list(op, list(term = term)))))
             for (loop in traversals) {
                 code <- do.call(substitute, list(loop, list(STEP = step)))

@@ -15,11 +15,11 @@ impl Emitter<'_, '_> {
         let mut terms = Vec::with_capacity(fold.steps.len());
         for step in &fold.steps {
             let Number(value, kind) = self.expr(step.term)?;
-            let product = step.products[usize::from(!step.reversed)];
+            let product = step.products[usize::from(!step.update.reversed)];
             let items = self.ordered_items(
                 value,
                 Some(descending),
-                product && matches!(step.op, Op::Add | Op::Sub),
+                product && matches!(step.update.op, Op::Add | Op::Sub),
             );
             terms.push((items, kind));
         }
@@ -33,16 +33,16 @@ impl Emitter<'_, '_> {
                 let item = Number(values[lane], kind);
                 // Comparisons can hide an earlier NaN. Arithmetic alone
                 // propagates it to the check after the last complete pair.
-                if step.op.tests_values() {
+                if step.update.op.tests_values() {
                     self.require_value(acc);
                     self.require_value(item);
                 }
-                let (a, b) = if step.reversed {
+                let (a, b) = if step.update.reversed {
                     (item, acc)
                 } else {
                     (acc, item)
                 };
-                acc = self.infix(step.op, a, b, step.products)?;
+                acc = self.infix(&step.update.op, a, b, step.products)?;
                 if lane == 1 {
                     self.save_fold(fold, n + 1, acc);
                 }

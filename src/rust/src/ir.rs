@@ -14,9 +14,9 @@ use crate::{DOUBLE, INTEGER, functions, functions::Target, syntax::StatCall};
 pub(crate) use effects::{Effects, Selectors};
 pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
-pub(crate) use ops::Op;
+pub(crate) use ops::{Binary, Op};
 pub(crate) use reduction::{
-    Contraction, Factor, MatrixInput, Output, Product, Reduction, accumulator_term, recurrence,
+    Contraction, Factor, FoldOps, MatrixInput, Output, Reduction, recurrence,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +122,7 @@ pub(crate) fn arithmetic(
         }
         Expr::Binary(op, x, y) if op.arithmetic() || (sizes.is_some() && op.tests_values()) => {
             // Allow less duplication for a high-latency packed divide.
-            let cost = if *op == Op::Div { 4 } else { 1 };
+            let cost = op.cost();
             Some(
                 cost + arithmetic(x, sizes.as_deref_mut(), access)? + arithmetic(y, sizes, access)?,
             )

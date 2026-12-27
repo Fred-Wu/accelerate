@@ -1,5 +1,5 @@
 use super::{Effects, Expr, Stmt, multiply, unchanged};
-use crate::ir::Op;
+use crate::ir::Binary;
 pub(crate) struct Fold<'a> {
     pub id: usize,
     pub at: &'a [Expr],
@@ -11,8 +11,7 @@ pub(crate) struct Fold<'a> {
 
 pub(crate) struct Step<'a> {
     pub term: &'a Expr,
-    pub(crate) op: &'a Op,
-    pub(crate) reversed: bool,
+    pub update: Binary,
     pub(crate) products: [bool; 2],
     pub(crate) store: bool,
 }
@@ -154,9 +153,8 @@ impl<'a> Fold<'a> {
             return false;
         };
         self.steps.push(Step {
-            op,
+            update: Binary { op: *op, reversed },
             term,
-            reversed,
             products: [left.as_ref(), right.as_ref()].map(multiply),
             store: false,
         });

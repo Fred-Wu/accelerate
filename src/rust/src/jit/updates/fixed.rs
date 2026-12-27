@@ -16,7 +16,7 @@ struct Product {
     y: usize,
     x_by_column: bool,
     by_column: bool,
-    subtract: bool,
+    ops: crate::ir::FoldOps,
     height: i64,
     width: i64,
 }
@@ -36,7 +36,7 @@ impl Update<'_> {
             x,
             y,
             x_by_column,
-            subtract: product.subtract(),
+            ops: product.ops,
             by_column,
             height: height as i64,
             width: width as i64,
@@ -200,11 +200,12 @@ impl Emitter<'_, '_> {
             Vec::new()
         };
         let packed = !p.by_column && p.height == 1;
-        // Each sum needs a multiply and an add. Budget one broadcast of
+        // Count both operations in the fold. Budget one broadcast of
         // x for packed columns, otherwise one broadcast or insert per y.
         let inputs = (p.height + 1) / 2 + if packed { (width + 1) / 2 } else { width };
         let factor = LoopCost {
-            operations: 2 * sums.len() + if packed { 1 } else { width as usize },
+            operations: (p.ops.term.op.cost() + p.ops.update.op.cost()) * sums.len()
+                + if packed { 1 } else { width as usize },
             loads: inputs as usize,
             live: sums.len(),
         }
@@ -264,7 +265,7 @@ impl Emitter<'_, '_> {
                     }
                     Axis::Single => (a, y[j]),
                 };
-                this.accumulate_product(sum.acc, lhs, rhs, p.subtract);
+                this.accumulate(sum.acc, lhs, rhs, p.ops);
             }
             Some(())
         };

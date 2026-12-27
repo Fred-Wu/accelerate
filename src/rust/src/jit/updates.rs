@@ -893,7 +893,7 @@ impl Emitter<'_, '_> {
                 crate::ir::cost::MIN_UPDATE_DEPTH,
             );
             self.loop_test(ok, small);
-            self.packed_update(product, rows.clone(), columns.clone(), pass, false, None);
+            self.packed_update(product, rows.clone(), columns.clone(), pass, false, None)?;
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(small);
             Some(done)

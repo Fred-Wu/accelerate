@@ -55,6 +55,9 @@ impl Op {
             _ => return None,
         })
     }
+    pub(crate) fn cost(self) -> usize {
+        if self == Self::Div { 4 } else { 1 }
+    }
     pub(crate) fn arithmetic(self) -> bool {
         matches!(self, Self::Add | Self::Sub | Self::Mul | Self::Div)
     }
@@ -95,6 +98,39 @@ impl Op {
             }
             Op::Div => DOUBLE,
             _ => LOGICAL,
+        }
+    }
+}
+
+// The two inputs can trade places when scheduling a matrix traversal.
+// Keep their meaning independent of the physical load order.
+#[derive(Clone, Copy)]
+pub(crate) struct Binary {
+    pub op: Op,
+    pub reversed: bool,
+}
+
+impl Binary {
+    pub fn new(op: Op) -> Self {
+        Self {
+            op,
+            reversed: false,
+        }
+    }
+
+    pub fn swapped(self) -> Self {
+        Self {
+            reversed: !self.reversed,
+            ..self
+        }
+    }
+
+    // Only these updates may be split into independent partial sums.
+    pub fn additive(self) -> Option<bool> {
+        match self.op {
+            Op::Add => Some(false),
+            Op::Sub if !self.reversed => Some(true),
+            _ => None,
         }
     }
 }
