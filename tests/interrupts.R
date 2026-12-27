@@ -287,7 +287,9 @@ local({
             }
         a
     }
-    n <- 1536L
+    # Keep enough work for multiple polls after the 50 ms deadline,
+    # even on fast SIMD hosts where R reports a time limit later.
+    n <- 2560L
     a <- matrix(1, n, n)
     x <- matrix(2, n, n)
     y <- matrix(3, n, n)
