@@ -163,6 +163,49 @@ fn bound(rhs: &Expr, counters: &[usize], effects: Effects) -> bool {
             && effects.invariant(rhs))
 }
 
+// Put pass-local broadcasts alongside the other saved operands of
+// the selected product. Only the copied plan changes. The original
+// traversal handles empty spans and any failed guard.
+fn pass_factors(body: &mut Vec<Stmt>, outer: usize, effects: Effects) -> Option<bool> {
+    let Some((Stmt::For(mid, _, inner), setup)) = body.split_last_mut() else {
+        return Some(false);
+    };
+    if setup.is_empty() {
+        return Some(false);
+    }
+    let Stmt::Block(region) = &mut **inner else {
+        return Some(false);
+    };
+    let writes = Effects::inspect(region).with_counter(*mid);
+    let mut factors = Vec::new();
+    let mut moved = 0u64;
+    let mut stayed = 0u64;
+    for stmt in setup.iter() {
+        let Stmt::Set(id, at, rhs) = stmt else {
+            continue;
+        };
+        if !at.is_empty() || bound(rhs, &[outer], effects) {
+            stayed |= 1 << id;
+            continue;
+        }
+        let mut value = rhs.clone();
+        forward_saved(&mut value, &factors, &mut 0)?;
+        if *id == outer || writes.writes(*id) || !effects.without_counter(outer).invariant(&value) {
+            return None;
+        }
+        moved |= 1 << id;
+        factors.push(stmt.clone());
+    }
+    if moved & stayed != 0 {
+        return None;
+    }
+    if moved != 0 {
+        region.splice(..0, factors);
+        body.retain(|s| !matches!(s,Stmt::Set(id,..) if moved & (1<<id)!=0));
+    }
+    Some(moved != 0)
+}
+
 fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
     let n = body
         .iter()
@@ -457,6 +500,9 @@ impl Emitter<'_, '_> {
             {
                 continue;
             }
+            let Some(moved) = pass_factors(&mut path.body, outer, effects) else {
+                continue;
+            };
             let Some(bounds) = middle_bounds(&mut path.body, outer, effects) else {
                 continue;
             };
@@ -464,6 +510,7 @@ impl Emitter<'_, '_> {
                 continue;
             };
             if n == 0
+                && !moved
                 && bounds.is_empty()
                 && path.tests.is_empty()
                 && path.body.len() == 1

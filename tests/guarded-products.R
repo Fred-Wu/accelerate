@@ -547,6 +547,19 @@ local({
     check(optional_scale,optional,a,x,y,numeric(ncol(x)))
     check(optional_scale,optional,a,x,y,rep(1,ncol(x)))
     check(optional_scale,optional,a,x,y,rep_len(c(1,0),ncol(x)),pack=FALSE)
+    # A saved broadcast in a pass-major loop is shared across both
+    # output axes. Its last assignment is visible even on a skipped pass.
+    saved_broadcast <- function(a,x,y) {
+        for (k in seq_along(y)) {
+            v <- 2*y[k]
+            if (v>0) for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v,i,j,k)
+    }
+    gb <- accelerate(saved_broadcast)
+    check(saved_broadcast,gb,a,x,rep(2,ncol(x)))
+    check(saved_broadcast,gb,a,x,c(rep(2,ncol(x)-1L),-1),pack=FALSE)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
