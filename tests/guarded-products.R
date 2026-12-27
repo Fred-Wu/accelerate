@@ -442,6 +442,56 @@ local({
     check(in_place,gi,a,xx,-yy,2,n+0.5,pack=FALSE)
     check(in_place,gi,a,xx,yy,2,as.double(n))
     check(inplace_dot,accelerate(inplace_dot),a,xx,yy,2)
+    # A guard consuming an earlier definition cannot discard a later
+    # assignment that needs its own integer overflow check.
+    overflow_after <- function(a,z) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(z))) {
+                v <- z[k,j]
+                if (v>0L) {
+                    v <- v+1L
+                    s <- s+z[i,k]*1.0*z[k,j]
+                }
+            }
+            a[i,j] <- s
+        }
+        list(a,v)
+    }
+    zi <- matrix(1L,n,n)
+    zi[1L] <- .Machine$integer.max
+    with_warnings <- function(f) {
+        warnings <- character()
+        value <- withCallingHandlers(f(a,zi),warning=function(w) {
+            warnings <<- c(warnings,conditionMessage(w))
+            invokeRestart("muffleWarning")
+        })
+        list(value,warnings)
+    }
+    expected <- with_warnings(overflow_after)
+    stopifnot(length(expected[[2L]])==n,identical(with_warnings(accelerate(overflow_after)),expected))
+    # Indexed invariant seeds are loaded once, including on cached calls.
+    element_seed <- function(a,x,y,z) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(nrow(a))) a[i,j] <- z[1L,1L]
+            for (k in seq_len(ncol(x))) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        a
+    }
+    dot_seed <- function(a,x,y,z) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- z[1L,1L]
+            for (k in seq_len(ncol(x))) s <- s+x[i,k]*y[k,j]
+            a[i,j] <- s
+        }
+        list(a,s)
+    }
+    for (f in list(element_seed,dot_seed)) {
+        g <- accelerate(f)
+        check(f,g,a,x,y,matrix(1,1L,1L))
+        check(f,g,a,x,y,matrix(-3,1L,1L))
+    }
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

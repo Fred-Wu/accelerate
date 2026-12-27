@@ -1,7 +1,7 @@
 //! Loop unswitching for packed contractions. Split only tests of stable
 //! bindings and elements. The original loop remains the common checked path.
 use super::products::Nest;
-use super::transform::{Transform, scalar};
+use super::transform::Transform;
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
 use crate::ir::{Effects, Op, Sequence, forward_saved, same_cell, same_index, single, statements};
 use crate::jit::{INTEGER, UNBOUND};
@@ -302,9 +302,12 @@ impl Predicates {
                     body.push(Stmt::For(id, sequence, Box::new(Stmt::Block(nested))));
                 }
                 stmt => {
-                    if let Stmt::Set(_, at, _) = &stmt
+                    if let Stmt::Set(id, at, _) = &stmt
                         && at.is_empty()
                     {
+                        // A use in a preceding guard belongs to the old
+                        // definition. The new value needs its own use.
+                        self.inputs &= !(1 << id);
                         defs.push(stmt.clone());
                     }
                     body.push(stmt);
@@ -397,7 +400,7 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        if scalar(seed) && effects.invariant(seed) {
+        if effects.invariant(seed) {
             nest.seed = Some(seed);
         } else {
             let (Expr::Element(id, pos), map) = Transform::read(seed, effects)? else {

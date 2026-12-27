@@ -5,17 +5,6 @@ use super::{Emitter, Expr, I64, InstBuilder, Op, Value};
 use crate::ir::{Binary, Effects};
 use crate::jit::{DOUBLE, MEM, Number};
 
-// Only scalar expression trees can move to the preheader. The caller
-// also verifies that none of the referenced bindings changes in the nest.
-pub(super) fn scalar(x: &Expr) -> bool {
-    match x {
-        Expr::Literal(..) | Expr::Scalar(_) | Expr::Size(..) => true,
-        Expr::Unary(_, x) => scalar(x),
-        Expr::Binary(_, x, y) => scalar(x) && scalar(y),
-        _ => false,
-    }
-}
-
 // Index equality treats both zeros as the same subscript. Coefficients
 // must preserve the sign of every literal, including inside a calculation.
 fn same_arg(a: &Expr, b: &Expr) -> bool {

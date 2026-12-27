@@ -1,6 +1,6 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
-use super::transform::{Transform, scalar};
+use super::transform::Transform;
 use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SYMMETRIC,
     Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
@@ -166,7 +166,7 @@ impl Emitter<'_, '_> {
         let seed = match init {
             None => None,
             Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
-            Some((_, seed)) if scalar(seed) && writes.invariant(seed) => {
+            Some((_, seed)) if writes.invariant(seed) => {
                 let kinds: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
                 if seed.storage(&kinds)? != DOUBLE {
                     return None;
