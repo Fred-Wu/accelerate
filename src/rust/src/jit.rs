@@ -57,6 +57,7 @@ struct Run {
 pub struct Counts {
     pub workers: u64,
     pub packed_panels: u64,
+    pub shared_panels: u64,
     pub packed_tiles: u64,
     pub iterations: u64,
     pub calls: u64,

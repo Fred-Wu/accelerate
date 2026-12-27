@@ -2,6 +2,7 @@
 //! a column input across rows, and a matrix input belongs to one cell.
 mod fixed;
 mod packed;
+pub(super) use packed::Workspace;
 mod registers;
 mod triangle;
 use super::sequence::Items;

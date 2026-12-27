@@ -11,7 +11,7 @@ use band::Band;
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
 use crate::jit::{AbiParam, Run};
 use cranelift_codegen::ir::Signature;
-use std::{mem::offset_of, ops::Range};
+use std::{mem::offset_of, ops::Range, sync::Arc};
 
 const SUB: usize = 1;
 const REVERSE: usize = 2;
@@ -312,6 +312,17 @@ struct Panel {
     seed: Option<f64>,
 }
 
+// Scratch belongs to a worker for one kernel invocation. Refill it from
+// the current operands on each use, even if their addresses did not change.
+#[derive(Default)]
+pub(in crate::jit) struct Workspace {
+    left: Vec<[f64; ROWS]>,
+    right: Vec<[f64; COLS]>,
+    groups: Vec<([usize; COLS], Strip)>,
+    mixed: Vec<usize>,
+    singles: Vec<[f64; 1]>,
+}
+
 const ROWS: usize = if cfg!(target_arch = "aarch64") { 12 } else { 8 };
 const COLS: usize = 4;
 pub(super) const BAND_COLUMNS: usize = 2 * COLS;
@@ -450,8 +461,79 @@ impl Panel {
         self.accumulate::<N, FMA>(sums, a, b)
     }
 
+    fn pack_rows(
+        &self,
+        a: &mut [[f64; ROWS]],
+        i: usize,
+        take: usize,
+        index: impl Fn(usize) -> usize,
+    ) {
+        let symmetric = self.flags & SYMMETRIC != 0;
+        let contiguous = self.x.row == 1 && !self.x.narrow && !symmetric && take == ROWS;
+        for (p, row) in a.iter_mut().enumerate() {
+            let pivot = index(p);
+            if contiguous {
+                // SAFETY: the complete strip is inside the checked input.
+                *row = unsafe { self.x.at(i, pivot).cast::<[f64; ROWS]>().read() };
+                continue;
+            }
+            row[take..].fill(0.);
+            for (r, v) in row.iter_mut().take(take).enumerate() {
+                *v = if symmetric && p % 2 == 1 {
+                    self.y.get(pivot, i + r)
+                } else {
+                    self.x.get(i + r, pivot)
+                };
+            }
+        }
+    }
+
+    // Pack the left input before splitting the columns. Each depth panel
+    // contains consecutive row strips, including a padded final strip.
+    // Workers receive an immutable view only for this synchronous batch.
+    fn share_rows(
+        &self,
+        storage: &mut Arc<Vec<[f64; ROWS]>>,
+        rows: Range<usize>,
+        passes: Range<usize>,
+        depth: usize,
+    ) -> Option<Arc<Vec<[f64; ROWS]>>> {
+        let strips = rows.len().div_ceil(ROWS);
+        let size = strips * passes.len();
+        if size > HOST.packed_cells / ROWS {
+            return None;
+        }
+        let data = Arc::get_mut(storage)?;
+        if size > data.len() {
+            data.try_reserve_exact(size - data.len()).ok()?;
+            data.resize(size, [0.; ROWS]);
+        }
+        for offset in (0..passes.len()).step_by(depth) {
+            let k = depth.min(passes.len() - offset);
+            let index = |p| {
+                if self.flags & REVERSE != 0 {
+                    passes.end - 1 - offset - p
+                } else {
+                    passes.start + offset + p
+                }
+            };
+            let block = &mut data[offset * strips..(offset + k) * strips];
+            for (i, strip) in rows.clone().step_by(ROWS).zip(block.chunks_exact_mut(k)) {
+                self.pack_rows(strip, i, ROWS.min(rows.end - i), index);
+            }
+        }
+        Some(Arc::clone(storage))
+    }
+
     #[inline(always)]
-    fn chunk(&mut self, rows: Range<usize>, cols: Range<usize>, passes: Range<usize>) -> bool {
+    fn chunk(
+        &mut self,
+        buffers: &mut Workspace,
+        shared: Option<&[[f64; ROWS]]>,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        passes: Range<usize>,
+    ) -> bool {
         let rows = if self.flags & UPPER != 0 {
             rows.start..rows.end.min(cols.end)
         } else if self.flags & LOWER != 0 {
@@ -474,8 +556,19 @@ impl Panel {
         };
         // Keep dense columns together even when skipped pivots separate
         // them. A mixed column visits only its nonzero passes in R order.
-        let mut full = Vec::with_capacity(cols.len() / COLS);
-        let mut packed = Vec::with_capacity(cols.len() / COLS * k);
+        let Workspace {
+            left: a,
+            right: packed,
+            groups: full,
+            mixed,
+            singles,
+        } = buffers;
+        full.clear();
+        packed.clear();
+        mixed.clear();
+        singles.clear();
+        full.reserve(cols.len() / COLS);
+        packed.reserve(cols.len() / COLS * k);
         let signed = |p, j| {
             let value = if symmetric && p % 2 == 1 {
                 self.x.get(j, index(p))
@@ -484,7 +577,6 @@ impl Panel {
             };
             if self.flags & SUB != 0 { -value } else { value }
         };
-        let mut mixed = Vec::new();
         let mut group = [0; COLS];
         let mut width = 0;
         for j in cols {
@@ -501,7 +593,17 @@ impl Panel {
             group[width] = j;
             width += 1;
             if width == COLS {
-                packed.extend((0..k).map(|p| group.map(|j| signed(p, j))));
+                if self.flags & (SYMMETRIC | REVERSE | SUB) == 0 && !self.y.narrow {
+                    // Resolve the column bases once outside the pass loop.
+                    let columns = group.map(|j| self.y.at(passes.start, j));
+                    // SAFETY: the checked span covers k entries in each column.
+                    packed.extend(
+                        (0..k)
+                            .map(|p| columns.map(|ptr| unsafe { ptr.add(p * self.y.row).read() })),
+                    );
+                } else {
+                    packed.extend((0..k).map(|p| group.map(|j| signed(p, j))));
+                }
                 full.push((group, Strip::inspect(&packed[packed.len() - k..])));
                 width = 0;
             }
@@ -510,14 +612,12 @@ impl Panel {
         if full.is_empty() && mixed.is_empty() {
             return true;
         }
-        let mut a = vec![[0.; ROWS]; k];
-        let singles: Vec<_> = mixed
-            .iter()
-            .map(|&j| {
-                let b: Vec<_> = (0..k).map(|p| [signed(p, j)]).collect();
-                (j, b)
-            })
-            .collect();
+        if shared.is_none() {
+            a.resize(k, [0.; ROWS]);
+        }
+        for &j in mixed.iter() {
+            singles.extend((0..k).map(|p| [signed(p, j)]));
+        }
         // A broadcast factor and a common seed give identical raw sums.
         // Keep them private to this panel. Each destination still gets
         // its own arithmetic, bounds and final-binding checks.
@@ -527,23 +627,14 @@ impl Panel {
         let mut tiles = 0;
         for i in (rows.clone()).step_by(ROWS) {
             let take = (rows.end - i).min(ROWS);
-            let contiguous = self.x.row == 1 && !self.x.narrow && !symmetric && take == ROWS;
-            for (p, row) in a.iter_mut().enumerate() {
-                let pivot = index(p);
-                if contiguous {
-                    // SAFETY: the complete strip is inside the checked input.
-                    *row = unsafe { self.x.at(i, pivot).cast::<[f64; ROWS]>().read() };
-                    continue;
-                }
-                for (r, v) in row.iter_mut().take(take).enumerate() {
-                    *v = if symmetric && p % 2 == 1 {
-                        self.y.get(pivot, i + r)
-                    } else {
-                        self.x.get(i + r, pivot)
-                    };
-                }
-            }
-            let mut left = Strip::inspect(&a);
+            let a = if let Some(data) = shared {
+                let base = (i - rows.start) / ROWS * k;
+                &data[base..base + k]
+            } else {
+                self.pack_rows(a, i, take, index);
+                a.as_slice()
+            };
+            let mut left = Strip::inspect(a);
             let mut by_row = None;
             for (group, ((columns, right), b)) in
                 full.iter_mut().zip(packed.chunks_exact(k)).enumerate()
@@ -558,27 +649,27 @@ impl Panel {
                 let whole = take == ROWS
                     && (self.flags & UPPER == 0 || i + ROWS <= columns[0] + 1)
                     && (self.flags & LOWER == 0 || i >= columns[COLS - 1]);
-                let active = left.overlap(right, &a, b);
+                let active = left.overlap(right, a, b);
                 let ok = if whole {
                     let cache = if repeat_cols {
                         Some(&mut by_row)
                     } else {
                         by_column.get_mut(group)
                     };
-                    self.tile::<COLS, true>(i, ROWS, columns, (&a, b), active, cache)
+                    self.tile::<COLS, true>(i, ROWS, columns, (a, b), active, cache)
                 } else {
-                    self.tile::<COLS, false>(i, take, columns, (&a, b), active, None)
+                    self.tile::<COLS, false>(i, take, columns, (a, b), active, None)
                 };
                 if !ok {
                     return false;
                 }
             }
-            for (j, b) in &singles {
+            for (j, b) in mixed.iter().zip(singles.chunks_exact(k)) {
                 if self.flags & UPPER != 0 && i > *j || self.flags & LOWER != 0 && i + take <= *j {
                     continue;
                 }
                 tiles += 1;
-                if !self.tile::<1, false>(i, take, [*j], (&a, b), 0..k, None) {
+                if !self.tile::<1, false>(i, take, [*j], (a, b), 0..k, None) {
                     return false;
                 }
             }
@@ -836,7 +927,6 @@ unsafe extern "C" fn apply(
     // Keep a whole group of pivot columns on one worker. The checked
     // tail has already published the final R bindings and pivot values.
     let prepare = flags & BAND != 0;
-    let grain = if prepare { BAND_COLUMNS } else { 1 };
     let band_end = if flags & ALL_COLUMNS != 0 {
         right
     } else if prepare {
@@ -848,8 +938,6 @@ unsafe extern "C" fn apply(
     let terms = if flags & SYMMETRIC != 0 { 2 } else { 1 };
     let depth = HOST.depth as usize / terms;
     let footprint = terms * depth.min(end - start);
-    let width = (HOST.packed_cells / footprint / run.threads).clamp(64, 256) & !(COLS - 1);
-    let columns = 1024.max(width.min(256) * run.threads);
     // Equal axes and one common input prove symmetry only for a fresh
     // scalar seed, before any asymmetric per-cell calculation.
     let gram = flags & (UPPER | LOWER | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
@@ -862,11 +950,20 @@ unsafe extern "C" fn apply(
         && (flags & TRANSPOSE_X != 0) != (flags & TRANSPOSE_Y != 0);
     let flags = if gram { flags | UPPER | MIRROR } else { flags };
     let triangular = flags & (UPPER | LOWER) != 0;
+    // Triangles have varying row spans, guarded pivots can skip a read,
+    // and broadcasts already reuse sums across their constant axis.
+    let dense = flags & (UPPER | LOWER | SYMMETRIC | BAND | SKIP_ZERO) == 0
+        && panel.x.row != 0
+        && panel.y.col != 0;
+    let cap = if dense { 1024 } else { 256 };
+    let width = (HOST.packed_cells / footprint / run.threads).clamp(64, cap) & !(COLS - 1);
+    let columns = 1024.max(width * run.threads);
     // A deep product spans several cache panels. Keep partial sums in
     // a bounded block so the old destination remains available at the
     // final store. A single panel uses the register sums directly.
     let split = output.is_some() && end - start > depth;
     let mut block = Vec::<f64>::new();
+    let mut slab = Arc::new(Vec::new());
     for first in (left..right).step_by(columns) {
         let last = (first + columns).min(right);
         // Bound the interval between polls. Workers finish each batch
@@ -916,50 +1013,95 @@ unsafe extern "C" fn apply(
                 } else {
                     last
                 };
-                let work = 0..(centre - first).div_ceil(grain);
-                let (tiles, workers) = run.panels.run(work, run.threads, cost, move |groups| {
-                    let cols =
-                        first + groups.start * grain..(first + groups.end * grain).min(centre);
-                    // A tall rectangle can span several batches. Finish
-                    // its dependent rows only once, before the first read.
-                    if prepare && i == top && base == start && cols.start < band_end {
-                        let edge = if flags & REVERSE != 0 { bottom } else { top };
-                        panel.prepare_band(
-                            cols.start..cols.end.min(band_end),
-                            start..end,
-                            edge,
-                            diagonal,
-                        )?;
+                // Partition the longer axis in whole register tiles. For a
+                // tall product this keeps each left strip on just one worker.
+                let by_rows = dense && stop - i > last - first && last - first <= width;
+                let (size, grain) = if by_rows {
+                    (stop - i, ROWS)
+                } else if prepare {
+                    (centre - first, BAND_COLUMNS)
+                } else if dense {
+                    (centre - first, COLS)
+                } else {
+                    (centre - first, 1)
+                };
+                let work = 0..size.div_ceil(grain);
+                let window = move |p, limit| {
+                    if flags & REVERSE != 0 {
+                        (end - (limit - start))..(end - (p - start))
+                    } else {
+                        p..limit
                     }
-                    // A short column and its long counterpart have roughly
-                    // the same combined cost everywhere in a triangle.
-                    let opposite =
-                        (first + last - cols.end).max(centre)..(first + last - cols.start);
-                    let mut panel = panel;
-                    for p in (base..finish).step_by(depth) {
-                        let limit = (p + depth).min(finish);
-                        let passes = if flags & REVERSE != 0 {
-                            (end - (limit - start))..(end - (p - start))
-                        } else {
-                            p..limit
-                        };
-                        panel.seed =
-                            (p == start && flags & RESET != 0).then_some(f64::from_bits(seed));
-                        panel.source = if p == start { target } else { partial };
-                        panel.dst = if limit == end { target } else { partial };
-                        panel.output = if limit == end { output } else { None };
-                        panel.flags = if limit == end { flags } else { flags & !MIRROR };
-                        for span in [cols.clone(), opposite.clone()] {
-                            for j in (span.clone()).step_by(width) {
-                                let range = j..(j + width).min(span.end);
-                                if !panel.chunk(i..stop, range, passes.clone()) {
-                                    return None;
+                };
+                // Amortise each shared copy across several coefficient strips.
+                // Short folds keep their whole coefficient panel together.
+                let strips = (stop - i).div_ceil(ROWS);
+                let shared = if dense && !by_rows && strips >= 16 && size >= 128 && footprint >= 128
+                {
+                    panel.share_rows(&mut slab, i..stop, window(base, finish), depth)
+                } else {
+                    None
+                };
+                let width = if shared.is_some() {
+                    run.counts.shared_panels += (finish - base).div_ceil(depth) as u64;
+                    8 * COLS
+                } else {
+                    width
+                };
+                let (tiles, workers) =
+                    run.panels
+                        .run(work, run.threads, cost, move |buffers, groups| {
+                            let range = groups.start * grain..(groups.end * grain).min(size);
+                            let (rows, cols) = if by_rows {
+                                (i + range.start..i + range.end, first..last)
+                            } else {
+                                (i..stop, first + range.start..first + range.end)
+                            };
+                            // A tall rectangle can span several batches. Finish
+                            // its dependent rows only once, before the first read.
+                            if prepare && i == top && base == start && cols.start < band_end {
+                                let edge = if flags & REVERSE != 0 { bottom } else { top };
+                                panel.prepare_band(
+                                    cols.start..cols.end.min(band_end),
+                                    start..end,
+                                    edge,
+                                    diagonal,
+                                )?;
+                            }
+                            // A short column and its long counterpart have roughly
+                            // the same combined cost everywhere in a triangle.
+                            let opposite =
+                                (first + last - cols.end).max(centre)..(first + last - cols.start);
+                            let mut panel = panel;
+                            for p in (base..finish).step_by(depth) {
+                                let limit = (p + depth).min(finish);
+                                let passes = window(p, limit);
+                                panel.seed = (p == start && flags & RESET != 0)
+                                    .then_some(f64::from_bits(seed));
+                                panel.source = if p == start { target } else { partial };
+                                panel.dst = if limit == end { target } else { partial };
+                                panel.output = if limit == end { output } else { None };
+                                panel.flags = if limit == end { flags } else { flags & !MIRROR };
+                                let shared = shared
+                                    .as_ref()
+                                    .map(|buf| &buf[(p - base) * strips..(limit - base) * strips]);
+                                for span in [cols.clone(), opposite.clone()] {
+                                    for j in (span.clone()).step_by(width) {
+                                        let range = j..(j + width).min(span.end);
+                                        if !panel.chunk(
+                                            buffers,
+                                            shared,
+                                            rows.clone(),
+                                            range,
+                                            passes.clone(),
+                                        ) {
+                                            return None;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    Some(panel.tiles)
-                });
+                            Some(panel.tiles)
+                        });
                 run.counts.workers += workers as u64;
                 run.counts.packed_panels += (finish - base).div_ceil(depth) as u64;
                 let Some(tiles) = tiles else {

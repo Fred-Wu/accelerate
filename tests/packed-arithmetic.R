@@ -36,6 +36,68 @@ local({
         y <- matrix(cos(seq_len(p * n)), p, n)
         check(product, g, list(a, x, y, 0.5), p > 0L)
     }
+    # Cross the shared panel threshold on the same kernel. The input changes
+    # between calls and both the final row strip and column group have tails.
+    local({
+        host <- attr(accelerate:::loop_stats(g)[[1L]], "block_rows")
+        lanes <- if (R.version$arch == "x86_64") 8L else 12L
+        rows <- 16L * lanes + 1L
+        cols <- 257L
+        out <- matrix(1, rows, cols)
+        for (depth in c(128L, 127L, 259L, 128L)) {
+            lhs <- matrix(sin(seq_len(rows * depth) + out[1L]), rows)
+            rhs <- matrix(cos(seq_len(cols * depth)), depth)
+            delta <- check(product, g, list(out, lhs, rhs, 0.5))
+            if (depth < 128L) stopifnot(delta["shared_panels"] == 0)
+            if (paired && host$depth >= 128L && depth == 128L &&
+                17L * lanes * depth <= host$packed_cells)
+                stopifnot(delta["shared_panels"] == 1)
+            out <- out + 1
+        }
+        bad <- lhs
+        bad[rows, depth] <- NA_real_
+        before <- stats(g)
+        stopifnot(same(g(out, bad, rhs, 0.5), product(out, bad, rhs, 0.5)),
+                  stats(g)["retries"] == before["retries"] + 1,
+                  stats(g)["shared_panels"] == before["shared_panels"])
+        check(product, g, list(out, -lhs, rhs, 0.5))
+    })
+    # A wide, shallow rectangle can fit more than 1,024 columns per
+    # batch. Reuse the transposed kernel for a deeper, multi-panel fold.
+    local({
+        saved <- options("accelerate.numeric.mode")
+        on.exit(options(saved))
+        transposed <- function(a, x, y) {
+            for (i in seq_len(nrow(a)))
+                for (j in seq_len(ncol(a))) {
+                    s <- 0
+                    for (k in seq_len(nrow(x))) s <- s - y[j, k] * x[k, i]
+                    a[i, j] <- 2 * s + a[i, j]
+                }
+            list(a, i, j, k, s)
+        }
+        run <- accelerate(transposed)
+        for (depth in c(16L, 259L)) {
+            rows <- 193L
+            cols <- if (depth == 16L) 2049L else 257L
+            lhs <- matrix(seq_len(rows * depth) %% 3L != 0L, depth)
+            rhs <- matrix(as.double(seq_len(cols * depth) %% 5L), cols)
+            out <- matrix(3, rows, cols)
+            z <- t(lhs) %*% t(rhs)
+            expected <- list(3 - 2 * z, rows, cols, depth, -z[rows, cols])
+            for (mode in c("strict", "ordered", "relaxed")) {
+                options(accelerate.numeric.mode = mode)
+                before <- stats(run)
+                stopifnot(identical(run(out, lhs, rhs), expected))
+                delta <- stats(run) - before
+                stopifnot(delta["runs"] == 1, delta["retries"] == 0,
+                          (delta["packed_panels"] > 0) == paired)
+                host <- attr(accelerate:::loop_stats(run)[[1L]], "block_rows")
+                if (depth == 16L && host$packed_cells >= 32768L && delta["workers"] > 0)
+                    stopifnot(delta["packed_panels"] == 2)
+            }
+        }
+    })
     # seq.int returns an endpoint on a tie. Its type matters both to
     # arithmetic using the counter and to bindings visible after the loop.
     for (first in list(1, 1L)) {
@@ -206,6 +268,17 @@ local({
         list(a, i, j, k, s)
     }
     h <- accelerate(plain)
+    local({
+        # A column split would leave two individual columns on each of
+        # two workers. A row split gives every worker five full groups.
+        lanes <- if (R.version$arch == "x86_64") 8L else 12L
+        tall <- matrix(1, 1009L, 20L)
+        lhs <- matrix(as.double(seq_len(1009L * 217L) %% 13L), 1009L)
+        rhs <- matrix(as.integer(seq_len(217L * 20L) %% 5L), 217L)
+        delta <- check(plain, h, list(tall, lhs, rhs))
+        if (paired) stopifnot(delta["shared_panels"] == 0,
+            delta["reduction_tiles"] == 5L * ceiling(nrow(tall) / lanes) * delta["packed_panels"])
+    })
     size <- 43L
     d <- diag(size)
     z <- matrix(0, size, size)

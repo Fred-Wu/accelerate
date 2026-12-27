@@ -63,6 +63,7 @@ struct Entry {
 struct Cache {
     workers: u64,
     packed_panels: u64,
+    shared_panels: u64,
     entries: Vec<Entry>,
     single_use: bool,
     runs: u64,
@@ -185,6 +186,7 @@ impl Cache {
             self.runs += 1;
             self.workers += counts.workers;
             self.packed_panels += counts.packed_panels;
+            self.shared_panels += counts.shared_panels;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
             self.update_panels +=
@@ -501,6 +503,7 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_8 as f64,
             cache.workers as f64,
             cache.packed_panels as f64,
+            cache.shared_panels as f64,
         ]);
     }
     let mut result = Robj::from(counts);
@@ -509,6 +512,7 @@ fn stats(ptr: Robj) -> Robj {
         panel = host.panel as i32,
         passes = host.passes as i32,
         depth = host.depth as i32,
+        packed_cells = host.packed_cells as i32,
         stream = host.stream as i32,
         dots = host.dots as i32,
         revisit = host.revisit as i32,

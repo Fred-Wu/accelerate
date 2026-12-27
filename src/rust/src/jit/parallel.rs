@@ -1,5 +1,6 @@
 //! Bounded, synchronous jobs on already validated numerical storage.
 //! Only R's calling thread checks options, handles conditions or polls R.
+use super::updates::Workspace;
 use super::{Arithmetic, DOUBLE, Entry, Expr, Run, Slot, Stmt};
 use crate::ir::{Effects, Op, Sequence};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +25,7 @@ pub(super) fn threads() -> usize {
 // Matrix panels arrive from successive calls by the same compiled loop.
 // Reuse threads for this invocation only. Each job owns its descriptor,
 // and the caller waits for every result before accessing the next panel.
-type Job = Box<dyn FnOnce() -> Option<u64> + Send>;
+type Job = Box<dyn FnOnce(&mut Workspace) -> Option<u64> + Send>;
 
 enum Panel {
     Ready(Job),
@@ -44,6 +45,7 @@ impl Worker {
         let handle = thread::Builder::new()
             .spawn(move || {
                 let (lock, signal) = &*shared;
+                let mut buffers = Workspace::default();
                 let Ok(mut state) = lock.lock() else {
                     return false;
                 };
@@ -58,7 +60,9 @@ impl Worker {
                     };
                     // This mutex belongs to one worker. A waiter can only
                     // observe completion after the last matrix access.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job(&mut buffers)
+                    }));
                     *state = Panel::Done(result.unwrap_or(None));
                     signal.notify_one();
                 }
@@ -90,11 +94,14 @@ impl Worker {
 }
 
 #[derive(Default)]
-pub(super) struct Workers(Vec<Worker>);
+pub(super) struct Workers {
+    helpers: Vec<Worker>,
+    local: Workspace,
+}
 
 impl Drop for Workers {
     fn drop(&mut self) {
-        for worker in self.0.drain(..) {
+        for worker in self.helpers.drain(..) {
             worker.send(Panel::Stop);
             let _ = worker.handle.join();
         }
@@ -136,35 +143,36 @@ impl Workers {
         range: Range<usize>,
         threads: usize,
         cost: usize,
-        job: impl Fn(Range<usize>) -> Option<u64> + Copy + Send + 'static,
+        job: impl Fn(&mut Workspace, Range<usize>) -> Option<u64> + Clone + Send + 'static,
     ) -> (Option<u64>, usize) {
         let n = jobs(range.len(), threads, cost);
         if n == 1 {
-            return (job(range), 0);
+            return (job(&mut self.local, range), 0);
         }
         let size = range.len().div_ceil(n);
-        let before = self.0.len();
+        let before = self.helpers.len();
         let mut first = range.start;
         let mut sent = 0;
         while first + size < range.end {
-            if sent == self.0.len() {
+            if sent == self.helpers.len() {
                 let Some(worker) = Worker::start() else { break };
-                self.0.push(worker);
+                self.helpers.push(worker);
             }
             let cols = first..first + size;
-            if !self.0[sent].send(Panel::Ready(Box::new(move || job(cols)))) {
+            let job = job.clone();
+            if !self.helpers[sent].send(Panel::Ready(Box::new(move |buf| job(buf, cols)))) {
                 break;
             }
             sent += 1;
             first += size;
         }
-        let mut tiles = job(first..range.end);
+        let mut tiles = job(&mut self.local, first..range.end);
         // Always wait for every worker, even after a failed numerical guard.
-        for worker in &self.0[..sent] {
+        for worker in &self.helpers[..sent] {
             let result = worker.finish();
             tiles = tiles.zip(result).map(|(a, b)| a + b);
         }
-        (tiles, self.0.len() - before)
+        (tiles, self.helpers.len() - before)
     }
 }
 
@@ -452,11 +460,11 @@ mod tests {
     #[test]
     fn panels_reuse_workers_and_drain_failures() {
         let mut workers = Workers::default();
-        let count = |r: Range<usize>| Some(r.len() as u64);
+        let count = |_: &mut Workspace, r: Range<usize>| Some(r.len() as u64);
         assert_eq!(workers.run(1..14, 3, 10, count), (Some(13), 0));
         assert_eq!(workers.run(1..14, 3, 1 << 22, count), (Some(13), 2));
         for bad in [1, 7, 13] {
-            let failed = workers.run(1..14, 3, 1 << 22, move |r| {
+            let failed = workers.run(1..14, 3, 1 << 22, move |_, r| {
                 (!r.contains(&bad)).then_some(100)
             });
             assert_eq!(failed, (None, 0));

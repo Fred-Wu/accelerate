@@ -101,11 +101,15 @@ scan <- function(x, y) {
     y
 }
 bench <- function(name, fun, inputs, expected, threads) {
+    force(inputs)
     force(expected)
     options(accelerate.threads = threads)
+    start <- as.numeric(Sys.time())
     g <- accelerate(fun)
     run <- function() do.call(g, inputs)
-    stopifnot(isTRUE(all.equal(run(), expected, tolerance = 1e-10)))
+    first <- run()
+    first_ms <- 1000 * (as.numeric(Sys.time()) - start)
+    stopifnot(isTRUE(all.equal(first, expected, tolerance = 1e-10)))
     counters <- function() Reduce(`+`, accelerate:::loop_stats(g))
     before <- counters()
     invisible(run())
@@ -121,10 +125,25 @@ bench <- function(name, fun, inputs, expected, threads) {
         1000 * (as.numeric(Sys.time()) - start) / batch
     })
     stopifnot(counters()["retries"] == 0)
-    data.frame(case = name, threads = threads, median_ms = median(elapsed),
+    data.frame(case = name, threads = threads, first_ms = first_ms, median_ms = median(elapsed),
                compilation_ms = 1000 * before[["compile_seconds"]],
                packed_panels = delta[["packed_panels"]], simd = delta[["simd_elements"]],
-               workers = delta[["workers"]])
+               shared_panels = unname(delta["shared_panels"]), workers = delta[["workers"]])
+}
+# Changing the aspect ratio changes how often a packed operand can be reused.
+# Report M x K x N for an M x K matrix multiplied by a K x N matrix.
+dense <- function(m, k, n) {
+    a <- matrix_data(m, n)
+    x <- matrix_data(m, k)
+    y <- matrix_data(k, n)
+    z <- x %*% y
+    size <- paste(m, k, n, sep = "x")
+    do.call(rbind, lapply(c(1L, 2L), function(threads) {
+        rbind(bench(paste0("plain_", size), plain, list(a, x, y), z, threads),
+              bench(paste0("scaled_", size), scaled, list(a, x, y), 1.5 * z + 0.5 * a, threads),
+              bench(paste0("transposed_", size), transposed, list(a, t(x), t(y)),
+                    -z / (1 + abs(z)), threads))
+    }))
 }
 a <- matrix_data(512L, 512L)
 x <- matrix_data(512L, 512L)
@@ -174,6 +193,8 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
           bench("range_columns", range_columns, list(double(ncol(thin)), thin),
                 colSums(thin) / 2, n))
 }))
+results <- rbind(results, dense(192L, 16L, 4096L), dense(4032L, 1536L, 20L), dense(4032L, 512L, 63L),
+                 dense(129L, 321L, 2051L), dense(1024L, 1024L, 1024L))
 print(results, row.names = FALSE)
 if (length(args)) write.csv(results, args[[1L]], row.names = FALSE)
 
