@@ -53,16 +53,13 @@ impl Transform {
                 }
                 Expr::Binary(op, a, b) if op.arithmetic() => {
                     let op = Binary::new(*op);
-                    let (inner, arg, op) = if scalar(b) {
+                    let (inner, arg, op) = if effects.invariant(b) {
                         (a, b, op)
-                    } else if scalar(a) {
+                    } else if effects.invariant(a) {
                         (b, a, op.swapped())
                     } else {
                         return None;
                     };
-                    if !effects.invariant(arg) {
-                        return None;
-                    }
                     x = inner;
                     Step {
                         op,

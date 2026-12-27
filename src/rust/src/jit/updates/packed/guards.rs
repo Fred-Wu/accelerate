@@ -18,32 +18,38 @@ struct Path<'a> {
 
 fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
     match stmt {
-        Stmt::If(test, yes, no) if effects.invariant(test) => {
+        Stmt::If(test, yes, no) => {
+            let stable = effects.invariant(test);
             let mut result = Vec::new();
             for (take, arm) in [(true, Some(yes.as_ref())), (false, no.as_deref())] {
                 let branches = if let Some(body) = arm {
                     paths(body, effects)?
-                } else {
+                } else if stable {
                     vec![Path::default()]
+                } else {
+                    // A skipped moving pass can preserve earlier bindings.
+                    continue;
                 };
                 if branches.len() + result.len() > MAX_PATHS {
                     return None;
                 }
                 for mut path in branches {
-                    path.tests.insert(0, (test, take));
+                    if stable {
+                        path.tests.insert(0, (test, take));
+                    } else {
+                        // A moving condition can select a version only
+                        // when every visited position takes the same arm.
+                        let predicate = if take {
+                            test.clone()
+                        } else {
+                            Expr::Unary(Op::Not, Box::new(test.clone()))
+                        };
+                        let body = Stmt::Block(std::mem::take(&mut path.body));
+                        path.moving = true;
+                        path.body.push(Stmt::If(predicate, Box::new(body), None));
+                    }
                     result.push(path);
                 }
-            }
-            Some(result)
-        }
-        Stmt::If(test, yes, None) => {
-            // Keep a moving pass guard in every version. The selected
-            // body still requires a complete preflight before any store.
-            let mut result = paths(yes, effects)?;
-            for path in &mut result {
-                let body = Stmt::Block(std::mem::take(&mut path.body));
-                path.moving = true;
-                path.body.push(Stmt::If(test.clone(), Box::new(body), None));
             }
             Some(result)
         }
@@ -492,15 +498,12 @@ impl Emitter<'_, '_> {
                 };
                 self.loop_test(ok, next);
             }
-            self.emit_product(nest, start, *fallback)?;
+            self.emit_product(nest, start, next)?;
             self.block(defs, None)?;
             self.block(&bounds, None)?;
             self.b.ins().jump(*done, &[]);
             self.b.switch_to_block(next);
             self.restore_product_reads(reads);
-            if path.tests.is_empty() {
-                break;
-            }
         }
         if let Some((fallback, done, reads)) = exits {
             self.b.ins().jump(fallback, &[]);

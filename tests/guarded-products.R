@@ -400,6 +400,21 @@ local({
         list(a,n,s)
     }
     check(local_size,accelerate(local_size),a,x,y)
+    # Both uniform outcomes are packable. Mixed outcomes preserve
+    # the original traversal and only read the selected coefficient.
+    alternatives <- function(a,x,y,weights) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(a))) {
+                if (x[i,k]>0) a[i,j] <- a[i,j]+(x[i,k]*weights[1L])*y[k,j]
+                else a[i,j] <- a[i,j]-(weights[2L]*x[i,k])*y[k,j]
+            }
+        a
+    }
+    ga <- accelerate(alternatives)
+    check(alternatives,ga,a,xx,yy,c(2,NA_real_))
+    check(alternatives,ga,a,-xx,yy,c(NA_real_,3))
+    check(alternatives,ga,a,x,yy,c(2,3),pack=FALSE)
+    check(alternatives,ga,a,xx,yy,c(-1,3))
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
