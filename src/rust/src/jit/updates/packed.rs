@@ -280,7 +280,7 @@ impl Emitter<'_, '_> {
         let mut operands = [self.b.ins().iconst(I64, 0); 3];
         for (i, map) in product.maps.iter().enumerate() {
             if let Some((code, arg)) = *map {
-                ops |= code << (3 * i);
+                ops |= code << (4 * i);
                 operands[i] = arg;
             }
         }
@@ -566,12 +566,12 @@ impl Panel {
             }
             row[take..].fill(0.);
             for (r, v) in row.iter_mut().take(take).enumerate() {
-                let value = if symmetric && p % 2 == 1 {
-                    self.y.get(pivot, i + r)
+                let (value, narrow) = if symmetric && p % 2 == 1 {
+                    (self.y.get(pivot, i + r), self.y.narrow)
                 } else {
-                    self.x.get(i + r, pivot)
+                    (self.x.get(i + r, pivot), self.x.narrow)
                 };
-                *v = self.maps[0].apply(value);
+                *v = self.maps[0].apply(value, narrow);
             }
         }
     }
@@ -666,12 +666,12 @@ impl Panel {
         full.reserve(cols.len() / COLS);
         packed.reserve(cols.len() / COLS * k);
         let signed = |p, j| {
-            let value = if symmetric && p % 2 == 1 {
-                self.x.get(j, index(p))
+            let (value, narrow) = if symmetric && p % 2 == 1 {
+                (self.x.get(j, index(p)), self.x.narrow)
             } else {
-                self.y.get(index(p), j)
+                (self.y.get(index(p), j), self.y.narrow)
             };
-            let value = self.maps[1].apply(value);
+            let value = self.maps[1].apply(value, narrow);
             if self.flags & SUB != 0 { -value } else { value }
         };
         let mut group = [0; COLS];
@@ -816,7 +816,7 @@ impl Panel {
                     }
                     if self.maps[2].active() {
                         for value in &mut sum[r.clone()] {
-                            *value = self.maps[2].apply(*value);
+                            *value = self.maps[2].apply(*value, false);
                         }
                     }
                 }
@@ -1048,8 +1048,8 @@ unsafe extern "C" fn apply(
     let panel = Panel {
         maps: [
             Map::new(tags, left_arg),
-            Map::new(tags >> 3, right_arg),
-            Map::new(tags >> 6, init_arg),
+            Map::new(tags >> 4, right_arg),
+            Map::new(tags >> 8, init_arg),
         ],
         kernel,
         source: target,

@@ -165,6 +165,7 @@ impl Emitter<'_, '_> {
         }
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
+        let mut seed_map = None;
         let seed = match init {
             None => None,
             Some((_, Expr::Element(t, p))) if *t == dst && crate::ir::same_cell(p, at) => None,
@@ -175,7 +176,16 @@ impl Emitter<'_, '_> {
                 }
                 Some(seed)
             }
-            _ => return None,
+            Some((_, seed)) => {
+                let (Expr::Element(t, p), map) = Transform::read(seed, writes)? else {
+                    return None;
+                };
+                if *t != dst || !crate::ir::same_cell(p, at) {
+                    return None;
+                }
+                seed_map = Some(map);
+                None
+            }
         };
         let acc = init.map(|x| x.0);
         if acc.is_some() && k != last {
@@ -238,7 +248,7 @@ impl Emitter<'_, '_> {
         if ops.term.op.result(kind(x, &left), kind(y, &right)) != DOUBLE {
             return None;
         }
-        let transforms = [left, right, None];
+        let transforms = [left, right, seed_map];
         let mut flags = 0;
         if contraction.symmetric {
             flags |= SYMMETRIC;

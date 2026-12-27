@@ -94,11 +94,10 @@ impl Transform {
     }
 
     pub(super) fn emit(self, e: &mut Emitter, input: usize) -> Option<(usize, Value)> {
-        if self.unary && e.locals[input].kind != DOUBLE && matches!(self.arg, Expr::Literal(-1., _))
-        {
-            // Integer negation produces positive zero when widened. Use
-            // 0 - x instead of multiplying the widened value by -1.
-            return Some((3, e.b.ins().iconst(I64, 0)));
+        if self.unary && matches!(self.arg, Expr::Literal(-1., _)) {
+            // The physical source can alternate inside a symmetric
+            // update. Resolve its storage at the point of the load.
+            return Some((8, e.b.ins().iconst(I64, 0)));
         }
         let Number(value, kind) = e.expr(&self.arg)?;
         if self.op.op.result(e.locals[input].kind, kind) != DOUBLE {
@@ -129,7 +128,7 @@ pub(super) struct Map {
 impl Map {
     pub(super) fn new(code: usize, bits: u64) -> Self {
         let arg = f64::from_bits(bits);
-        let code = code & 7;
+        let code = code & 15;
         let unit = matches!(code, 4 | 5) && arg == 1.;
         Self {
             code: if unit { 0 } else { code },
@@ -142,7 +141,7 @@ impl Map {
     }
 
     #[inline]
-    pub(super) fn apply(self, x: f64) -> f64 {
+    pub(super) fn apply(self, x: f64, narrow: bool) -> f64 {
         match self.code {
             1 => x + self.arg,
             2 => x - self.arg,
@@ -151,6 +150,8 @@ impl Map {
             5 => x / self.arg,
             6 => self.arg / x,
             7 => x.abs(),
+            8 if narrow => 0. - x,
+            8 => -x,
             _ => x,
         }
     }

@@ -284,6 +284,30 @@ local({
         check(unary,g,matrix(-0,n,n),matrix(0L,n,19L),matrix(-1,19L,n))
     }
 
+    # A symmetric term alternates the physical source. Integer zero
+    # stays positive after negation and double zero changes sign.
+    for (term in list(quote(a[i,j]+(-x[i,k])*y[j,k]+(-y[i,k])*x[j,k]),
+                      quote(a[i,j]+x[i,k]*(-y[j,k])+y[i,k]*(-x[j,k])))) {
+        mixed <- eval(bquote(function(a,x,y) {
+            for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+                if (x[j,k] != 0 || y[j,k] != 0)
+                    for (i in seq_len(nrow(a))) a[i,j] <- .(term)
+            a
+        }))
+        g <- accelerate(mixed)
+        check(mixed,g,matrix(-0,n,n),matrix(1L,n,19L),matrix(0,n,19L))
+        check(mixed,g,matrix(-0,n,n),matrix(0,n,19L),matrix(TRUE,n,19L))
+    }
+    transformed <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- b*a[i,j]
+            for (k in seq_len(ncol(x))) s <- s+x[i,k]*y[k,j]
+            a[i,j] <- s
+        }
+        list(a,s,i,j,k)
+    }
+    check(transformed,accelerate(transformed),a,matrix(1,n,519L),matrix(1,519L,n),-2.25)
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {
