@@ -65,10 +65,17 @@ impl Emitter<'_, '_> {
             [Stmt::If(test, yes, None)] => (Some(test.clone()), statements(yes)),
             body => (None, body),
         };
+        let writes = Effects::inspect(region)
+            .with_counter(outer)
+            .with_counter(*mid);
         let guard_before_prefix = active.is_some();
         let (last, end, mut expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
-            crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
-        {
+            crate::ir::Reduction::read_with(
+                region,
+                || self.locals.iter().map(|l| l.kind).collect(),
+                Some(&mut active),
+                |value| Transform::read(value, writes).is_some(),
+            ) {
             if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
                 return None;
             }
@@ -129,9 +136,6 @@ impl Emitter<'_, '_> {
         }
         // A saved factor can depend only on the two outer counters. Its
         // final assignment can be replayed after proving disjointness.
-        let writes = Effects::inspect(region)
-            .with_counter(outer)
-            .with_counter(*mid);
         if prefix.len() > 2 {
             return None;
         }
@@ -231,7 +235,8 @@ impl Emitter<'_, '_> {
                 };
                 let kinds: &Vec<_> =
                     types.get_or_insert_with(|| self.locals.iter().map(|l| l.kind).collect());
-                (value.storage(kinds)? == map.kind(kinds[*src])).then_some((cell, Some(map)))
+                map.check(kinds[*src], kinds)?;
+                Some((cell, Some(map)))
             },
         )?;
         let offsets = contraction.offsets;

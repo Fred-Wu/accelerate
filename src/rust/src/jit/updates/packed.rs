@@ -1046,11 +1046,15 @@ unsafe extern "C" fn apply(
         end,
     });
     let panel = Panel {
-        maps: [
-            Map::new(tags, left_arg),
-            Map::new(tags >> 4, right_arg),
-            Map::new(tags >> 8, init_arg),
-        ],
+        // SAFETY: the JIT caller owns any captured transformation lists
+        // on its stack until this synchronous invocation returns.
+        maps: unsafe {
+            [
+                Map::new(tags, left_arg),
+                Map::new(tags >> 4, right_arg),
+                Map::new(tags >> 8, init_arg),
+            ]
+        },
         kernel,
         source: target,
         output: None,

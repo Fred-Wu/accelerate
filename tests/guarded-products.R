@@ -114,6 +114,67 @@ local({
         check(f,g,target,x,omitted,pack=FALSE)
         check(f,g,target,x,y)
     }
+    # Preserve each assignment's rounding and the terminal bindings,
+    # including factors saved inside a guarded scalar reduction.
+    mapped_dot <- function(a,x,y,b,mask) {
+        v <- -1
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) if (mask[i,j]!=0) {
+                v <- b*y[k,j]
+                s <- s+x[i,k]*v
+            }
+            a[i,j] <- s
+        }
+        list(a,i,j,k,s,v)
+    }
+    chain <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- -y[k,j]
+            for (i in seq_len(nrow(x)))
+                a[i,j] <- a[i,j]+(2/(abs(x[i,k])+1.5))*(b*v)
+        }
+        list(a,i,j,k,v)
+    }
+    mask <- matrix(1,n,n)
+    skip <- mask
+    skip[n,n] <- 0
+    gd <- accelerate(mapped_dot)
+    gc <- accelerate(chain)
+    for (mode in c("strict","ordered","relaxed")) {
+        options(accelerate.numeric.mode=mode)
+        check(mapped_dot,gd,a,x,y,1.7,mask)
+        check(mapped_dot,gd,a,x,y,1.7,skip,pack=FALSE)
+        check(chain,gc,a,x,y,-1.7)
+        check(chain,gc,a,x,y,2.5)
+    }
+    options(accelerate.numeric.mode="strict")
+    # A later conversion to double cannot bypass an integer overflow
+    # check on either physical source of a symmetric product.
+    mixed <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j]+((x[i,k]+1L)*1.0)*y[j,k]+((y[i,k]+1L)*1.0)*x[j,k]
+        a
+    }
+    real <- matrix(1,n,19L)
+    ints <- matrix(2L,n,19L)
+    overflow <- matrix(.Machine$integer.max,n,19L)
+    gi <- accelerate(mixed)
+    for (mode in c("strict","ordered","relaxed")) {
+        options(accelerate.numeric.mode=mode)
+        check(mixed,gi,a,real,ints,pack=FALSE)
+        check(mixed,gi,a,ints,real,pack=FALSE)
+        check(mixed,gi,a,real,real)
+        warns <- 0L
+        z <- withCallingHandlers(gi(a,real,overflow),warning=function(w) {
+            warns <<- warns+1L
+            invokeRestart("muffleWarning")
+        })
+        stopifnot(warns>0L,identical(z,suppressWarnings(mixed(a,real,overflow))))
+        check(mixed,gi,a,real,ints,pack=FALSE)
+    }
+    options(accelerate.numeric.mode="strict")
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

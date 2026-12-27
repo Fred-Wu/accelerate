@@ -35,6 +35,17 @@ pub(crate) struct Reduction<'a> {
 
 impl<'a> Reduction<'a> {
     pub fn read(body: &'a [Stmt], types: impl FnOnce() -> Vec<i32>) -> Option<Self> {
+        Self::read_with(body, types, None, |_| false)
+    }
+
+    // Only packed callers can preflight a predicate and preserve the
+    // separate rounding of a saved operand while packing each strip.
+    pub fn read_with(
+        body: &'a [Stmt],
+        types: impl FnOnce() -> Vec<i32>,
+        guard: Option<&mut Option<Expr>>,
+        mapped: impl Fn(&Expr) -> bool,
+    ) -> Option<Self> {
         let [
             Stmt::Set(acc, at, seed),
             Stmt::For(counter, sequence, inner),
@@ -46,10 +57,22 @@ impl<'a> Reduction<'a> {
         if !at.is_empty() || acc == counter || results.is_empty() {
             return None;
         }
-        let (update, inputs) = match single(inner) {
+        let inner = match single(inner) {
+            Stmt::If(test, yes, None) => {
+                let guard = guard?;
+                if guard.is_some() {
+                    return None;
+                }
+                *guard = Some(test.clone());
+                single(yes)
+            }
+            stmt => stmt,
+        };
+        let (update, inputs) = match inner {
             Stmt::Set(id, pos, rhs) if id == acc && pos.is_empty() => (Cow::Borrowed(rhs), &[][..]),
             _ => {
-                let (expr, defs) = forward_inputs(inner, *counter, sequence, *acc, types())?;
+                let (expr, defs) =
+                    forward_inputs(inner, *counter, sequence, *acc, types(), mapped)?;
                 (Cow::Owned(expr), defs)
             }
         };
@@ -157,6 +180,7 @@ fn forward_inputs<'a>(
     seq: &Sequence,
     accumulator: usize,
     mut kinds: Vec<i32>,
+    mapped: impl Fn(&Expr) -> bool,
 ) -> Option<(Expr, &'a [Stmt])> {
     let (k, acc) = (&counter, &accumulator);
     let stmts = super::statements(inner);
@@ -225,6 +249,7 @@ fn forward_inputs<'a>(
             Expr::Element(..) | Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => {}
             Expr::Unary(Op::Add | Op::Sub | Op::Abs, _) if exact => {}
             Expr::Binary(op, ..) if op.arithmetic() && exact => {}
+            _ if mapped(input) => {}
             _ => return None,
         }
         kinds[*tmp] = kind;
