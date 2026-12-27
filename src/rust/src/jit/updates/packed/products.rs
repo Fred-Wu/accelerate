@@ -392,6 +392,38 @@ impl Emitter<'_, '_> {
             crate::ir::cost::product_depth(order),
         );
         self.loop_test(enough, ordinary);
+        if let Some(test) = active {
+            // The original guard may skip a read or preserve a previous
+            // temporary. Prove every pass active before requiring any
+            // conditionally accessed span, including the destination.
+            let axis = order[0];
+            let a = axes[axis].0;
+            let b = axes[2].0;
+            self.for_range(starts[axis], ends[axis], 1, |this, pos| {
+                let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
+                this.locals[a].index = Some(crate::jit::LoopIndex {
+                    one_based,
+                    bound: None,
+                });
+                this.for_range(begin, end, 1, |this, p| {
+                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[2]);
+                    this.locals[b].index = Some(crate::jit::LoopIndex {
+                        one_based,
+                        bound: None,
+                    });
+                    // A failed predicate reverts to the original traversal.
+                    // Interrupt polls at either loop header must still exit.
+                    let bail = std::mem::replace(&mut this.bail, ordinary);
+                    let flag = this.condition(test)?;
+                    this.bail = bail;
+                    this.loop_test(flag, ordinary);
+                    this.locals[b].index = None;
+                    Some(())
+                })?;
+                this.locals[a].index = None;
+                Some(())
+            })?;
+        }
         self.matrix_span(product.dst, bottom, right);
         let mut origins = [zero; 2];
         for (axis, (id, rows, cols, flag, vector, unit)) in [
@@ -461,37 +493,6 @@ impl Emitter<'_, '_> {
             }
         }
         product.origins = Some(origins);
-        if let Some(test) = active {
-            // The original guard may skip a read or preserve a previous
-            // temporary. Prove every pass active before the first store.
-            let axis = order[0];
-            let a = axes[axis].0;
-            let b = axes[2].0;
-            self.for_range(starts[axis], ends[axis], 1, |this, pos| {
-                let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
-                this.locals[a].index = Some(crate::jit::LoopIndex {
-                    one_based,
-                    bound: None,
-                });
-                this.for_range(begin, end, 1, |this, p| {
-                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[2]);
-                    this.locals[b].index = Some(crate::jit::LoopIndex {
-                        one_based,
-                        bound: None,
-                    });
-                    // A failed predicate reverts to the original traversal.
-                    // Interrupt polls at either loop header must still exit.
-                    let bail = std::mem::replace(&mut this.bail, ordinary);
-                    let flag = this.condition(test)?;
-                    this.bail = bail;
-                    this.loop_test(flag, ordinary);
-                    this.locals[b].index = None;
-                    Some(())
-                })?;
-                this.locals[a].index = None;
-                Some(())
-            })?;
-        }
         let mut saved = Vec::new();
         if let Some(output) = output {
             product.output = Some(self.compile_output(

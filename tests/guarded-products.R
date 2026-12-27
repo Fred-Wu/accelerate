@@ -181,6 +181,29 @@ local({
     }
     check(inline_dot, accelerate(inline_dot), a, x, y, 3.5)
 
+    # An inactive pass needs no storage for either factor or the output.
+    guarded <- function(a, x, y, active) {
+        for (j in seq_len(ncol(a)))
+            for (k in seq_len(ncol(x)))
+                if (active[k] != 0)
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k]*y[k,j]
+        a
+    }
+    g <- accelerate(guarded)
+    check(guarded, g, a, x, y, rep(1,19L))
+    check(guarded, g, a, x, y[-19L,], c(rep(1,18L),0), pack = FALSE)
+    check(guarded, g, a, x, y, rep(1,19L))
+    for (term in list(quote(scale*y[k,j]), quote(x[i,k]-scale),
+                      quote(scale/y[k,j]), quote(scale+x[i,k]))) {
+        one <- eval(bquote(function(a,x,y,scale) {
+            for (j in seq_len(ncol(a)))
+                for (k in seq_len(ncol(x)))
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + .(term)
+            list(a,i,j,k)
+        }))
+        check(one, accelerate(one), a, x, y, 2.5)
+    }
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {

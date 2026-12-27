@@ -438,7 +438,12 @@ impl<T> Contraction<T> {
         };
         let (update, (term, first), other) = if let Some((update, term)) = recurrence(rhs, id, at) {
             let terms = match term {
-                Expr::Binary(op, a, b) if op.arithmetic() => layout(*op, a, Some(b))?,
+                // A single transformed input broadcasts over the missing
+                // dimension. Resolve it as one operand when the scalar
+                // coefficient cannot itself supply a varying factor.
+                Expr::Binary(op, a, b) if op.arithmetic() => {
+                    layout(*op, a, Some(b)).or_else(|| layout(Op::Mul, term, None))?
+                }
                 _ => layout(Op::Mul, term, None)?,
             };
             (update, terms, None)
