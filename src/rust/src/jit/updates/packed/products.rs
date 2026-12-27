@@ -97,7 +97,7 @@ impl Emitter<'_, '_> {
         }
         // A saved factor can depend only on the two outer counters. Its
         // final assignment can be replayed after proving disjointness.
-        let mut transforms = [None; 3];
+        let mut saved_maps = [None; 2];
         let writes = Effects::inspect(region)
             .with_counter(outer)
             .with_counter(*mid);
@@ -122,20 +122,11 @@ impl Emitter<'_, '_> {
                 (rhs, self.locals[*id].kind)
             } else {
                 let (cell, map) = Transform::read(rhs, writes)?;
-                let Expr::Element(_, at) = cell else {
-                    return None;
-                };
-                let axis = [i, j].iter().position(|&axis| {
-                    at.iter()
-                        .any(|x| shifted(x).is_some_and(|(s, _)| s == axis))
-                })?;
                 let types: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
-                if rhs.storage(&types)? != DOUBLE
-                    || transforms[axis].is_some_and(|old: Transform| !old.same(map))
-                {
+                if rhs.storage(&types)? != DOUBLE {
                     return None;
                 }
-                transforms[axis] = Some(map);
+                saved_maps[saved.len()] = Some(map);
                 (cell, DOUBLE)
             };
             let Expr::Element(id, at) = value else {
@@ -186,18 +177,19 @@ impl Emitter<'_, '_> {
         // Division promotes both operands. Other integer terms need
         // their overflow check before they reach the double accumulator.
         let ops = contraction.ops;
-        if contraction.symmetric && transforms.iter().any(Option::is_some) {
-            // Both alternating coefficients must undergo the same operation.
-            if prefix.len() != 2
-                || transforms[0].is_some()
-                || x == y
-                || prefix
-                    .iter()
-                    .any(|s| !matches!(s, Stmt::Set(_, _, Expr::Binary(..))))
-            {
-                return None;
+        let [first, second] = contraction
+            .saved
+            .map(|term| term.map(|pos| pos.and_then(|i| saved_maps[i])));
+        if contraction.symmetric {
+            for (a, b) in first.into_iter().zip(second) {
+                match (a, b) {
+                    (None, None) => (),
+                    (Some(a), Some(b)) if a.same(b) => (),
+                    _ => return None,
+                }
             }
         }
+        let transforms = [first[0], first[1], None];
         if transforms.iter().all(Option::is_none)
             && ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE
         {
@@ -459,7 +451,6 @@ impl Emitter<'_, '_> {
             let axis = order[0];
             let a = axes[axis].0;
             let b = axes[2].0;
-            let bail = std::mem::replace(&mut self.bail, ordinary);
             self.for_range(starts[axis], ends[axis], 1, |this, pos| {
                 let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
                 this.locals[a].index = Some(crate::jit::LoopIndex {
@@ -472,7 +463,11 @@ impl Emitter<'_, '_> {
                         one_based,
                         bound: None,
                     });
+                    // A failed predicate reverts to the original traversal.
+                    // Interrupt polls at either loop header must still exit.
+                    let bail = std::mem::replace(&mut this.bail, ordinary);
                     let flag = this.condition(test)?;
+                    this.bail = bail;
                     this.loop_test(flag, ordinary);
                     this.locals[b].index = None;
                     Some(())
@@ -480,7 +475,6 @@ impl Emitter<'_, '_> {
                 this.locals[a].index = None;
                 Some(())
             })?;
-            self.bail = bail;
         }
         let mut saved = Vec::new();
         if let Some(output) = output {

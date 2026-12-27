@@ -70,3 +70,26 @@ for (k in c(64L, 512L)) {
     cases[[length(cases)+1L]] <- measure(paste("rank", k), rank, list(a,x,b,1.25), z)
 }
 print(do.call(rbind, cases), row.names = FALSE)
+
+broadcast <- function(a, x, y, scale) {
+    for (j in seq_len(ncol(a)))
+        for (k in seq_along(y)) {
+            v <- scale * y[k]
+            for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k] * v
+        }
+    a
+}
+row_rank <- function(a, x, y, scale) {
+    for (i in seq_len(nrow(a)))
+        for (k in seq_len(ncol(x))) {
+            u <- y[i,k] / scale
+            v <- x[i,k] / scale
+            for (j in seq_len(ncol(a))) a[i,j] <- a[i,j] + x[j,k] * u + y[j,k] * v
+        }
+    a
+}
+v <- y[,1L]
+print(rbind(measure("broadcast", broadcast, list(a,x,v,2), a + drop(x %*% (2*v))),
+            measure("row rank", row_rank, list(a,x,b,1.25),
+                    a + tcrossprod(b/1.25, x) + tcrossprod(x/1.25, b))),
+      row.names = FALSE)

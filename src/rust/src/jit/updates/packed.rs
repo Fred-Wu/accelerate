@@ -567,11 +567,12 @@ impl Panel {
             }
             row[take..].fill(0.);
             for (r, v) in row.iter_mut().take(take).enumerate() {
-                *v = if symmetric && p % 2 == 1 {
+                let value = if symmetric && p % 2 == 1 {
                     self.y.get(pivot, i + r)
                 } else {
-                    self.maps[0].apply(self.x.get(i + r, pivot))
+                    self.x.get(i + r, pivot)
                 };
+                *v = self.maps[0].apply(value);
             }
         }
     }

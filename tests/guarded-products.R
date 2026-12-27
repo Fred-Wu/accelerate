@@ -108,6 +108,33 @@ local({
     x0[n,19] <- y0[n,19] <- 0
     check(rank,g,a,x0,y0,1.25,pack=FALSE)
     check(rank,g,a,x,t(y),-0.25)
+    # Resolve broadcasts after assigning operands to physical factors.
+    # Use the same vector in opposite positions of a noncommutative term.
+    for (reverse in c(FALSE, TRUE)) {
+        term <- if (reverse) quote(v / x[i,k]) else quote(x[i,k] / v)
+        broadcast <- eval(bquote(function(a,x,y,offset) {
+            for (j in seq_len(ncol(a)))
+                for (k in seq_along(y)) {
+                    v <- offset - y[k]
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + .(term)
+                }
+            list(a, i, j, k, v)
+        }))
+        g <- accelerate(broadcast)
+        check(broadcast, g, a, x + 1L, seq_len(ncol(x)), 20.5)
+        check(broadcast, g, a, x + 1, rep(TRUE, ncol(x)), 1.5)
+    }
+    sideways <- function(a, x, y, scale) {
+        for (i in seq_len(nrow(a)))
+            for (k in seq_len(ncol(x))) {
+                u <- scale * y[i,k]
+                v <- scale * x[i,k]
+                for (j in seq_len(ncol(a))) a[i,j] <- a[i,j] + x[j,k] * u + y[j,k] * v
+            }
+        list(a, u, v, i, j, k)
+    }
+    check(sideways, accelerate(sideways), a, x, t(y), -1.25)
+
     # A moving guard and a different initialisation range retain R order.
     dependent <- function(a, x, y) {
         for (j in seq_len(ncol(a))) {

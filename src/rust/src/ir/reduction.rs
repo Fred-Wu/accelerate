@@ -397,6 +397,8 @@ pub(crate) struct Contraction {
     pub right: Factor,
     pub ops: FoldOps,
     pub symmetric: bool,
+    // Index in the saved expressions, by term then physical factor.
+    pub saved: [[Option<usize>; 2]; 2],
     pub offsets: [i64; 3],
     // Translate the destination row/column and common pass coordinates
     // independently for each factor, before physical transposition.
@@ -412,16 +414,14 @@ impl Contraction {
         [i, j]: [i64; 2],
         saved: &[(usize, &Expr)],
     ) -> Option<Self> {
-        let mut used = 0u64;
-        let mut layout = |op: Op, a: &Expr, b: Option<&Expr>| {
-            let [a, b] = [Some(a), b].map(|x| {
+        let layout = |op: Op, a: &Expr, b: Option<&Expr>| {
+            let [(a, sa), (b, sb)] = [Some(a), b].map(|x| {
                 if let Some(Expr::Scalar(id)) = x
-                    && let Some((_, value)) = saved.iter().find(|(s, _)| s == id)
+                    && let Some(index) = saved.iter().position(|(s, _)| s == id)
                 {
-                    used |= 1 << id;
-                    return Some(*value);
+                    return (Some(saved[index].1), Some(index));
                 }
-                x
+                (x, None)
             });
             let ordered = |x, y| {
                 let (x, dx, k) = Factor::read(x, row, reduce, i, true)?;
@@ -430,8 +430,8 @@ impl Contraction {
             };
             let term = Binary::new(op);
             ordered(a, b)
-                .map(|pair| (term, pair))
-                .or_else(|| ordered(b, a).map(|pair| (term.swapped(), pair)))
+                .map(|pair| (term, (pair, [sa, sb])))
+                .or_else(|| ordered(b, a).map(|pair| (term.swapped(), (pair, [sb, sa]))))
         };
         let (update, (term, first), other) = if let Some((update, term)) = recurrence(rhs, id, at) {
             let terms = match term {
@@ -457,8 +457,9 @@ impl Contraction {
                 Some(layout(Op::Mul, a, Some(b))?.1),
             )
         };
-        let (left, right, [[dx, k], [dy, l]]) = first;
-        if let Some((u, v, other)) = other {
+        let ((left, right, [[dx, k], [dy, l]]), inputs) = first;
+        let positions = [inputs, other.map_or([None; 2], |pair| pair.1)];
+        if let Some(((u, v, other), _)) = other {
             let [
                 Factor::Matrix(x),
                 Factor::Matrix(y),
@@ -477,7 +478,7 @@ impl Contraction {
                 return None;
             }
         }
-        if saved.iter().any(|(id, _)| used & (1 << id) == 0) {
+        if (0..saved.len()).any(|index| !positions.iter().flatten().any(|&i| i == Some(index))) {
             return None;
         }
         Some(Self {
@@ -485,6 +486,7 @@ impl Contraction {
             right,
             ops: FoldOps { term, update },
             symmetric: other.is_some(),
+            saved: positions,
             offsets: [i, j, k],
             shifts: [[dx, 0], [l - k, dy]],
         })

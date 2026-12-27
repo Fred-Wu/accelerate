@@ -312,3 +312,33 @@ local({
                   all(a == 1), all(x == 2), all(y == 3), identical(g(a0, x0, y0, small), expected))
     }
 })
+
+# The guard scan has many more iterations than the output has cells.
+# A caught condition must leave the kernel before the ordinary traversal.
+local({
+    f <- function(a, x, y, flags, n) {
+        for (j in seq_len(n))
+            for (k in seq_along(y))
+                if (flags[j] > 0) {
+                    v <- 2 * y[k]
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k] * v
+                }
+        a
+    }
+    g <- accelerate(f)
+    a <- matrix(1, 16L, 65536L)
+    x <- matrix(1, 16L, 8192L)
+    y <- rep(1, ncol(x))
+    flags <- rep(1, ncol(a))
+    run <- function(n) g(a, x, y, flags, n)
+    expected <- run(17L)
+    stopifnot(all(expected[, 1:17] == 1 + 2 * length(y)))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    if (R.version$arch %in% c("aarch64", "arm64", "x86_64"))
+        stopifnot(before["packed_panels"] > 0)
+    result <- limited(run, ncol(a))
+    stopifnot(inherits(result, "error"),
+              conditionMessage(result) == gettext("reached elapsed time limit", domain = "R"),
+              identical(before, accelerate:::loop_stats(g)[[1L]]), all(a == 1),
+              identical(run(17L), expected))
+})
