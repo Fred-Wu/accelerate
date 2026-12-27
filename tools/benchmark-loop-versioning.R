@@ -138,6 +138,76 @@ fold <- function(x, limit) {
     s
 }
 
+guarded <- function(x, y, z, flip) {
+    j <- 1L
+    while (j <= ncol(z)) {
+        for (i in seq_len(nrow(z))) {
+            s <- 1
+            for (k in seq_len(nrow(y)))
+                if (flip) s <- s + x[i+1L,k] / y[k,j] else s <- s - x[i+1L,k] / y[k,j]
+            z[i,j] <- s
+        }
+        j <- j + 1L
+    }
+    list(z, i, j, k, s)
+}
+
+chain <- function(x, y) {
+    a <- x + y
+    a <- a * 2
+    a <- a - y
+    a + x
+}
+
+signed <- function(x) {
+    s <- 1
+    for (i in seq_along(x)) if (0 < x[i]) s <- s + x[i] else s <- s - x[i]
+    s
+}
+
+series <- function(x, y, z, w) {
+    for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+        s <- 0
+        t <- 1
+        u <- w[i,j]
+        for (k in seq.int(ncol(x), 2L, by = -2L)) {
+            s <- s + x[i,k] * y[j,k]
+            t <- t - x[i,k] / y[j,k]
+            u <- u + (x[i,k] + y[j,k])
+        }
+        z[i,j] <- s + t + u
+        w[i,j] <- u - s
+    }
+    list(z, w, s, t, u, i, j, k)
+}
+steps <- function(x, y, z) {
+    for (k in seq.int(2L, ncol(x), by = 2L)) for (i in seq.int(nrow(z), 1L, by = -2L))
+        for (j in seq.int(2L, ncol(z), by = 2L)) z[i,j] <- z[i,j] + x[i,k] * y[j,k]
+    list(z, i, j, k)
+}
+ints <- function(x, y, z) {
+    for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+        s <- 0L
+        for (k in seq_len(ncol(x))) s <- s + x[i,k] * y[j,k]
+        z[i,j] <- s
+    }
+    list(z, i, j, k, s)
+}
+mapped <- function(x, y, z) {
+    for (i in seq_along(x)) y[i] <- x[i] + 1
+    for (i in seq_along(x)) z[i] <- y[i] * 2
+    for (i in seq_along(x)) x[i] <- z[i] + y[i]
+    list(x, y, z, i)
+}
+three <- function(x, y, z) {
+    for (j in seq_len(ncol(z))) for (k in seq_len(ncol(x)))
+        for (i in seq_len(nrow(z)))
+            z[i,j] <- z[i,j] + x[i,k] * y[j,k] - y[i,k] * x[j,k] + x[i,k] * x[j,k]
+    list(z, i, j, k)
+}
+
+xi <- matrix(rep(-3L:3L, length.out = 113L^2), 113L)
+zi <- matrix(0L, 113L, 113L)
 n <- 113L
 x <- matrix(1 + seq_len(n * n) %% 7 / 32, n)
 y <- matrix(0.5 + seq_len(n * n) %% 5 / 32, n)
@@ -161,7 +231,16 @@ results <- do.call(rbind, lapply(c("strict", "ordered", "relaxed"), function(mod
           measure("columns", columns, list(a, t(rhs))),
           measure("narrow", narrow, list(x[,1L,drop = FALSE], z, FALSE)),
           measure("uniform", fold, list(v, 2)),
-          measure("mixed values", fold, list(v, 0.7)))
+          measure("mixed values", fold, list(v, 0.7)),
+          measure("three reductions", series, list(x, y, z, z)),
+          measure("three terms", three, list(x, y, z)),
+          measure("stepped axes", steps, list(x, y, z)),
+          measure("integer product", ints, list(xi, xi, zi)),
+          measure("counted offset", guarded, list(rbind(x, x[1L,]), y, z, TRUE)),
+          measure("short passes", mapped, list(v[1:4096], v[1:4096], v[1:4096])),
+          measure("two arms", signed, list(v)),
+          measure("private local", chain, list(v, v)),
+          measure("adjacent passes", mapped, list(v, v, v)))
 }))
 print(results, row.names = FALSE, digits = 4L)
 args <- commandArgs(trailingOnly = TRUE)

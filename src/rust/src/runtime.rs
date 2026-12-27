@@ -331,6 +331,29 @@ pub fn unmasked(ops: &[Symbol], frame: &Environment) -> bool {
     }
 }
 
+// Distinct output passes can require a private copy of an input that
+// a later pass overwrites. Above the stream budget, use the separate
+// native loops before allocating any of the combined output buffers.
+pub fn prefer_fusion(program: &Program, frame: &Environment) -> bool {
+    let Some((sym, role)) = program
+        .vars
+        .iter()
+        .zip(&program.roles)
+        .find(|(_, r)| **r & SEQUENCE_INPUT != 0)
+    else {
+        return false;
+    };
+    let Some((slot, _)) = prepare_slot(frame, sym, role & VECTOR, None, false) else {
+        return false;
+    };
+    let count = if role & VECTOR != 0 {
+        f64::from(slot.len)
+    } else {
+        slot.scalar
+    };
+    count <= crate::jit::HOST.stream as f64
+}
+
 pub fn sequence_promise(program: &Program, frame: &Environment) -> Option<Symbol> {
     program
         .vars

@@ -65,6 +65,215 @@ local({
         list(z, i, j, k, s)
     }
     check(backward, accelerate(backward), list(x, y, z))
+    # Several reductions can share a traversal. A seed may read a private
+    # output cell that is overwritten only after all reductions finish.
+    series <- function(x, y, z, w) {
+        for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+            s <- 0
+            t <- 1
+            u <- w[i,j]
+            for (k in seq.int(ncol(x), 2L, by = -2L)) {
+                s <- s + x[i,k] * y[j,k]
+                t <- t - x[i,k] / y[j,k]
+                u <- u + (x[i,k] + y[j,k])
+            }
+            z[i,j] <- s + t + u
+            w[i,j] <- u - s
+        }
+        list(z, w, s, t, u, i, j, k)
+    }
+    steps <- function(x, y, z) {
+        for (k in seq.int(2L, ncol(x), by = 2L)) for (i in seq.int(nrow(z), 1L, by = -2L))
+            for (j in seq.int(2L, ncol(z), by = 2L)) z[i,j] <- z[i,j] + x[i,k] * y[j,k]
+        list(z, i, j, k)
+    }
+    ints <- function(x, y, z) {
+        for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+            s <- 0L
+            for (k in seq_len(ncol(x))) s <- s + x[i,k] * y[j,k]
+            z[i,j] <- s
+        }
+        list(z, i, j, k, s)
+    }
+    mapped <- function(x, y, z) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        for (i in seq_along(x)) z[i] <- y[i] * 2
+        for (i in seq_along(x)) x[i] <- z[i] + y[i]
+        list(x, y, z, i)
+    }
+    three <- function(x, y, z) {
+        for (j in seq_len(ncol(z))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(z)))
+                z[i,j] <- z[i,j] + x[i,k] * y[j,k] - y[i,k] * x[j,k] + x[i,k] * x[j,k]
+        list(z, i, j, k)
+    }
+    check(series, accelerate(series), list(x, y, z, z))
+    check(three, accelerate(three), list(x, y, z))
+    # Visit the actual last element of each progression. Unvisited
+    # neighbours and final counters expose a wrong stride or peeled axis.
+    xx <- values(83L, 89L)
+    yy <- xx + 1
+    zz <- matrix(-0, 83L, 83L)
+    g <- accelerate(steps)
+    check(steps, g, list(xx, yy, zz))
+    xi <- matrix(as.integer(xx * 40), 83L)
+    yi <- matrix(as.integer(yy * 8), 83L)
+    zi <- matrix(0L, 83L, 83L)
+    check(steps, g, list(xi, yi, zi))
+    check(steps, g, list(xi, yi, zz))
+    g <- accelerate(ints)
+    check(ints, g, list(xi, yi, zi))
+    check(ints, g, list(xi, yi > 7L, zz))
+    # Overflow can happen in the product or in the subsequent addition.
+    observe <- function(f, x, y) {
+        messages <- character()
+        value <- withCallingHandlers(f(x, y, zi), warning = function(w) {
+            messages <<- c(messages, conditionMessage(w))
+            invokeRestart("muffleWarning")
+        })
+        list(value, messages)
+    }
+    bad <- xi
+    bad[1,1] <- .Machine$integer.max
+    stopifnot(identical(observe(ints, bad, yi), observe(g, bad, yi)))
+    bad[1,2] <- 1L
+    unit <- matrix(1L, nrow(yi), ncol(yi))
+    stopifnot(identical(observe(ints, bad, unit), observe(g, bad, unit)))
+    # Current-cell dependences allow several destinations to share a pass.
+    g <- accelerate(mapped)
+    v1 <- as.vector(x)
+    v2 <- as.vector(y)
+    check(mapped, g, list(v1, v2, v2), FALSE, TRUE)
+    stopifnot(count(g)[["runs"]] == 1)
+    # Large multi-output passes retain the individual native loops.
+    large <- rep(v1, 12L)
+    before <- count(g)
+    check(mapped, g, list(large, large, large), FALSE, TRUE)
+    stopifnot((count(g) - before)[["runs"]] == 3)
+    check(mapped, g, list(v1, v2, v2), FALSE, TRUE)
+    # A different subscript needs the original pass order. The incoming
+    # contents of a read-modify-write buffer must remain available.
+    neighbour <- function(x, y, z) {
+        for (i in seq_along(x)) y[i] <- x[i] + y[i]
+        for (i in seq_along(x)) z[i] <- y[length(y) - i + 1L]
+        list(y, z, i)
+    }
+    check(neighbour, accelerate(neighbour), list(v1, v2, v2), FALSE)
+    chain <- function(x, y) {
+        a <- x + y
+        a <- a * 2
+        a <- a - y
+        a + x
+    }
+    for (value in list(v1, x, xi)) {
+        g <- accelerate(chain)
+        check(chain, g, list(value, value), FALSE, TRUE)
+        stopifnot(count(g)[["runs"]] == 1)
+    }
+    # Counted axes preserve the reset, pre/post step, exit and last index.
+    # Check physical offsets on both axes of transposed and direct inputs.
+    counted.product <- function(x, y, z) {
+        j <- ncol(z)
+        repeat {
+            for (i in seq_len(nrow(z))) {
+                s <- 1
+                k <- nrow(y)
+                while (k > 0L) {
+                    s <- s - x[i+1L,k] / y[k,j]
+                    k <- k - 1L
+                }
+                z[i,j] <- s
+            }
+            j <- j - 1L
+            if (j <= 0L) break
+        }
+        list(z, i, j, k, s)
+    }
+    leading <- function(x, y, z) {
+        for (j in seq_len(ncol(z))) {
+            i <- 0L
+            while (i < nrow(z)) {
+                i <- i + 1L
+                s <- 1
+                k <- 2L
+                repeat {
+                    if (k > nrow(y)) break
+                    s <- s - x[k-1L,i] / y[j,k-1L]
+                    k <- k + 2L
+                }
+                z[i,j] <- s
+            }
+        }
+        list(z, i, j, k, s)
+    }
+    offset <- function(x, y, z) {
+        for (j in 2L:ncol(z)) for (i in 2L:nrow(z))
+            for (k in 2L:nrow(y)) z[i,j] <- z[i,j] - x[k-1L,i-1L] / y[j-1L,k-1L]
+        list(z, i, j, k)
+    }
+    guarded <- function(x, y, z, flip) {
+        j <- 1L
+        while (j <= ncol(z)) {
+            for (i in seq_len(nrow(z))) {
+                s <- 1
+                for (k in seq_len(nrow(y)))
+                    if (flip) s <- s + x[i+1L,k] / y[k,j] else s <- s - x[i+1L,k] / y[k,j]
+                z[i,j] <- s
+            }
+            j <- j + 1L
+        }
+        list(z, i, j, k, s)
+    }
+    xx <- values(n + 1L, n)
+    yy <- z + 1
+    for (f in list(counted.product, leading, offset)) check(f, accelerate(f), list(xx, yy, z))
+    g <- accelerate(guarded)
+    check(guarded, g, list(xx, yy, z, TRUE))
+    stopifnot(inherits(try(g(z, yy, z, TRUE), silent = TRUE), "try-error"))
+    check(guarded, g, list(xx, yy, z, FALSE))
+    # An earlier ordinary assignment cannot supply a scale after the
+    # counted index has been reset. The checked loop must see each index.
+    scale.counter <- function(a, b) {
+        for (j in seq_len(ncol(b))) {
+            lo <- 1L
+            hi <- j - 1L
+            i <- 2
+            i <- 1
+            while (i <= nrow(b)) {
+                b[i,j] <- i * b[i,j]
+                i <- i + 1
+            }
+            if (lo <= hi) for (k in lo:hi) if (a[k,j] != 0) {
+                i <- 1
+                while (i <= nrow(b)) {
+                    b[i,j] <- b[i,j] + a[k,j] * b[i,k]
+                    i <- i + 1
+                }
+            }
+        }
+        b
+    }
+    coeff <- matrix(0, n, n)
+    coeff[1L,n] <- 1
+    check(scale.counter, accelerate(scale.counter), list(coeff, matrix(1, n, n)), FALSE)
+    saved.counter <- function(a, b) {
+        i <- 0
+        for (j in seq_len(ncol(b))) {
+            lo <- 1L
+            hi <- j - 1L
+            if (lo <= hi) for (k in lo:hi) if (a[k,j] != 0) {
+                i <- 2 * a[k,j]
+                i <- 1
+                while (i <= nrow(b)) {
+                    b[i,j] <- b[i,j] + i * b[i,k]
+                    i <- i + 1
+                }
+            }
+        }
+        b
+    }
+    coeff[1L,] <- 1
+    check(saved.counter, accelerate(saved.counter), list(coeff, matrix(1, n, n)), FALSE)
     # Selecting a branch exposes a product the original nest hides.
     orient <- function(x, z, flip) {
         for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
@@ -364,7 +573,7 @@ local({
     g <- accelerate(either)
     for (x in list(rep(1, 101L), rep(-2, 101L), rep(1L, 101L), rep(TRUE, 101L)))
         check(either, g, list(x), FALSE, TRUE)
-    check(either, g, list(v), FALSE)
+    check(either, g, list(v), FALSE, TRUE)
     stopifnot(inherits(try(g(c(NA_integer_, rep(1L, 70L))), silent = TRUE), "try-error"))
     skip <- function(x, z) {
         for (i in seq_along(x)) {
@@ -426,6 +635,98 @@ local({
     for (f in list(descending, counted)) {
         g <- accelerate(f)
         check(f, g, list(v, Inf), FALSE, TRUE)
-        check(f, g, list(v, 0.5), FALSE)
+        check(f, g, list(v, 0.5), FALSE, TRUE)
+    }
+    # Missing integer or logical operands on skipped lanes are inert.
+    # The condition and all unconditional temporaries still require checks.
+    skipped <- function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) {
+            if (x[i] < 0) next
+            s <- s + x[i] * y[i]
+        }
+        s
+    }
+    prefix <- function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) {
+            v <- y[i]
+            if (x[i] > 0) s <- s + x[i] * v
+        }
+        list(v, s)
+    }
+    separate <- function(x, y) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] > 0) s <- s + y[i]
+        s
+    }
+    gathered <- function(x, y, idx) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] > 0) s <- s + x[i] * y[idx[i]]
+        s
+    }
+    columns.mask <- function(y) {
+        s <- 0
+        for (i in seq_len(nrow(y))) {
+            v <- y[i,1L]
+            if (v > 0) s <- s + v * y[i,2L]
+        }
+        list(s, v)
+    }
+    conditional <- function(x) {
+        s <- 0
+        for (v in x) if (v > 0) s <- s + 1
+        list(s, v)
+    }
+    inputs <- rep(c(-2L, 1L), 64L)
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        g <- accelerate(skipped)
+        h <- accelerate(separate)
+        check(conditional, accelerate(conditional), list(inputs), FALSE, TRUE)
+        for (ys in list(rep(c(NA_integer_, 1L), 64L), rep(c(NA, TRUE), 64L))) {
+            check(skipped, g, list(inputs, ys), FALSE, TRUE)
+            check(separate, h, list(inputs, ys), FALSE, TRUE)
+            check(gathered, accelerate(gathered), list(inputs, rev(ys), rev(seq_along(ys))),
+                  FALSE, TRUE)
+            check(columns.mask, accelerate(columns.mask), list(unname(cbind(inputs, ys))), FALSE, TRUE)
+            stopifnot(is.na(g(inputs, rev(ys))), is.na(h(inputs, rev(ys))))
+            f <- accelerate(prefix)
+            stopifnot(identical(f(rev(inputs), rev(ys)), prefix(rev(inputs), rev(ys))))
+        }
+    }
+    options(accelerate.numeric.mode = "strict")
+    bounded <- function(x, limit) {
+        s <- -0
+        for (i in seq_along(x))
+            if (x[i] < limit && x[i] > -0.1) s <- s + x[i] * x[i]
+        list(s, i)
+    }
+    masked <- function(x, limit) {
+        s <- -0
+        t <- 1
+        for (i in seq_along(x)) {
+            v <- abs(x[i])
+            if (v < limit) {
+                s <- s + v * v
+                t <- t - x[i]
+            }
+        }
+        list(s, t, v, i)
+    }
+    skip <- function(x, limit) {
+        s <- numeric(2L)
+        for (i in seq_along(x)) {
+            if (x[i] <= limit) next
+            s[1L] <- s[1L] + x[i]
+        }
+        list(s, i)
+    }
+    for (f in list(masked, skip, bounded)) {
+        g <- accelerate(f)
+        for (input in list(sin(seq_len(103L)), rep(c(-1L, 0L, 1L), 41L)))
+            check(f, g, list(input, 0.7), FALSE, TRUE)
+        stopifnot(inherits(try(g(c(1, 0, NA_real_, rep(1, 63L)), 0.7),
+                               silent = TRUE), "try-error"))
     }
 })

@@ -87,6 +87,47 @@ pub(crate) fn region(cols: usize, work: usize) -> bool {
     cols >= 4 && cols.saturating_mul(work) >= 2 * MIN_PRODUCT_WORK as usize
 }
 
+// Split both independent axes when one column panel would force
+// repeated packing of a tall input. Prefer taller panels since the
+// right operand carries checks for conditional passes and scaling.
+pub(crate) fn region_block(
+    rows: usize,
+    passes: usize,
+    poll: usize,
+    strip: usize,
+    lanes: usize,
+) -> Option<(usize, usize)> {
+    let area = poll.checked_div(passes)?;
+    if area < strip * lanes {
+        return None;
+    }
+    let height = if area / rows >= 4 * lanes {
+        rows
+    } else {
+        ((4 * area.isqrt() / strip).max(1) * strip).min(rows)
+    };
+    let width = area / height / lanes * lanes;
+    Some((height, width))
+}
+
+// Keep a complete short traversal in registers. For longer ones,
+// share the cache budget between a left strip and a panel of right
+// operands, accounting for every contribution per logical pass.
+pub(crate) fn panel_shape(
+    terms: usize,
+    passes: usize,
+    cols: usize,
+    cells: usize,
+    rows: usize,
+    lanes: usize,
+) -> (usize, usize) {
+    let budget = cells / terms;
+    let target = cols.div_ceil(lanes).clamp(1, 16) * lanes;
+    let depth = passes.min((budget / (rows + target)).max(1));
+    let width = ((budget / depth).saturating_sub(rows) / lanes).max(1) * lanes;
+    (width.min(target), depth)
+}
+
 // Leave room for address arithmetic and polling in grouped loops.
 pub(crate) fn registers(arm64: bool) -> usize {
     if arm64 { 28 } else { 14 }

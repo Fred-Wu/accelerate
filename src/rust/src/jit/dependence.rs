@@ -16,6 +16,7 @@ use affine::{Location, Span, Terms};
 #[derive(Default)]
 struct Usage {
     input: bool,
+    read_outside_fold: bool,
     first_write: Option<usize>,
     last_read: Option<usize>,
     last_write: usize,
@@ -435,6 +436,7 @@ impl Emitter<'_, '_> {
                         addresses.len() - 1
                     });
                 addresses[register].usage.record(pos, write);
+                addresses[register].usage.read_outside_fold |= !write && !reduction;
                 Some(registers + register)
             })?;
             plan.uses_prefix |= uses_prefix;

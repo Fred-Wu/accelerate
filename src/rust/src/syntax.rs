@@ -465,14 +465,41 @@ pub fn parse(x: &Robj, registry: &Environment, allow_helper: bool) -> Option<Pro
             .iter()
             .any(|op| matches!(op.as_str(), "break" | "next"))
     {
-        for stmt in crate::ir::statements(statements) {
+        let body = crate::ir::statements(statements);
+        let fills = complete_writes(*index, body).unwrap_or_default();
+        for stmt in body {
             if let Stmt::Set(id, indices, _) = stmt
                 && matches!(indices.as_slice(), [Expr::Scalar(i)] if i == index)
-                && parser.roles[*id] & READ_ELEMENTS == 0
+                && (parser.roles[*id] & READ_ELEMENTS == 0 || fills & (1 << id) != 0)
             {
                 parser.roles[*id] |= FILLS;
             }
         }
     }
     Some(parser.finish(body, None))
+}
+
+// An initially unread destination can supply subsequent statements in
+// a fused pass. Require every access, including reads of other bindings,
+// to use the bare counter. This excludes hidden reads in subscripts.
+fn complete_writes(counter: usize, body: &[Stmt]) -> Option<u64> {
+    let current = |at: &[Expr]| matches!(at,[Expr::Scalar(i)] if *i==counter);
+    let mut writes = 0u64;
+    let mut reads = 0u64;
+    for stmt in body {
+        let Stmt::Set(id, at, x) = stmt else {
+            return None;
+        };
+        if !current(at) || *id == counter {
+            return None;
+        }
+        crate::ir::arithmetic(x, Some(&mut 0), &mut |slot, indices| {
+            if writes & (1 << slot) == 0 {
+                reads |= 1 << slot;
+            }
+            current(indices) || indices.is_empty()
+        })?;
+        writes |= 1 << id;
+    }
+    Some(writes & !reads)
 }

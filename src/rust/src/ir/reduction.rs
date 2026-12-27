@@ -383,6 +383,7 @@ impl<'a> Product<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct MatrixInput {
     pub slot: usize,
+    pub offset: isize,
     pub transposed: bool,
 }
 
@@ -392,7 +393,7 @@ impl MatrixInput {
         (offsets == [0, 0]).then_some(input)
     }
 
-    fn layout(x: &Expr, row: usize, column: usize) -> Option<(Self, [i64; 2])> {
+    pub(super) fn layout(x: &Expr, row: usize, column: usize) -> Option<(Self, [i64; 2])> {
         let Expr::Element(slot, at) = x else {
             return None;
         };
@@ -406,6 +407,7 @@ impl MatrixInput {
         Some((
             Self {
                 slot: *slot,
+                offset: 0,
                 transposed,
             },
             offsets,

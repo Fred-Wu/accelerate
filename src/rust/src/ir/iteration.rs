@@ -45,6 +45,22 @@ pub(crate) struct Counted<'a> {
 }
 
 impl<'a> Counted<'a> {
+    pub(crate) fn visits(&self, first: i64, bound: i64, step: i64) -> Option<u64> {
+        let distance = bound - first;
+        if self.enter == Op::Ne {
+            let count = distance.checked_div(step)?;
+            return (count > 0 && count * step == distance).then_some(count as u64);
+        }
+        let ascending = matches!(self.enter, Op::Lt | Op::Le);
+        if step == 0 || ascending != (step > 0) {
+            return None;
+        }
+        let inclusive = matches!(self.enter, Op::Le | Op::Ge);
+        let span = if ascending { distance } else { -distance } + i64::from(inclusive);
+        let count = (span.max(0) as u64).div_ceil(step.unsigned_abs());
+        Some(count.max(u64::from(self.after)))
+    }
+
     pub(crate) fn parse(test: Option<&'a Expr>, body: &'a Stmt, sharing: bool) -> Option<Self> {
         let Stmt::Block(stmts) = body else {
             return None;

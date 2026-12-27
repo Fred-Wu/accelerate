@@ -24,6 +24,10 @@ struct Buffers(Vec<Matrix>);
 impl Buffers {
     fn bind(&self, view: MatrixInput) -> Matrix {
         let mut m = self.0[view.slot];
+        // The logical origin may precede storage for a negative offset.
+        // All dereferenced coordinates are inside both checked axes.
+        let bytes = if m.narrow { 4 } else { 8 };
+        m.base = m.base.wrapping_add_signed(view.offset.wrapping_mul(bytes));
         if view.transposed {
             std::mem::swap(&mut m.row, &mut m.col)
         }
@@ -32,9 +36,15 @@ impl Buffers {
 }
 
 impl Schedule {
-    fn run(&self, inputs: &Buffers, cols: Range<usize>, stop: usize) -> Option<(u64, u64)> {
+    fn run(
+        &self,
+        inputs: &Buffers,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        stop: usize,
+    ) -> Option<(u64, u64)> {
         match self {
-            Self::Product(p) => p.run(inputs, cols),
+            Self::Product(p) => p.run(inputs, rows, cols),
             Self::Sweep(p) => p.run(inputs, cols),
             Self::Columns(p) => p.run(inputs, cols, stop),
         }
@@ -52,6 +62,7 @@ pub(in crate::jit) fn execute(
 ) -> Option<bool> {
     let crate::ir::region::Plan {
         outer,
+        induction_step,
         columns: cols,
         reverse_columns,
         schedule,
@@ -93,7 +104,7 @@ pub(in crate::jit) fn execute(
         cols
     } else {
         match &schedule {
-            Schedule::Product(p) => p.suffix(&inputs, cols, reverse_columns.is_some())?,
+            Schedule::Product(p) => p.suffix(&inputs)?,
             Schedule::Sweep(s) => s.suffix(&inputs, cols, reverse_columns.is_some())?,
             Schedule::Columns(_) => unreachable!(),
         }
@@ -103,7 +114,19 @@ pub(in crate::jit) fn execute(
     }
     // Keep the interval between main-thread polls bounded, including
     // the single-worker case. Avoid splitting a dependent column.
-    let batch = (1usize << 24).checked_div(work)?;
+    const POLL: usize = 1 << 24;
+    let (rows, height, batch) = if let Schedule::Product(p) = &schedule {
+        let (height, batch) = crate::ir::cost::region_block(
+            p.rows.len,
+            p.passes.len.checked_mul(p.terms.len())?,
+            POLL,
+            super::ROWS,
+            super::COLS,
+        )?;
+        (p.rows.len, height, batch)
+    } else {
+        (1, 1, POLL.checked_div(work)?)
+    };
     if batch == 0 {
         return None;
     }
@@ -118,32 +141,40 @@ pub(in crate::jit) fn execute(
         elements: AtomicU64::new(0),
     });
     let width = batch.saturating_mul(run.threads);
-    for first in (0..stop).step_by(width) {
-        let end = (first + width).min(stop);
-        let cost = (end - first) * work;
-        let job = Arc::clone(&shared);
-        let range = match reverse_columns {
-            Some(n) => n - end..n - first,
-            None => first..end,
-        };
-        let (tiles, workers) = run.panels.run(range, run.threads, cost / 2, move |cols| {
-            let (n, simd) = job
-                .schedule
-                .run(&job.inputs, cols, resume.unwrap_or(stop))?;
-            job.elements.fetch_add(simd, Ordering::Relaxed);
-            Some(n)
-        });
-        let Some(tiles) = tiles else {
-            return Some(false);
-        };
-        run.counts.workers += workers as u64;
-        run.counts.packed_panels += 1 + workers as u64;
-        run.counts.packed_tiles += tiles;
-        if !run.poll() {
-            return Some(false);
+    for row in (0..rows).step_by(height) {
+        let last = (row + height).min(rows);
+        for first in (0..stop).step_by(width) {
+            let end = (first + width).min(stop);
+            let cost = (end - first) * (work / rows) * (last - row);
+            let job = Arc::clone(&shared);
+            let range = match reverse_columns {
+                Some(n) => n - end..n - first,
+                None => first..end,
+            };
+            let (tiles, workers) = run.panels.run(range, run.threads, cost / 2, move |cols| {
+                let (n, simd) =
+                    job.schedule
+                        .run(&job.inputs, row..last, cols, resume.unwrap_or(stop))?;
+                job.elements.fetch_add(simd, Ordering::Relaxed);
+                Some(n)
+            });
+            let Some(tiles) = tiles else {
+                return Some(false);
+            };
+            run.counts.workers += workers as u64;
+            run.counts.packed_panels += 1 + workers as u64;
+            run.counts.packed_tiles += tiles;
+            if !run.poll() {
+                return Some(false);
+            }
         }
     }
     run.counts.simd_elements += shared.elements.load(Ordering::Relaxed);
-    slots[outer].start = resume.unwrap_or(stop) as i32;
+    let completed = resume.unwrap_or(stop);
+    if let Some(step) = induction_step {
+        slots[outer].scalar += (step * completed as i64) as f64;
+    } else {
+        slots[outer].start = completed as i32;
+    }
     Some(true)
 }

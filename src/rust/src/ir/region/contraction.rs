@@ -21,6 +21,8 @@ pub(crate) struct Term {
     pub(crate) combine: Op,
     pub(crate) update: Op,
     pub(crate) swap: bool,
+    pub(crate) integer: bool,
+    pub(crate) integer_sum: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -32,41 +34,85 @@ pub(crate) enum Mask {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Seed {
-    Constant(f64),
-    Old(Option<f64>),
+    Constant(f64, bool),
+    Old(MatrixInput, Option<f64>),
     Element(MatrixInput, MatrixInput, f64, Option<f64>),
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Output {
-    // Index two denotes the original output cell.
-    pub(crate) items: [(usize, Option<f64>); 3],
-    pub(crate) len: usize,
+    pub(crate) dst: MatrixInput,
+    // None denotes the previous value of this output cell.
+    pub(crate) integer_prefix: usize,
+    pub(crate) items: Vec<(Option<usize>, Option<f64>, Op)>,
 }
 
 impl Output {
-    const DIRECT: Self = Self {
-        items: [(0, None); 3],
-        len: 1,
-    };
+    fn direct(dst: MatrixInput) -> Self {
+        Self {
+            dst,
+            integer_prefix: 0,
+            items: vec![(Some(0), None, Op::Add)],
+        }
+    }
 }
-#[derive(Clone, Copy)]
+
 pub(crate) struct Product {
-    pub(crate) dst: MatrixInput,
-    pub(crate) rows: usize,
-    pub(crate) depth: usize,
-    // A descending outer axis peels its first physical row or column.
-    // The reduction axis always visits its source order.
-    pub(crate) first_row: usize,
-    pub(crate) reverse_passes: Option<usize>,
+    pub(crate) rows: Axis,
+    pub(crate) columns: Axis,
+    pub(crate) passes: Axis,
     pub(crate) shape: Shape,
-    pub(crate) terms: [Term; 2],
-    pub(crate) count: usize,
-    pub(crate) separate: bool,
-    pub(crate) seed: [Seed; 2],
-    pub(crate) output: Output,
+    pub(crate) terms: Vec<Term>,
+    pub(crate) seed: Vec<Seed>,
+    pub(crate) outputs: Vec<Output>,
     pub(crate) mask: Mask,
     pub(crate) fuse: bool,
+}
+
+impl Product {
+    // A narrow term can overflow even when accumulated into a double.
+    // A narrow destination must retain its representation on every pass.
+    fn typed(mut self, d: &Domain, cell: bool) -> Option<Self> {
+        let mut integer = 0u64;
+        for (i, seed) in self.seed.iter().enumerate() {
+            let narrow = match seed {
+                Seed::Old(m, None) => d.narrow(*m),
+                Seed::Constant(_, int) => *int,
+                _ => false,
+            };
+            let sum = if cell {
+                d.narrow(self.outputs[0].dst)
+            } else {
+                narrow
+            };
+            if cell && sum && !narrow {
+                return None;
+            }
+            let steps = self.terms.len() / self.seed.len();
+            for t in &mut self.terms[i * steps..(i + 1) * steps] {
+                t.integer_sum = sum && t.integer && t.update != Op::Div;
+                if cell && sum && !t.integer_sum {
+                    return None;
+                }
+                if t.integer_sum {
+                    integer |= 1 << i
+                }
+            }
+        }
+        for output in &mut self.outputs {
+            let mut narrow = true;
+            for (pos, &(id, scale, _)) in output.items.iter().enumerate() {
+                narrow &= scale.is_none()
+                    && id.map_or_else(|| d.narrow(output.dst), |n| integer & (1 << n) != 0);
+                if narrow {
+                    output.integer_prefix = pos + 1;
+                }
+            }
+            if !narrow && d.narrow(output.dst) {
+                return None;
+            }
+        }
+        Some(self)
+    }
 }
 
 fn bounds<'a>(x: &'a Expr, defs: &'a [Stmt]) -> &'a Expr {
@@ -82,7 +128,11 @@ fn bounds<'a>(x: &'a Expr, defs: &'a [Stmt]) -> &'a Expr {
     x
 }
 
-fn rows(d: &Domain, seq: &Sequence, defs: &[Stmt]) -> Option<Shape> {
+fn rows(d: &Domain, seq: &Sequence, defs: &[Stmt]) -> Option<(Shape, Axis)> {
+    if let Some(axis) = d.axis(seq) {
+        return (axis.bound() <= d.rows).then_some((Shape::All, axis));
+    }
+    let dense = Axis::dense(d.rows);
     let (a, b) = seq.bounds()?;
     let (a, b) = (bounds(a, defs), bounds(b, defs));
     let reverse = d.size(a) == Some(d.rows) || d.size(b) == Some(1);
@@ -92,13 +142,13 @@ fn rows(d: &Domain, seq: &Sequence, defs: &[Stmt]) -> Option<Shape> {
     let (a, b) = if reverse { (b, a) } else { (a, b) };
     if d.size(a) == Some(1) {
         if d.size(b) == Some(d.rows) {
-            return Some(Shape::All);
+            return Some((Shape::All, dense));
         }
         if scalar(b, d.j) && d.cols <= d.rows {
-            return Some(Shape::Upper);
+            return Some((Shape::Upper, dense));
         }
     } else if scalar(a, d.j) && d.size(b) == Some(d.rows) && d.cols <= d.rows {
-        return Some(Shape::Lower);
+        return Some((Shape::Lower, dense));
     }
     None
 }
@@ -115,24 +165,30 @@ fn scaled<'a>(d: &Domain, x: &'a Expr) -> (Option<f64>, &'a Expr) {
     (None, x)
 }
 
-fn term(d: &Domain, operation: BinaryUpdate<'_>, axes: [usize; 3], saved: &[Stmt]) -> Option<Term> {
-    let [i, k, depth] = axes;
+fn term(
+    d: &Domain,
+    operation: BinaryUpdate<'_>,
+    indices: [usize; 2],
+    axes: [Axis; 3],
+    saved: &[Stmt],
+) -> Option<Term> {
+    let [i, k] = indices;
+    let [rows, passes, columns] = axes;
     let BinaryUpdate {
         update,
         combine,
         factors: [a, b],
     } = operation;
     for (x, y, swap) in [(a, b, false), (b, a, true)] {
-        let Some(left) = d.input(x, [i, k], [d.rows, depth]) else {
+        let Some(left) = d.window(x, [i, k], [rows, passes]) else {
             continue;
         };
         let inline = d.fuse && matches!(combine, Op::Add | Op::Sub) && crate::ir::multiply(y);
         let (scale, y) = scaled(d, bounds(y, saved));
-        let right = d.input(y, [k, d.j], [depth, d.cols])?;
-        if d.narrow(left) && d.narrow(right) && scale.is_none() && combine != Op::Div {
-            return None;
-        }
+        let right = d.window(y, [k, d.j], [passes, columns])?;
         return Some(Term {
+            integer: d.narrow(left) && d.narrow(right) && scale.is_none() && combine != Op::Div,
+            integer_sum: false,
             x: left,
             y: right,
             scale: scale.filter(|_| !inline),
@@ -147,42 +203,62 @@ fn term(d: &Domain, operation: BinaryUpdate<'_>, axes: [usize; 3], saved: &[Stmt
 
 fn seed(d: &Domain, i: usize, x: &Expr) -> Option<Seed> {
     let (scale, v) = scaled(d, x);
-    if element(v, d.dst, i, d.j) {
-        Some(Seed::Old(scale))
+    if let Expr::Element(id, at) = v
+        && cell(at, i, d.j)
+    {
+        Some(Seed::Old(d.destination(*id)?, scale))
     } else {
-        Some(Seed::Constant(d.number(x)?))
+        match x {
+            Expr::Literal(n, crate::INTEGER) => Some(Seed::Constant(*n, true)),
+            Expr::Scalar(s) if d.integer(x) && d.effects.invariant(x) => {
+                Some(Seed::Constant(d.slots[*s].scalar, true))
+            }
+            _ => Some(Seed::Constant(d.number(x)?, false)),
+        }
     }
 }
 
-fn output(d: &Domain, i: usize, acc: &[usize], x: &Expr) -> Option<Output> {
-    let mut out = Output::DIRECT;
+// A post-expression is a left-associated chain of scalar operations.
+// All reductions finish before the first write. Each store may consume
+// its own previous cell, with no dependence on a different destination.
+fn output(d: &Domain, i: usize, acc: &[usize], stmt: &Stmt, used: &mut u64) -> Option<Output> {
+    let Stmt::Set(dst, at, x) = stmt else {
+        return None;
+    };
+    if !cell(at, i, d.j) {
+        return None;
+    }
+    let mut items = Vec::new();
     let mut rest = x;
-    let mut used = 0;
-    for pos in (0..3).rev() {
-        let (arg, prior) = match rest {
-            Expr::Binary(Op::Add, a, b) => (&**b, Some(&**a)),
-            x => (x, None),
+    loop {
+        let (arg, prior, op) = match rest {
+            Expr::Binary(op @ (Op::Add | Op::Sub), a, b) => (&**b, Some(&**a), *op),
+            x => (x, None, Op::Add),
         };
         let (factor, v) = scaled(d, arg);
-        let index = if element(v, d.dst, i, d.j) {
-            2
+        let index = if element(v, *dst, i, d.j) {
+            None
         } else {
-            acc.iter().position(|&s| scalar(v, s))?
+            let pos = acc.iter().position(|&s| scalar(v, s))?;
+            *used |= 1 << pos;
+            Some(pos)
         };
-        used |= 1 << index;
-        out.items[pos] = (index, factor);
+        items.push((index, factor, op));
         if let Some(a) = prior {
             rest = a
         } else {
-            out.items.rotate_left(pos);
-            out.len = 3 - pos;
-            return (used & ((1 << acc.len()) - 1) == (1 << acc.len()) - 1).then_some(out);
+            break;
         }
     }
-    None
+    items.reverse();
+    Some(Output {
+        dst: d.destination(*dst)?,
+        integer_prefix: 0,
+        items,
+    })
 }
 
-fn dot(d: &Domain, defs: &[Stmt], stmt: &Stmt) -> Option<Product> {
+fn dot(d: &Domain, defs: &[Stmt], stmt: &Stmt, columns: Axis) -> Option<Product> {
     let Stmt::For(i, seq, inner) = stmt else {
         return None;
     };
@@ -193,61 +269,74 @@ fn dot(d: &Domain, defs: &[Stmt], stmt: &Stmt) -> Option<Product> {
         inner,
         results,
     } = Chains::read(statements(inner))?;
-    let [Stmt::Set(z, at, post)] = results else {
-        return None;
-    };
     let steps = statements(inner);
-    if *z != d.dst
-        || !cell(at, *i, d.j)
-        || *i == d.j
-        || k == d.j
-        || *i == k
-        || steps.len() > 2
-        || init.len() != steps.len()
-    {
+    if *i == d.j || k == d.j || *i == k || init.len() != steps.len() || init.len() >= 64 {
         return None;
     }
-    let shape = rows(d, seq, defs)?;
-    let (depth, reverse) = d.extent(passes)?;
-    let mut seeds = [Seed::Constant(0.); 2];
+    let (shape, rows) = rows(d, seq, defs)?;
+    let domain = Domain {
+        rows: rows.bound(),
+        ..*d
+    };
+    let d = &domain;
+    let passes = d.axis(passes)?;
+    let mut seeds = Vec::new();
     let mut acc = Vec::new();
     let mut terms = Vec::new();
-    for (p, (init, step)) in init.iter().zip(steps).enumerate() {
-        let (Stmt::Set(s, _, first), Stmt::Set(t, at, x)) = (init, step) else {
+    for init in init {
+        let Stmt::Set(s, _, first) = init else {
             return None;
         };
-        if s != t || !at.is_empty() || [*i, d.j].contains(s) {
+        if [*i, d.j].contains(s) {
             return None;
         }
-        seeds[p] = seed(d, *i, first)?;
+        let Stmt::Set(_, at, x) = steps
+            .iter()
+            .find(|u| matches!(u, Stmt::Set(t,at,_) if s==t && at.is_empty()))?
+        else {
+            return None;
+        };
+        seeds.push(seed(d, *i, first)?);
         terms.push(term(
             d,
             BinaryUpdate::read(x, *s, at)?,
-            [*i, k, depth],
+            [*i, k],
+            [rows, passes, columns],
             &[],
         )?);
         acc.push(*s);
     }
-    let count = terms.len();
-    Some(Product {
-        dst: d.matrix(d.dst, d.rows, d.cols, false)?,
-        rows: d.rows,
-        depth,
-        first_row: 0,
-        reverse_passes: reverse.then_some(depth),
+    let mut used = 0u64;
+    let mut writes = 0u64;
+    let mut outputs = Vec::new();
+    for result in results {
+        let out = output(d, *i, &acc, result, &mut used)?;
+        let bit = 1u64 << out.dst.slot;
+        if writes & bit != 0 {
+            return None;
+        }
+        writes |= bit;
+        outputs.push(out);
+    }
+    if used != (1 << acc.len()) - 1 {
+        return None;
+    }
+    Product {
+        rows,
+        columns,
+        passes,
         shape,
-        terms: [terms[0], terms[count - 1]],
-        count,
-        separate: count == 2,
+        terms,
         seed: seeds,
-        output: output(d, *i, &acc, post)?,
+        outputs,
         mask: Mask::All,
         fuse: d.fuse,
-    })
+    }
+    .typed(d, false)
 }
 
-fn guard(d: &Domain, test: &Expr, k: usize, depth: usize) -> Option<Mask> {
-    let nonzero = |x: &Expr| d.input(unequal(x, 0)?, [k, d.j], [depth, d.cols]);
+fn guard(d: &Domain, test: &Expr, k: usize, axes: [Axis; 2]) -> Option<Mask> {
+    let nonzero = |x: &Expr| d.window(unequal(x, 0)?, [k, d.j], axes);
     if let Expr::Binary(Op::OrElse, a, b) = test {
         Some(Mask::Nonzero(nonzero(a)?, Some(nonzero(b)?)))
     } else {
@@ -255,20 +344,25 @@ fn guard(d: &Domain, test: &Expr, k: usize, depth: usize) -> Option<Mask> {
     }
 }
 
-fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt]) -> Option<Product> {
+fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt], columns: Axis) -> Option<Product> {
     let [init @ .., Stmt::For(k, passes, inner)] = seq else {
         return None;
     };
-    let (depth, reverse) = d.extent(passes)?;
+    let passes = d.axis(passes)?;
     let (mask, body) = match statements(inner) {
-        [Stmt::If(test, yes, None)] => (guard(d, test, *k, depth)?, statements(yes)),
+        [Stmt::If(test, yes, None)] => (guard(d, test, *k, [passes, columns])?, statements(yes)),
         body => (Mask::All, body),
     };
     let [saved @ .., Stmt::For(i, seq, store)] = body else {
         return None;
     };
-    let shape = rows(d, seq, defs)?;
-    if *i == d.j || *k == d.j || i == k || saved.len() > 2 {
+    let (shape, indices) = rows(d, seq, defs)?;
+    let domain = Domain {
+        rows: indices.bound(),
+        ..*d
+    };
+    let d = &domain;
+    if *i == d.j || *k == d.j || i == k {
         return None;
     }
     let [Stmt::Set(z, at, rhs)] = statements(store) else {
@@ -278,8 +372,8 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt]) -> Option<Product> {
         return None;
     }
     let seed = match init {
-        [] => Seed::Old(None),
-        [Stmt::For(r, range, body)] if r == i && rows(d, range, defs)? == shape => {
+        [] => Seed::Old(d.destination(*z)?, None),
+        [Stmt::For(r, range, body)] if r == i && rows(d, range, defs)? == (shape, indices) => {
             let [Stmt::Set(s, idx, expr)] = statements(body) else {
                 return None;
             };
@@ -291,20 +385,25 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt]) -> Option<Product> {
         _ => return None,
     };
     let mut terms = Vec::new();
-    let (first, second) = if let Some(op) = BinaryUpdate::read(rhs, *z, at) {
-        (op, None)
-    } else {
-        let Expr::Binary(op, prior, x) = rhs else {
+    let mut rest = rhs;
+    loop {
+        if let Some(op) = BinaryUpdate::read(rest, *z, at) {
+            terms.push(term(d, op, [*i, *k], [indices, passes, columns], saved)?);
+            break;
+        }
+        let Expr::Binary(op, prior, x) = rest else {
             return None;
         };
-        (
-            BinaryUpdate::read(prior, *z, at)?,
-            Some(BinaryUpdate::term(*op, x)?),
-        )
-    };
-    for op in std::iter::once(first).chain(second) {
-        terms.push(term(d, op, [*i, *k, depth], saved)?);
+        terms.push(term(
+            d,
+            BinaryUpdate::term(*op, x)?,
+            [*i, *k],
+            [indices, passes, columns],
+            saved,
+        )?);
+        rest = prior;
     }
+    terms.reverse();
     for (pos, s) in saved.iter().enumerate() {
         let Stmt::Set(t, at, x) = s else { return None };
         if !at.is_empty()
@@ -317,17 +416,19 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt]) -> Option<Product> {
             return None;
         }
         let (_, v) = scaled(d, x);
-        d.input(v, [*k, d.j], [depth, d.cols])?;
+        d.window(v, [*k, d.j], [passes, columns])?;
     }
-    let count = terms.len();
-    if count == 2
-        && !(terms[0].ordinary() && terms[1].ordinary()
-            || terms[0].combine == terms[1].combine
-                && terms[0].update == terms[1].update
-                && terms[0].swap == terms[1].swap
-                && terms[0].inline_scale.map(f64::to_bits)
-                    == terms[1].inline_scale.map(f64::to_bits))
-    {
+    let first = terms[0];
+    // The packed stream applies one operation to the interleaved terms.
+    // Ordinary subtraction has its sign folded into the packed factor.
+    if !terms.iter().all(|t| {
+        first.ordinary() && t.ordinary()
+            || first.integer == t.integer
+                && first.combine == t.combine
+                && first.update == t.update
+                && first.swap == t.swap
+                && first.inline_scale.map(f64::to_bits) == t.inline_scale.map(f64::to_bits)
+    }) {
         return None;
     }
     // A lazy test's right input must be read unconditionally on every
@@ -339,21 +440,18 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt]) -> Option<Product> {
     {
         return None;
     }
-    Some(Product {
-        dst: d.matrix(d.dst, d.rows, d.cols, false)?,
-        rows: d.rows,
-        depth,
-        first_row: 0,
-        reverse_passes: reverse.then_some(depth),
+    Product {
+        rows: indices,
+        columns,
+        passes,
         shape,
-        terms: [terms[0], terms[count - 1]],
-        count,
-        separate: false,
-        seed: [seed; 2],
-        output: Output::DIRECT,
+        terms,
+        seed: vec![seed],
+        outputs: vec![Output::direct(d.destination(*z)?)],
         mask,
         fuse: d.fuse,
-    })
+    }
+    .typed(d, true)
 }
 
 // Canonicalise all six permutations of a rectangular cell recurrence.
@@ -378,49 +476,65 @@ pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<P
     let axes = [(d.j, outer), (*mid, middle), (*last, end)];
     let extent = |id| {
         let (_, seq) = axes.iter().find(|(axis, _)| *axis == id)?;
-        d.extent(seq)
+        d.axis(seq)
     };
     let (k, _) = *axes.iter().find(|(axis, _)| axis != i && axis != j)?;
-    let ((rows, ri), (cols, rj), (depth, rk)) = (extent(*i)?, extent(*j)?, extent(k)?);
-    if rows < 16 || cols < 8 || !(12..=8192).contains(&depth) || rows > d.rows || cols > d.cols {
+    let (mut rows, mut columns, mut passes) = (extent(*i)?, extent(*j)?, extent(k)?);
+    if rows.len < 16
+        || columns.len < 8
+        || passes.len < 12
+        || rows.bound() > d.rows
+        || columns.bound() > d.cols
+    {
         return None;
     }
     let view = Domain {
         j: *j,
-        cols,
-        rows,
+        cols: columns.bound(),
+        rows: rows.bound(),
         ..*d
     };
     let op = BinaryUpdate::read(rhs, *dst, at)?;
-    let step = term(&view, op, [*i, k, depth], &[])?;
-    if !(d.selected || ri || rj || rk) && step.ordinary() && step.scale.is_none() {
+    let step = term(&view, op, [*i, k], [rows, passes, columns], &[])?;
+    if !d.selected
+        && [rows, columns, passes]
+            .iter()
+            .all(|a| a.step == 1 && a.first == 0)
+        && step.x.offset == 0
+        && step.y.offset == 0
+        && step.ordinary()
+        && step.scale.is_none()
+    {
         return None;
     }
+    let dst = view.destination(*dst)?;
+    for (id, axis) in [(*i, &mut rows), (*j, &mut columns), (k, &mut passes)] {
+        if id == d.j {
+            axis.len -= 1;
+        }
+    }
     let p = Product {
-        dst: d.matrix(*dst, rows, cols, false)?,
-        rows: rows - usize::from(*i == d.j && !ri),
-        first_row: usize::from(*i == d.j && ri),
-        reverse_passes: rk.then_some(depth),
-        depth: depth - usize::from(k == d.j),
+        rows,
+        columns,
+        passes,
         shape: Shape::All,
-        terms: [step; 2],
-        count: 1,
-        separate: false,
-        seed: [Seed::Old(None); 2],
-        output: Output::DIRECT,
+        terms: vec![step],
+        seed: vec![Seed::Old(dst, None)],
+        outputs: vec![Output::direct(dst)],
         mask: Mask::All,
         fuse: d.fuse,
     };
     Some(Plan {
         outer: d.j,
-        columns: cols - usize::from(*j == d.j),
-        schedule: Schedule::Product(Box::new(p)),
-        completed: Some(extent(d.j)?.0 - 1),
-        reverse_columns: (rj && *j == d.j).then_some(cols),
+        induction_step: None,
+        columns: columns.len,
+        schedule: Schedule::Product(Box::new(p.typed(&view, true)?)),
+        completed: Some(extent(d.j)?.len - 1),
+        reverse_columns: None,
     })
 }
 
-pub(super) fn plan(d: &Domain, body: &[Stmt]) -> Option<Schedule> {
+pub(super) fn plan(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Schedule> {
     let n = body
         .iter()
         .take_while(|s| {
@@ -437,20 +551,26 @@ pub(super) fn plan(d: &Domain, body: &[Stmt]) -> Option<Schedule> {
         return None;
     }
     let p = match steps {
-        [s] => dot(d, defs, s).or_else(|| update(d, defs, steps))?,
-        _ => update(d, defs, steps).or_else(|| split(d, body))?,
+        [s] => dot(d, defs, s, columns).or_else(|| update(d, defs, steps, columns))?,
+        _ => update(d, defs, steps, columns).or_else(|| split(d, body, columns))?,
     };
-    if p.depth < 12 || p.depth > 8192 {
+    if p.passes.len < 12 {
         return None;
     }
-    let regular = p.count == 1
-        && p.terms[0].combine == Op::Mul
-        && matches!(p.terms[0].update, Op::Add | Op::Sub);
+    let regular = p.terms.len() == 1
+        && p.outputs.len() == 1
+        && p.terms[0].ordinary()
+        && matches!(p.outputs[0].items.as_slice(), [(Some(0), None, _)]);
+
     // The existing packed planner sees the original loop, including
     // invariant branches. Only defer unchanged perfect product nests.
     if !d.selected
-        && p.reverse_passes.is_none()
+        && [p.rows, p.columns, p.passes]
+            .iter()
+            .all(|a| a.first == 0 && a.step == 1)
         && regular
+        && p.terms[0].x.offset == 0
+        && p.terms[0].y.offset == 0
         && defs.is_empty()
         && matches!(p.mask, Mask::All)
         && p.terms[0].scale.is_none()
@@ -463,7 +583,7 @@ pub(super) fn plan(d: &Domain, body: &[Stmt]) -> Option<Schedule> {
 
 // Two adjacent ranges separated by a diagonal. Each side may select
 // a different orientation of the same coefficient matrix.
-fn split(d: &Domain, body: &[Stmt]) -> Option<Product> {
+fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
     let [
         Stmt::Set(t, at, diag),
         Stmt::For(i, seq, init),
@@ -483,7 +603,7 @@ fn split(d: &Domain, body: &[Stmt]) -> Option<Product> {
         || d.size(last) != Some(d.cols)
         || shifted(start) != Some((d.j, 1))
         || shifted(end) != Some((d.j, -1))
-        || rows(d, seq, &[])? != Shape::All
+        || rows(d, seq, &[])? != (Shape::All, Axis::dense(d.rows))
         || *i == d.j
         || *k == d.j
         || i == k
@@ -525,7 +645,11 @@ fn split(d: &Domain, body: &[Stmt]) -> Option<Product> {
         let [s @ Stmt::Set(u, at, _), Stmt::For(r, range, body)] = statements(block) else {
             return None;
         };
-        if t != u || !at.is_empty() || i != r || rows(d, range, &[])? != Shape::All {
+        if t != u
+            || !at.is_empty()
+            || i != r
+            || rows(d, range, &[])? != (Shape::All, Axis::dense(d.rows))
+        {
             return None;
         }
         let [Stmt::Set(dst, idx, Expr::Binary(op, old, v))] = statements(body) else {
@@ -541,7 +665,8 @@ fn split(d: &Domain, body: &[Stmt]) -> Option<Product> {
         term(
             d,
             BinaryUpdate::term(*op, v)?,
-            [*i, *k, d.cols],
+            [*i, *k],
+            [Axis::dense(d.rows), Axis::dense(d.cols), columns],
             std::slice::from_ref(s),
         )
     };
@@ -552,29 +677,30 @@ fn split(d: &Domain, body: &[Stmt]) -> Option<Product> {
         || l.scale.map(f64::to_bits) != r.scale.map(f64::to_bits)
         || l.x.slot != r.x.slot
         || l.x.transposed != r.x.transposed
+        || l.x.offset != r.x.offset
         || l.y.slot != r.y.slot
     {
         return None;
     }
-    Some(Product {
-        dst: d.matrix(*z, d.rows, d.cols, false)?,
-        rows: d.rows,
-        depth: d.cols,
-        first_row: 0,
-        reverse_passes: None,
+    if columns.first != 0 || columns.step != 1 {
+        return None;
+    }
+    Product {
+        rows: Axis::dense(d.rows),
+        columns,
+        passes: Axis::dense(d.cols),
         shape: Shape::All,
-        terms: [l, r],
-        count: 1,
-        separate: false,
-        seed: [Seed::Element(x, y, alpha, beta); 2],
-        output: Output::DIRECT,
+        terms: vec![l],
+        seed: vec![Seed::Element(x, y, alpha, beta)],
+        outputs: vec![Output::direct(d.destination(*z)?)],
         mask: Mask::Split(r.y),
         fuse: d.fuse,
-    })
+    }
+    .typed(d, true)
 }
 
 impl Term {
     pub(crate) fn ordinary(self) -> bool {
-        self.combine == Op::Mul && matches!(self.update, Op::Add | Op::Sub)
+        !self.integer && self.combine == Op::Mul && matches!(self.update, Op::Add | Op::Sub)
     }
 }

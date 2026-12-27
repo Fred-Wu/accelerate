@@ -102,7 +102,10 @@ impl Emitter<'_, '_> {
         start: Value,
         limit: Value,
         seeds: &[Value],
-        mut terms: impl FnMut(&mut Self, Value) -> Option<Vec<(Value, bool, bool)>>,
+        mut terms: impl FnMut(
+            &mut Self,
+            Value,
+        ) -> Option<Vec<(Value, bool, bool, Option<simd::LaneChoice>)>>,
     ) -> Option<Vec<Value>> {
         // A missing term must preserve either sign of a zero seed.
         let zero = self.b.ins().f64const(-0.);
@@ -130,10 +133,21 @@ impl Emitter<'_, '_> {
                 if items.len() != slots.len() {
                     return None;
                 }
-                for ((item, product, subtract), row) in items.into_iter().zip(&slots) {
+                for ((item, product, subtract, mask), row) in items.into_iter().zip(&slots) {
                     let slot = row[off as usize / 2];
                     let prior = this.b.use_var(slot);
                     let next = this.sum(prior, item, subtract, [false, product]);
+                    let next = match mask {
+                        Some(mask) => {
+                            let other = if mask.opposite {
+                                this.sum(prior, item, !subtract, [false, product])
+                            } else {
+                                prior
+                            };
+                            this.select_pair(mask.lanes, next, other)
+                        }
+                        None => next,
+                    };
                     this.b.def_var(slot, next);
                 }
                 Some(())
@@ -171,7 +185,7 @@ impl Emitter<'_, '_> {
             && plan
                 .outputs
                 .iter()
-                .all(|(_, _, out)| matches!(out, simd::Output::Last))
+                .all(|(_, _, out)| matches!(out, simd::Output::Last | simd::Output::Buffer(_)))
             && plan.forwards.is_empty()
             && plan.scan.is_none()
             && plan.selection.is_none()
@@ -210,18 +224,15 @@ impl Emitter<'_, '_> {
             // A shared row load can feed several independent sums. Preserve
             // the last value of such temporaries, including descending loops.
             let packed = this.packed_body(&plan, delta, None, false)?;
-            for &(reg, id, _) in &plan.outputs {
-                let value = this.scalar_value(packed[reg]);
-                let [lo, hi] = this.unpack_pair(value);
-                let last = this.b.ins().select(descending, lo, hi);
-                let mask = this.lane_mask.take();
-                this.assign(id, &[], super::Number(last, packed[reg].kind))?;
-                this.lane_mask = mask;
-            }
+            let mask = plan.predicate.as_ref().map(|p| {
+                let x = this.scalar_value(packed[p.register]);
+                p.active(this, x)
+            });
+            this.commit_pair(&plan, &packed, delta, descending)?;
             Some(
                 ids.iter()
                     .map(|&(id, product, subtract)| {
-                        (this.scalar_value(packed[id]), product, subtract)
+                        (this.scalar_value(packed[id]), product, subtract, mask)
                     })
                     .collect(),
             )

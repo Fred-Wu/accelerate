@@ -111,7 +111,25 @@ impl Emitter<'_, '_> {
                 locals.push(local);
             }
             this.locals = locals;
-            this.statement(body, None)?;
+            // Shape inference proves that this prefix defines only private
+            // locals. Each definition has its own storage type, including
+            // when the scalar tail promotes an integer temporary to double.
+            let mut tail = body;
+            if let Stmt::Block(stmts) = body {
+                let (last, prefix) = stmts.split_last()?;
+                for stmt in prefix {
+                    let Stmt::Set(id, at, expr) = stmt else {
+                        return None;
+                    };
+                    if !at.is_empty() || !(access.len()..output).contains(id) {
+                        return None;
+                    }
+                    let value = this.expr(expr)?;
+                    this.locals[*id] = Local::new(this.b, this.locals[*id].role, value, clean);
+                }
+                tail = last;
+            }
+            this.statement(tail, None)?;
             let result = this.locals[output];
             let value = this.scalar_value(result);
             let addr = this.element_address(output, i);

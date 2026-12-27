@@ -46,8 +46,7 @@ fused_passes <- function(block, state, once) {
                 other <- parts[[end + 1L]]
                 next_store <- pass(other)
                 if (is.null(next_store) || !identical(other[[2L]], loop[[2L]]) ||
-                    !identical(other[[3L]], loop[[3L]]) ||
-                    !identical(first[[2L]], next_store[[2L]])) break
+                    !identical(other[[3L]], loop[[3L]])) break
                 stores <- c(stores, list(next_store))
                 end <- end + 1L
             }
@@ -55,6 +54,8 @@ fused_passes <- function(block, state, once) {
                 loop[[4L]] <- as.call(c(list(quote(`{`)), stores))
                 ptr <- plan(loop, state$registry, once)
                 if (!is.null(ptr)) {
+                    if (any(vapply(stores, function(s) !identical(s[[2L]], first[[2L]]),
+                                   logical(1L)))) attr(ptr, "multiple_outputs") <- TRUE
                     separate <- lapply(parts[i:end], rewrite_statement, state = state, once = once)
                     original <- as.call(c(list(base::`{`), separate))
                     parts[[i]] <- as.call(list(dispatch_fused, ptr, original))

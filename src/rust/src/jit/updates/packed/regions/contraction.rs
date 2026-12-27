@@ -24,9 +24,9 @@ impl Mask {
 impl Seed {
     fn get(self, inputs: &Buffers, z: Matrix, i: usize, j: usize, fuse: bool) -> f64 {
         match self {
-            Self::Constant(n) => n,
-            Self::Old(None) => z.get(i, j),
-            Self::Old(Some(b)) => b * z.get(i, j),
+            Self::Constant(n, _) => n,
+            Self::Old(m, None) => inputs.bind(m).get(i, j),
+            Self::Old(m, Some(b)) => b * inputs.bind(m).get(i, j),
             Self::Element(x, y, a, b) => {
                 let v = a * inputs.bind(y).get(j, j);
                 let u = inputs.bind(x).get(i, j);
@@ -41,20 +41,25 @@ impl Seed {
 }
 
 impl Output {
-    fn get(self, sums: [f64; 2], z: Matrix, i: usize, j: usize, fuse: bool) -> f64 {
-        let value = |id: usize| if id == 2 { z.get(i, j) } else { sums[id] };
-        let (first, scale) = self.items[0];
+    fn get(&self, sums: &[Tile], r: usize, c: usize, old: impl Fn() -> f64, fuse: bool) -> f64 {
+        let value = |id: Option<usize>| id.map_or_else(&old, |id| sums[id][c][r]);
+        let (first, scale, _) = self.items[0];
         let initial = value(first);
         let mut result = scale.map_or(initial, |a| a * initial);
-        for (pos, &(id, factor)) in self.items[..self.len].iter().enumerate().skip(1) {
+        for (pos, &(id, factor, op)) in self.items.iter().enumerate().skip(1) {
             let x = value(id);
+            let sub = op == Op::Sub;
             result = match (factor, scale) {
-                (Some(a), _) if fuse => a.mul_add(x, result),
-                (Some(a), _) => result + a * x,
-                // Only the first sum can have an inline left product.
-                (None, Some(a)) if fuse && pos == 1 => a.mul_add(initial, x),
-                (None, _) => result + x,
+                (Some(a), _) if fuse => (if sub { -a } else { a }).mul_add(x, result),
+                (None, Some(a)) if fuse && pos == 1 => a.mul_add(initial, if sub { -x } else { x }),
+                _ => {
+                    let y = factor.map_or(x, |a| a * x);
+                    if sub { result - y } else { result + y }
+                }
             };
+            if pos < self.integer_prefix {
+                result = checked(result);
+            }
         }
         result
     }
@@ -74,17 +79,34 @@ fn binary<const OP: u8>(x: f64, y: f64) -> f64 {
     }
 }
 
-fn arithmetic<const UPDATE: u8, const TERM: u8>(
+// All valid R integers are exactly representable. A result outside the
+// domain (including NA) poisons the tile and triggers whole-loop recovery.
+// Integer zero has no sign, including after multiplication by a negative.
+fn checked(x: f64) -> f64 {
+    if x.abs() <= i32::MAX as f64 {
+        x + 0.
+    } else {
+        f64::NAN
+    }
+}
+
+fn arithmetic<const UPDATE: u8, const TERM: u8, const INT: bool>(
     mut sums: Tile,
     x: &[Left],
     y: &[Right],
-    swap: bool,
+    term: Term,
 ) -> Tile {
     for (left, right) in x.iter().zip(y) {
         for (col, &v) in sums.iter_mut().zip(right) {
             for (s, &u) in col.iter_mut().zip(left) {
-                let (a, b) = if swap { (v, u) } else { (u, v) };
-                *s = binary::<UPDATE>(*s, binary::<TERM>(a, b));
+                let (a, b) = if term.swap { (v, u) } else { (u, v) };
+                let y = binary::<TERM>(a, b);
+                let next = binary::<UPDATE>(*s, if INT { checked(y) } else { y });
+                *s = if INT && term.integer_sum {
+                    checked(next)
+                } else {
+                    next
+                };
             }
         }
     }
@@ -127,16 +149,25 @@ impl Term {
                 p.kernel::<COLS, false>(sums, x, y)
             };
         }
+        macro_rules! apply {
+            ($u:literal, $op:literal) => {{
+                if self.integer {
+                    arithmetic::<$u, $op, true>(sums, x, y, self)
+                } else {
+                    arithmetic::<$u, $op, false>(sums, x, y, self)
+                }
+            }};
+        }
         macro_rules! combine {
             ($u:literal) => {{
                 if let Some(factor) = self.inline_scale {
                     return scaled::<$u>(sums, x, y, factor, self);
                 }
                 match self.combine {
-                    Op::Add => arithmetic::<$u, 0>(sums, x, y, self.swap),
-                    Op::Sub => arithmetic::<$u, 1>(sums, x, y, self.swap),
-                    Op::Mul => arithmetic::<$u, 2>(sums, x, y, self.swap),
-                    Op::Div => arithmetic::<$u, 3>(sums, x, y, self.swap),
+                    Op::Add => apply!($u, 0),
+                    Op::Sub => apply!($u, 1),
+                    Op::Mul => apply!($u, 2),
+                    Op::Div => apply!($u, 3),
                     _ => unreachable!(),
                 }
             }};
@@ -181,19 +212,17 @@ fn masked(
 }
 
 impl Product {
-    pub(super) fn suffix(&self, inputs: &Buffers, cols: usize, reverse: bool) -> Option<usize> {
-        let mut stop = cols - 1;
+    pub(super) fn suffix(&self, inputs: &Buffers) -> Option<usize> {
+        let mut stop = self.columns.len - 1;
         if let Mask::Nonzero(..) = self.mask {
-            // The suffix must contain a successful pass for every saved
-            // factor and for the row counter, even with trailing zero columns.
             let mut budget = SEARCH_LIMIT;
             while stop > 0 {
                 let mut found = false;
-                for k in 0..self.depth {
+                for p in 0..self.passes.len {
                     budget = budget.checked_sub(1)?;
                     if self
                         .mask
-                        .active(inputs, k, if reverse { cols - 1 - stop } else { stop })?
+                        .active(inputs, self.passes.at(p), self.columns.at(stop))?
                     {
                         found = true;
                         break;
@@ -210,145 +239,224 @@ impl Product {
         }
         Some(stop)
     }
-    pub(super) fn run(self, inputs: &Buffers, cols: Range<usize>) -> Option<(u64, u64)> {
-        let mut elements = 0;
-        let dst = inputs.bind(self.dst);
-        let chains = if self.separate { self.count } else { 1 };
-        let steps = self.count / chains;
-        let len = self.depth * steps;
-        let pass = |p| self.reverse_passes.map_or(p, |end| end - p - 1);
-        let mut a = vec![[0.; ROWS]; len * chains];
-        let mut tiles = 0;
+
+    fn active(&self, i: usize, j: usize) -> bool {
+        match self.shape {
+            Shape::All => true,
+            Shape::Upper => i <= j,
+            Shape::Lower => i >= j,
+        }
+    }
+
+    pub(super) fn run(
+        &self,
+        inputs: &Buffers,
+        rows: Range<usize>,
+        cols: Range<usize>,
+    ) -> Option<(u64, u64)> {
+        let chains = self.seed.len();
+        let steps = self.terms.len() / chains;
+        let host = &crate::jit::hardware::HOST;
+        let (width, depth) = crate::ir::cost::panel_shape(
+            self.terms.len(),
+            self.passes.len,
+            cols.len(),
+            host.packed_cells,
+            ROWS,
+            COLS,
+        );
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|o| (inputs.bind(o.dst), o))
+            .collect::<Vec<_>>();
+        let dst = outputs[0].0;
+        let left = self
+            .terms
+            .iter()
+            .map(|t| inputs.bind(t.x))
+            .collect::<Vec<_>>();
+        let mut a = vec![[0.; ROWS]; depth * self.terms.len()];
         let mut b = Vec::new();
         let mut holes = Vec::new();
         let mut offsets = Vec::new();
-        // Bound packed coefficient storage for deep or wide rectangles.
-        let width = (32768 / (len * chains)).clamp(1, 16) * COLS;
+        let mut tiles = 0;
+        let mut elements = 0;
+        let mut sums = vec![[[0.; ROWS]; COLS]; chains];
+        let mut partial = Vec::new();
         for start in (cols.clone()).step_by(width) {
             let end = (start + width).min(cols.end);
-            b.clear();
-            holes.clear();
-            offsets.clear();
-            for j in (start..end).step_by(COLS) {
-                let take = COLS.min(end - j);
-                for chain in 0..chains {
-                    offsets.push(holes.len());
-                    for p in 0..self.depth {
-                        let k = pass(p);
-                        let mut mask = 0u8;
-                        for c in 0..take {
-                            if self.mask.active(inputs, k, j + c)? {
-                                mask |= 1 << c;
-                                let height = match self.shape {
-                                    Shape::All => self.rows - self.first_row,
-                                    Shape::Upper => j + c + 1,
-                                    Shape::Lower => self.rows - j - c,
-                                };
-                                elements += (height * steps) as u64
-                            }
-                        }
-                        for s in 0..steps {
-                            let t = self.terms[chain + s];
-                            if mask != (1 << take) - 1 {
-                                holes.push((p * steps + s, mask))
-                            }
-                            let mut right = [0.; COLS];
-                            for (c, v) in right.iter_mut().enumerate().take(take) {
-                                if mask & (1 << c) == 0 {
-                                    continue;
-                                }
-                                let y = match self.mask {
-                                    Mask::Split(other) if k > j + c => other,
-                                    _ => t.y,
-                                };
-                                *v = inputs.bind(y).get(k, j + c);
-                                if let Some(alpha) = t.scale {
-                                    *v *= alpha
-                                }
-                                if t.ordinary() && t.update == Op::Sub {
-                                    *v = -*v
-                                }
-                            }
-                            b.push(right);
-                        }
-                    }
-                }
-            }
-            offsets.push(holes.len());
+            let groups = (end - start).div_ceil(COLS);
+            let first = self.columns.at(start);
+            let last = self.columns.at(end - 1);
             let top = if self.shape == Shape::Lower {
-                start
+                first.min(last)
             } else {
-                self.first_row
+                0
             };
             let bottom = if self.shape == Shape::Upper {
-                end
+                first.max(last) + 1
             } else {
-                self.rows
+                self.rows.len
             };
-            for i in (top..bottom).step_by(ROWS) {
-                let height = ROWS.min(bottom - i);
-                for chain in 0..chains {
-                    for p in 0..self.depth {
-                        let k = pass(p);
-                        for s in 0..steps {
-                            let x = inputs.bind(self.terms[chain + s].x);
-                            let row = &mut a[chain * len + p * steps + s];
-                            if height == ROWS && x.row == 1 && !x.narrow {
-                                // SAFETY: input() proved the whole strip.
-                                *row = unsafe { x.at(i, k).cast::<Left>().read() };
-                            } else {
-                                for (r, v) in row.iter_mut().enumerate().take(height) {
-                                    *v = x.get(i + r, k);
+            let top = top.max(rows.start);
+            let bottom = bottom.min(rows.end);
+            if top >= bottom {
+                continue;
+            }
+            // Deep traversals carry one tile per active group across
+            // cache blocks. No extra output or rounding is introduced.
+            if self.passes.len > depth {
+                partial.resize(
+                    (bottom - top).div_ceil(ROWS) * groups * chains,
+                    [[0.; ROWS]; COLS],
+                );
+            }
+            for from in (0..self.passes.len).step_by(depth) {
+                let to = (from + depth).min(self.passes.len);
+                let len = (to - from) * steps;
+                b.clear();
+                holes.clear();
+                offsets.clear();
+                for j in (start..end).step_by(COLS) {
+                    let take = COLS.min(end - j);
+                    for chain in 0..chains {
+                        offsets.push(holes.len());
+                        for p in from..to {
+                            let k = self.passes.at(p);
+                            let mut mask = 0u8;
+                            for c in 0..take {
+                                let col = self.columns.at(j + c);
+                                if self.mask.active(inputs, k, col)? {
+                                    mask |= 1 << c;
+                                    let height = match self.shape {
+                                        Shape::All => bottom - top,
+                                        Shape::Upper => (col + 1).min(bottom).saturating_sub(top),
+                                        Shape::Lower => bottom.saturating_sub(col.max(top)),
+                                    };
+                                    elements += (height * steps) as u64
                                 }
+                            }
+                            for s in 0..steps {
+                                let t = self.terms[chain * steps + s];
+                                if mask != (1 << take) - 1 {
+                                    holes.push(((p - from) * steps + s, mask))
+                                }
+                                let mut right = [0.; COLS];
+                                for (c, v) in right.iter_mut().enumerate().take(take) {
+                                    if mask & (1 << c) == 0 {
+                                        continue;
+                                    }
+                                    let col = self.columns.at(j + c);
+                                    let y = match self.mask {
+                                        Mask::Split(other) if k > col => other,
+                                        _ => t.y,
+                                    };
+                                    *v = inputs.bind(y).get(k, col);
+                                    if let Some(alpha) = t.scale {
+                                        *v *= alpha
+                                    }
+                                    if t.ordinary() && t.update == Op::Sub {
+                                        *v = -*v
+                                    }
+                                }
+                                b.push(right);
                             }
                         }
                     }
                 }
-                for (g, j) in (start..end).step_by(COLS).enumerate() {
-                    let take = COLS.min(end - j);
-                    if (self.shape == Shape::Upper && i >= j + take)
-                        || (self.shape == Shape::Lower && i + height <= j)
-                    {
-                        continue;
-                    }
-                    let active = |r: usize, c: usize| match self.shape {
-                        Shape::All => true,
-                        Shape::Upper => i + r <= j + c,
-                        Shape::Lower => i + r >= j + c,
-                    };
-                    let mut sums = [[[0.; ROWS]; COLS]; 2];
-                    for (chain, tile) in sums.iter_mut().enumerate().take(chains) {
-                        for (c, col) in tile.iter_mut().enumerate().take(take) {
-                            for (r, v) in col.iter_mut().enumerate().take(height) {
-                                if active(r, c) {
-                                    *v = self.seed[chain].get(inputs, dst, i + r, j + c, self.fuse)
+                offsets.push(holes.len());
+                for (block, i) in (top..bottom).step_by(ROWS).enumerate() {
+                    let height = ROWS.min(bottom - i);
+                    let start_row = self.rows.at(i);
+                    for (chain, part) in a.chunks_exact_mut(len).take(chains).enumerate() {
+                        for s in 0..steps {
+                            let x = left[chain * steps + s];
+                            let rows = part.iter_mut().skip(s).step_by(steps).zip(from..to);
+                            if height == ROWS && self.rows.step == 1 && x.row == 1 && !x.narrow {
+                                for (row, p) in rows {
+                                    // SAFETY: this full unit-stride strip is inside the checked axis.
+                                    *row = unsafe {
+                                        x.at(start_row, self.passes.at(p)).cast::<Left>().read()
+                                    };
+                                }
+                            } else {
+                                for (row, p) in rows {
+                                    let k = self.passes.at(p);
+                                    for (r, v) in row.iter_mut().enumerate().take(height) {
+                                        *v = x.get(self.rows.at(i + r), k);
+                                    }
                                 }
                             }
                         }
-                        let pos = g * chains + chain;
-                        *tile = masked(
-                            self.terms[chain],
-                            self.fuse,
-                            *tile,
-                            &a[chain * len..(chain + 1) * len],
-                            &b[pos * len..(pos + 1) * len],
-                            &holes[offsets[pos]..offsets[pos + 1]],
-                        );
-                        tiles += 1;
                     }
-                    for c in 0..take {
-                        for r in 0..height {
-                            if !active(r, c) {
-                                continue;
+                    for (g, j) in (start..end).step_by(COLS).enumerate() {
+                        let take = COLS.min(end - j);
+                        let lo = self.columns.at(j);
+                        let hi = self.columns.at(j + take - 1);
+                        if (self.shape == Shape::Upper && i > lo.max(hi))
+                            || (self.shape == Shape::Lower && i + height <= lo.min(hi))
+                        {
+                            continue;
+                        }
+                        let base = (block * groups + g) * chains;
+                        for (chain, tile) in sums.iter_mut().enumerate() {
+                            if from == 0 {
+                                for (c, col) in tile.iter_mut().enumerate().take(take) {
+                                    let j = self.columns.at(j + c);
+                                    for (r, v) in col.iter_mut().enumerate().take(height) {
+                                        let i = self.rows.at(i + r);
+                                        if self.active(i, j) {
+                                            *v = self.seed[chain].get(inputs, dst, i, j, self.fuse);
+                                        }
+                                    }
+                                }
+                            } else {
+                                *tile = partial[base + chain];
                             }
-                            let pair = [sums[0][c][r], sums[1][c][r]];
-                            let result = self.output.get(pair, dst, i + r, j + c, self.fuse);
-                            if pair[0].is_nan() || pair[1].is_nan() || result.is_nan() {
-                                return None;
+                            let pos = g * chains + chain;
+                            *tile = masked(
+                                self.terms[chain * steps],
+                                self.fuse,
+                                *tile,
+                                &a[chain * len..(chain + 1) * len],
+                                &b[pos * len..(pos + 1) * len],
+                                &holes[offsets[pos]..offsets[pos + 1]],
+                            );
+                            if to < self.passes.len {
+                                partial[base + chain] = *tile;
                             }
-                            // SAFETY: one job owns this column. The complete
-                            // output rectangle was validated before execution.
-                            unsafe { dst.at(i + r, j + c).write(result) }
+                            tiles += 1;
+                        }
+                        if to < self.passes.len {
+                            continue;
+                        }
+                        for c in 0..take {
+                            let col = self.columns.at(j + c);
+                            for r in 0..height {
+                                let row = self.rows.at(i + r);
+                                if !self.active(row, col) {
+                                    continue;
+                                }
+                                for (dst, out) in &outputs {
+                                    let result =
+                                        out.get(&sums, r, c, || dst.get(row, col), self.fuse);
+                                    if result.is_nan() {
+                                        return None;
+                                    }
+                                    // SAFETY: each writable R binding has a separate private
+                                    // buffer. The checked column axis has nonzero stride.
+                                    unsafe {
+                                        if dst.narrow {
+                                            (dst.base as *mut i32)
+                                                .add(row + col * dst.col)
+                                                .write(result as i32)
+                                        } else {
+                                            dst.at(row, col).write(result)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

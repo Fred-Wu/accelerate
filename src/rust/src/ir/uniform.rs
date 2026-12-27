@@ -4,6 +4,8 @@ use super::{Effects, Expr, Op, Stmt, same_cell, statements};
 
 #[derive(Clone)]
 pub(crate) struct Guard<'a> {
+    pub(crate) conditional: Option<usize>,
+    pub(crate) opposite: bool,
     pub(crate) body: Vec<&'a Stmt>,
     pub(crate) input: usize,
     pub(crate) at: &'a [Expr],
@@ -58,7 +60,8 @@ impl<'a> Branch<'a> {
             (self.stream(b)?, &**a, true)
         };
         if !self.effects.with_counter(self.id).invariant(bound)
-            || !matches!(bound, Expr::Literal(..) | Expr::Scalar(_))
+            || !(matches!(bound, Expr::Literal(..) | Expr::Scalar(_))
+                || bound.double_literal().is_some())
             || (!guard.tests.is_empty() && (source != guard.input || !same_cell(at, guard.at)))
         {
             return None;
@@ -109,6 +112,29 @@ impl<'a> Branch<'a> {
     }
 }
 
+// The two arms use the same terms, with only the direction of the
+// update changing. Selecting the updated value preserves the rounding
+// of an inline product and the sign of an exact zero.
+fn opposite(yes: &Stmt, no: &Stmt) -> bool {
+    let (yes, no) = (statements(yes), statements(no));
+    yes.len() == no.len()
+        && !yes.is_empty()
+        && yes.iter().zip(no).all(|(y, n)| {
+            let (
+                Stmt::Set(a, i, Expr::Binary(op, x, t)),
+                Stmt::Set(b, j, Expr::Binary(other, u, v)),
+            ) = (y, n)
+            else {
+                return false;
+            };
+            a == b
+                && same_cell(i, j)
+                && matches!((op, other), (Op::Add, Op::Sub) | (Op::Sub, Op::Add))
+                && super::same_index(x, u)
+                && super::same_index(t, v)
+        })
+}
+
 impl<'a> Guard<'a> {
     pub(crate) fn inspect(
         id: usize,
@@ -135,7 +161,17 @@ impl<'a> Guard<'a> {
             _ => return vec![],
         };
         let mut paths = Vec::new();
+        let opposite = suffix.is_empty() && no.as_deref().is_some_and(|other| opposite(yes, other));
         let mut guard = Self {
+            opposite,
+            // Mask only when the omitted path has no other effects. A
+            // break still requires prefix termination in source order.
+            conditional: (opposite
+                || no.is_none()
+                    && (matches!(statements(yes), [Stmt::Next])
+                        || (suffix.is_empty()
+                            && statements(yes).iter().all(|s| matches!(s, Stmt::Set(..))))))
+            .then_some(prefix.len()),
             body: prefix.iter().collect(),
             input: 0,
             at: &[],

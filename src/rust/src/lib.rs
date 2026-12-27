@@ -330,6 +330,12 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     if program.scalar.is_some() || !runtime::eligible(program, &frame) {
         return true.into();
     }
+    if !first
+        && ptr.get_attrib("multiple_outputs").is_some()
+        && !runtime::prefer_fusion(program, &frame)
+    {
+        return true.into();
+    }
     let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
         // Plain sequence arguments use the same peek and commit path as
         // other inputs. Only re-enter R when an expression needs evaluation.

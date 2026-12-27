@@ -340,6 +340,7 @@ impl Emitter<'_, '_> {
                     this.column_term(plan.term, a, b, i, true),
                     plan.contract,
                     plan.update == Op::Sub,
+                    None,
                 )])
             })?[0];
             let result = self.checked(result, DOUBLE);
@@ -451,6 +452,7 @@ impl Emitter<'_, '_> {
                                 this.column_term(plan.term, a[j], b.map(|x| x[j]), i, true),
                                 plan.contract,
                                 plan.update == Op::Sub,
+                                None,
                             )
                         })
                         .collect(),
