@@ -24,6 +24,40 @@ local({
     x <- rep(1,n)
     stopifnot(identical(dot(x,x), list(as.double(n), n)), (stats(dot)["workers"]>0)==parallel)
 
+    # Recheck the input buffers on each call. A cheap reduction over
+    # distinct streams needs more work than one reading the same buffer.
+    reduce <- function(g,a,b,expected,workers) {
+        force(a)
+        force(b)
+        before <- stats(g)
+        value <- g(a,b)
+        d <- stats(g)-before
+        stopifnot(identical(value,expected), d["runs"] == 1, d["retries"] == 0,
+                  (d["workers"] > 0) == workers)
+    }
+    y <- rep(2,n)
+    reduce(dot,x,y,list(2*n,n),FALSE)
+    reduce(dot,x,x,list(as.double(n),n),parallel)
+    for (len in c(2L*n-1L,2L*n,2L*n+1L))
+        reduce(dot,rep(1,len),rep(2,len),list(2*len,len),parallel && len >= 2L*n)
+    stopifnot(stats(dot)["kernels"] == 1)
+    difference <- accelerate(function(a,b) {
+        s <- 3
+        for (i in nrow(a):1L) s <- s - (a[i,1L] - b[i])
+        list(s,i)
+    })
+    reduce(difference,matrix(2,n,1L),rep(1L,n),list(3-n,1L),FALSE)
+    divide <- accelerate(function(a,b) {
+        s <- 0
+        for (i in seq_along(a)) s <- s + a[i]/b[i]
+        s
+    })
+    reduce(divide,x,y,n/2,parallel)
+    y[n] <- NA_real_
+    stopifnot(is.na(dot(x,y)[[1L]]),stats(dot)["retries"] == 1)
+    y[n] <- 2
+    reduce(dot,x,y,list(2*n,n),FALSE)
+
     check <- function(f,g,...,workers=parallel) {
         args <- list(...)
         expected <- do.call(f,args)

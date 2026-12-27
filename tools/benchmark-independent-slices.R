@@ -8,6 +8,16 @@ stream <- function(x,a) {
     for (i in seq_along(x)) x[i] <- x[i]*a
     x
 }
+product <- function(x,y) {
+    s <- 0
+    for (i in seq_along(x)) s <- s + x[i]*y[i]
+    s
+}
+difference <- function(x,y) {
+    s <- 0
+    for (i in length(x):1L) s <- s - (x[i]-y[i])
+    s
+}
 columns <- function(x,weights) {
     for (j in seq_len(ncol(x))) {
         t <- weights[j]
@@ -57,7 +67,13 @@ time <- function(label,f,args) {
     }
     rbind(run(1L),run(2L))
 }
+v <- as.vector(x)
+w <- runif(length(v))
 print(rbind(time("stream",stream,list(x,2)),
+            time("shared",product,list(v,v)),
+            time("distinct",product,list(v,w)),
+            time("descending",difference,list(v,w)),
+            time("large",product,list(c(v,v),c(w,w))),
             time("columns",columns,list(x,weights)),
             time("rows",rows,list(x,weights)),
             time("sparse",sparse,list(numeric(100000L))),

@@ -130,7 +130,9 @@ impl Kernel {
                     {
                         run.slices(self.entry, plan.counter, slots, weight);
                     } else {
-                        run.chunks(self.entry, self.indexed.as_ref(), slots.len(), weight);
+                        let indexed = self.indexed.as_ref();
+                        let per_pair = parallel::pair_weight(indexed, slots, weight);
+                        run.chunks(self.entry, indexed, slots.len(), per_pair);
                     }
                     run.condition
                 } else if let Some(math) = &program.rmath {

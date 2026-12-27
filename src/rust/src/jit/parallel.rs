@@ -119,6 +119,23 @@ pub(super) fn stream_weight(ops: usize) -> usize {
     ops.div_ceil(4).clamp(1, 4)
 }
 
+// A cheap sum over several large buffers is limited by read bandwidth.
+// Require twice the work before starting a worker. Check the current
+// buffers because two arguments can share storage on a cached call.
+pub(super) fn pair_weight(indexed: Option<&Indexed>, slots: &[Slot], weight: usize) -> usize {
+    if weight == 1 && indexed.is_some_and(|plan| plan.sum.is_some()) {
+        let mut inputs = slots
+            .iter()
+            .filter(|s| !s.data.is_null() && s.len >= STREAM_GRAIN as i32);
+        if let Some(first) = inputs.next()
+            && inputs.any(|s| s.data != first.data)
+        {
+            return 1;
+        }
+    }
+    2 * weight
+}
+
 pub(super) fn partitions(len: usize, threads: usize) -> usize {
     threads.min(len / STREAM_GRAIN).max(1)
 }
@@ -373,7 +390,7 @@ impl Run {
         entry: Entry,
         indexed: Option<&Indexed>,
         slots_len: usize,
-        weight: usize,
+        pair_weight: usize,
     ) {
         let counter = indexed.map(|plan| plan.counter);
         let sum = indexed.and_then(|plan| plan.sum);
@@ -400,7 +417,7 @@ impl Run {
             let (ok, workers) = split(
                 start / 2..end.div_ceil(2),
                 self.threads,
-                (charged_end - start) * weight,
+                (charged_end - start) * pair_weight / 2,
                 |index, pairs| {
                     let first = 2 * pairs.start;
                     let mut part = Run {
