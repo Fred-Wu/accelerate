@@ -476,7 +476,8 @@ impl Emitter<'_, '_> {
                 // Only condition failures can resume the original traversal.
                 // Header polls still return interrupts to the caller.
                 let bail = std::mem::replace(&mut this.bail, ordinary);
-                let flag = this.condition(&test)?;
+                // Forwarded factors have already rounded in the source.
+                let flag = this.with_strict_arithmetic(|e| e.condition(&test))?;
                 this.bail = bail;
                 this.loop_test(flag, ordinary);
                 Some(())
@@ -618,7 +619,7 @@ impl Emitter<'_, '_> {
             .enumerate()
         {
             if let Some(map) = map {
-                product.maps[axis] = Some(map.emit(self, id)?);
+                product.maps[axis] = Some(self.with_strict_arithmetic(|e| map.emit(e, id))?);
             }
         }
         self.packed_update(product, top..bottom, left..right, passes, false, None)?;
@@ -628,7 +629,7 @@ impl Emitter<'_, '_> {
             self.assign_integer(id, counter)?;
         }
         for defs in prefix {
-            self.block(defs, None)?;
+            self.with_strict_arithmetic(|e| e.block(defs, None))?;
         }
         if let Some([_, bindings]) = product.output {
             for (id, kind) in saved {

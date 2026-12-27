@@ -204,6 +204,45 @@ local({
         m[length(m)] <- 1
         check(f,g,a,x,y,m)
     }
+    # Rounded multiplication gives 1 here. Fusing the subtraction
+    # across the saved assignment would make the test true.
+    rounded <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- b*y[k,j]
+            if (v-1<0) for (i in seq_len(nrow(a)))
+                a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    replay <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- 1/(b*y[k,j]-1)
+            for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*v
+        }
+        list(a,v)
+    }
+    saved_dot <- function(a,x,y,b) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- b*y[k,j]
+                if (v-1>=0) s <- s+x[i,k]*v
+            }
+            a[i,j] <- s
+        }
+        list(a,v,s)
+    }
+    xx <- matrix(1,n,19L)
+    yy <- matrix(1-2^-27,19L,n)
+    for (mode in c("strict","ordered","relaxed")) {
+        options(accelerate.numeric.mode=mode)
+        check(rounded,accelerate(rounded),a,xx,yy,1+2^-27,pack=FALSE)
+        check(replay,accelerate(replay),a,xx,yy,1+2^-27)
+        gd <- accelerate(saved_dot)
+        check(saved_dot,gd,a,xx,yy,1+2^-27)
+        check(saved_dot,gd,a,xx,yy,0,pack=FALSE)
+    }
+    options(accelerate.numeric.mode="strict")
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

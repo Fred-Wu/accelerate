@@ -440,11 +440,17 @@ impl Emitter<'_, '_> {
 
     pub(super) fn output_value(&mut self, output: crate::ir::Output, sum: Value) -> Option<Number> {
         self.assign(output.acc, &[], Number(sum, DOUBLE))?;
-        for def in output.definitions() {
+        for (index, def) in output.definitions().enumerate() {
             let Stmt::Set(id, at, rhs) = def else {
                 return None;
             };
-            let value = self.expr(rhs)?;
+            // Replay saved factors with the rounding used while packing.
+            // The post-reduction expression keeps the requested mode.
+            let value = if index < output.loads.len() {
+                self.with_strict_arithmetic(|e| e.expr(rhs))?
+            } else {
+                self.expr(rhs)?
+            };
             self.assign(*id, at, value)?;
         }
         self.expr(output.value)

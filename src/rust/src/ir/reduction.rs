@@ -10,7 +10,7 @@ use std::borrow::Cow;
 #[derive(Clone, Copy)]
 pub(crate) struct Output<'a> {
     pub acc: usize,
-    loads: &'a [Stmt],
+    pub(crate) loads: &'a [Stmt],
     defs: &'a [Stmt],
     pub value: &'a Expr,
     pub inputs: u64,
@@ -43,7 +43,7 @@ impl<'a> Reduction<'a> {
     pub fn read_with(
         body: &'a [Stmt],
         types: impl FnOnce() -> Vec<i32>,
-        guard: Option<&mut Option<Expr>>,
+        mut guard: Option<&mut Option<Expr>>,
         mapped: impl Fn(&Expr) -> bool,
     ) -> Option<Self> {
         let [
@@ -59,7 +59,7 @@ impl<'a> Reduction<'a> {
         }
         let inner = match single(inner) {
             Stmt::If(test, yes, None) => {
-                let guard = guard?;
+                let guard = guard.as_deref_mut()?;
                 if guard.is_some() {
                     return None;
                 }
@@ -72,7 +72,7 @@ impl<'a> Reduction<'a> {
             Stmt::Set(id, pos, rhs) if id == acc && pos.is_empty() => (Cow::Borrowed(rhs), &[][..]),
             _ => {
                 let (expr, defs) =
-                    forward_inputs(inner, *counter, sequence, *acc, types(), mapped)?;
+                    forward_inputs(inner, *counter, sequence, *acc, types(), mapped, guard)?;
                 (Cow::Owned(expr), defs)
             }
         };
@@ -181,20 +181,39 @@ fn forward_inputs<'a>(
     accumulator: usize,
     mut kinds: Vec<i32>,
     mapped: impl Fn(&Expr) -> bool,
+    guard: Option<&mut Option<Expr>>,
 ) -> Option<(Expr, &'a [Stmt])> {
     let (k, acc) = (&counter, &accumulator);
     let stmts = super::statements(inner);
     if stmts.len() < 2 {
         return None;
     }
-    let start = stmts
-        .iter()
-        .position(|stmt| matches!(stmt,Stmt::Set(id,..) if id==acc))?;
+    let start = stmts.iter().position(|stmt| {
+        matches!(stmt,Stmt::Set(id,..) if id==acc) || matches!(stmt, Stmt::If(..))
+    })?;
     let (defs, updates) = stmts.split_at(start);
-    let [Stmt::Set(_, at, update), rest_updates @ ..] = updates else {
+    let updates = match updates {
+        [Stmt::If(test, yes, None)] => {
+            let guard = guard?;
+            if guard.is_some() {
+                return None;
+            }
+            // Only these preceding definitions reach the predicate.
+            let mut test = test.clone();
+            let mut budget = super::MAX_NODES;
+            forward_loads(&mut test, defs, &mut 0, &mut budget)?;
+            *guard = Some(test);
+            super::statements(single(yes))
+        }
+        _ => updates,
+    };
+    let [Stmt::Set(first, at, update), rest_updates @ ..] = updates else {
         return None;
     };
-    if !at.is_empty() || (!rest_updates.is_empty() && recurrence(update, *acc, at).is_none()) {
+    if first != acc
+        || !at.is_empty()
+        || (!rest_updates.is_empty() && recurrence(update, *acc, at).is_none())
+    {
         return None;
     }
     let mut value = update.clone();
