@@ -192,6 +192,7 @@ fn forward_inputs<'a>(
         matches!(stmt,Stmt::Set(id,..) if id==acc) || matches!(stmt, Stmt::If(..))
     })?;
     let (defs, updates) = stmts.split_at(start);
+    let mut untested = u64::MAX;
     let updates = match updates {
         [Stmt::If(test, yes, None)] => {
             let guard = guard?;
@@ -200,7 +201,7 @@ fn forward_inputs<'a>(
             }
             // Only these preceding definitions reach the predicate.
             let mut test = test.clone();
-            forward_saved(&mut test, defs, &mut 0)?;
+            forward_saved(&mut test, defs, &mut untested)?;
             *guard = Some(test);
             super::statements(single(yes))
         }
@@ -278,6 +279,7 @@ fn forward_inputs<'a>(
         kinds[*tmp] = kind;
     }
     if !defs.is_empty() {
+        unused &= untested;
         forward_saved(&mut value, defs, &mut unused)?;
         if unused != 0 {
             return None;
@@ -310,8 +312,13 @@ fn forward_loads(x: &mut Expr, defs: &[Stmt], unused: &mut u64, budget: &mut usi
             return Some(());
         }
         Expr::Unary(_, v) => return forward_loads(v, defs, unused, budget),
-        Expr::Binary(op, a, b) if !op.lazy() => {
+        Expr::Binary(op, a, b) => {
             forward_loads(a, defs, unused, budget)?;
+            // Keep the short circuit in the expression tree. Its right
+            // operand alone cannot prove the original assignment ran.
+            if op.lazy() {
+                return forward_loads(b, defs, &mut 0, budget);
+            }
             return forward_loads(b, defs, unused, budget);
         }
         Expr::Element(_, indices) => indices,

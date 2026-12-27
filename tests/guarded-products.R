@@ -273,6 +273,33 @@ local({
         m[length(m)] <- 0
         check(f,g,a,x,y,m,pack=FALSE)
     }
+    # A saved input can feed just a predicate. Preserve lazy operands
+    # and validate the final binding on both the packed and skipped path.
+    only_guard <- function(a,x,y,flag) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x))) {
+            v <- y[k,j]
+            if (v!=0 && flag)
+                for (i in seq_len(nrow(a))) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        }
+        list(a,v)
+    }
+    lazy_dot <- function(a,x,y,flag) {
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- y[k,j]
+                if (v!=0 && (flag || v<0)) s <- s+x[i,k]*y[k,j]
+            }
+            a[i,j] <- s
+        }
+        list(a,v)
+    }
+    for (f in list(only_guard,lazy_dot)) {
+        g <- accelerate(f)
+        check(f,g,a,x,y,TRUE)
+        check(f,g,a,x,y,FALSE,pack=FALSE)
+        check(f,g,a,x,y,TRUE)
+    }
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

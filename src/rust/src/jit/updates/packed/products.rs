@@ -169,7 +169,7 @@ impl Emitter<'_, '_> {
             saved.push(stmt.clone());
         }
         if let Some(test) = &mut active {
-            forward_saved(test, &saved[..before_guard], &mut 0)?;
+            forward_saved(test, &saved[..before_guard], &mut unused)?;
             let stable = writes.without_counter(outer);
             let stable = if outer_guard {
                 stable
