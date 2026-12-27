@@ -132,6 +132,7 @@ impl Emitter<'_, '_> {
         }
         // A saved factor may use only counters in scope at its original
         // assignment. Replay the final assignments in that same order.
+        let destination = at;
         let mut saved = Vec::new();
         let mut unused = 0u64;
         for (index, stmt) in prefix.into_iter().flatten().enumerate() {
@@ -152,7 +153,11 @@ impl Emitter<'_, '_> {
             let Expr::Element(id, at) = value else {
                 return None;
             };
-            if !target.is_empty()
+            // A saved recurrence input exposes the cell before the last
+            // store. Replaying it after the panel would load the new value.
+            // Other reads from this matrix still require disjoint spans.
+            if (*id == dst && crate::ir::same_cell(at, destination))
+                || !target.is_empty()
                 || [i, j, k, dst, *id].contains(t)
                 || self.locals[*t].index.is_some()
                 || unused & (1 << t) != 0

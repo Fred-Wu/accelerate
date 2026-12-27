@@ -300,6 +300,24 @@ local({
         check(f,g,a,x,y,FALSE,pack=FALSE)
         check(f,g,a,x,y,TRUE)
     }
+    # A saved recurrence input is the penultimate value of the final
+    # destination, which cannot be reconstructed by loading the result.
+    previous <- function(a,x) {
+        v <- 0
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            for (i in seq_len(nrow(a))) {
+                v <- a[i,j]
+                a[i,j] <- v+x[i,k]*x[k,j]
+            }
+        list(a,v)
+    }
+    m <- matrix(1,64L,64L)
+    gp <- accelerate(previous)
+    for (mode in c("strict","ordered","relaxed")) {
+        options(accelerate.numeric.mode=mode)
+        check(previous,gp,m,m,pack=FALSE)
+    }
+    options(accelerate.numeric.mode="strict")
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {
