@@ -13,7 +13,7 @@ pub(in crate::jit) struct Nest<'a> {
     pub(super) seed: Option<&'a Expr>,
     pub(super) transforms: [Option<Transform>; 3],
     // Logical output row, output column, reduction index.
-    axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
+    pub(super) axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
     offsets: [i64; 3],
     shifts: [[i64; 2]; 2],
@@ -21,7 +21,7 @@ pub(in crate::jit) struct Nest<'a> {
     acc: Option<usize>,
     pub(super) update: Option<(usize, &'a Sequence, &'a [Expr])>,
     prefix: [&'a [Stmt]; 2],
-    active: Option<Expr>,
+    pub(super) active: Vec<Expr>,
     output: Option<crate::ir::Output<'a>>,
 }
 
@@ -31,6 +31,7 @@ impl Emitter<'_, '_> {
         outer: usize,
         seq: &'a Sequence,
         body: &'a Stmt,
+        guard_inputs: u64,
     ) -> Option<Nest<'a>> {
         if self.checked_path
             || self.counts.is_some()
@@ -39,38 +40,23 @@ impl Emitter<'_, '_> {
         {
             return None;
         }
-        let (mut active, nest) = match crate::ir::single(body) {
-            Stmt::If(test, yes, None) => (Some(test.clone()), crate::ir::single(yes)),
-            stmt => (None, stmt),
-        };
-        let outer_guard = active.is_some();
-        let Stmt::For(mid, middle, body) = nest else {
+        let Stmt::For(mid, middle, body) = crate::ir::single(body) else {
             return None;
         };
-        let region = match crate::ir::single(body) {
-            Stmt::If(test, yes, None) if !outer_guard => {
-                active = Some(test.clone());
-                statements(yes)
-            }
-            body => statements(body),
-        };
+        let region = statements(body);
         let writes = Effects::inspect(region)
             .with_counter(outer)
             .with_counter(*mid);
-        let guard_before_prefix = active.is_some();
-        let mut before_guard = 0;
-        let mut inside = false;
         let (last, end, mut expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
             crate::ir::Reduction::read_with(
                 region,
                 || self.locals.iter().map(|l| l.kind).collect(),
-                Some(&mut active),
+                guard_inputs,
                 |value| Transform::read(value, writes).is_some(),
             ) {
             if !matches!(self.locals[r.acc].kind, UNBOUND | DOUBLE) {
                 return None;
             }
-            inside = !guard_before_prefix && active.is_some();
             let store = r.store(&[outer, *mid])?;
             (
                 r.counter,
@@ -84,24 +70,10 @@ impl Emitter<'_, '_> {
                 store.output,
             )
         } else {
-            // A pass predicate can surround the loop or just the store.
-            // Keep its position relative to any saved factors.
-            let (tail, prefix) = region.split_last()?;
-            let mut unguard = |stmt: &'a Stmt, saved, inner| match crate::ir::single(stmt) {
-                Stmt::If(test, yes, None) if active.is_none() => {
-                    active = Some(test.clone());
-                    before_guard = saved;
-                    inside = inner;
-                    crate::ir::single(yes)
-                }
-                stmt => stmt,
-            };
-            let Stmt::For(last, end, inner) = unguard(tail, prefix.len(), false) else {
+            let (Stmt::For(last, end, inner), prefix) = region.split_last()? else {
                 return None;
             };
-            let inner = unguard(inner, prefix.len(), true);
-            let (store, local) = statements(inner).split_last()?;
-            let Stmt::Set(dst, at, expr) = unguard(store, prefix.len() + local.len(), true) else {
+            let (Stmt::Set(dst, at, expr), local) = statements(inner).split_last()? else {
                 return None;
             };
             (
@@ -173,25 +145,6 @@ impl Emitter<'_, '_> {
             unused |= 1 << t;
             saved.push(stmt.clone());
         }
-        if let Some(test) = &mut active {
-            forward_saved(test, &saved[..before_guard], &mut unused)?;
-            let stable = writes.without_counter(outer);
-            let stable = if outer_guard {
-                stable
-            } else {
-                stable.without_counter(*mid)
-            };
-            let stable = if inside {
-                stable.without_counter(last)
-            } else {
-                stable
-            };
-            // Scanning all three axes would duplicate the full traversal.
-            let reads = test.bindings();
-            if !stable.invariant(test) || loops.iter().all(|(id, _)| reads & (1 << id) != 0) {
-                return None;
-            }
-        }
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
         let mut seed_map = None;
@@ -222,6 +175,7 @@ impl Emitter<'_, '_> {
         }
         let (id, target) = acc.map_or((dst, at), |id| (id, &[][..]));
         if !saved.is_empty() {
+            unused &= !guard_inputs;
             forward_saved(expr.to_mut(), &saved, &mut unused)?;
             if unused != 0 {
                 return None;
@@ -363,7 +317,7 @@ impl Emitter<'_, '_> {
             order: crate::ir::cost::product_order(loops.map(|(id, _)| id), i, j),
             acc,
             update: (acc.is_none() && k == *mid).then_some((last, end, at)),
-            active,
+            active: Vec::new(),
             output,
             prefix,
         })
@@ -467,7 +421,7 @@ impl Emitter<'_, '_> {
             crate::ir::cost::product_depth(order),
         );
         self.loop_test(enough, ordinary);
-        if let Some(test) = active {
+        for test in active {
             // The original guard may skip a read or preserve a previous
             // temporary. Prove every pass active before requiring any
             // conditionally accessed span, including the destination.

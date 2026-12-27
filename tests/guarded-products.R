@@ -318,6 +318,36 @@ local({
         check(previous,gp,m,m,pack=FALSE)
     }
     options(accelerate.numeric.mode="strict")
+    # Nested tests may enclose different assignments. A failed test
+    # skips the later input, leaving its previous temporary intact.
+    both <- function(a,x,y) {
+        u <- -3
+        for (j in seq_len(ncol(a))) for (i in seq_len(nrow(a))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) {
+                v <- x[i,k]
+                if (v!=0) {
+                    u <- y[k,j]
+                    if (u>0) s <- s+v*u
+                }
+            }
+            a[i,j] <- s
+        }
+        list(a,v,u,s)
+    }
+    multiple <- function(a,x,y) {
+        for (j in seq_len(ncol(a))) for (k in seq_len(ncol(x)))
+            if (y[k,j]!=0) for (i in seq_len(nrow(a)))
+                if (y[k,j]>0) a[i,j] <- a[i,j]+x[i,k]*y[k,j]
+        a
+    }
+    for (f in list(both,multiple)) {
+        g <- accelerate(f)
+        check(f,g,a,xx,yy)
+        check(f,g,a,xx,-yy,pack=FALSE)
+        check(f,g,a,xx,yy)
+    }
+    check(both,accelerate(both),a,0*xx,yy[-19L,],pack=FALSE)
     # A skipped pass may preserve the previous temporary. The guard must
     # run before any initialisation, and observes changing values on reuse.
     rank <- function(a, x, y, alpha) {

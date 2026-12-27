@@ -3,7 +3,7 @@
 use super::products::Nest;
 use super::transform::{Transform, scalar};
 use super::{Emitter, Expr, I, InstBuilder, Stmt, Value};
-use crate::ir::{Effects, Sequence, same_cell, same_index, single, statements};
+use crate::ir::{Effects, Sequence, forward_saved, same_cell, same_index, single, statements};
 use crate::jit::{INTEGER, UNBOUND};
 
 // Bound the number of versions before emitting any machine code.
@@ -11,6 +11,7 @@ const MAX_PATHS: usize = 64;
 
 #[derive(Clone, Default)]
 struct Path<'a> {
+    moving: bool,
     tests: Vec<(&'a Expr, bool)>,
     body: Vec<Stmt>,
 }
@@ -41,6 +42,7 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
             let mut result = paths(yes, effects)?;
             for path in &mut result {
                 let body = Stmt::Block(std::mem::take(&mut path.body));
+                path.moving = true;
                 path.body.push(Stmt::If(test.clone(), Box::new(body), None));
             }
             Some(result)
@@ -68,6 +70,7 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
                 for b in branches {
                     for a in &result {
                         let mut path = a.clone();
+                        path.moving |= b.moving;
                         path.tests.extend_from_slice(&b.tests);
                         path.body.extend_from_slice(&b.body);
                         extra.push(path);
@@ -76,9 +79,11 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
                 let mut prefixes = result.iter_mut();
                 let tail = prefixes.next_back()?;
                 for a in prefixes {
+                    a.moving |= last.moving;
                     a.tests.extend_from_slice(&last.tests);
                     a.body.extend_from_slice(&last.body);
                 }
+                tail.moving |= last.moving;
                 tail.tests.extend(last.tests);
                 tail.body.extend(last.body);
                 result.extend(extra);
@@ -86,6 +91,7 @@ fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
             Some(result)
         }
         _ => Some(vec![Path {
+            moving: false,
             tests: Vec::new(),
             body: vec![stmt.clone()],
         }]),
@@ -174,6 +180,63 @@ fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
     Some(n)
 }
 
+// Extract predicates from the selected copy of the nest. Each test
+// sees only assignments preceding it in this iteration. Keeping the
+// predicates separate preserves short circuiting across different axes.
+#[derive(Default)]
+struct Predicates {
+    checks: Vec<Expr>,
+    inputs: u64,
+}
+
+impl Predicates {
+    fn collect(
+        &mut self,
+        body: &mut Vec<Stmt>,
+        stable: Effects,
+        mut defs: Vec<Stmt>,
+    ) -> Option<()> {
+        let block = |stmt: Stmt| match stmt {
+            Stmt::Block(body) => body,
+            stmt => vec![stmt],
+        };
+        let mut rest = std::mem::take(body).into_iter();
+        while let Some(stmt) = rest.next() {
+            match stmt {
+                Stmt::If(mut test, yes, None) if rest.len() == 0 => {
+                    if self.checks.len() >= MAX_PATHS {
+                        return None;
+                    }
+                    let mut unused = u64::MAX;
+                    forward_saved(&mut test, &defs, &mut unused)?;
+                    if !stable.invariant(&test) {
+                        return None;
+                    }
+                    self.inputs |= !unused;
+                    self.checks.push(test);
+                    rest = block(*yes).into_iter();
+                }
+                Stmt::For(id, sequence, inner) => {
+                    let mut nested = block(*inner);
+                    let writes = Effects::inspect(&nested).with_counter(id);
+                    defs.retain(|s| matches!(s, Stmt::Set(slot,..) if !writes.writes(*slot)));
+                    self.collect(&mut nested, stable.without_counter(id), defs.clone())?;
+                    body.push(Stmt::For(id, sequence, Box::new(Stmt::Block(nested))));
+                }
+                stmt => {
+                    if let Stmt::Set(_, at, _) = &stmt
+                        && at.is_empty()
+                    {
+                        defs.push(stmt.clone());
+                    }
+                    body.push(stmt);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 fn same_sequence(a: &Sequence, b: &Sequence) -> bool {
     match (a, b) {
         (Sequence::Count(x), Sequence::Count(y)) => same_index(x, y),
@@ -230,9 +293,18 @@ impl Emitter<'_, '_> {
         seq: &'a Sequence,
         body: &'a [Stmt],
         effects: Effects,
+        predicates: Predicates,
     ) -> Option<Nest<'a>> {
         let (product, init) = body.split_last()?;
-        let mut nest = self.product_nest(outer, seq, product)?;
+        let mut nest = self.product_nest(outer, seq, product, predicates.inputs)?;
+        // A separate three-axis scan would duplicate the whole product.
+        for test in &predicates.checks {
+            let reads = test.bindings();
+            if nest.axes.iter().all(|(axis, ..)| reads & (1 << axis) != 0) {
+                return None;
+            }
+        }
+        nest.active = predicates.checks;
         if init.is_empty() {
             return Some(nest);
         }
@@ -289,10 +361,22 @@ impl Emitter<'_, '_> {
         };
         let mut exits = None;
         for path in &mut paths {
+            let mut predicates = Predicates::default();
+            if path.moving
+                && predicates
+                    .collect(&mut path.body, effects.without_counter(outer), Vec::new())
+                    .is_none()
+            {
+                continue;
+            }
             let Some(n) = prepare(&mut path.body, outer, effects) else {
                 continue;
             };
-            if n == 0 && path.tests.is_empty() && path.body.len() == 1 {
+            if n == 0
+                && path.tests.is_empty()
+                && path.body.len() == 1
+                && predicates.checks.is_empty()
+            {
                 continue;
             }
             let (defs, loops) = path.body.split_at(n);
@@ -313,7 +397,7 @@ impl Emitter<'_, '_> {
             }) {
                 continue;
             }
-            let Some(nest) = self.prepared_nest(outer, seq, loops, effects) else {
+            let Some(nest) = self.prepared_nest(outer, seq, loops, effects, predicates) else {
                 continue;
             };
             let (fallback, done, reads) = exits.get_or_insert_with(|| {

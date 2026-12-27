@@ -35,7 +35,7 @@ pub(crate) struct Reduction<'a> {
 
 impl<'a> Reduction<'a> {
     pub fn read(body: &'a [Stmt], types: impl FnOnce() -> Vec<i32>) -> Option<Self> {
-        Self::read_with(body, types, None, |_| false)
+        Self::read_with(body, types, 0, |_| false)
     }
 
     // Only packed callers can preflight a predicate and preserve the
@@ -43,7 +43,7 @@ impl<'a> Reduction<'a> {
     pub fn read_with(
         body: &'a [Stmt],
         types: impl FnOnce() -> Vec<i32>,
-        mut guard: Option<&mut Option<Expr>>,
+        guard_inputs: u64,
         mapped: impl Fn(&Expr) -> bool,
     ) -> Option<Self> {
         let [
@@ -57,22 +57,18 @@ impl<'a> Reduction<'a> {
         if !at.is_empty() || acc == counter || results.is_empty() {
             return None;
         }
-        let inner = match single(inner) {
-            Stmt::If(test, yes, None) => {
-                let guard = guard.as_deref_mut()?;
-                if guard.is_some() {
-                    return None;
-                }
-                *guard = Some(test.clone());
-                single(yes)
-            }
-            stmt => stmt,
-        };
-        let (update, inputs) = match inner {
+        let (update, inputs) = match single(inner) {
             Stmt::Set(id, pos, rhs) if id == acc && pos.is_empty() => (Cow::Borrowed(rhs), &[][..]),
             _ => {
-                let (expr, defs) =
-                    forward_inputs(inner, *counter, sequence, *acc, types(), mapped, guard)?;
+                let (expr, defs) = forward_inputs(
+                    inner,
+                    *counter,
+                    sequence,
+                    *acc,
+                    types(),
+                    mapped,
+                    guard_inputs,
+                )?;
                 (Cow::Owned(expr), defs)
             }
         };
@@ -181,32 +177,17 @@ fn forward_inputs<'a>(
     accumulator: usize,
     mut kinds: Vec<i32>,
     mapped: impl Fn(&Expr) -> bool,
-    guard: Option<&mut Option<Expr>>,
+    guard_inputs: u64,
 ) -> Option<(Expr, &'a [Stmt])> {
     let (k, acc) = (&counter, &accumulator);
     let stmts = super::statements(inner);
     if stmts.len() < 2 {
         return None;
     }
-    let start = stmts.iter().position(|stmt| {
-        matches!(stmt,Stmt::Set(id,..) if id==acc) || matches!(stmt, Stmt::If(..))
-    })?;
+    let start = stmts
+        .iter()
+        .position(|stmt| matches!(stmt,Stmt::Set(id,..) if id==acc))?;
     let (defs, updates) = stmts.split_at(start);
-    let mut untested = u64::MAX;
-    let updates = match updates {
-        [Stmt::If(test, yes, None)] => {
-            let guard = guard?;
-            if guard.is_some() {
-                return None;
-            }
-            // Only these preceding definitions reach the predicate.
-            let mut test = test.clone();
-            forward_saved(&mut test, defs, &mut untested)?;
-            *guard = Some(test);
-            super::statements(single(yes))
-        }
-        _ => updates,
-    };
     let [Stmt::Set(first, at, update), rest_updates @ ..] = updates else {
         return None;
     };
@@ -279,7 +260,7 @@ fn forward_inputs<'a>(
         kinds[*tmp] = kind;
     }
     if !defs.is_empty() {
-        unused &= untested;
+        unused &= !guard_inputs;
         forward_saved(&mut value, defs, &mut unused)?;
         if unused != 0 {
             return None;

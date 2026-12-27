@@ -177,7 +177,7 @@ impl Emitter<'_, '_> {
                 }
             })
         };
-        if !packed && let Some(nest) = self.product_nest(id, sequence, body) {
+        if !packed && let Some(nest) = self.product_nest(id, sequence, body, 0) {
             self.run_product(nest, start, ordinary)
         } else {
             ordinary(self)
