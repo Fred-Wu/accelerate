@@ -152,6 +152,9 @@ z <- x %*% y
 eye <- diag(nrow(x))
 diagonal <- diag(diag(x))
 band <- x * (abs(row(x) - col(x)) <= 2)
+block <- x[1:192, 1:192]
+block_eye <- diag(192L)
+block_band <- band[1:192, 1:192]
 triangle <- y * upper.tri(y, diag = TRUE)
 one_x <- x[, 1, drop = FALSE]
 one_y <- y[1, , drop = FALSE]
@@ -180,6 +183,8 @@ results <- do.call(rbind, lapply(c(1L, 2L), function(n) {
           bench("small", plain, list(small, small, small), small %*% small, n),
           bench("rank_one", plain, list(a, one_x, one_y), one_x %*% one_y, n),
           bench("identity", plain, list(a, x, eye), x, n),
+          bench("right_identity_192", plain, list(block, block, block_eye), block, n),
+          bench("right_band_192", plain, list(block, block, block_band), block %*% block_band, n),
           bench("diagonal", plain, list(a, diagonal, y), diagonal %*% y, n),
           bench("band", plain, list(a, band, y), band %*% y, n),
           bench("triangle", plain, list(a, x, triangle), x %*% triangle, n),

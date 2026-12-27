@@ -269,6 +269,20 @@ local({
     }
     h <- accelerate(plain)
     local({
+        # The finite check of a left strip is shared across coefficient
+        # groups. A later call must see a newly non-finite entry even
+        # when an identity factor would otherwise skip that product.
+        eye <- diag(192L)
+        x <- matrix(1, 192L, 192L)
+        out <- x - 1
+        check(plain, h, list(out, x, eye))
+        bad <- x
+        bad[192L, 1L] <- Inf
+        before <- stats(h)
+        stopifnot(same(h(out, bad, eye), plain(out, bad, eye)),
+                  stats(h)["retries"] == before["retries"] + 1)
+        check(plain, h, list(out, eye, -x))
+
         # Worker boundaries must preserve all five complete column groups.
         lanes <- if (R.version$arch == "x86_64") 8L else 12L
         tall <- matrix(1, 1009L, 20L)

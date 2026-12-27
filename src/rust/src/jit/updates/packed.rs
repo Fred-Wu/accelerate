@@ -11,7 +11,11 @@ use band::Band;
 use super::{Emitter, Expr, HOST, I, I64, InstBuilder, Passes, Slot, Source, Stmt, Update, Value};
 use crate::jit::{AbiParam, Run};
 use cranelift_codegen::ir::Signature;
-use std::{mem::offset_of, ops::Range, sync::Arc};
+use std::{
+    mem::offset_of,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 const SUB: usize = 1;
 const REVERSE: usize = 2;
@@ -327,11 +331,19 @@ const ROWS: usize = if cfg!(target_arch = "aarch64") { 12 } else { 8 };
 const COLS: usize = 4;
 pub(super) const BAND_COLUMNS: usize = 2 * COLS;
 
+#[derive(Default)]
+struct SharedRows {
+    values: Vec<[f64; ROWS]>,
+    strips: Vec<Strip>,
+}
+
 // A diagonal, triangular or banded input can have long zero runs at
 // either end of a strip. Discover them during packing, on every call.
 struct Strip {
     active: Range<usize>,
-    finite: Option<bool>,
+    // Only a zero run in the opposite operand needs this check. All
+    // column groups reading the same packed strip can use its result.
+    finite: OnceLock<bool>,
 }
 
 impl Strip {
@@ -347,17 +359,17 @@ impl Strip {
         };
         Self {
             active,
-            finite: None,
+            finite: OnceLock::new(),
         }
     }
 
-    fn finite<const N: usize>(&mut self, data: &[[f64; N]]) -> bool {
+    fn finite<const N: usize>(&self, data: &[[f64; N]]) -> bool {
         *self
             .finite
-            .get_or_insert_with(|| data.as_flattened().iter().all(|x| x.is_finite()))
+            .get_or_init(|| data.as_flattened().iter().all(|x| x.is_finite()))
     }
 
-    fn overlap(&mut self, rhs: &mut Self, a: &[[f64; ROWS]], b: &[[f64; COLS]]) -> Range<usize> {
+    fn overlap(&self, rhs: &Self, a: &[[f64; ROWS]], b: &[[f64; COLS]]) -> Range<usize> {
         let first = self.active.start.max(rhs.active.start);
         let last = self.active.end.min(rhs.active.end);
         // 0 * Inf and 0 * NA must reach the normal arithmetic guards.
@@ -493,17 +505,24 @@ impl Panel {
     // Workers receive an immutable view only for this synchronous batch.
     fn share_rows(
         &self,
-        storage: &mut Arc<Vec<[f64; ROWS]>>,
+        storage: &mut Arc<SharedRows>,
         rows: Range<usize>,
         passes: Range<usize>,
         depth: usize,
-    ) -> Option<Arc<Vec<[f64; ROWS]>>> {
+    ) -> Option<Arc<SharedRows>> {
         let strips = rows.len().div_ceil(ROWS);
         let size = strips * passes.len();
         if size > HOST.packed_cells / ROWS {
             return None;
         }
-        let data = Arc::get_mut(storage)?;
+        let SharedRows {
+            values: data,
+            strips: metadata,
+        } = Arc::get_mut(storage)?;
+        metadata.clear();
+        metadata
+            .try_reserve_exact(strips * passes.len().div_ceil(depth))
+            .ok()?;
         if size > data.len() {
             data.try_reserve_exact(size - data.len()).ok()?;
             data.resize(size, [0.; ROWS]);
@@ -520,6 +539,7 @@ impl Panel {
             let block = &mut data[offset * strips..(offset + k) * strips];
             for (i, strip) in rows.clone().step_by(ROWS).zip(block.chunks_exact_mut(k)) {
                 self.pack_rows(strip, i, ROWS.min(rows.end - i), index);
+                metadata.push(Strip::inspect(strip));
             }
         }
         Some(Arc::clone(storage))
@@ -529,7 +549,7 @@ impl Panel {
     fn chunk(
         &mut self,
         buffers: &mut Workspace,
-        shared: Option<&[[f64; ROWS]]>,
+        shared: Option<(&[[f64; ROWS]], &[Strip])>,
         rows: Range<usize>,
         cols: Range<usize>,
         passes: Range<usize>,
@@ -627,17 +647,18 @@ impl Panel {
         let mut tiles = 0;
         for i in (rows.clone()).step_by(ROWS) {
             let take = (rows.end - i).min(ROWS);
-            let a = if let Some(data) = shared {
-                let base = (i - rows.start) / ROWS * k;
-                &data[base..base + k]
+            let local;
+            let (a, left) = if let Some((data, metadata)) = shared {
+                let strip = (i - rows.start) / ROWS;
+                (&data[strip * k..(strip + 1) * k], &metadata[strip])
             } else {
                 self.pack_rows(a, i, take, index);
-                a.as_slice()
+                local = Strip::inspect(a);
+                (a.as_slice(), &local)
             };
-            let mut left = Strip::inspect(a);
             let mut by_row = None;
             for (group, ((columns, right), b)) in
-                full.iter_mut().zip(packed.chunks_exact(k)).enumerate()
+                full.iter().zip(packed.chunks_exact(k)).enumerate()
             {
                 let columns = *columns;
                 if self.flags & UPPER != 0 && i > columns[COLS - 1]
@@ -963,7 +984,7 @@ unsafe extern "C" fn apply(
     // final store. A single panel uses the register sums directly.
     let split = output.is_some() && end - start > depth;
     let mut block = Vec::<f64>::new();
-    let mut slab = Arc::new(Vec::new());
+    let mut slab = Arc::new(SharedRows::default());
     for first in (left..right).step_by(columns) {
         let last = (first + columns).min(right);
         // Bound the interval between polls. Workers finish each batch
@@ -1082,9 +1103,13 @@ unsafe extern "C" fn apply(
                                 panel.dst = if limit == end { target } else { partial };
                                 panel.output = if limit == end { output } else { None };
                                 panel.flags = if limit == end { flags } else { flags & !MIRROR };
-                                let shared = shared
-                                    .as_ref()
-                                    .map(|buf| &buf[(p - base) * strips..(limit - base) * strips]);
+                                let shared = shared.as_ref().map(|buf| {
+                                    let first = (p - base) / depth * strips;
+                                    (
+                                        &buf.values[(p - base) * strips..(limit - base) * strips],
+                                        &buf.strips[first..first + strips],
+                                    )
+                                });
                                 for span in [cols.clone(), opposite.clone()] {
                                     for j in (span.clone()).step_by(width) {
                                         let range = j..(j + width).min(span.end);
@@ -1145,7 +1170,7 @@ mod tests {
         b[9][0] = 1.;
         b[21][COLS - 1] = -1.;
         let overlap = |x: &[[f64; ROWS]], y: &[[f64; COLS]]| {
-            Strip::inspect(x).overlap(&mut Strip::inspect(y), x, y)
+            Strip::inspect(x).overlap(&Strip::inspect(y), x, y)
         };
         assert_eq!(overlap(&a, &b), 9..14);
         a[13][ROWS - 1] = 0.;
