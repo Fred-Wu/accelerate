@@ -1,0 +1,336 @@
+//! Loop unswitching for packed contractions. Split only tests of stable
+//! scalar bindings. The original loop remains the common checked path.
+use super::products::Nest;
+use super::transform::Transform;
+use super::{Emitter, Expr, I, InstBuilder, Op, Stmt, Value};
+use crate::ir::{Effects, Sequence, same_cell, same_index, single, statements};
+use crate::jit::{INTEGER, UNBOUND};
+
+// Bound the number of versions before emitting any machine code.
+const MAX_PATHS: usize = 64;
+
+#[derive(Default)]
+struct Path<'a> {
+    tests: Vec<(&'a Expr, bool)>,
+    body: Vec<Stmt>,
+}
+
+fn scalar_test(x: &Expr) -> bool {
+    match x {
+        Expr::Scalar(_) | Expr::Literal(..) => true,
+        Expr::Unary(Op::Not, x) => scalar_test(x),
+        Expr::Binary(op, a, b) if op.tests_values() || op.lazy() => {
+            scalar_test(a) && scalar_test(b)
+        }
+        _ => false,
+    }
+}
+
+fn paths(stmt: &Stmt, effects: Effects) -> Option<Vec<Path<'_>>> {
+    match stmt {
+        Stmt::If(test, yes, no) if scalar_test(test) && effects.invariant(test) => {
+            let mut result = Vec::new();
+            for (take, arm) in [(true, Some(yes.as_ref())), (false, no.as_deref())] {
+                let branches = if let Some(body) = arm {
+                    paths(body, effects)?
+                } else {
+                    vec![Path::default()]
+                };
+                if branches.len() + result.len() > MAX_PATHS {
+                    return None;
+                }
+                for mut path in branches {
+                    path.tests.insert(0, (test, take));
+                    result.push(path);
+                }
+            }
+            Some(result)
+        }
+        Stmt::For(id, seq, inner) => {
+            let mut result = paths(inner, effects)?;
+            for path in &mut result {
+                let body = Stmt::Block(std::mem::take(&mut path.body));
+                path.body.push(Stmt::For(*id, seq.clone(), Box::new(body)));
+            }
+            Some(result)
+        }
+        Stmt::Block(body) => {
+            let mut result = vec![Path::default()];
+            for stmt in body {
+                let next = paths(stmt, effects)?;
+                if result.len() * next.len() > MAX_PATHS {
+                    return None;
+                }
+                let mut paths = Vec::new();
+                for a in result {
+                    for b in &next {
+                        paths.push(Path {
+                            tests: [a.tests.as_slice(), &b.tests].concat(),
+                            body: [a.body.as_slice(), &b.body].concat(),
+                        });
+                    }
+                }
+                result = paths;
+            }
+            Some(result)
+        }
+        _ => Some(vec![Path {
+            tests: Vec::new(),
+            body: vec![stmt.clone()],
+        }]),
+    }
+}
+
+// A bound defined for each outer iteration can be a constant, a stable
+// binding, a dimension, or the outer index itself. Substitute only whole
+// endpoints. The original assignments publish the last iteration's values.
+fn forward(stmt: &mut Stmt, defs: &[Stmt], mask: u64) -> Option<()> {
+    let replace = |x: &mut Expr| {
+        if let Expr::Scalar(id) = x
+            && let Some(Stmt::Set(_, _, value)) = defs
+                .iter()
+                .rev()
+                .find(|s| matches!(s, Stmt::Set(t, ..) if t == id))
+        {
+            *x = value.clone();
+        }
+        (x.bindings() & mask == 0).then_some(())
+    };
+    match stmt {
+        Stmt::For(id, seq, inner) if mask & (1 << *id) == 0 => {
+            match seq {
+                Sequence::Range(a, b)
+                | Sequence::Seq {
+                    from: a,
+                    to: b,
+                    by: None,
+                    ..
+                } => {
+                    replace(a)?;
+                    replace(b)?;
+                }
+                Sequence::Count(n) => replace(n)?,
+                Sequence::Seq {
+                    from,
+                    to,
+                    by: Some(step),
+                    ..
+                } if step.bindings() & mask == 0 => {
+                    replace(from)?;
+                    replace(to)?;
+                }
+                _ => return None,
+            }
+            forward(inner, defs, mask)
+        }
+        Stmt::Block(body) => body.iter_mut().try_for_each(|s| forward(s, defs, mask)),
+        Stmt::Set(id, at, x)
+            if mask & (1 << *id | x.bindings()) == 0
+                && at.iter().all(|v| v.bindings() & mask == 0) =>
+        {
+            Some(())
+        }
+        Stmt::If(test, yes, None) if test.bindings() & mask == 0 => forward(yes, defs, mask),
+        _ => None,
+    }
+}
+
+fn prepare(body: &mut [Stmt], outer: usize, effects: Effects) -> Option<usize> {
+    let n = body
+        .iter()
+        .take_while(|s| matches!(s, Stmt::Set(_, at, _) if at.is_empty()))
+        .count();
+    if n > 0 {
+        let (defs, loops) = body.split_at_mut(n);
+        let mut mask = 0;
+        for def in &*defs {
+            let Stmt::Set(id, _, rhs) = def else {
+                return None;
+            };
+            if *id == outer
+                || !matches!(rhs, Expr::Scalar(i) if *i == outer)
+                    && !(matches!(rhs, Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..))
+                        && effects.invariant(rhs))
+            {
+                return None;
+            }
+            mask |= 1 << *id;
+        }
+        for stmt in loops {
+            forward(stmt, defs, mask)?;
+        }
+    }
+    Some(n)
+}
+
+fn same_sequence(a: &Sequence, b: &Sequence) -> bool {
+    match (a, b) {
+        (Sequence::Count(x), Sequence::Count(y)) => same_index(x, y),
+        (Sequence::Range(a, b), Sequence::Range(c, d)) => same_index(a, c) && same_index(b, d),
+        (
+            Sequence::Seq {
+                from: a,
+                to: b,
+                by: x,
+                seq_int: p,
+                order: o,
+            },
+            Sequence::Seq {
+                from: c,
+                to: d,
+                by: y,
+                seq_int: q,
+                order: r,
+            },
+        ) => {
+            p == q
+                && o == r
+                && same_index(a, c)
+                && same_index(b, d)
+                && match (x, y) {
+                    (None, None) => true,
+                    (Some(u), Some(v)) => same_index(u, v),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+impl Emitter<'_, '_> {
+    fn prepared_nest<'a>(
+        &self,
+        outer: usize,
+        seq: &'a Sequence,
+        body: &'a [Stmt],
+        effects: Effects,
+    ) -> Option<Nest<'a>> {
+        let (product, init) = body.split_last()?;
+        let mut nest = self.product_nest(outer, seq, product)?;
+        if init.is_empty() {
+            return Some(nest);
+        }
+        let [Stmt::For(row, extent, fill)] = init else {
+            return None;
+        };
+        let Stmt::For(_, _, inner) = product else {
+            return None;
+        };
+        let inner = match single(inner) {
+            Stmt::If(_, yes, None) => &**yes,
+            inner => inner,
+        };
+        let Stmt::For(i, range, store) = statements(inner).last()? else {
+            return None;
+        };
+        let (Stmt::Set(dst, at, seed), Stmt::Set(target, cell, _)) = (single(fill), single(store))
+        else {
+            return None;
+        };
+        // Every initialised cell belongs to precisely one outer iteration.
+        // The packed span proof still excludes any overlapping factor.
+        if row != i
+            || !same_sequence(extent, range)
+            || dst != target
+            || !same_cell(at, cell)
+            || !matches!(at.as_slice(), [Expr::Scalar(a),Expr::Scalar(b)] if (*a,*b)==(*i,outer) || (*a,*b)==(outer,*i))
+            || nest.acc.is_some()
+        {
+            return None;
+        }
+        if let Some(value) = seed.double_literal() {
+            nest.product.seed = Some(value);
+        } else {
+            let (Expr::Element(id, pos), map) = Transform::read(seed, effects)? else {
+                return None;
+            };
+            if id != dst || !same_cell(at, pos) {
+                return None;
+            }
+            nest.transforms[2] = Some(map);
+        }
+        Some(nest)
+    }
+
+    pub(in crate::jit) fn guarded_products(
+        &mut self,
+        outer: usize,
+        seq: &Sequence,
+        body: &Stmt,
+        start: Value,
+        ordinary: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let effects = Effects::inspect(statements(body)).with_counter(outer);
+        if !effects.nested
+            || effects.transfer
+            || self.checked_path
+            || self.counts.is_some()
+            || self.prefer_indexed()
+            || !cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+        {
+            return ordinary(self);
+        }
+        let Some(mut paths) = paths(body, effects) else {
+            return ordinary(self);
+        };
+        let mut exits = None;
+        for path in &mut paths {
+            let Some(n) = prepare(&mut path.body, outer, effects) else {
+                continue;
+            };
+            if n == 0 && path.tests.is_empty() && path.body.len() == 1 {
+                continue;
+            }
+            let (defs, loops) = path.body.split_at(n);
+            if defs.iter().any(|stmt| {
+                let Stmt::Set(id, _, x) = stmt else {
+                    return true;
+                };
+                let kind = self.locals[*id].kind;
+                let value = if matches!(x, Expr::Scalar(i) if *i==outer) {
+                    INTEGER
+                } else {
+                    x.storage(&self.locals.iter().map(|l| l.kind).collect::<Vec<_>>())
+                        .unwrap_or(UNBOUND)
+                };
+                value == UNBOUND
+                    || (kind != UNBOUND && kind != value)
+                    || self.locals[*id].index.is_some()
+            }) {
+                continue;
+            }
+            let Some(nest) = self.prepared_nest(outer, seq, loops, effects) else {
+                continue;
+            };
+            let (fallback, done) =
+                *exits.get_or_insert_with(|| (self.b.create_block(), self.b.create_block()));
+            let next = self.b.create_block();
+            for &(test, positive) in &path.tests {
+                let test = self.condition(test)?;
+                let ok = if positive {
+                    test
+                } else {
+                    self.b.ins().icmp_imm_s(I::Equal, test, 0)
+                };
+                self.loop_test(ok, next);
+            }
+            self.emit_product(nest, start, fallback)?;
+            self.block(defs, None)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(next);
+            if path.tests.is_empty() {
+                break;
+            }
+        }
+        if let Some((fallback, done)) = exits {
+            self.b.ins().jump(fallback, &[]);
+            self.b.switch_to_block(fallback);
+            ordinary(self)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            Some(())
+        } else {
+            ordinary(self)
+        }
+    }
+}

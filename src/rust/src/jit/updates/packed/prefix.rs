@@ -283,6 +283,7 @@ impl Emitter<'_, '_> {
                 flags,
                 seed: None,
                 origins: None,
+                maps: [None; 3],
                 ops,
                 output: None,
             },

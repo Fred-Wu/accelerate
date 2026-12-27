@@ -3,9 +3,12 @@
 //! The generated loop retains the bounds, dependence and exit-state proofs.
 mod band;
 mod fold;
+mod guards;
 mod output;
 mod prefix;
 mod products;
+mod transform;
+use transform::Map;
 
 use band::Band;
 
@@ -49,6 +52,7 @@ pub(super) struct Product {
     flags: usize,
     seed: Option<f64>,
     origins: Option<[Value; 2]>,
+    maps: [Option<(usize, Value)>; 3],
     pub(super) ops: FoldOps,
     output: Option<[Value; 2]>,
 }
@@ -122,6 +126,7 @@ impl Update<'_> {
             flags,
             seed: None,
             origins: None,
+            maps: [None; 3],
             ops,
             output: None,
         })
@@ -272,9 +277,38 @@ impl Emitter<'_, '_> {
         let [dx, dy] = product
             .origins
             .unwrap_or_else(|| [self.b.ins().iconst(I64, 0); 2]);
+        let mut ops = 0;
+        let mut operands = [self.b.ins().iconst(I64, 0); 3];
+        for (i, map) in product.maps.iter().enumerate() {
+            if let Some((code, arg)) = *map {
+                ops |= code << (3 * i);
+                operands[i] = arg;
+            }
+        }
+        let tags = self.b.ins().iconst(I64, ops as i64);
         let args = [
-            self.run, dst, x, y, dx, dy, flags, rows.start, rows.end, cols.start, cols.end,
-            pass.start, pass.end, seed, diagonal, store, bindings, kernel,
+            self.run,
+            dst,
+            x,
+            y,
+            dx,
+            dy,
+            flags,
+            rows.start,
+            rows.end,
+            cols.start,
+            cols.end,
+            pass.start,
+            pass.end,
+            seed,
+            diagonal,
+            store,
+            bindings,
+            kernel,
+            tags,
+            operands[0],
+            operands[1],
+            operands[2],
         ];
         let mut sig = Signature::new(self.b.func.signature.call_conv);
         sig.params.extend(args.map(|_| AbiParam::new(I64)));
@@ -343,6 +377,7 @@ struct Output {
 #[derive(Clone, Copy)]
 struct Panel {
     tiles: u64,
+    maps: [Map; 3],
     source: Matrix,
     output: Option<Output>,
     kernel: Option<fold::Kernel>,
@@ -518,7 +553,11 @@ impl Panel {
         index: impl Fn(usize) -> usize,
     ) {
         let symmetric = self.flags & SYMMETRIC != 0;
-        let contiguous = self.x.row == 1 && !self.x.narrow && !symmetric && take == ROWS;
+        let contiguous = self.x.row == 1
+            && !self.x.narrow
+            && !symmetric
+            && take == ROWS
+            && !self.maps[0].active();
         for (p, row) in a.iter_mut().enumerate() {
             let pivot = index(p);
             if contiguous {
@@ -531,7 +570,7 @@ impl Panel {
                 *v = if symmetric && p % 2 == 1 {
                     self.y.get(pivot, i + r)
                 } else {
-                    self.x.get(i + r, pivot)
+                    self.maps[0].apply(self.x.get(i + r, pivot))
                 };
             }
         }
@@ -632,6 +671,7 @@ impl Panel {
             } else {
                 self.y.get(index(p), j)
             };
+            let value = self.maps[1].apply(value);
             if self.flags & SUB != 0 { -value } else { value }
         };
         let mut group = [0; COLS];
@@ -650,7 +690,10 @@ impl Panel {
             group[width] = j;
             width += 1;
             if width == COLS {
-                if self.flags & (SYMMETRIC | REVERSE | SUB) == 0 && !self.y.narrow {
+                if self.flags & (SYMMETRIC | REVERSE | SUB) == 0
+                    && !self.y.narrow
+                    && !self.maps[1].active()
+                {
                     // Resolve the column bases once outside the pass loop.
                     let columns = group.map(|j| self.y.at(passes.start, j));
                     // SAFETY: the checked span covers k entries in each column.
@@ -770,6 +813,11 @@ impl Panel {
                             sum[r.clone()].as_mut_ptr(),
                             r.len(),
                         );
+                    }
+                    if self.maps[2].active() {
+                        for value in &mut sum[r.clone()] {
+                            *value = self.maps[2].apply(*value);
+                        }
                     }
                 }
             }
@@ -949,6 +997,10 @@ unsafe extern "C" fn apply(
     store: Option<Store>,
     bindings: usize,
     kernel: Option<fold::Kernel>,
+    tags: usize,
+    left_arg: u64,
+    right_arg: u64,
+    init_arg: u64,
 ) -> usize {
     let matrix = |id, transpose| {
         let slot = unsafe { &*run.slots.add(id) };
@@ -994,6 +1046,11 @@ unsafe extern "C" fn apply(
         end,
     });
     let panel = Panel {
+        maps: [
+            Map::new(tags, left_arg),
+            Map::new(tags >> 3, right_arg),
+            Map::new(tags >> 6, init_arg),
+        ],
         kernel,
         source: target,
         output: None,
@@ -1019,6 +1076,7 @@ unsafe extern "C" fn apply(
     // scalar seed, before any asymmetric per-cell calculation.
     let gram =
         flags & (UPPER | LOWER | ASYMMETRIC | SYMMETRIC | VECTOR_X | VECTOR_Y | ONE_X | ONE_Y) == 0
+            && tags == 0
             && flags & RESET != 0
             && output.is_none()
             && x == y
@@ -1169,6 +1227,9 @@ unsafe extern "C" fn apply(
                                 let passes = window(p, limit);
                                 panel.seed = (p == start && flags & RESET != 0)
                                     .then_some(f64::from_bits(seed));
+                                if p != start {
+                                    panel.maps[2] = Map::default();
+                                }
                                 panel.source = if p == start { target } else { partial };
                                 panel.dst = if limit == end { target } else { partial };
                                 panel.output = if limit == end { output } else { None };

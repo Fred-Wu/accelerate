@@ -1,0 +1,72 @@
+# Run each installed build separately with R_LIBS and Rscript --vanilla.
+library(accelerate)
+options(accelerate.numeric.mode = "relaxed", accelerate.threads = 2L)
+
+update <- function(a, x, y, scale, beta, transpose, upper) {
+    for (j in seq_len(ncol(a))) {
+        last <- nrow(a)
+        if (upper) last <- j
+        if (beta == 0) {
+            for (i in seq_len(last)) a[i,j] <- 0
+        } else if (beta != 1) {
+            for (i in seq_len(last)) a[i,j] <- beta * a[i,j]
+        }
+        if (scale != 0) {
+            for (k in seq_len(ncol(x))) {
+                if (transpose) v <- scale * y[j,k] else v <- scale * y[k,j]
+                for (i in seq_len(last)) a[i,j] <- a[i,j] + v * x[i,k]
+            }
+        }
+    }
+    a
+}
+
+rank <- function(a, x, y, scale) {
+    for (j in seq_len(ncol(a)))
+        for (k in seq_len(ncol(x)))
+            if (x[j,k] != 0 || y[j,k] != 0) {
+                u <- y[j,k] / scale
+                v <- x[j,k] / scale
+                for (i in seq_len(j)) a[i,j] <- a[i,j] + x[i,k] * u + y[i,k] * v
+            }
+    a
+}
+
+measure <- function(label, f, args, expected) {
+    g <- accelerate(f)
+    stats <- function() Reduce("+", accelerate:::loop_stats(g))
+    start <- as.numeric(Sys.time())
+    value <- do.call(g, args)
+    first <- 1000 * (as.numeric(Sys.time()) - start)
+    stopifnot(isTRUE(all.equal(value, expected, tolerance = 1e-10)))
+    before <- stats()
+    times <- replicate(15L, {
+        start <- as.numeric(Sys.time())
+        do.call(g, args)
+        1000 * (as.numeric(Sys.time()) - start)
+    })
+    delta <- (stats() - before) / length(times)
+    stopifnot(delta["kernels"] == 0, delta["retries"] == 0, delta["runs"] > 0)
+    data.frame(label, first_ms = first, median_ms = median(times),
+               panels = delta[["packed_panels"]], workers = delta[["workers"]])
+}
+
+set.seed(43)
+n <- 512L
+a <- matrix(runif(n*n), n)
+cases <- list()
+for (k in c(64L, 512L)) {
+    x <- matrix(runif(n*k), n)
+    y <- matrix(runif(n*k), k)
+    for (tr in c(FALSE, TRUE)) for (upper in c(FALSE, TRUE)) {
+        z <- -0.5 * a + x %*% (1.25 * y)
+        if (upper) z[lower.tri(z)] <- a[lower.tri(a)]
+        cases[[length(cases)+1L]] <- measure(paste("update", k, tr, upper), update,
+            list(a, x, if (tr) t(y) else y, 1.25, -0.5, tr, upper), z)
+    }
+    b <- t(y)
+    z <- a + tcrossprod(x, b/1.25) + tcrossprod(b, x/1.25)
+    z[lower.tri(z)] <- a[lower.tri(a)]
+    cases[[length(cases)+1L]] <- measure(paste("rank", k), rank, list(a,x,b,1.25), z)
+}
+print(do.call(rbind, cases), row.names = FALSE)

@@ -410,16 +410,18 @@ impl Contraction {
         at: &[Expr],
         [row, column, reduce]: [usize; 3],
         [i, j]: [i64; 2],
-        saved: Option<(usize, &Expr)>,
+        saved: &[(usize, &Expr)],
     ) -> Option<Self> {
-        let mut used = false;
+        let mut used = 0u64;
         let mut layout = |op: Op, a: &Expr, b: Option<&Expr>| {
-            let [a, b] = [Some(a), b].map(|x| match (x, saved) {
-                (Some(Expr::Scalar(id)), Some((s, value))) if *id == s => {
-                    used = true;
-                    Some(value)
+            let [a, b] = [Some(a), b].map(|x| {
+                if let Some(Expr::Scalar(id)) = x
+                    && let Some((_, value)) = saved.iter().find(|(s, _)| s == id)
+                {
+                    used |= 1 << id;
+                    return Some(*value);
                 }
-                _ => x,
+                x
             });
             let ordered = |x, y| {
                 let (x, dx, k) = Factor::read(x, row, reduce, i, true)?;
@@ -475,7 +477,7 @@ impl Contraction {
                 return None;
             }
         }
-        if saved.is_some() && !used {
+        if saved.iter().any(|(id, _)| used & (1 << id) == 0) {
             return None;
         }
         Some(Self {

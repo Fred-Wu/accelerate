@@ -103,7 +103,11 @@ impl Emitter<'_, '_> {
                         })
                     })
                 } else {
-                    self.bounded_loop(id, block, bound, limits, emit)
+                    // A bound in a different arm can use the transposed
+                    // layout. Select the arm before the general span scan.
+                    self.guarded_products(id, sequence, body, start, |this| {
+                        this.bounded_loop(id, block, bound, limits, emit)
+                    })
                 }
             }
             // Fractional values can be paired as data. Only address

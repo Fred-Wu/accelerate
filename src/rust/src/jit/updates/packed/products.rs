@@ -1,5 +1,6 @@
 //! A product written as a sum per cell or as repeated updates. In a
 //! triangle only one of the two output bounds depends on another counter.
+use super::transform::Transform;
 use super::{
     Emitter, Expr, I, I64, InstBuilder, LOWER, MIRROR, ONE_X, ONE_Y, Passes, Product, SYMMETRIC,
     Stmt, TRANSPOSE_X, TRANSPOSE_Y, UPPER, VECTOR_X, VECTOR_Y, Value,
@@ -8,15 +9,17 @@ use crate::ir::{Effects, Factor, Sequence, shifted, statements};
 use crate::jit::{DOUBLE, UNBOUND};
 
 pub(in crate::jit) struct Nest<'a> {
-    product: Product,
+    pub(super) product: Product,
+    pub(super) transforms: [Option<Transform<'a>>; 3],
     // Logical output row, output column, reduction index.
     axes: [(usize, Option<&'a Expr>, &'a Expr); 3],
     order: [usize; 3],
     offsets: [i64; 3],
     shifts: [[i64; 2]; 2],
     integer_singleton: bool,
-    acc: Option<usize>,
+    pub(super) acc: Option<usize>,
     prefix: &'a [Stmt],
+    pub(super) active: Option<&'a Expr>,
     output: Option<crate::ir::Output<'a>>,
 }
 
@@ -37,7 +40,10 @@ impl Emitter<'_, '_> {
         let [Stmt::For(mid, middle, body)] = statements(body) else {
             return None;
         };
-        let region = statements(body);
+        let (active, region) = match statements(body) {
+            [Stmt::If(test, yes, None)] => (Some(test), statements(yes)),
+            body => (None, body),
+        };
         let (last, end, expr, dst, at, init, mirror, prefix, output) = if let Some(r) =
             crate::ir::Reduction::read(region, || self.locals.iter().map(|l| l.kind).collect())
         {
@@ -91,22 +97,63 @@ impl Emitter<'_, '_> {
         }
         // A saved factor can depend only on the two outer counters. Its
         // final assignment can be replayed after proving disjointness.
-        let saved = match prefix {
-            [] => None,
-            [Stmt::Set(t, target, value @ Expr::Element(id, at))]
-                if target.is_empty()
-                    && ![i, j, k, dst, *id].contains(t)
-                    && self.locals[*t].index.is_none()
-                    && (self.locals[*t].kind == UNBOUND
-                        || self.locals[*t].kind == self.locals[*id].kind)
-                    && at.iter().all(|index| {
-                        shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
-                    }) =>
+        let mut transforms = [None; 3];
+        let writes = Effects::inspect(region)
+            .with_counter(outer)
+            .with_counter(*mid);
+        if let Some(test) = active
+            && (*mid != k
+                || !writes
+                    .without_counter(outer)
+                    .without_counter(k)
+                    .invariant(test))
+        {
+            return None;
+        }
+        if prefix.len() > 2 {
+            return None;
+        }
+        let mut saved = Vec::new();
+        for stmt in prefix {
+            let Stmt::Set(t, target, rhs) = stmt else {
+                return None;
+            };
+            let (value, kind) = if let Expr::Element(id, ..) = rhs {
+                (rhs, self.locals[*id].kind)
+            } else {
+                let (cell, map) = Transform::read(rhs, writes)?;
+                let Expr::Element(_, at) = cell else {
+                    return None;
+                };
+                let axis = [i, j].iter().position(|&axis| {
+                    at.iter()
+                        .any(|x| shifted(x).is_some_and(|(s, _)| s == axis))
+                })?;
+                let types: Vec<_> = self.locals.iter().map(|l| l.kind).collect();
+                if rhs.storage(&types)? != DOUBLE
+                    || transforms[axis].is_some_and(|old: Transform| !old.same(map))
+                {
+                    return None;
+                }
+                transforms[axis] = Some(map);
+                (cell, DOUBLE)
+            };
+            let Expr::Element(id, at) = value else {
+                return None;
+            };
+            if !target.is_empty()
+                || [i, j, k, dst, *id].contains(t)
+                || self.locals[*t].index.is_some()
+                || saved.iter().any(|(s, _)| s == t)
+                || (self.locals[*t].kind != UNBOUND && self.locals[*t].kind != kind)
+                || !at.iter().all(|index| {
+                    shifted(index).is_some_and(|(axis, _)| [outer, *mid].contains(&axis))
+                })
             {
-                Some((*t, value))
+                return None;
             }
-            _ => return None,
-        };
+            saved.push((*t, value));
+        }
         // A dot product may start with the old destination cell. The
         // tile then loads that cell once just like a repeated update.
         let seed = match init {
@@ -125,7 +172,7 @@ impl Emitter<'_, '_> {
             target,
             [i, j, k],
             [row_offset, col_offset],
-            saved,
+            &saved,
         )?;
         let offsets = contraction.offsets;
         let factor = |input, transpose, vector, unit| match input {
@@ -139,7 +186,21 @@ impl Emitter<'_, '_> {
         // Division promotes both operands. Other integer terms need
         // their overflow check before they reach the double accumulator.
         let ops = contraction.ops;
-        if ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE {
+        if contraction.symmetric && transforms.iter().any(Option::is_some) {
+            // Both alternating coefficients must undergo the same operation.
+            if prefix.len() != 2
+                || transforms[0].is_some()
+                || x == y
+                || prefix
+                    .iter()
+                    .any(|s| !matches!(s, Stmt::Set(_, _, Expr::Binary(..))))
+            {
+                return None;
+            }
+        }
+        if transforms.iter().all(Option::is_none)
+            && ops.term.op.result(self.locals[x].kind, self.locals[y].kind) != DOUBLE
+        {
             return None;
         }
         let mut flags = 0;
@@ -199,9 +260,6 @@ impl Emitter<'_, '_> {
         let axes = [(i, row.0, row.1), (j, col.0, col.1), (k, pass.0, pass.1)];
         // Only stable endpoints can move out of a tile. A moving
         // triangular edge has already been replaced by its envelope.
-        let writes = Effects::inspect(region)
-            .with_counter(outer)
-            .with_counter(*mid);
         if axes
             .iter()
             .flat_map(|&(_, from, to)| from.into_iter().chain([to]))
@@ -217,15 +275,18 @@ impl Emitter<'_, '_> {
                 flags: flags | tx | ty,
                 seed,
                 origins: None,
+                maps: [None; 3],
                 output: None,
                 ops,
             },
+            transforms,
             axes,
             offsets,
             shifts: contraction.shifts,
             integer_singleton,
             order: crate::ir::cost::product_order(loops.map(|(id, _)| id), i, j),
             acc,
+            active,
             output,
             prefix,
         })
@@ -237,18 +298,30 @@ impl Emitter<'_, '_> {
         start: Value,
         fallback: impl FnOnce(&mut Self) -> Option<()>,
     ) -> Option<()> {
+        let ordinary = self.b.create_block();
+        self.emit_product(nest, start, ordinary)?;
+        self.update_fallback(ordinary, fallback)
+    }
+
+    pub(super) fn emit_product(
+        &mut self,
+        nest: Nest,
+        start: Value,
+        ordinary: crate::jit::Block,
+    ) -> Option<()> {
         let Nest {
             mut product,
+            transforms,
             axes,
             offsets,
             shifts,
             integer_singleton,
             order,
             acc,
+            active,
             output,
             prefix,
         } = nest;
-        let ordinary = self.b.create_block();
         let fresh = self.b.ins().icmp_imm_s(I::Equal, start, 0);
         self.loop_test(fresh, ordinary);
         let zero = self.b.ins().iconst(I64, 0);
@@ -380,6 +453,35 @@ impl Emitter<'_, '_> {
             }
         }
         product.origins = Some(origins);
+        if let Some(test) = active {
+            // The original guard may skip a read or preserve a previous
+            // temporary. Prove every pass active before the first store.
+            let axis = order[0];
+            let a = axes[axis].0;
+            let b = axes[2].0;
+            let bail = std::mem::replace(&mut self.bail, ordinary);
+            self.for_range(starts[axis], ends[axis], 1, |this, pos| {
+                let one_based = this.b.ins().iadd_imm_s(pos, 1 - offsets[axis]);
+                this.locals[a].index = Some(crate::jit::LoopIndex {
+                    one_based,
+                    bound: None,
+                });
+                this.for_range(begin, end, 1, |this, p| {
+                    let one_based = this.b.ins().iadd_imm_s(p, 1 - offsets[2]);
+                    this.locals[b].index = Some(crate::jit::LoopIndex {
+                        one_based,
+                        bound: None,
+                    });
+                    let flag = this.condition(test)?;
+                    this.loop_test(flag, ordinary);
+                    this.locals[b].index = None;
+                    Some(())
+                })?;
+                this.locals[a].index = None;
+                Some(())
+            })?;
+            self.bail = bail;
+        }
         let mut saved = Vec::new();
         if let Some(output) = output {
             product.output = Some(self.compile_output(
@@ -389,6 +491,11 @@ impl Emitter<'_, '_> {
                 offsets,
                 &mut saved,
             )?);
+        }
+        for (axis, id) in [product.x, product.y, product.dst].into_iter().enumerate() {
+            if let Some(map) = transforms[axis] {
+                product.maps[axis] = Some(map.emit(self, id)?);
+            }
         }
         self.packed_update(product, top..bottom, left..right, passes, false, None)?;
         self.write(product.dst);
@@ -427,6 +534,6 @@ impl Emitter<'_, '_> {
             work = self.b.ins().iadd(work, work);
         }
         self.add_count(self.simd_elements, work);
-        self.update_fallback(ordinary, fallback)
+        Some(())
     }
 }

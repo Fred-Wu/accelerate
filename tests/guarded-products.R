@@ -1,0 +1,123 @@
+library(accelerate)
+local({
+    old <- options(accelerate.numeric.mode = "strict", accelerate.threads = 2L)
+    on.exit(options(old))
+    paired <- R.version$arch %in% c("aarch64", "arm64", "x86_64")
+    stats <- function(g) Reduce("+", accelerate:::loop_stats(g))
+    check <- function(f, g, ..., pack = TRUE) {
+        args <- list(...)
+        expected <- do.call(f, args)
+        before <- stats(g)
+        result <- do.call(g, args)
+        d <- stats(g) - before
+        if (getOption("accelerate.numeric.mode") == "strict") {
+            stopifnot(identical(result, expected, num.eq = FALSE, single.NA = FALSE))
+        } else stopifnot(isTRUE(all.equal(result, expected, tolerance = 1e-11)))
+        stopifnot(d["runs"] >= 1, d["retries"] == 0, (d["packed_panels"] > 0) == (pack && paired))
+        invisible(d)
+    }
+    # Select operands before checking spans. The unused layout would
+    # require more columns than the narrow coefficient matrix contains.
+    update <- function(a, x, y, scale, beta, flip, side) {
+        m <- nrow(a)
+        v <- 33
+        for (j in seq_len(ncol(a))) {
+            lo <- 1L
+            hi <- m
+            if (side < 0L) lo <- j
+            if (side > 0L) hi <- j
+            if (beta == 0) {
+                for (i in lo:hi) a[i, j] <- 0
+            } else if (beta != 1) {
+                for (i in lo:hi) a[i, j] <- beta * a[i, j]
+            }
+            if (scale != 0) {
+                for (k in seq_len(ncol(x))) {
+                    if (flip) v <- y[j, k] / scale else v <- y[k, j] / scale
+                    for (i in lo:hi) a[i, j] <- a[i, j] - v * x[i, k]
+                }
+            }
+        }
+        list(a, i, j, lo, hi, v)
+    }
+    g <- accelerate(update)
+    n <- 53L
+    a <- matrix(cos(seq_len(n*n)), n)
+    x <- matrix(seq_len(n*19L) %% 9L, n)
+    y <- matrix(sin(seq_len(n*19L)), 19L)
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        for (side in -1:1) for (flip in c(FALSE, TRUE)) for (beta in c(0, 1, -0.5)) {
+            check(update, g, a, x, if (flip) t(y) else y, 2.3, beta, flip, side)
+        }
+        check(update, g, a, x, matrix(NA_real_, 2, 1), 0, 0, FALSE, 0L, pack = FALSE)
+        check(update, g, a, x[, 0], y, 2, 0, FALSE, 0L, pack = FALSE)
+        check(update, g, a, x, y, 2, -0.5, FALSE, 0L)
+    }
+    options(accelerate.numeric.mode = "strict")
+    # Reusing a cached shape must preserve the temporary, unselected
+    # cells and initialization exactly once across depth panels.
+    deep <- matrix(TRUE, 17L, 521L)
+    check(update, g, a[1:17, ], deep, matrix(2, 521L, n), 2, -2, FALSE, 0L)
+    bad <- y
+    bad[16, n] <- NA_real_
+    before <- stats(g)
+    stopifnot(identical(g(a,x,bad,2,0,FALSE,0L),update(a,x,bad,2,0,FALSE,0L)),
+              stats(g)["retries"] == before["retries"] + 1)
+    check(update, g, a, x, y, 2, -1, FALSE, 0L)
+
+    # Branch-selected dot product with a scalar result stored after the fold.
+    dot <- function(a, x, y, flip, beta) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(nrow(a))) {
+                s <- 0
+                if (flip) {
+                    for (k in seq_len(nrow(x))) s <- s + x[k, i] * y[j, k]
+                } else {
+                    for (k in seq_len(nrow(x))) s <- s + x[k, i] * y[k, j]
+                }
+                if (beta == 0) a[i, j] <- 2 * s
+                else a[i, j] <- 2 * s + beta * a[i, j]
+            }
+        }
+        list(a, s, k, i, j)
+    }
+    g <- accelerate(dot)
+    for (flip in c(FALSE, TRUE)) for (beta in c(0, 2))
+        check(dot, g, a, t(x), if (flip) t(y) else y, flip, beta)
+
+    # A skipped pass may preserve the previous temporary. The guard must
+    # run before any initialisation, and observes changing values on reuse.
+    rank <- function(a, x, y, alpha) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(j)) a[i,j] <- 2 * a[i,j]
+            for (k in seq_len(ncol(x))) {
+                if (x[j,k] != 0 || y[j,k] != 0) {
+                    u <- alpha * y[j,k]
+                    v <- alpha * x[j,k]
+                    for (i in seq_len(j)) a[i,j] <- a[i,j] + x[i,k] * u + y[i,k] * v
+                }
+            }
+        }
+        list(a, u, v, i, j, k)
+    }
+    g <- accelerate(rank)
+    check(rank,g,a,x,t(y),1.25)
+    x0 <- x
+    y0 <- t(y)
+    x0[n,19] <- y0[n,19] <- 0
+    check(rank,g,a,x0,y0,1.25,pack=FALSE)
+    check(rank,g,a,x,t(y),-0.25)
+    # A moving guard and a different initialisation range retain R order.
+    dependent <- function(a, x, y) {
+        for (j in seq_len(ncol(a))) {
+            for (i in seq_len(j)) a[i,j] <- 0
+            for (k in seq_len(ncol(x))) {
+                if (a[k,j] != 0)
+                    for (i in seq_len(nrow(a))) a[i,j] <- a[i,j] + x[i,k] * y[k,j]
+            }
+        }
+        a
+    }
+    check(dependent,accelerate(dependent),a,x,y,pack=FALSE)
+})
