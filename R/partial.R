@@ -87,7 +87,7 @@ partial_expression <- function(expr, registry) {
         inputs <- lapply(region$inputs, partial_expression, registry = registry)
         operators <- region$operators
         leading <- region$leading
-        fallback <- list(expr = region$retry)
+        fallback <- list(expr = region$retry, original = expr)
         inner <- as.call(c(list(dispatch_operands, region$ptr, fallback), inputs))
     } else {
         inner <- expr
@@ -116,7 +116,7 @@ operand_checks <- function(expr, operators) {
         if (!is.call(x)) {
             if (!identical(x, quote(expr = )) && (is.object(x) || isS4(x) ||
                 !typeof(x) %in% c("integer", "double", "logical", "character")))
-                inputs[[length(inputs) + 1L]] <<- x
+                inputs[length(inputs) + 1L] <<- list(x)
             return()
         }
         head <- x[[1L]]
@@ -145,7 +145,7 @@ operand_checks <- function(expr, operators) {
             solve = c("solve", "as.matrix"),
             rev = "rev", t = "t")
         for (method in generics) {
-            classes <- c("matrix", "array", "integer", "double", "numeric", "logical", "character")
+            classes <- c("matrix", "array", "integer", "double", "numeric", "logical", "character", "NULL")
             methods[[method]] <<- paste(method, classes, sep = ".")
             operators <<- c(operators, methods[[method]])
             if (method != "median") operators <<- c(operators, paste0(method, ".default"))
@@ -285,8 +285,29 @@ dispatch_operands <- function(ptr, fallback, ...) {
         # R's method dispatcher needs the original expression as well as
         # its value. Reuse the forced arguments in the caller's frame.
         retry <- retry_operands(fallback$expr, get("...", inherits = FALSE))
-        return(do.call(base::`{`, list(retry), envir = frame))
+        # A primitive reports its evaluated call on failure. Replace
+        # that call before R prints the contents of a forced argument.
+        report <- function(condition) {
+            original <- retry_source(conditionCall(condition), retry, fallback$original)
+            if (is.null(original)) return()
+            condition$call <- original
+            if (inherits(condition, "error")) stop(condition)
+            warning(condition)
+            invokeRestart("muffleWarning")
+        }
+        return(withCallingHandlers(do.call(base::`{`, list(retry), envir = frame),
+                                   simpleWarning = report, simpleError = report))
     }
     if (inherits(result, "condition")) signal_failure(result)
     result
+}
+
+retry_source <- function(call, retry, original) {
+    if (!is.call(retry) || !is.primitive(retry[[1L]])) return(NULL)
+    if (identical(call, retry)) return(original)
+    for (i in seq_along(retry)[-1L]) {
+        source <- retry_source(call, retry[[i]], original[[i]])
+        if (!is.null(source)) return(source)
+    }
+    NULL
 }

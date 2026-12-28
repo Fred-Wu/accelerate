@@ -213,6 +213,18 @@ local({
         mean(x) + sum(x * 2)
     }
     stopifnot(identical(accelerate(generic)(2), generic(2)))
+    rm(mean.numeric)
+    mean.NULL <- function(x, ...) value
+    empty <- function(x) {
+        offset <- 1
+        mean(NULL) + x
+    }
+    stopifnot(identical(accelerate(empty)(2), empty(2)))
+    constructed <- function(x) {
+        offset <- 1
+        mean(x) + 2
+    }
+    stopifnot(identical(accelerate(constructed)(c()), constructed(c())))
 })
 
 # An arbitrary R call can produce a classed result after another call
@@ -301,6 +313,26 @@ local({
     f <- function(x) sum(sqrt(x)) + y
     g <- accelerate(f)
     stopifnot(identical(run(f), run(g)))
+})
+
+# Diagnostics from a retried primitive must contain its original call,
+# including when it is nested inside a longer arithmetic expression.
+local({
+    observe <- function(expr) {
+        messages <- list()
+        value <- tryCatch(withCallingHandlers(expr, warning = function(w) {
+            messages[[length(messages) + 1L]] <<- w
+            invokeRestart("muffleWarning")
+        }), error = identity)
+        list(value, messages)
+    }
+    for (f in list(function(x) sqrt(rev(x)), function(x) (sqrt(rev(x)) + 2) * 3)) {
+        g <- accelerate(f)
+        x <- c(-9876.5, 123, 457)
+        stopifnot(identical(observe(g(x)), observe(f(x))),
+                  identical(observe(g("private")), observe(f("private"))),
+                  plans(g)[[1L]]["retries"] > 0)
+    }
 })
 
 # Operator lookup precedes argument evaluation. A later mask cannot
