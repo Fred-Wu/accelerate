@@ -223,6 +223,41 @@ stopifnot(identical(select_fast(numeric(), stop("unused")), list(numeric(), NULL
           identical(select_fast(numeric(1000), stop("unused")), list(numeric(1000), 1000L)),
           identical(select_fast(1:5, identity), selected(1:5, identity)))
 
+# A scan must keep the caller's bindings intact on every control path.
+local({
+    inspect <- function(x) {
+        for (i in seq_along(x)) if (x[i] > 0) return(ls(all.names = TRUE))
+        NULL
+    }
+    fast <- accelerate(inspect)
+    for (at in c(1L, 2L, 600L, 1000L)) {
+        values <- numeric(1000)
+        values[at] <- 1
+        stopifnot(identical(fast(values), inspect(values)))
+    }
+    stopifnot(accelerate:::loop_stats(fast)[[1L]]["runs"] > 0)
+    observe <- function() sys.frame(-1L)$i
+    first <- function(x) {
+        for (i in seq_along(x)) if (x[i] > 0) return(observe())
+    }
+    found <- accelerate(first)
+    stopifnot(identical(found(1), first(1)), identical(found(x), first(x)))
+    capture <- function(x, fun) {
+        for (i in seq_along(x)) if (x[i] > 0) {
+            on.exit(fun())
+            break
+        }
+        ls(all.names = TRUE)
+    }
+    seen <- NULL
+    record <- function() seen <<- ls(parent.frame(), all.names = TRUE)
+    expected <- capture(x, record)
+    expected_exit <- seen
+    seen <- NULL
+    stopifnot(identical(accelerate(capture)(x, record), expected),
+              identical(seen, expected_exit))
+})
+
 # A later bad condition must not run an earlier callback a second time.
 x[1500L] <- NA_real_
 events <- integer()

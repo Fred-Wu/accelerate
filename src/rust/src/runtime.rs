@@ -1,6 +1,6 @@
 mod arguments;
 mod buffers;
-pub use arguments::function_promise;
+pub use arguments::{function_promise, plain_operand};
 pub use buffers::FunctionCall;
 
 use super::{

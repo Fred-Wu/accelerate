@@ -106,8 +106,15 @@ impl Emitter<'_, '_> {
                 }
                 Kind::Flag => {
                     signature.params.push(AbiParam::new(I32));
-                    let boolean = self.truth(value);
-                    params.push(self.b.ins().uextend(I32, boolean));
+                    // stats converts distribution options with asInteger().
+                    // Truncate fractions and leave coercion warnings to R.
+                    if arg_kind == DOUBLE {
+                        let limit = self.b.ins().f64const(-(i32::MIN as f64));
+                        let magnitude = self.b.ins().fabs(value);
+                        let valid = self.b.ins().fcmp(F::LessThan, magnitude, limit);
+                        self.guard(valid);
+                    }
+                    params.push(self.b.ins().fcvt_to_sint_sat(I32, value));
                 }
             }
         }

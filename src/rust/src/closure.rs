@@ -20,6 +20,100 @@ unsafe extern "C" {
     fn R_ClosureExpr(fun: SEXP) -> SEXP;
 }
 
+// Helpers that produce a literal or pass through an input can participate
+// in an eager arithmetic region. The helper itself still runs in R.
+pub fn plain_result(fun: &Function, call: &Language, frame: &Environment) -> Option<bool> {
+    if fun.is_object() {
+        return None;
+    }
+    let formals = fun.formals()?;
+    if formals.len() + 1 != call.len()
+        || formals.names().any(|name| name == "...")
+        || call
+            .iter()
+            .skip(1)
+            .any(|(name, arg)| !name.is_empty() || arg.is_missing_arg())
+    {
+        return None;
+    }
+    let mut result = unsafe { Robj::from_sexp(R_ClosureExpr(fun.get())) };
+    if let Some(block) = result.as_language() {
+        let env = fun.environment()?;
+        let mut statements = block.values();
+        let brace = statements.next()?.as_symbol()?;
+        if brace.as_str() != "{" || !runtime::unmasked(&[brace], &env) {
+            return None;
+        }
+        let mut tail = statements.next()?;
+        for next in statements {
+            plain_write(&tail.as_language()?, &env, &formals, frame)?;
+            tail = next;
+        }
+        result = tail;
+    }
+    if let Some(param) = result.as_symbol() {
+        return Some(formals.names().any(|name| name == param.as_str()));
+    }
+    Some(runtime::literal(&result).is_some())
+}
+
+// A helper can replace a later operand after we inspected it. Allow only
+// writes of plain data, with no further calls hidden in the target or value.
+fn plain_write(
+    call: &Language,
+    env: &Environment,
+    formals: &Pairlist,
+    frame: &Environment,
+) -> Option<()> {
+    let mut parts = call.iter();
+    let op = parts.next()?.1.as_symbol()?;
+    let (key, target) = parts.next()?;
+    let (tag, rhs) = parts.next()?;
+    if !key.is_empty() || !tag.is_empty() || !runtime::unmasked(std::slice::from_ref(&op), env) {
+        return None;
+    }
+    // Writing to an active binding can execute arbitrary R code.
+    match op.as_str() {
+        "<<-" if target.is_symbol() && runtime::plain_operand(&target, env) => (),
+        "assign" if target.is_string() && !target.is_altrep() => {
+            let key = target.as_str()?;
+            if key.is_empty() || !runtime::simple_read(&Symbol::from_string(key), frame) {
+                return None;
+            }
+            let (name, dest) = parts.next()?;
+            let dest = dest.as_language()?;
+            let parent = dest.values().next()?.as_symbol()?;
+            if name != "envir"
+                || dest.len() != 1
+                || parent.as_str() != "parent.frame"
+                || !runtime::unmasked(&[parent], env)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    if runtime::literal(&rhs).is_some() {
+        return Some(());
+    }
+    let mut args = rhs.as_language()?.values();
+    let op = args.next()?.as_symbol()?;
+    if !matches!(op.as_str(), "c" | "+" | "-" | ":") || !runtime::unmasked(&[op], env) {
+        return None;
+    }
+    args.all(|arg| {
+        runtime::literal(&arg).is_some()
+            || (arg.is_string() && !arg.is_object() && !arg.is_s4() && !arg.is_altrep())
+            || arg.as_symbol().is_some_and(|sym| {
+                formals.names().any(|s| s == sym.as_str()) || runtime::plain_operand(&arg, env)
+            })
+    })
+    .then_some(())
+}
+
 pub struct Site {
     pub id: usize,
     pub allow_r: bool,

@@ -1,14 +1,14 @@
 # accelerate
 
-**accelerate** is an experimental [R](https://www.r-project.org/) package. It tests whether today's AI coding tools can help us build a just-in-time compiler to speed up element-wise calculations and numerical loops in R.
+**accelerate** is an experimental R package. It tests whether today's AI coding tools can help us build a just-in-time compiler to speed up element-wise calculations and numerical loops in R.
 
 In R, calling a function separately for each element is often slower than making one vectorised call for the whole vector. Some calculations are hard to vectorise, especially when each step depends on the previous result.
 
-**accelerate** can speed up custom calculations on individual elements of vectors and matrices. You can write them as vectorised R expressions or as explicit loops like those you might write in C++ or [Rust](https://rust-lang.org/). The compiler supports element-wise multiplication (`x * y`).
+**accelerate** can speed up custom calculations on individual elements of vectors and matrices. You can write them as vectorised R expressions or as explicit loops like those you might write in C++ or Rust. The compiler supports element-wise multiplication (`x * y`).
 
-The package's [Rust](https://rust-lang.org/) compiler uses [Cranelift](https://cranelift.dev/) to turn supported R code into machine code at runtime. The compiler supports `for`, `while` and `repeat` loops and scalar R functions. Later calls can reuse the compiled code. Compiled loops automatically delegate common math and statistics calls to [Rcpp](https://www.rcpp.org/).
+The package's Rust compiler uses [Cranelift](https://cranelift.dev/) to turn supported R code into machine code at runtime. The compiler supports `for`, `while` and `repeat` loops and scalar R functions. Later calls can reuse the compiled code. Compiled loops automatically delegate common math and statistics calls to Rcpp.
 
-R handles operations that **accelerate** does not compile, such as matrix multiplication (`x %*% y`). If a function spends most of its time on these operations, `accelerate()` may provide little or no speedup. Therefore, for standard statistical computing on vectors and matrices, R users are still expected to use R's built-in functions and highly optimised CRAN packages such as [matrixStats](https://cran.r-project.org/package=matrixStats) for row and column summaries and [Matrix](https://cran.r-project.org/package=Matrix) for sparse matrix operations.
+R handles operations that **accelerate** does not compile, such as matrix multiplication (`x %*% y`). If a function spends most of its time on these operations, `accelerate()` may provide little or no speedup. Therefore, for standard statistical computing on vectors and matrices, R users are still expected to use R's built-in functions and highly optimised CRAN packages such as matrixStats for row and column summaries and Matrix for sparse matrix operations.
 
 ## Installation
 
@@ -18,7 +18,7 @@ R handles operations that **accelerate** does not compile, such as matrix multip
 | ----------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [R](https://cloud.r-project.org/)                                              | $\geq$ 4.6.0, 64-bit | **accelerate** uses the [binding API](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Working-with-variable-bindings) introduced in R 4.6.0 to inspect function arguments without evaluating them prematurely. The `compiler` package ships with R. |
 | R package [`Rcpp`](https://cran.r-project.org/package=Rcpp)                  | $\geq$ 1.1.1-1.1     | Headers for the source build and the Rcpp example below                                                                                                                                                                                                                 |
-| [Cargo and rustc](https://www.rust-lang.org/tools/install)                     | Both $\geq$ 1.97     | Building from source                                                                                                                                                                                                                                                    |
+| [Cargo and rustc](https://rust-lang.org/tools/install/)                     | Both $\geq$ 1.97     | Building from source                                                                                                                                                                                                                                                    |
 | [R build tools](https://cran.r-project.org/doc/manuals/r-release/R-admin.html) | C++17 support          | Compiling and linking the package and the Rcpp example                                                                                                                                                                                                                  |
 
 The package bundles its Rust dependencies.
@@ -293,11 +293,11 @@ Use plain logical, integer or double inputs. Preallocate output vectors and matr
 
 The compiler recognizes `length()`, `nrow()` and `ncol()` for dimensions.
 
-Write calls such as `sqrt(x[i])` and [`stats::pnorm(x[i])`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/Normal.html) as usual. For `sqrt()` and `exp()`, the compiled loop calls the scalar routines behind [Rcpp Sugar](https://www.rcpp.org/pdf/Rcpp-sugar.pdf). For `dnorm()` and `pnorm()`, it calls [Rcpp](https://www.rcpp.org/)'s interfaces to R's math library ([Rmath](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines)). These functions require no registration. See `?accelerate` for the full list of supported calls.
+Write calls such as `sqrt(x[i])` and `stats::pnorm(x[i])` as usual. For `sqrt()` and `exp()`, the compiled loop calls the scalar routines behind [Rcpp Sugar](https://www.rcpp.org/pdf/Rcpp-sugar.pdf). For `dnorm()` and `pnorm()`, it calls Rcpp's interfaces to R's math library ([Rmath](https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Numerical-analysis-subroutines)). These functions require no registration. See `?accelerate` for the full list of supported calls.
 
 The original loop can run in R when inputs have classes or names, values are missing, assignments change storage type, or a sequence requires R's rounding rules. R also handles direct iteration over a vector that the loop modifies.
 
-Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the [Rust](https://rust-lang.org/) equivalent.
+Use `accelerate::scalar()` for deterministic functions that take one or more `double` arguments and return a single `double`. These functions must have no side effects, call no R APIs and never throw exceptions. See `?native_register` for details and the Rust equivalent.
 
 See [release notes](https://github.com/Fred-Wu/accelerate/blob/main/NEWS.md) for the version history and [implementation details](https://github.com/Fred-Wu/accelerate/blob/main/IMPLEMENTATION.md) for the compiler design.
 

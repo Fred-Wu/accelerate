@@ -31,6 +31,22 @@ verify("Rcpp", packageVersion("Rcpp"), rcpp_min)
 verify("rustc", strsplit(rust[1], " ")[[1]][2], rust_min)
 verify("cargo", strsplit(cargo[1], " ")[[1]][2], rust_min)
 
+# Exercise the installation checks independently of the runner's toolchain.
+check_versions <- function(cargo, rustc) {
+    previous <- Sys.getenv("PATH")
+    on.exit(Sys.setenv(PATH = previous))
+    versions <- c(cargo = cargo, rustc = rustc)
+    system2 <- function(command, ...) paste(command, versions[[command]], "(test)")
+    tryCatch({
+        suppressMessages(sys.source("tools/msrv.R", envir = environment()))
+        TRUE
+    }, error = conditionMessage)
+}
+stopifnot(isTRUE(check_versions(rust_min, rust_min)),
+          startsWith(check_versions("1.0.0", rust_min), "Cargo >="),
+          startsWith(check_versions(rust_min, "1.0.0"), "rustc >="),
+          grepl("cannot determine", check_versions("unknown", rust_min), ignore.case = TRUE))
+
 # The generated Makevars uses both files for offline builds. Standalone
 # Cargo tests use a separate target outside the source tree.
 stopifnot(file.exists("src/rust/vendor.tar.xz"), file.exists("src/rust/vendor-config.toml"))

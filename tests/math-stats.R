@@ -180,6 +180,23 @@ native(function(x, shift, scale, lower) {
     s
 }, c(-1, x), 0.5, 2, FALSE)
 
+# stats truncates numeric distribution options to C integers. Exercise
+# literals, supplied flags and changing flags in a single compiled loop.
+local({
+    old <- options("accelerate.numeric.mode")
+    on.exit(options(old))
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        native(function(x) pnorm(x, lower.tail = 0.5), 1)
+        native(function(x) dnorm(x, log = -0.5), 1)
+        native(function(x, flag) stats::pnorm(x, log.p = flag), x, 0.75)
+        native(mapped(quote(pnorm(1, lower.tail = x[i], log.p = -x[i]))),
+               c(-2.5, -1, -0.5, 0, 0.5, 1, 1.5, 2147483647.5))
+        native(mapped(quote(qexp(0.25, lower.tail = x[i]))), c(0.5, -0.5, 1))
+        native(mapped(quote(dbinom(1, 3, 0.4, log = x[i]))), c(-1.5, 0.5, 2))
+    }
+})
+
 # A cached kernel must respect changed bindings, including active bindings.
 local({
     f <- mapped(quote(pnorm(x[i])))
@@ -210,6 +227,13 @@ observe <- function(f, x) {
     })
     list(ans, messages)
 }
+local({
+    f <- function(flag) pnorm(1, lower.tail = flag)
+    g <- accelerate(f)
+    for (flag in c(2^31, -2^31, Inf, -Inf, NA_real_, NaN))
+        stopifnot(identical(observe(g, flag), observe(f, flag)))
+    stopifnot(identical(g(0.5), f(0.5)))
+})
 for (expr in alist(stats::pnorm(x[i], lower.tail = FALSE), pnorm(x[i], sd = -1),
                    qnorm(x[i]), log(x[i]), sqrt(x[i]), gamma(x[i]),
                    dpois(x[i], 2), choose(5, x[i]), dgamma(x[i], 3, rate = -1))) {
