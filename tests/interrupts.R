@@ -309,4 +309,38 @@ local({
                   identical(before, accelerate:::loop_stats(g)[[1L]]),
                   all(a == 1), all(x == 2), all(y == 3), identical(g(a0, x0, y0, small), expected))
     }
+
+    # Only the guarded path can pack this conditional reduction. Descending
+    # columns leave one cell for the original loop, too little work for
+    # its own interrupt check to hide a missing check between batches.
+    guarded <- function(a, x, y, add) {
+        for (j in ncol(a):1L)
+            for (i in seq_len(j)) {
+                s <- a[i, j]
+                for (k in seq_len(ncol(x)))
+                    if (add) s <- s + y[k, j] / x[i, k] else s <- s - y[k, j] / x[i, k]
+                a[i, j] <- s
+            }
+        a
+    }
+    g <- accelerate(guarded)
+    run <- function(add, large = TRUE) {
+        force(add)  # An unevaluated flag would keep the ordinary loop.
+        if (large) g(a, x, y, add) else g(a0, x0, y0, add)
+    }
+    change <- upper.tri(a0, diag = TRUE) * (small * 3 / 2)
+    stopifnot(identical(run(TRUE, large = FALSE), a0 + change))
+    before <- accelerate:::loop_stats(g)[[1L]]
+    paired <- R.version$arch %in% c("aarch64", "arm64", "x86_64")
+    stopifnot(before["runs"] == 1, before["retries"] == 0,
+              (before["packed_panels"] > 0) == paired)
+    interrupted <- limited(run, TRUE)
+    stopifnot(inherits(interrupted, "error"),
+              conditionMessage(interrupted) == gettext("reached elapsed time limit", domain = "R"),
+              identical(before, accelerate:::loop_stats(g)[[1L]]),
+              all(a == 1), all(x == 2), all(y == 3),
+              identical(run(FALSE, large = FALSE), a0 - change))
+    after <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(after["runs"] == 2, after["kernels"] == 1, after["retries"] == 0,
+              (after["packed_panels"] > before["packed_panels"]) == paired)
 })
