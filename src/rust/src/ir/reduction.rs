@@ -397,7 +397,16 @@ impl MatrixInput {
         let Expr::Element(slot, at) = x else {
             return None;
         };
-        let [a, b] = at.as_slice() else { return None };
+        Self::subscripts(*slot, at, row, column)
+    }
+
+    pub(super) fn subscripts(
+        slot: usize,
+        at: &[Expr],
+        row: usize,
+        column: usize,
+    ) -> Option<(Self, [i64; 2])> {
+        let [a, b] = at else { return None };
         let ((i, u), (j, v)) = (super::shifted(a)?, super::shifted(b)?);
         let transposed = (i, j) != (row, column);
         if transposed && (j, i) != (row, column) {
@@ -406,7 +415,7 @@ impl MatrixInput {
         let offsets = if transposed { [v, u] } else { [u, v] };
         Some((
             Self {
-                slot: *slot,
+                slot,
                 offset: 0,
                 transposed,
             },

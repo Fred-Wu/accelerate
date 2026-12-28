@@ -21,6 +21,178 @@ local({
     x <- values(n, m)
     y <- values(n, m) + 0.5
     z <- values(n, n)
+    # Prepared extents and scalars select the branch on every call.
+    # Eager tests evaluate both operands. A skipped integer overflow
+    # must remain skipped, even when the loop would pack otherwise.
+    decision <- function(test) eval(bquote(function(x, y, z, a) {
+        for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) if (.(test))
+                s <- s + x[i,k] / y[k,j] else s <- s - x[i,k] / y[k,j]
+            z[i,j] <- s
+        }
+        list(z, i, j, k, s)
+    }))
+    for (test in list(quote(nrow(x) == ncol(z) & (length(z) <= length(x) | a)),
+                      quote(xor(is.finite(a), abs(-a) >= 1)),
+                      quote(1 / a < 0), quote(min(a, 1) < max(-a, 0)),
+                      quote((a + nrow(x)) / ncol(z) >= 1))) {
+        f <- decision(test)
+        g <- accelerate(f)
+        for (a in c(-0, 0, -2, 1, Inf)) check(f, g, list(x, t(y), z, a))
+    }
+    f <- decision(quote(a > 0L || a + 1L > 0L))
+    check(f, accelerate(f), list(x, t(y), z, .Machine$integer.max))
+    f <- decision(quote(a + 1L > 0L))
+    fail <- function(g) tryCatch(suppressWarnings(g(x, t(y), z, .Machine$integer.max)),
+                                 error = conditionMessage)
+    stopifnot(is.character(fail(f)), identical(fail(f), fail(accelerate(f))))
+    # A scalar seed or scaled old cell can look like a plain product
+    # after selection, even when the original nest cannot pack it.
+    for (init in list(quote(alpha), quote(0.5 * z[i,j]), quote(z[i,j] * alpha))) {
+        f <- eval(bquote(function(x, y, z, alpha) {
+            for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+                s <- .(init)
+                for (k in seq_len(ncol(x))) s <- s + x[i,k] * y[k,j]
+                z[i,j] <- s
+            }
+            list(z, s, i, j, k)
+        }))
+        g <- accelerate(f)
+        for (a in c(-0, 0.75)) check(f, g, list(x, t(y), z, a))
+    }
+    # A runtime step of one must not surrender a packed path that also
+    # handles larger steps on the same compiled signature.
+    for (op in c("seq", "seq.int")) for (dot in c(FALSE, TRUE)) {
+        passes <- call(op, 1L, quote(ncol(x)), by = quote(step))
+        update <- if (dot) quote(s <- s + x[i,k] * y[k,j]) else
+            quote(z[i,j] <- z[i,j] + x[i,k] * y[k,j])
+        inner <- call("for", quote(k), passes, update)
+        if (dot) inner <- bquote({s <- 0; .(inner); z[i,j] <- s})
+        f <- eval(bquote(function(x, y, z, step) {
+            for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) .(inner)
+            list(z, i, j, k)
+        }))
+        g <- accelerate(f)
+        for (step in c(1L, 2L, 1L)) check(f, g, list(x, t(y), z, step))
+    }
+    # A moving bound can meet its opposite endpoint. The original
+    # suffix must publish the exact singleton index type and exit state.
+    cell <- quote({
+        s <- 0
+        for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[k,j]
+        z[i,j] <- s
+    })
+    triangle <- function(inner) eval(bquote(function(x, y, z, step) {
+        for (j in ncol(z):1L) .(inner)
+        list(z, i, j, k, s)
+    }))
+    for (op in c("seq", "seq.int")) for (reverse in c(FALSE, TRUE)) {
+        rows <- if (reverse) call(op, quote(j), 1L, by = quote(-step)) else
+            call(op, 1L, quote(j), by = quote(step))
+        f <- triangle(call("for", quote(i), rows, cell))
+        g <- accelerate(f)
+        for (step in c(1L, 2L, 1L)) check(f, g, list(x, t(y), z, step), step == 1L)
+        # A runtime double stride can change the singleton storage type.
+        stopifnot(identical(f(x, t(y), z, 1), g(x, t(y), z, 1), num.eq = FALSE))
+    }
+    f <- triangle(bquote(for (i in seq.int(j, 1L, by = -1)) .(cell)))
+    check(f, accelerate(f), list(x, t(y), z, 1L))
+    for (inner in list(
+        bquote({ i <- 1L; while (i <= j) { .(cell); i <- i + 1L } }),
+        bquote({ i <- j; while (i <= nrow(z)) { .(cell); i <- i + 1L } }),
+        bquote({ i <- nrow(z); while (i >= j) { .(cell); i <- i - 1L } }),
+        bquote({ i <- 0L; repeat { if (i >= j) break; i <- i + 1L; .(cell) } }),
+        bquote({ i <- 0L; while (i != j) { i <- i + 1L; .(cell) } }),
+        bquote({ i <- j; repeat { .(cell); i <- i - 1L; if (i < 1L) break } })
+    )) {
+        f <- triangle(inner)
+        check(f, accelerate(f), list(x, t(y), z, 1L))
+    }
+    # Independent physical rows can drive multiple sums and stores.
+    # Old output reads must agree with the store orientation.
+    by.row <- function(x, y, z, w, upper) {
+        for (i in seq_len(nrow(z))) {
+            end <- ncol(z)
+            if (upper) end <- i
+            for (j in seq_len(end)) {
+                s <- z[i,j] * 0.5
+                r <- 0
+                for (k in seq_len(ncol(x))) {
+                    s <- s + x[i,k] / y[j,k]
+                    r <- r - y[j,k] * x[i,k]
+                }
+                z[i,j] <- s
+                w[i,j] <- w[i,j] + r
+            }
+        }
+        list(z, w, s, r, i, j, k)
+    }
+    g <- accelerate(by.row)
+    for (upper in c(FALSE, TRUE)) {
+        w <- values(n, n + 5L)
+        check(by.row, g, list(x, values(n + 5L, m) + 1, w, w, upper))
+    }
+    crossing <- function(x, y, z) {
+        for (i in seq_len(nrow(z))) for (j in seq_len(ncol(z))) {
+            s <- z[j,i]
+            for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[j,k]
+            z[i,j] <- s
+        }
+        list(z, i, j, k, s)
+    }
+    check(crossing, accelerate(crossing), list(x, y, z), FALSE)
+    # Positive and negative output offsets leave both margins untouched.
+    # A seed in an overlapping but different window carries a dependence.
+    window <- function(x, y, z, a, b, other) {
+        for (j in 2L:nrow(y)) for (i in seq_len(nrow(x))) {
+            if (other) s <- z[i,j-1L] else s <- z[i+1L,j-1L]
+            for (k in seq_len(ncol(x))) s <- s + (a * x[i,k]) * (y[j,k] * b)
+            z[i+1L,j-1L] <- s
+        }
+        list(z, i, j, k, s)
+    }
+    g <- accelerate(window)
+    for (other in c(FALSE, TRUE)) {
+        check(window, g, list(x, y, values(n + 2L, n), -0.7, 1.3, other), !other)
+    }
+    offset <- function(x, y, z, a) {
+        for (i in seq_len(nrow(x))) for (j in seq_len(nrow(y))) for (k in seq_len(ncol(x)))
+            z[i+1L,j+1L] <- z[i+1L,j+1L] - y[j,k] / (x[i,k] * a)
+        list(z, i, j, k)
+    }
+    check(offset, accelerate(offset), list(x + 1, y, values(n + 2L, n + 2L), -0.5))
+    # The logical origin of this output lies before its allocation.
+    negative <- function(x, y, z) {
+        for (j in 2L:nrow(y)) for (i in 2L:nrow(x)) for (k in seq_len(ncol(x)))
+            z[i-1L,j-1L] <- z[i-1L,j-1L] + (x[i,k] - y[j,k])
+        list(z, i, j, k)
+    }
+    v <- matrix(seq_len(n * m) %% 5L, n)
+    check(negative, accelerate(negative), list(v, v + 1L, matrix(0L, n-1L, n-1L)))
+    # An inactive destination can be a scalar or have a different shape.
+    # The same signature selects either store on successive invocations.
+    destinations <- function(x, y, z, w, first) {
+        for (j in seq_len(ncol(y))) for (i in seq_len(nrow(x))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[k,j]
+            if (first) z[i,j] <- s else w[i,j] <- s
+        }
+        list(z, w, i, j, k, s)
+    }
+    direct <- function(x, y, z, w, first) {
+        for (j in seq_len(ncol(y))) for (i in seq_len(nrow(x))) for (k in seq_len(ncol(x)))
+            if (first) z[i,j] <- z[i,j] + x[i,k] / y[k,j] else
+                w[i,j] <- w[i,j] - x[i,k] / y[k,j]
+        list(z, w, i, j, k)
+    }
+    for (f in list(destinations, direct)) {
+        g <- accelerate(f)
+        for (inactive in list(0, matrix(0, 1L, 2L), z)) {
+            check(f, g, list(x, t(y), z, inactive, TRUE))
+            check(f, g, list(x, t(y), inactive, z, FALSE))
+        }
+    }
     # Non-commuting operators and distinct seeds expose reordering.
     for (op in c("+", "-", "*", "/")) for (inner in c("+", "-", "*", "/")) {
         expr <- call(op, quote(s), call(inner, quote(y[k,j]), quote(x[i,k])))
@@ -46,6 +218,24 @@ local({
             list(z, i, j, k)
         }))
         check(f, accelerate(f), list(x + 0.75, y, z))
+        # Whichever destination axis comes second can depend on the
+        # first. Exercise both orientations on non-square storage.
+        row.first <- grepl("i.*j", order)
+        dim.z <- if (row.first) c(n, n + 5L) else c(n + 5L, n)
+        for (narrow in c(FALSE, TRUE)) {
+            inner <- if (narrow) quote(z[i,j] <- z[i,j] - (y[j,k] + x[i,k])) else
+                quote(z[i,j] <- z[i,j] - y[j,k] / x[i,k])
+            limits <- list(i = quote(nrow(z):1L), j = quote(ncol(z):1L), k = quote(ncol(x):1L))
+            if (row.first) limits$j <- if (narrow) quote(i:ncol(z)) else quote(seq_len(i))
+            else limits$i <- if (narrow) quote(j:nrow(z)) else quote(seq_len(j))
+            for (axis in rev(strsplit(order, "")[[1L]]))
+                inner <- call("for", as.name(axis), limits[[axis]], inner)
+            f <- eval(bquote(function(x, y, z) { .(inner); list(z, i, j, k) }))
+            data <- function(m, n) if (narrow) matrix(seq_len(m * n) %% 7L, m) else
+                values(m, n) + 0.75
+            check(f, accelerate(f), list(data(dim.z[1L], m), data(dim.z[2L], m),
+                                         data(dim.z[1L], dim.z[2L])))
+        }
     }
     # Descending axes peel the opposite physical end of the destination.
     reversed <- function(x, y, z, flip) {
@@ -312,6 +502,47 @@ local({
         list(z, i, j, k, t)
     }
     check(split, accelerate(split), list(x, y, z, -0.7, 0.3))
+    split.edges <- function(x, y, z, a, b) {
+        for (j in seq_len(ncol(z))) {
+            t <- y[j,j] * a
+            for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] * b + x[i,j] * t
+            if (j > 1L) for (k in seq.int(1L, j - 1L, by = 1L)) {
+                t <- a * y[j,k]
+                for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + t * x[i,k]
+            }
+            if (j < ncol(z)) for (k in seq(j + 1L, ncol(z), by = 1L)) {
+                t <- a * y[k,j]
+                for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + t * x[i,k]
+            }
+        }
+        list(z, i, j, k, t)
+    }
+    check(split.edges, accelerate(split.edges), list(x, y, z, -0.7, 0.3))
+    # A split can swap coefficient views at the diagonal. Every other
+    # property of the shared arithmetic must agree on both sides.
+    split.scales <- function(x, y, z, a, b) {
+        for (j in seq_len(ncol(z))) {
+            t <- 1 * y[j,j]
+            for (i in seq_len(nrow(z))) z[i,j] <- t * x[i,j]
+            for (k in seq_len(j - 1L)) {
+                t <- y[j,k]
+                for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + (t + a * x[i,k])
+            }
+            if (j < ncol(z)) for (k in (j + 1L):ncol(z)) {
+                t <- y[k,j]
+                for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + (t + b * x[i,k])
+            }
+        }
+        z
+    }
+    g <- accelerate(split.scales)
+    ones <- matrix(1, n, n)
+    for (mode in c("ordered", "relaxed", "strict")) {
+        options(accelerate.numeric.mode = mode)
+        check(split.scales, g, list(ones, ones, ones, 2, 3), FALSE)
+        check(split.scales, g, list(ones, ones, ones, 2, 2))
+        check(split.scales, g, list(ones, ones, ones, -0, 0), FALSE)
+    }
     # The grouped and small tile paths have the same ordered arithmetic.
     groups <- function(x, y, z) {
         for (j in seq_along(z)) {
@@ -378,6 +609,34 @@ local({
     }
     out <- values(41L, 39L)
     check(block, accelerate(block), list(deep, other, out, out, -0.75))
+    # Cross a column panel with an incomplete row strip. Even the
+    # smallest cache budget fits the two short interleaved terms.
+    wide <- values(143L, 13L)
+    second <- wide + 1
+    plain <- function(x, y, z) {
+        for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[j,k]
+            z[i,j] <- s
+        }
+        z
+    }
+    direct.panel <- accelerate(plain)
+    check(plain, direct.panel, list(wide, second + 1, matrix(0, 143L, 143L)))
+    stopifnot(count(direct.panel)["shared_panels"] == 0)
+    for (upper in c(FALSE, TRUE)) {
+        before <- count(g)
+        check(rank, g, list(wide, second, matrix(-0, 143L, 143L), upper, 0.5))
+        stopifnot((count(g)["shared_panels"] > before["shared_panels"]) == paired)
+        wide[21L, 4L] <- second[21L, 4L] <- 0
+    }
+    # Each chain selects its own depth offset in the shared panel.
+    # Hosts with less cache pack a strip locally for each job.
+    long <- values(143L, 275L)
+    rect <- values(29L, 143L)
+    h <- accelerate(block)
+    check(block, h, list(long, long + 1, rect, rect, 0.5))
+    check(block, h, list(long + 1, long, rect, rect, -0.5))
     # A long run of entirely skipped columns resumes the ordinary
     # interruptible loop. The only active pass defines the exit locals.
     zeros <- matrix(0, 129L, 513L)
@@ -429,6 +688,35 @@ local({
     g <- accelerate(pivot)
     for (unit in c(TRUE, FALSE)) for (scale in c(1, -0.5))
         check(pivot, g, list(a, b, unit, scale))
+    postmultiply <- function(a, b, scale) {
+        for (j in seq_len(ncol(b))) {
+            for (i in seq_len(nrow(b))) b[i,j] <- b[i,j] * scale
+            for (k in nrow(b):1L) if (b[k,j] != 0)
+                for (i in seq_len(k - 1L)) b[i,j] <- b[i,j] - a[i,k] * b[k,j]
+        }
+        list(b, i, j, k)
+    }
+    check(postmultiply, accelerate(postmultiply), list(a, b, 0.5))
+    # Pre-tested traversals skip the empty pivot edge. A trailing
+    # repeat test must still perform the first store on that pivot.
+    update <- quote(b[i,j] <- b[i,j] - b[k,j] * a[i,k])
+    edges <- list(
+        bquote(if (k > 1L) for (i in seq.int(1L, k - 1L, by = 1L)) .(update)),
+        bquote(if (k > 1L) for (i in seq(1L, k - 1L, by = 1L)) .(update)),
+        bquote({ i <- 1L; while (i < k) { .(update); i <- i + 1L } }),
+        bquote({ i <- k + 1L; while (i <= nrow(b)) { .(update); i <- i + 1L } }),
+        bquote({ i <- 1L; repeat { .(update); i <- i + 1L; if (i >= k) break } })
+    )
+    for (idx in seq_along(edges)) {
+        f <- eval(bquote(function(a, b) {
+            for (j in seq_len(ncol(b))) for (k in nrow(b):1L) if (b[k,j] != 0) {
+                b[k,j] <- b[k,j] / a[k,k]
+                .(edges[[idx]])
+            }
+            list(b, i, j, k)
+        }))
+        check(f, accelerate(f), list(a, b), idx != length(edges))
+    }
     # A missing condition must fail even when a store overwrites its operand.
     overwrite <- function(a, b) {
         for (j in seq_len(ncol(b))) for (k in nrow(b):1L) if (b[k,j] != 0) {
@@ -446,6 +734,22 @@ local({
     # A skipped pivot must not require a missing diagonal column.
     b[n,] <- 0
     check(pivot, g, list(a[,-n], b, FALSE, 1), FALSE)
+    # An outer pivot can have an implicitly empty coefficient loop.
+    apply.column <- quote(if (a[k,j] != 0) for (i in seq_len(nrow(b)))
+        b[i,j] <- b[i,j] + a[k,j] * b[i,k])
+    for (edge in list(
+        bquote(for (k in seq_len(j - 1L)) .(apply.column)),
+        bquote({ k <- 1L; while (k < j) { .(apply.column); k <- k + 1L } }),
+        bquote(if (j > 1L) for (k in seq.int(1L, j - 1L, by = 1L)) .(apply.column))
+    )) {
+        f <- eval(bquote(function(a, b) {
+            for (j in ncol(b):1L) .(edge)
+            list(b, i, j, k)
+        }))
+        g <- accelerate(f)
+        check(f, g, list(a, t(b)), FALSE, TRUE)
+        check(f, g, list(values(137L, 137L), values(129L, 137L)))
+    }
     # With an outer pivot the independent dimension runs down the rows.
     columns <- function(a, b, alpha, upper) {
         n <- ncol(b)
@@ -468,6 +772,27 @@ local({
     g <- accelerate(columns)
     for (upper in c(TRUE, FALSE)) for (scale in c(1, -0.5))
         check(columns, g, list(a, t(b), scale, upper))
+    # Identify the coefficient by its subscripts in either factor.
+    # A scalar may be saved before the row loop or applied inline.
+    for (store in list(
+        quote(b[i,j] <- b[i,j] + b[i,k] * t),
+        quote(b[i,k] <- b[i,k] - b[i,j] * t),
+        quote(b[i,k] <- b[i,k] - b[i,j] * (a[k,j] * alpha))
+    )) {
+        prepare <- if ("t" %in% all.vars(store)) quote(t <- a[k,j] * alpha) else quote({})
+        f <- eval(bquote(function(a, b, alpha) {
+            for (j in seq_len(ncol(b))) {
+                t <- a[j,j] * alpha
+                for (i in seq_len(nrow(b))) b[i,j] <- b[i,j] * t
+                for (k in seq_len(j - 1L)) if (a[k,j] != 0) {
+                    .(prepare)
+                    for (i in seq_len(nrow(b))) .(store)
+                }
+            }
+            list(b, t, i, j, k)
+        }))
+        check(f, accelerate(f), list(a, t(b), -0.5))
+    }
     # A promise used only to size one guarded scale must be read before
     # its caller changes the binding. Preserve a wholly skipped promise.
     extent <- function(a, b, m) {
@@ -596,6 +921,29 @@ local({
     }
     one <- matrix(1, n, n)
     epsilon <- 2^-52
+    # The second inline product has priority when both can contract.
+    for (term in list(quote(a * x[i,k] - y[k,j]), quote(y[k,j] - a * x[i,k]),
+                      quote(a * x[i,k] - a * y[k,j]), quote(a * y[k,j] - a * x[i,k]))) {
+        f <- eval(bquote(function(x, y, z, a) {
+            for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+                s <- 0
+                for (k in seq_len(ncol(x))) s <- s + .(term)
+                z[i,j] <- s
+            }
+            z
+        }))
+        g <- accelerate(f)
+        args <- list(one + epsilon, one, one, 1 - epsilon)
+        for (mode in c("ordered", "relaxed", "strict")) {
+            options(accelerate.numeric.mode = mode)
+            before <- count(g)
+            result <- do.call(g, args)
+            delta <- count(g) - before
+            stopifnot(delta["retries"] == 0, (delta["packed_panels"] > 0) == paired,
+                      all(result == result[1L,n]))
+            if (mode == "strict") stopifnot(identical(result, do.call(f, args), num.eq = FALSE))
+        }
+    }
     for (f in list(finish, pivot.finish, pivot.saved, inline, selected)) {
         g <- accelerate(f)
         args <- if (identical(f, finish)) list(one - 1, one, -one, 1 - epsilon) else

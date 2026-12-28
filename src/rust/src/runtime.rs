@@ -169,6 +169,12 @@ fn value(sym: &Symbol, env: &Environment) -> Robj {
     unsafe { Robj::from_sexp(R_getVar(sym.get(), env.get(), Rboolean::FALSE)) }
 }
 
+// Commit a delayed read for its effect on the binding. The result stays
+// in R's frame and is never used by Rust.
+fn force(sym: &Symbol, env: &Environment) {
+    unsafe { R_getVar(sym.get(), env.get(), Rboolean::FALSE) };
+}
+
 pub fn registered(sym: &Symbol, registry: &Environment) -> Option<Robj> {
     (binding(sym, registry) == VALUE).then(|| value(sym, registry))
 }
@@ -343,7 +349,7 @@ pub fn prefer_fusion(program: &Program, frame: &Environment) -> bool {
     else {
         return false;
     };
-    let Some((slot, _)) = prepare_slot(frame, sym, role & VECTOR, None, false) else {
+    let Some((slot, _)) = prepare_slot(frame, sym, role & VECTOR, None, false, false) else {
         return false;
     };
     let count = if role & VECTOR != 0 {
@@ -497,6 +503,7 @@ fn prepare_slot(
     role: u8,
     sequence_len: Option<f64>,
     allow_reuse: bool,
+    reads_dimension: bool,
 ) -> Option<(Slot, Robj)> {
     let state = binding(sym, frame);
     if !matches!(state, UNBOUND | VALUE | DELAYED | FORCED)
@@ -538,7 +545,12 @@ fn prepare_slot(
         slot.len = 1;
         return Some((slot, x));
     }
-    let shape = slot.describe(&x)?;
+    let (shape, dim) = slot.describe(&x)?;
+    // nrow() and ncol() can return a named integer. The scalar IR
+    // carries only its value, whereas length() ignores these names.
+    if reads_dimension && dim.is_some() {
+        return None;
+    }
     if role & WRITE == 0 {
         slot.object = unsafe { x.get().cast() };
         if role & READ_ELEMENTS != 0 {
@@ -562,11 +574,7 @@ fn prepare_slot(
     let fills = role & FILLS != 0
         && (role & SEQUENCE_INPUT != 0 || sequence_len == Some(f64::from(slot.len)));
     // All other writes use a private, materialized buffer.
-    let mut copy = Robj::alloc_vector(x.sexptype(), x.len());
-    if matches!(shape, Shape::Matrix { .. }) {
-        copy.set_attrib(dim_symbol(), x.get_attrib(dim_symbol())?)
-            .ok()?;
-    }
+    let copy = shape.allocate(x.sexptype(), dim)?;
     slot.data = slot.writable_data(&copy);
     if !fills && slot.len > 0 {
         unsafe {
@@ -587,19 +595,45 @@ fn all_zero(bytes: &[u8]) -> bool {
     blocks.iter().all(|block| *block == [0; 128]) && tail.iter().all(|&b| b == 0)
 }
 
+impl Shape {
+    fn allocate(self, storage: ffi::SEXPTYPE, dim: Option<Robj>) -> Option<Robj> {
+        let Self::Matrix { rows, cols } = self else {
+            return Some(Robj::alloc_vector(storage, self.len() as usize));
+        };
+        // Allocate ordinary matrices with their validated shape in one
+        // call. A copied dimension vector can itself have attributes.
+        if let Some(dim) = dim {
+            let mut copy = Robj::alloc_vector(storage, self.len() as usize);
+            copy.set_attrib(dim_symbol(), dim).ok()?;
+            return Some(copy);
+        }
+        Some(unsafe { Robj::from_sexp(ffi::Rf_allocMatrix(storage, rows, cols)) })
+    }
+}
+
 impl Slot {
     // Only plain numeric storage with optional two-dimensional extents can
     // be borrowed. All products and subsequent offsets must fit R's int.
-    fn describe(&mut self, x: &Robj) -> Option<Shape> {
+    fn describe(&mut self, x: &Robj) -> Option<(Shape, Option<Robj>)> {
         self.kind = plain_kind(x)?;
         self.len = i32::try_from(x.len()).ok()?;
         match unsafe { R_getAttribCount(x.get()) } {
-            0 if self.len == 1 => Some(Shape::Scalar),
-            0 => Some(Shape::Vector(self.len)),
+            0 if self.len == 1 => Some((Shape::Scalar, None)),
+            0 => Some((Shape::Vector(self.len), None)),
             1 => {
-                let dim = x.get_attrib(dim_symbol())?;
-                let &[rows, cols] = dim.as_integer_slice()? else {
-                    return None;
+                // The input roots the dimension pair. Only an annotated
+                // pair needs a separate handle to preserve its attributes.
+                let (rows, cols, annotated) = unsafe {
+                    let dim = ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol);
+                    if ffi::TYPEOF(dim) != ffi::SEXPTYPE::INTSXP || ffi::Rf_xlength(dim) != 2 {
+                        return None;
+                    }
+                    let annotated = (R_getAttribCount(dim) != 0).then(|| Robj::from_sexp(dim));
+                    (
+                        ffi::INTEGER_ELT(dim, 0),
+                        ffi::INTEGER_ELT(dim, 1),
+                        annotated,
+                    )
                 };
                 if rows < 0 || cols < 0 || rows.checked_mul(cols)? != self.len {
                     return None;
@@ -607,7 +641,7 @@ impl Slot {
                 self.matrix = 1;
                 self.rows = rows;
                 self.cols = cols;
-                Some(Shape::Matrix { rows, cols })
+                Some((Shape::Matrix { rows, cols }, annotated))
             }
             _ => None,
         }
@@ -670,7 +704,9 @@ impl Invocation {
         let allow_reuse = program.rmath.is_none() && program.users.is_empty();
         let mut sequence_len = None;
         for (sym, &role) in program.vars.iter().zip(&program.roles) {
-            let (slot, root) = prepare_slot(frame, sym, role, sequence_len, allow_reuse)?;
+            let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
+            let (slot, root) =
+                prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)
@@ -715,21 +751,23 @@ impl Invocation {
     pub fn commit(self, program: &Program, frame: &Environment) {
         for (sym, slot) in program.vars.iter().zip(&self.slots) {
             if slot.delayed && slot.read != 0 {
-                value(sym, frame);
+                force(sym, frame);
             }
         }
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, (slot, root)) in self.slots.iter().zip(self.roots).enumerate() {
             if slot.dirty == 0 {
                 continue;
             }
             let result = if slot.dirty == crate::NULL_INDEX {
                 ().into()
             } else if program.roles[i] & VECTOR != 0 {
-                self.roots[i].clone()
+                root
             } else {
                 slot.result()
             };
-            frame.set_local(program.vars[i].clone(), result);
+            // Both the interned symbol and the value remain rooted for
+            // the entire assignment on R's calling thread.
+            unsafe { ffi::Rf_defineVar(program.vars[i].get(), result.get(), frame.get()) };
         }
     }
 }

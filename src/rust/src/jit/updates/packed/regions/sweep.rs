@@ -372,10 +372,14 @@ impl SharedRows<'_> {
         factors: &Block,
     ) {
         let Some(g) = sweep.gather else {
-            return self.scatter::<FUSE, false>(sweep, range, sums, factors);
+            return self.scatter::<FUSE, false, false>(range, sums, factors);
         };
         if sweep.scatter.is_some() {
-            self.scatter::<FUSE, true>(sweep, range, sums, factors);
+            if g.subtract {
+                self.scatter::<FUSE, true, true>(range, sums, factors);
+            } else {
+                self.scatter::<FUSE, true, false>(range, sums, factors);
+            }
         } else {
             self.gather::<FUSE, GROUP>(g, range, sums)
         }
@@ -402,29 +406,26 @@ impl SharedRows<'_> {
     }
 
     #[inline(never)]
-    fn scatter<const FUSE: bool, const GATHER: bool>(
+    fn scatter<const FUSE: bool, const GATHER: bool, const SUB: bool>(
         &mut self,
-        sweep: &Sweep,
         range: Range<usize>,
         sums: &mut Block,
         factors: &Block,
     ) {
         let add = |a: f64, b: f64, c: f64| if FUSE { a.mul_add(b, c) } else { c + a * b };
         let mut acc = *sums;
-        let rhs = sweep.gather.is_some_and(|g| g.rhs.is_some());
-        let subtract = sweep.gather.is_some_and(|g| g.subtract);
         let factors = *factors;
         let rows = &mut self.z[range.clone()];
         // Prove both spans before the loop. Paired gathers always use
         // a separate, read-only input, so each row is loaded just once.
-        let input = if rhs { &self.x[range.clone()] } else { &[] };
+        let input = if GATHER { &self.x[range.clone()] } else { &[] };
         let base = self.pivots;
         for (n, row) in rows.iter_mut().enumerate() {
             let coeff = base.map(|k| self.a.get(range.start + n, k));
             if GATHER {
                 let values = input[n];
                 for r in 0..GROUP {
-                    let a = if subtract { -coeff[r] } else { coeff[r] };
+                    let a = if SUB { -coeff[r] } else { coeff[r] };
                     for (s, &x) in acc[r].iter_mut().zip(&values) {
                         *s = add(a, x, *s);
                     }

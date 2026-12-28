@@ -109,6 +109,9 @@ pub(crate) fn region_block(
     Some((height, width))
 }
 
+// Bound the number of adjacent register groups streamed per panel.
+pub(crate) const PANEL_GROUPS: usize = 32;
+
 // Keep a complete short traversal in registers. For longer ones,
 // share the cache budget between a left strip and a panel of right
 // operands, accounting for every contribution per logical pass.
@@ -124,7 +127,7 @@ pub(crate) fn panel_shape(
     // Each logical pass may interleave several terms. Both strips must
     // fit in L1 and the complete right panel must fit its L2 allowance.
     let budget = cells / terms;
-    let target = cols.div_ceil(lanes).clamp(1, 32) * lanes;
+    let target = cols.div_ceil(lanes).clamp(1, PANEL_GROUPS) * lanes;
     let depth = passes.min((strip_depth / terms).min(budget / (rows + target)).max(1));
     let width = ((budget / depth).saturating_sub(rows) / lanes).max(1) * lanes;
     (width.min(target), depth)

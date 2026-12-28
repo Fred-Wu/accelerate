@@ -153,26 +153,24 @@ fn arithmetic<const UPDATE: u8, const TERM: u8, const INT: bool>(
     sums
 }
 
-// An explicit scale in (x +/- a*y) can contract. A coefficient
+// An explicit scale on either input of a sum can contract. A coefficient
 // previously assigned to a temporary has already rounded during packing.
 fn scaled<const UPDATE: u8>(
     mut sums: Tile,
     x: &[Left],
     y: &[Right],
-    factor: f64,
+    (factor, on_left): (f64, bool),
     term: Term,
 ) -> Tile {
     let subtract = term.combine == Op::Sub;
-    let a = if subtract && !term.swap {
-        -factor
-    } else {
-        factor
-    };
+    let first = on_left != term.swap;
+    let a = if subtract && !first { -factor } else { factor };
     for (left, right) in x.iter().zip(y) {
         for (col, &v) in sums.iter_mut().zip(right) {
             for (s, &u) in col.iter_mut().zip(left) {
-                let b = if subtract && term.swap { -u } else { u };
-                *s = binary::<UPDATE>(*s, a.mul_add(v, b));
+                let (x, y) = if on_left { (u, v) } else { (v, u) };
+                let b = if subtract && first { -y } else { y };
+                *s = binary::<UPDATE>(*s, a.mul_add(x, b));
             }
         }
     }
@@ -288,11 +286,86 @@ impl Product {
         }
     }
 
+    fn left_views(&self, inputs: &Buffers) -> Vec<Matrix> {
+        self.terms.iter().map(|t| inputs.bind(t.x)).collect()
+    }
+
+    fn pack_strip(
+        &self,
+        left: &[Matrix],
+        i: usize,
+        height: usize,
+        passes: Range<usize>,
+        a: &mut [Left],
+    ) {
+        let start_row = self.rows.at(i);
+        let steps = self.terms.len() / self.seed.len();
+        for (chain, part) in a.chunks_exact_mut(passes.len() * steps).enumerate() {
+            for s in 0..steps {
+                let x = left[chain * steps + s];
+                let scale = self.terms[chain * steps + s].left_scale;
+                let rows = part.iter_mut().skip(s).step_by(steps).zip(passes.clone());
+                if height == ROWS && self.rows.step == 1 && x.row == 1 && !x.narrow {
+                    for (row, p) in rows {
+                        // SAFETY: this full unit-stride strip is inside the checked axis.
+                        *row = unsafe { x.at(start_row, self.passes.at(p)).cast::<Left>().read() };
+                        if let Some(a) = scale {
+                            *row = row.map(|v| v * a);
+                        }
+                    }
+                } else {
+                    for (row, p) in rows {
+                        let k = self.passes.at(p);
+                        for (r, v) in row.iter_mut().enumerate().take(height) {
+                            *v = x.get(self.rows.at(i + r), k);
+                            if let Some(a) = scale {
+                                *v *= a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reuse the same read-only strips across column jobs. The panel
+    // belongs to this row interval and is discarded before the next.
+    pub(super) fn shared_left(
+        &self,
+        inputs: &Buffers,
+        rows: Range<usize>,
+        multiple_batches: bool,
+    ) -> Option<Arc<Vec<Left>>> {
+        let size = self.passes.len.checked_mul(self.terms.len())?;
+        let total = rows.len().div_ceil(ROWS).checked_mul(size)?;
+        if total > crate::jit::hardware::HOST.packed_cells / ROWS {
+            return None;
+        }
+        // A single batch can load a contiguous double strip directly
+        // in each worker. Avoid a serial copy before dispatching it.
+        if !multiple_batches
+            && let [t] = self.terms.as_slice()
+            && self.rows.step == 1
+            && t.left_scale.is_none()
+            && !t.x.transposed
+            && !inputs.bind(t.x).narrow
+        {
+            return None;
+        }
+        let left = self.left_views(inputs);
+        let mut a = vec![[0.; ROWS]; total];
+        for (strip, i) in a.chunks_exact_mut(size).zip(rows.clone().step_by(ROWS)) {
+            self.pack_strip(&left, i, ROWS.min(rows.end - i), 0..self.passes.len, strip);
+        }
+        Some(Arc::new(a))
+    }
+
     pub(super) fn run(
         &self,
         inputs: &Buffers,
         rows: Range<usize>,
         cols: Range<usize>,
+        panel: Option<&[Left]>,
     ) -> Option<(u64, u64)> {
         let chains = self.seed.len();
         let steps = self.terms.len() / chains;
@@ -312,12 +385,14 @@ impl Product {
             .map(|o| (inputs.bind(o.dst), o))
             .collect::<Vec<_>>();
         let dst = outputs[0].0;
-        let left = self
-            .terms
-            .iter()
-            .map(|t| inputs.bind(t.x))
-            .collect::<Vec<_>>();
-        let mut a = vec![[0.; ROWS]; depth * self.terms.len()];
+        let (left, mut a) = if panel.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.left_views(inputs),
+                vec![[0.; ROWS]; depth * self.terms.len()],
+            )
+        };
         let mut b = Vec::with_capacity(width / COLS * depth * self.terms.len());
         let mut holes = Vec::new();
         let mut offsets = Vec::new();
@@ -325,7 +400,7 @@ impl Product {
         let mut elements = 0;
         let mut sums = vec![[[0.; ROWS]; COLS]; chains];
         let mut partial = Vec::new();
-        let wide = outputs.iter().all(|(m, _)| !m.narrow);
+        let wide = outputs.iter().all(|(m, _)| !m.narrow && m.row == 1);
         let seed = self
             .seed
             .iter()
@@ -349,7 +424,13 @@ impl Product {
             } else {
                 self.rows.len
             };
-            let top = top.max(rows.start);
+            // A shared strip starts on the row block's grid. On a lower
+            // triangle, the first strip can include inactive leading rows.
+            let top = if panel.is_some() {
+                rows.start + top.saturating_sub(rows.start) / ROWS * ROWS
+            } else {
+                top.max(rows.start)
+            };
             let bottom = bottom.min(rows.end);
             if top >= bottom {
                 continue;
@@ -454,27 +535,14 @@ impl Product {
                 for (block, i) in (top..bottom).step_by(ROWS).enumerate() {
                     let height = ROWS.min(bottom - i);
                     let start_row = self.rows.at(i);
-                    for (chain, part) in a.chunks_exact_mut(len).take(chains).enumerate() {
-                        for s in 0..steps {
-                            let x = left[chain * steps + s];
-                            let rows = part.iter_mut().skip(s).step_by(steps).zip(from..to);
-                            if height == ROWS && self.rows.step == 1 && x.row == 1 && !x.narrow {
-                                for (row, p) in rows {
-                                    // SAFETY: this full unit-stride strip is inside the checked axis.
-                                    *row = unsafe {
-                                        x.at(start_row, self.passes.at(p)).cast::<Left>().read()
-                                    };
-                                }
-                            } else {
-                                for (row, p) in rows {
-                                    let k = self.passes.at(p);
-                                    for (r, v) in row.iter_mut().enumerate().take(height) {
-                                        *v = x.get(self.rows.at(i + r), k);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let (a, stride, offset) = if let Some(panel) = panel {
+                        let stride = self.passes.len * steps;
+                        let base = (i - rows.start) / ROWS * chains * stride;
+                        (&panel[base..], stride, from * steps)
+                    } else {
+                        self.pack_strip(&left, i, height, from..to, &mut a[..chains * len]);
+                        (&a[..], len, 0)
+                    };
                     for (g, j) in (start..end).step_by(COLS).enumerate() {
                         let take = COLS.min(end - j);
                         let lo = self.columns.at(j);
@@ -526,7 +594,7 @@ impl Product {
                                 self.terms[chain * steps],
                                 self.fuse,
                                 *tile,
-                                &a[chain * len..(chain + 1) * len],
+                                &a[chain * stride + offset..][..len],
                                 &b[pos * len..(pos + 1) * len],
                                 &holes[offsets[pos]..offsets[pos + 1]],
                             );
@@ -586,7 +654,7 @@ impl Product {
                                     unsafe {
                                         if dst.narrow {
                                             (dst.base as *mut i32)
-                                                .add(row + col * dst.col)
+                                                .wrapping_add(row * dst.row + col * dst.col)
                                                 .write(result as i32)
                                         } else {
                                             dst.at(row, col).write(result)

@@ -20,6 +20,7 @@ pub struct Program {
     pub helper: Option<closure::Site>,
     pub scalar: Option<Scalar>,
     pub roles: Vec<u8>,
+    pub dimension_reads: u64,
     pub typed_reuse: bool,
 }
 
@@ -43,6 +44,7 @@ struct Parser<'a> {
     nodes: usize,
     formals: usize,
     measured: u64,
+    dimension_reads: u64,
     active_indices: u64,
     reused_indices: u64,
     typed_indices: u64,
@@ -56,6 +58,7 @@ impl<'a> Parser<'a> {
             nodes: 1,
             formals: 0,
             measured: 0,
+            dimension_reads: 0,
             active_indices: 0,
             reused_indices: 0,
             typed_indices: 0,
@@ -81,6 +84,7 @@ impl<'a> Parser<'a> {
             body,
             vars: self.vars,
             roles: self.roles,
+            dimension_reads: self.dimension_reads,
             typed_reuse: self.reused_indices & self.typed_indices != 0,
             ops: self.ops,
             stats: self.stats,
@@ -304,6 +308,9 @@ impl<'a> Parser<'a> {
                     self.measured |= 1 << id;
                     id
                 };
+                if op != "length" {
+                    self.dimension_reads |= 1 << id;
+                }
                 Expr::Size(
                     match op.as_str() {
                         "length" => Dimension::Length,

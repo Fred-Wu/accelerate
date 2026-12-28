@@ -30,7 +30,8 @@ measure <- function(label, f, args) {
     data.frame(mode, label, first_ms = first, compile_ms = 1000 * before[["compile_seconds"]],
                median_ms = median(times), simd = counts[["simd_elements"]],
                panels = counts[["packed_panels"]], tiles = counts[["reduction_tiles"]],
-               workers = counts[["workers"]])
+               workers = counts[["workers"]], runs = counts[["runs"]],
+               shared = unname(counts["shared_panels"]))
 }
 
 grid <- function(update, combine) {
@@ -107,6 +108,96 @@ pivot <- function(a, b) {
         for (i in seq_len(k - 1L)) b[i,j] <- b[i,j] - b[k,j] * a[i,k]
     }
     b
+}
+
+triangle <- function(x, y, z, step) {
+    for (j in seq_len(ncol(z))) for (i in seq.int(1L, j, by = step)) {
+        s <- 0
+        for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[k,j]
+        z[i,j] <- s
+    }
+    z
+}
+
+direct.triangle <- function(x, y, z) {
+    for (i in seq_len(nrow(z))) for (j in seq_len(i)) for (k in seq_len(ncol(x)))
+        z[i,j] <- z[i,j] + x[i,k] / y[k,j]
+    z
+}
+
+layout.guard <- function(x, y, z) {
+    for (i in seq_len(nrow(z))) for (j in seq_len(ncol(z))) {
+        s <- 0
+        for (k in seq_len(nrow(y))) {
+            if (nrow(x) == nrow(z) & ncol(x) == nrow(y)) s <- s + x[i,k] / y[k,j]
+            else s <- s + x[k,i] / y[k,j]
+        }
+        z[i,j] <- s
+    }
+    z
+}
+
+store.guard <- function(x, y, z, w, first) {
+    for (j in seq_len(ncol(y))) for (i in seq_len(nrow(x))) for (k in seq_len(ncol(x)))
+        if (first) z[i,j] <- z[i,j] + x[i,k] / y[k,j] else
+            w[i,j] <- w[i,j] - x[i,k] / y[k,j]
+    list(z, w)
+}
+
+scaled.window <- function(x, y, z, a) {
+    for (j in seq_len(ncol(y))) for (i in seq_len(nrow(x))) {
+        s <- z[i+1L,j+1L]
+        for (k in seq_len(nrow(y))) s <- s + (a * x[i,k]) * y[k,j]
+        z[i+1L,j+1L] <- s
+    }
+    z
+}
+
+column.edge <- function(a, z) {
+    for (j in seq_len(ncol(z))) for (k in seq_len(j - 1L)) if (a[k,j] != 0)
+        for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] + a[k,j] * z[i,k]
+    z
+}
+
+counted.triangle <- function(x, y, z) {
+    for (j in seq_len(ncol(z))) {
+        i <- j
+        while (i <= nrow(z)) {
+            s <- 0
+            for (k in seq_len(ncol(x))) s <- s + x[i,k] / y[k,j]
+            z[i,j] <- s
+            i <- i + 1L
+        }
+    }
+    z
+}
+
+seeded <- function(x, y, z, alpha) {
+    for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z))) {
+        s <- alpha * z[i,j]
+        for (k in seq_len(ncol(x))) s <- s + x[i,k] * y[k,j]
+        z[i,j] <- s
+    }
+    z
+}
+
+runtime.step <- function(x, y, z, step) {
+    for (j in seq_len(ncol(z))) for (i in seq_len(nrow(z)))
+        for (k in seq.int(1L, ncol(x), by = step))
+            z[i,j] <- z[i,j] + x[i,k] * y[k,j]
+    z
+}
+
+guarded.panel <- function(x, y, z, enabled, limit) {
+    if (!length(z)) return(z)
+    if (!enabled) return(z)
+    if (abs(x[1L, 1L]) <= limit) return(z)
+    scale <- 1 / x[1L, 1L]
+    for (j in seq_len(ncol(z))) for (k in seq_len(ncol(x))) {
+        t <- scale * y[k,j]
+        for (i in seq_len(nrow(z))) z[i,j] <- z[i,j] - t * x[i,k]
+    }
+    z
 }
 
 panel <- function(x, y, z, alpha) {
@@ -256,6 +347,19 @@ results <- do.call(rbind, lapply(c("strict", "ordered", "relaxed"), function(mod
           measure("two sums", two, list(x, y, z)),
           measure("mixed", sweep, list(a, x, z, 1.25)),
           measure("pivot", pivot, list(a, rhs)),
+          measure("scaled seed", seeded, list(x, y, z, 0.5)),
+          measure("runtime unit step", runtime.step, list(x, y, z, 1L)),
+          measure("triangle stride", triangle, list(x, y, z, 1L)),
+          measure("counted triangle", counted.triangle, list(x, y, z)),
+          measure("direct triangle", direct.triangle, list(x, y, z)),
+          measure("layout guard", layout.guard, list(x, y, z)),
+          measure("store guard", store.guard, list(x, y, 0, z, FALSE)),
+          measure("scaled window", scaled.window, list(x, y, matrix(1, n+2L, n+2L), -0.75)),
+          measure("column edge", column.edge, list(a, z)),
+          measure("small guarded panel", guarded.panel,
+                  list(x[1:8,1:8], y[1:8,1:8], z[1:8,1:8], TRUE, 0)),
+          measure("wide guarded panel", guarded.panel,
+                  list(tall, cbind(wide, wide, wide), matrix(0, 397L, 753L), TRUE, 0)),
           measure("short depth", panel, list(tall, wide, panel.output, -0.7)),
           measure("long depth", panel, list(t(tall), tall, matrix(0,64L,64L), 0.5)),
           measure("long gather", gather, list(coeff, tall, TRUE)),

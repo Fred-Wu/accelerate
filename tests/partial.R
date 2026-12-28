@@ -15,6 +15,40 @@ set.seed(123)
 x <- cbind(1, matrix(rnorm(256), 64, 4))
 y <- x %*% (1 / seq_len(ncol(x))) + rnorm(nrow(x))
 
+# Cheap branches and arithmetic on individual cells need no independent
+# plans. Only the loop reads its data on the path that reaches it.
+local({
+    normalize <- function(z, enabled, limit) {
+        if (!length(z)) return(z)
+        if (!enabled) return(z)
+        if (abs(z[1L, 1L]) <= limit) return(z)
+        scale <- 1 / z[1L, 1L]
+        for (i in seq_along(z)) z[i] <- scale * z[i]
+        z
+    }
+    z <- structure(as.double(1:12), dim = c(rows = 3L, cols = 4L))
+    g <- check(normalize, z, TRUE, 0, expected = 1)
+    empty <- matrix(numeric(), 0L, 3L)
+    stopifnot(identical(g(empty, stop("unused"), stop("unused")), empty),
+              identical(g(z, FALSE, stop("unused")), z),
+              identical(g(z, TRUE, 1), z), identical(runs(g), 1))
+    for (bad in list(NA, logical(), c(TRUE, FALSE)))
+        stopifnot(inherits(try(g(z, bad, 0), silent = TRUE), "try-error"))
+    `<=` <- function(x, y) TRUE
+    masked <- accelerate(function(z, limit) {
+        if (z[1L, 1L] <= limit) return(z)
+        for (i in seq_along(z)) z[i] <- 0
+        z
+    })
+    stopifnot(identical(masked(z, stop("unused")), z), identical(runs(masked), 0))
+})
+check(function(x) {
+    if (sum(x * x) > 0) return(1)
+    0
+}, x, expected = c(1, 1))
+check(function(x) 2 * x[, 1L], x, expected = 1)
+check(function(x) 2 * x[1:3], x, expected = 1)
+
 # Combine R matrix operations with compiled arithmetic.
 residuals_sq <- function(x, y) {
     a <- crossprod(x)

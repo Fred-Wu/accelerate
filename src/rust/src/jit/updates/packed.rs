@@ -417,7 +417,9 @@ impl RegisterKernel {
             // SAFETY: both representations contain ROWS adjacent f64 lanes.
             let pairs = |v| unsafe { std::mem::transmute::<[f64; ROWS], Column>(v) };
             let mut acc = sums.map(pairs);
-            let step = |x, y: &[f64; N]| {
+            // Twenty-four accumulator pairs and eight input pairs fill
+            // the vector registers. A second unrolled pass spills a sum.
+            for (&x, y) in a.iter().zip(b) {
                 let u = pairs(x);
                 // Load adjacent coefficients together. Select the lane in
                 // the arithmetic instruction instead of extracting a double.
@@ -446,8 +448,7 @@ impl RegisterKernel {
                         }
                     }
                 }
-            };
-            passes(a, b, step);
+            }
             // SAFETY: reverse the layout conversion above.
             return acc.map(|v| unsafe { std::mem::transmute::<Column, [f64; ROWS]>(v) });
         }

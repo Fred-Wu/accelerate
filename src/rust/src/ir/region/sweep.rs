@@ -124,7 +124,7 @@ pub(crate) struct Sweep {
     pub(crate) fuse: bool,
 }
 
-fn edge<'a>(
+pub(super) fn edge<'a>(
     d: &Domain,
     k: usize,
     body: &'a [Stmt],
@@ -160,11 +160,14 @@ fn edge<'a>(
     } else {
         return None;
     };
-    if !seq.unit_step(false, true, |_| false) {
+    if !d.unit_step(seq, false) {
         return None;
     }
     match guard {
         None if before && matches!(seq, Sequence::Count(_)) => (),
+        // A pre-test skips the empty edge. A trailing repeat test
+        // would execute its body at least once, even on that edge.
+        None if d.counted_axes & !d.post_tested & (1 << i) != 0 => (),
         Some(Expr::Binary(Op::Le, x, y)) if same_index(x, lo) && same_index(y, hi) => (),
         Some(Expr::Binary(Op::Lt, x, y))
             if !before && scalar(x, k) && d.size(y) == Some(d.rows) => {}
@@ -195,10 +198,11 @@ pub(super) fn plan(d: &Domain, body: &[Stmt]) -> Option<Schedule> {
             let [Stmt::Set(z, at, Expr::Binary(Op::Mul, a, b))] = statements(body) else {
                 return None;
             };
-            if *z != d.dst || !cell(at, *i, d.j) || !element(b, d.dst, *i, d.j) {
+            if *z != d.dst || !cell(at, *i, d.j) {
                 return None;
             }
-            Some(d.number(a)?)
+            let alpha = other_factor(a, b, |v| element(v, d.dst, *i, d.j))?;
+            Some(d.number(alpha)?)
         }
         _ => return None,
     };
@@ -379,6 +383,12 @@ fn scales(d: &Domain, mut body: &[Stmt], row: usize) -> Option<Vec<ScaleStep>> {
                 let Expr::Binary(op, a, b) = x else {
                     return None;
                 };
+                let (a, b) = if matches!(op, Op::Mul | Op::Add) && matches!(&**a, Expr::Element(..))
+                {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
                 let n = match (local, factor) {
                     (Some(id), Some(Scale::Constant(value))) if scalar(a, id) => value,
                     _ => d.number(a)?,
@@ -410,14 +420,10 @@ fn scales(d: &Domain, mut body: &[Stmt], row: usize) -> Option<Vec<ScaleStep>> {
         let Stmt::Set(z, at, Expr::Binary(Op::Mul, a, b)) = crate::ir::single(inner) else {
             return None;
         };
-        if *i != row
-            || d.extent(seq)? != (d.rows, false)
-            || *z != d.dst
-            || !cell(at, row, d.j)
-            || !element(b, *z, row, d.j)
-        {
+        if *i != row || d.extent(seq)? != (d.rows, false) || *z != d.dst || !cell(at, row, d.j) {
             return None;
         }
+        let a = other_factor(a, b, |v| element(v, *z, row, d.j))?;
         let factor = match local {
             Some(s) if scalar(a, s) => factor?,
             None => Scale::Constant(d.number(a)?),
@@ -435,9 +441,19 @@ fn scales(d: &Domain, mut body: &[Stmt], row: usize) -> Option<Vec<ScaleStep>> {
 pub(super) fn columns(d: &Domain, body: &[Stmt], reverse: bool) -> Option<Schedule> {
     let j = d.j;
     let edge_domain = Domain { rows: d.cols, ..*d };
-    let (lo, hi) = body.iter().find_map(|s| match s {
-        Stmt::If(Expr::Binary(Op::Le, lo, hi), _, None) => Some((lo, hi)),
-        _ => None,
+    // Identify the coefficient loop by its guarded update. seq_len
+    // and pre-tested loops can skip the empty edge on their own.
+    let (pos, (lo, hi)) = body.iter().enumerate().find_map(|(pos, s)| {
+        let stmt = match s {
+            Stmt::If(_, yes, None) => crate::ir::single(yes),
+            _ => s,
+        };
+        match stmt {
+            Stmt::For(_, seq, inner) if matches!(crate::ir::single(inner), Stmt::If(..)) => {
+                Some((pos, seq.bounds()?))
+            }
+            _ => None,
+        }
     })?;
     // A scale of exactly one can have the same value as a lower
     // endpoint. Classify definitions by use, never by value alone.
@@ -449,9 +465,7 @@ pub(super) fn columns(d: &Domain, body: &[Stmt], reverse: bool) -> Option<Schedu
         })
         .count();
     let (bounds, rest) = body.split_at(defs);
-    let pos = rest
-        .iter()
-        .position(|s| matches!(s, Stmt::If(Expr::Binary(Op::Le, ..), _, None)))?;
+    let pos = pos - defs;
     if bounds
         .iter()
         .any(|s| matches!(s,Stmt::Set(t,..) if Effects::inspect(rest).writes(*t)))
@@ -485,18 +499,33 @@ pub(super) fn columns(d: &Domain, body: &[Stmt], reverse: bool) -> Option<Schedu
     else {
         return None;
     };
-    if !matches!(update, Op::Add | Op::Sub) || !element(y, *z, *i, if scatter { j } else { k }) {
+    if !matches!(update, Op::Add | Op::Sub) {
         return None;
     }
-    let scale = match saved {
-        [] if same_index(x, coeff) => None,
-        [Stmt::Set(s, idx, Expr::Binary(Op::Mul, a, b))]
-            if idx.is_empty() && scalar(x, *s) && same_index(b, coeff) =>
-        {
-            Some(d.number(a)?)
+    let x = other_factor(x, y, |v| element(v, *z, *i, if scatter { j } else { k }))?;
+    let factor = match saved {
+        [] => x,
+        [Stmt::Set(s, idx, value)] if idx.is_empty() && scalar(x, *s) => value,
+        _ => return None,
+    };
+    let scale = match factor {
+        v if same_index(v, coeff) => None,
+        Expr::Binary(Op::Mul, a, b) => {
+            let alpha = other_factor(a, b, |v| same_index(v, coeff))?;
+            Some(d.number(alpha)?)
         }
         _ => return None,
     };
+    // A plain gather already streams contiguous rows through the
+    // generated loop. Copying the destination into strips costs more
+    // on small matrices unless there are scaling passes to combine.
+    if !scatter
+        && scale.is_none()
+        && rest.len() == 1
+        && d.rows.saturating_mul(d.cols) < crate::ir::cost::MIN_PRODUCT_CELLS as usize
+    {
+        return None;
+    }
     Some(Schedule::Columns(Columns {
         dst: d.matrix(*z, d.rows, d.cols, false)?,
         coefficients,

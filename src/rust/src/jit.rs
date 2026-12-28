@@ -57,6 +57,7 @@ struct Run {
 pub struct Counts {
     pub workers: u64,
     pub packed_panels: u64,
+    pub shared_panels: u64,
     pub packed_tiles: u64,
     pub iterations: u64,
     pub calls: u64,
@@ -245,6 +246,7 @@ pub fn compile(
     let map_weight = emitter.map_weight;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
+    let packed_root = emitter.packed_root;
     let unrolled = emitter.unrolled;
     let mut stores = std::mem::take(&mut emitter.stores);
     emitter.finish();
@@ -284,7 +286,9 @@ pub fn compile(
         && program.helper.is_none()
         && indexed.is_none()
     {
-        crate::ir::region::Candidate::inspect(program)
+        // A standalone update deliberately kept compact by the cost
+        // model also owns its unchanged traversal.
+        crate::ir::region::Candidate::inspect(program, packed_root || compact_updates)
     } else {
         None
     };
@@ -396,6 +400,7 @@ struct Emitter<'a, 'b> {
     packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,
+    packed_root: bool,
     // Boxed loop bodies keep their identity when grouped statements move.
     // These addresses are comparison keys only, never dereferenced.
     visits: Vec<(*const Stmt, u64)>,
@@ -503,6 +508,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             packed_reads: Vec::new(),
             simd_elements,
             compact_updates: false,
+            packed_root: false,
             visits: Vec::new(),
             single_span: None,
             blocked_panels,

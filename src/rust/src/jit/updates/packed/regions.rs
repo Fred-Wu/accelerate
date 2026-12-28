@@ -42,9 +42,10 @@ impl Schedule {
         rows: Range<usize>,
         cols: Range<usize>,
         stop: usize,
+        panel: Option<&[[f64; super::ROWS]]>,
     ) -> Option<(u64, u64)> {
         match self {
-            Self::Product(p) => p.run(inputs, rows, cols),
+            Self::Product(p) => p.run(inputs, rows, cols, panel),
             Self::Sweep(p) => p.run(inputs, cols),
             Self::Columns(p) => p.run(inputs, cols, stop),
         }
@@ -143,18 +144,32 @@ pub(in crate::jit) fn execute(
     let width = batch.saturating_mul(run.threads);
     for row in (0..rows).step_by(height) {
         let last = (row + height).min(rows);
+        let left = match &shared.schedule {
+            Schedule::Product(p)
+                if stop > batch.min(crate::ir::cost::PANEL_GROUPS * super::COLS) =>
+            {
+                p.shared_left(&shared.inputs, row..last, stop > width)
+            }
+            _ => None,
+        };
+        run.counts.shared_panels += u64::from(left.is_some());
         for first in (0..stop).step_by(width) {
             let end = (first + width).min(stop);
             let cost = (end - first) * (work / rows) * (last - row);
             let job = Arc::clone(&shared);
+            let panel = left.clone();
             let range = match reverse_columns {
                 Some(n) => n - end..n - first,
                 None => first..end,
             };
             let (tiles, workers) = run.panels.run(range, run.threads, cost / 2, move |cols| {
-                let (n, simd) =
-                    job.schedule
-                        .run(&job.inputs, row..last, cols, resume.unwrap_or(stop))?;
+                let (n, simd) = job.schedule.run(
+                    &job.inputs,
+                    row..last,
+                    cols,
+                    resume.unwrap_or(stop),
+                    panel.as_deref().map(Vec::as_slice),
+                )?;
                 job.elements.fetch_add(simd, Ordering::Relaxed);
                 Some(n)
             });

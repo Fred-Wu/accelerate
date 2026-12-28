@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ir::reduction::{BinaryUpdate, Chains};
+use crate::ir::same_cell;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Shape {
@@ -17,7 +18,8 @@ pub(crate) struct Term {
     pub(crate) x: MatrixInput,
     pub(crate) y: MatrixInput,
     pub(crate) scale: Option<f64>,
-    pub(crate) inline_scale: Option<f64>,
+    pub(crate) left_scale: Option<f64>,
+    pub(crate) inline_scale: Option<(f64, bool)>,
     pub(crate) combine: Op,
     pub(crate) update: Op,
     pub(crate) swap: bool,
@@ -74,6 +76,16 @@ impl Product {
     fn typed(mut self, d: &Domain, cell: bool) -> Option<Self> {
         let mut integer = 0u64;
         for (i, seed) in self.seed.iter().enumerate() {
+            // A read of an output through a different window could
+            // depend on an earlier column or another worker's store.
+            if let Seed::Old(input, _) = seed
+                && self
+                    .outputs
+                    .iter()
+                    .any(|o| o.dst.slot == input.slot && o.dst.offset != input.offset)
+            {
+                return None;
+            }
             let narrow = match seed {
                 Seed::Old(m, None) => d.narrow(*m),
                 Seed::Constant(_, int) => *int,
@@ -130,13 +142,13 @@ fn bounds<'a>(x: &'a Expr, defs: &'a [Stmt]) -> &'a Expr {
 
 fn rows(d: &Domain, seq: &Sequence, defs: &[Stmt]) -> Option<(Shape, Axis)> {
     if let Some(axis) = d.axis(seq) {
-        return (axis.bound() <= d.rows).then_some((Shape::All, axis));
+        return Some((Shape::All, axis));
     }
     let dense = Axis::dense(d.rows);
     let (a, b) = seq.bounds()?;
     let (a, b) = (bounds(a, defs), bounds(b, defs));
     let reverse = d.size(a) == Some(d.rows) || d.size(b) == Some(1);
-    if !seq.unit_step(reverse, true, |x| d.integer(bounds(x, defs))) {
+    if !d.unit_step(seq, reverse) {
         return None;
     }
     let (a, b) = if reverse { (b, a) } else { (a, b) };
@@ -180,19 +192,37 @@ fn term(
         factors: [a, b],
     } = operation;
     for (x, y, swap) in [(a, b, false), (b, a, true)] {
+        let (mut left_scale, x) = scaled(d, x);
         let Some(left) = d.window(x, [i, k], [rows, passes]) else {
             continue;
         };
-        let inline = d.fuse && matches!(combine, Op::Add | Op::Sub) && crate::ir::multiply(y);
-        let (scale, y) = scaled(d, bounds(y, saved));
+        let inline_y = crate::ir::multiply(y);
+        let (mut scale, y) = scaled(d, bounds(y, saved));
         let right = d.window(y, [k, d.j], [passes, columns])?;
+        let integer = d.narrow(left)
+            && d.narrow(right)
+            && left_scale.is_none()
+            && scale.is_none()
+            && combine != Op::Div;
+        // Match the emitter's preference for the second explicit
+        // product. A scale saved in a local has already rounded.
+        let inline_scale = if d.fuse && matches!(combine, Op::Add | Op::Sub) {
+            if inline_y && (!swap || left_scale.is_none()) {
+                scale.take().map(|a| (a, false))
+            } else {
+                left_scale.take().map(|a| (a, true))
+            }
+        } else {
+            None
+        };
         return Some(Term {
-            integer: d.narrow(left) && d.narrow(right) && scale.is_none() && combine != Op::Div,
+            integer,
             integer_sum: false,
             x: left,
             y: right,
-            scale: scale.filter(|_| !inline),
-            inline_scale: scale.filter(|_| inline),
+            scale,
+            left_scale,
+            inline_scale,
             combine,
             update,
             swap,
@@ -201,12 +231,10 @@ fn term(
     None
 }
 
-fn seed(d: &Domain, i: usize, x: &Expr) -> Option<Seed> {
+fn seed(d: &Domain, i: usize, x: &Expr, axes: [Axis; 2]) -> Option<Seed> {
     let (scale, v) = scaled(d, x);
-    if let Expr::Element(id, at) = v
-        && cell(at, i, d.j)
-    {
-        Some(Seed::Old(d.destination(*id)?, scale))
+    if let Expr::Element(id, at) = v {
+        Some(Seed::Old(d.destination(*id, at, i, axes)?, scale))
     } else {
         match x {
             Expr::Literal(n, crate::INTEGER) => Some(Seed::Constant(*n, true)),
@@ -221,13 +249,17 @@ fn seed(d: &Domain, i: usize, x: &Expr) -> Option<Seed> {
 // A post-expression is a left-associated chain of scalar operations.
 // All reductions finish before the first write. Each store may consume
 // its own previous cell, with no dependence on a different destination.
-fn output(d: &Domain, i: usize, acc: &[usize], stmt: &Stmt, used: &mut u64) -> Option<Output> {
+fn output(
+    d: &Domain,
+    i: usize,
+    acc: &[usize],
+    stmt: &Stmt,
+    used: &mut u64,
+    axes: [Axis; 2],
+) -> Option<Output> {
     let Stmt::Set(dst, at, x) = stmt else {
         return None;
     };
-    if !cell(at, i, d.j) {
-        return None;
-    }
     let mut items = Vec::new();
     let mut rest = x;
     loop {
@@ -236,7 +268,7 @@ fn output(d: &Domain, i: usize, acc: &[usize], stmt: &Stmt, used: &mut u64) -> O
             x => (x, None, Op::Add),
         };
         let (factor, v) = scaled(d, arg);
-        let index = if element(v, *dst, i, d.j) {
+        let index = if matches!(v, Expr::Element(id, idx) if id == dst && same_cell(idx,at)) {
             None
         } else {
             let pos = acc.iter().position(|&s| scalar(v, s))?;
@@ -252,7 +284,7 @@ fn output(d: &Domain, i: usize, acc: &[usize], stmt: &Stmt, used: &mut u64) -> O
     }
     items.reverse();
     Some(Output {
-        dst: d.destination(*dst)?,
+        dst: d.destination(*dst, at, i, axes)?,
         integer_prefix: 0,
         items,
     })
@@ -296,7 +328,7 @@ fn dot(d: &Domain, defs: &[Stmt], stmt: &Stmt, columns: Axis) -> Option<Product>
         else {
             return None;
         };
-        seeds.push(seed(d, *i, first)?);
+        seeds.push(seed(d, *i, first, [rows, columns])?);
         terms.push(term(
             d,
             BinaryUpdate::read(x, *s, at)?,
@@ -310,7 +342,7 @@ fn dot(d: &Domain, defs: &[Stmt], stmt: &Stmt, columns: Axis) -> Option<Product>
     let mut writes = 0u64;
     let mut outputs = Vec::new();
     for result in results {
-        let out = output(d, *i, &acc, result, &mut used)?;
+        let out = output(d, *i, &acc, result, &mut used, [rows, columns])?;
         let bit = 1u64 << out.dst.slot;
         if writes & bit != 0 {
             return None;
@@ -368,19 +400,20 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt], columns: Axis) -> Option<Prod
     let [Stmt::Set(z, at, rhs)] = statements(store) else {
         return None;
     };
-    if *z != d.dst || !cell(at, *i, d.j) {
+    if *z != d.dst {
         return None;
     }
+    let dst = d.destination(*z, at, *i, [indices, columns])?;
     let seed = match init {
-        [] => Seed::Old(d.destination(*z)?, None),
+        [] => Seed::Old(dst, None),
         [Stmt::For(r, range, body)] if r == i && rows(d, range, defs)? == (shape, indices) => {
             let [Stmt::Set(s, idx, expr)] = statements(body) else {
                 return None;
             };
-            if s != z || !cell(idx, *i, d.j) {
+            if s != z || !same_cell(idx, at) {
                 return None;
             }
-            seed(d, *i, expr)?
+            seed(d, *i, expr, [indices, columns])?
         }
         _ => return None,
     };
@@ -421,14 +454,10 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt], columns: Axis) -> Option<Prod
     let first = terms[0];
     // The packed stream applies one operation to the interleaved terms.
     // Ordinary subtraction has its sign folded into the packed factor.
-    if !terms.iter().all(|t| {
-        first.ordinary() && t.ordinary()
-            || first.integer == t.integer
-                && first.combine == t.combine
-                && first.update == t.update
-                && first.swap == t.swap
-                && first.inline_scale.map(f64::to_bits) == t.inline_scale.map(f64::to_bits)
-    }) {
+    if !terms
+        .iter()
+        .all(|t| (first.ordinary() && t.ordinary()) || first.same_operation(*t))
+    {
         return None;
     }
     // A lazy test's right input must be read unconditionally on every
@@ -447,17 +476,17 @@ fn update(d: &Domain, defs: &[Stmt], seq: &[Stmt], columns: Axis) -> Option<Prod
         shape,
         terms,
         seed: vec![seed],
-        outputs: vec![Output::direct(d.destination(*z)?)],
+        outputs: vec![Output::direct(dst)],
         mask,
         fuse: d.fuse,
     }
     .typed(d, true)
 }
 
-// Canonicalise all six permutations of a rectangular cell recurrence.
+// Canonicalise all six permutations of a direct cell recurrence.
 // Only the reduction axis carries a dependence. Retain its direction,
 // both operand orders and the outermost sequence for the exit state.
-pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<Plan> {
+pub(super) fn direct(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<Plan> {
     let [Stmt::For(mid, middle, inner)] = body else {
         return None;
     };
@@ -467,36 +496,46 @@ pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<P
     let [Stmt::Set(dst, at, rhs)] = statements(store) else {
         return None;
     };
-    let [Expr::Scalar(i), Expr::Scalar(j)] = at.as_slice() else {
+    let [row, col] = at.as_slice() else {
         return None;
     };
+    let (i, j) = (&shifted(row)?.0, &shifted(col)?.0);
     if *dst != d.dst || i == j || d.j == *mid || d.j == *last || mid == last {
         return None;
     }
     let axes = [(d.j, outer), (*mid, middle), (*last, end)];
-    let extent = |id| {
-        let (_, seq) = axes.iter().find(|(axis, _)| *axis == id)?;
-        d.axis(seq)
+    let position = |id| axes.iter().position(|(axis, _)| axis == id);
+    let (k, reduction) = *axes.iter().find(|(axis, _)| axis != i && axis != j)?;
+    let mut passes = d.axis(reduction)?;
+    // Schedule the moving edge as logical rows. Its enclosing counter
+    // must already be bound when R evaluates the edge. For a moving
+    // column the two input views and the destination exchange axes.
+    let transposed = d.axis(axes[position(j)?].1).is_none();
+    let (i, j, height) = if transposed {
+        (j, i, d.cols)
+    } else {
+        (i, j, d.rows)
     };
-    let (k, _) = *axes.iter().find(|(axis, _)| axis != i && axis != j)?;
-    let (mut rows, mut columns, mut passes) = (extent(*i)?, extent(*j)?, extent(k)?);
-    if rows.len < 16
-        || columns.len < 8
-        || passes.len < 12
-        || rows.bound() > d.rows
-        || columns.bound() > d.cols
-    {
-        return None;
-    }
+    let mut columns = d.axis(axes[position(j)?].1)?;
     let view = Domain {
         j: *j,
         cols: columns.bound(),
-        rows: rows.bound(),
+        rows: height,
+        transposed,
         ..*d
     };
+    let (shape, mut rows) = rows(&view, axes[position(i)?].1, &[])?;
+    if rows.len < 16
+        || columns.len < 8
+        || passes.len < 12
+        || (shape != Shape::All && position(j)? > position(i)?)
+    {
+        return None;
+    }
     let op = BinaryUpdate::read(rhs, *dst, at)?;
     let step = term(&view, op, [*i, k], [rows, passes, columns], &[])?;
-    if !d.selected
+    if d.planned_product
+        && !d.selected
         && [rows, columns, passes]
             .iter()
             .all(|a| a.step == 1 && a.first == 0)
@@ -504,10 +543,12 @@ pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<P
         && step.y.offset == 0
         && step.ordinary()
         && step.scale.is_none()
+        && step.left_scale.is_none()
     {
         return None;
     }
-    let dst = view.destination(*dst)?;
+    let dst = view.destination(*dst, at, *i, [rows, columns])?;
+    let completed = d.axis(outer)?.len - 1;
     for (id, axis) in [(*i, &mut rows), (*j, &mut columns), (k, &mut passes)] {
         if id == d.j {
             axis.len -= 1;
@@ -517,7 +558,7 @@ pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<P
         rows,
         columns,
         passes,
-        shape: Shape::All,
+        shape,
         terms: vec![step],
         seed: vec![Seed::Old(dst, None)],
         outputs: vec![Output::direct(dst)],
@@ -529,7 +570,7 @@ pub(super) fn rectangle(d: &Domain, outer: &Sequence, body: &[Stmt]) -> Option<P
         induction_step: None,
         columns: columns.len,
         schedule: Schedule::Product(Box::new(p.typed(&view, true)?)),
-        completed: Some(extent(d.j)?.len - 1),
+        completed: Some(completed),
         reverse_columns: None,
     })
 }
@@ -562,9 +603,10 @@ pub(super) fn plan(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Schedule>
         && p.terms[0].ordinary()
         && matches!(p.outputs[0].items.as_slice(), [(Some(0), None, _)]);
 
-    // The existing packed planner sees the original loop, including
-    // invariant branches. Only defer unchanged perfect product nests.
-    if !d.selected
+    // Resolved values alone cannot prove a handoff. An argument can
+    // supply a unit stride or constant seed unknown at compile time.
+    if d.planned_product
+        && !d.selected
         && [p.rows, p.columns, p.passes]
             .iter()
             .all(|a| a.first == 0 && a.step == 1)
@@ -574,6 +616,7 @@ pub(super) fn plan(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Schedule>
         && defs.is_empty()
         && matches!(p.mask, Mask::All)
         && p.terms[0].scale.is_none()
+        && p.terms[0].left_scale.is_none()
         && steps.len() == 1
     {
         return None;
@@ -584,30 +627,22 @@ pub(super) fn plan(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Schedule>
 // Two adjacent ranges separated by a diagonal. Each side may select
 // a different orientation of the same coefficient matrix.
 fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
-    let [
-        Stmt::Set(t, at, diag),
-        Stmt::For(i, seq, init),
-        Stmt::For(k, Sequence::Count(end), first),
-        Stmt::If(Expr::Binary(Op::Lt, j, n), tail, None),
-    ] = body
-    else {
+    let [Stmt::Set(t, at, diag), Stmt::For(i, seq, init), left, right] = body else {
         return None;
     };
-    let [Stmt::For(q, Sequence::Range(start, last), second)] = statements(tail) else {
+    let domain = Domain { rows: d.cols, ..*d };
+    let (k, true, first) = sweep::edge(&domain, d.j, &[], left)? else {
+        return None;
+    };
+    let (q, false, second) = sweep::edge(&domain, d.j, &[], right)? else {
         return None;
     };
     if !at.is_empty()
         || k != q
-        || !scalar(j, d.j)
-        || d.size(n) != Some(d.cols)
-        || d.size(last) != Some(d.cols)
-        || shifted(start) != Some((d.j, 1))
-        || shifted(end) != Some((d.j, -1))
         || rows(d, seq, &[])? != (Shape::All, Axis::dense(d.rows))
         || *i == d.j
-        || *k == d.j
-        || i == k
-        || [*i, *k, d.j].contains(t)
+        || *i == k
+        || [*i, k, d.j].contains(t)
     {
         return None;
     }
@@ -621,13 +656,14 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
     let [Stmt::Set(z, at, expr)] = statements(init) else {
         return None;
     };
-    if *z != d.dst || !cell(at, *i, d.j) {
+    if *z != d.dst {
         return None;
     }
+    let dst = d.destination(*z, at, *i, [Axis::dense(d.rows), columns])?;
     let (beta, product) = match expr {
         Expr::Binary(Op::Add, x, y) => {
             let (b, v) = scaled(d, x);
-            if !element(v, *z, *i, d.j) {
+            if !matches!(v, Expr::Element(id, idx) if id==z && same_cell(idx,at)) {
                 return None;
             }
             (Some(b.unwrap_or(1.)), &**y)
@@ -637,12 +673,11 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
     let Expr::Binary(Op::Mul, temp, base) = product else {
         return None;
     };
-    if !scalar(temp, *t) {
-        return None;
-    }
+    let base = other_factor(temp, base, |v| scalar(v, *t))?;
     let x = d.input(base, [*i, d.j], [d.rows, d.cols])?;
-    let part = |block: &Stmt| {
-        let [s @ Stmt::Set(u, at, _), Stmt::For(r, range, body)] = statements(block) else {
+    let target = at;
+    let part = |block: &[Stmt]| {
+        let [s @ Stmt::Set(u, at, _), Stmt::For(r, range, body)] = block else {
             return None;
         };
         if t != u
@@ -656,8 +691,8 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
             return None;
         };
         if z != dst
-            || !cell(idx, *i, d.j)
-            || !element(old, *z, *i, d.j)
+            || !same_cell(idx, target)
+            || !matches!(&**old, Expr::Element(id, at) if id==z && same_cell(idx,at))
             || v.bindings() & (1 << t) == 0
         {
             return None;
@@ -665,16 +700,17 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
         term(
             d,
             BinaryUpdate::term(*op, v)?,
-            [*i, *k],
+            [*i, k],
             [Axis::dense(d.rows), Axis::dense(d.cols), columns],
             std::slice::from_ref(s),
         )
     };
     let (l, r) = (part(first)?, part(second)?);
-    if l.update != r.update
-        || l.combine != r.combine
-        || l.swap != r.swap
+    // Only the right matrix view changes at the diagonal. Both sides
+    // share the reduction operation and both packed scale factors.
+    if !l.same_operation(r)
         || l.scale.map(f64::to_bits) != r.scale.map(f64::to_bits)
+        || l.left_scale.map(f64::to_bits) != r.left_scale.map(f64::to_bits)
         || l.x.slot != r.x.slot
         || l.x.transposed != r.x.transposed
         || l.x.offset != r.x.offset
@@ -692,7 +728,7 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
         shape: Shape::All,
         terms: vec![l],
         seed: vec![Seed::Element(x, y, alpha, beta)],
-        outputs: vec![Output::direct(d.destination(*z)?)],
+        outputs: vec![Output::direct(dst)],
         mask: Mask::Split(r.y),
         fuse: d.fuse,
     }
@@ -700,6 +736,15 @@ fn split(d: &Domain, body: &[Stmt], columns: Axis) -> Option<Product> {
 }
 
 impl Term {
+    fn same_operation(self, other: Self) -> bool {
+        let inline = |t: Self| t.inline_scale.map(|(a, left)| (a.to_bits(), left));
+        self.integer == other.integer
+            && self.combine == other.combine
+            && self.update == other.update
+            && self.swap == other.swap
+            && inline(self) == inline(other)
+    }
+
     pub(crate) fn ordinary(self) -> bool {
         !self.integer && self.combine == Op::Mul && matches!(self.update, Op::Add | Op::Sub)
     }

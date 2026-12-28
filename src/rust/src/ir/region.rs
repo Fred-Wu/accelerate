@@ -22,11 +22,18 @@ struct Domain<'a> {
     fuse: bool,
     roles: &'a [u8],
     selected: bool,
+    planned_product: bool,
+    transposed: bool,
     counted_axes: u64,
+    post_tested: u64,
 }
 
 fn scalar(x: &Expr, id: usize) -> bool {
     matches!(x, Expr::Scalar(s) if *s == id)
+}
+
+fn number(n: i64) -> Expr {
+    Expr::Literal(n as f64, crate::INTEGER)
 }
 
 fn unequal(test: &Expr, value: i64) -> Option<&Expr> {
@@ -46,31 +53,99 @@ fn element(x: &Expr, id: usize, i: usize, j: usize) -> bool {
     matches!(x, Expr::Element(s, at) if *s == id && cell(at,i,j))
 }
 
-fn stable(slots: &[Slot], effects: Effects, x: &Expr) -> Option<f64> {
-    let value = |x| stable(slots, effects, x);
-    Some(match x {
-        Expr::Literal(n, _) => *n,
-        Expr::Scalar(s) if !effects.writes(*s) && slots[*s].kind != crate::UNBOUND => {
-            slots[*s].scalar
-        }
-        Expr::Unary(Op::Not, x) => f64::from(value(x)? == 0.),
-        Expr::Unary(Op::Sub, x) if x.double_literal().is_some() => -value(x)?,
-        Expr::Binary(op, a, b) => {
-            let a = value(a)?;
-            f64::from(match op {
-                Op::AndThen => a != 0. && value(b)? != 0.,
-                Op::OrElse => a != 0. || value(b)? != 0.,
-                Op::Eq => a == value(b)?,
-                Op::Ne => a != value(b)?,
-                Op::Lt => a < value(b)?,
-                Op::Gt => a > value(b)?,
-                Op::Le => a <= value(b)?,
-                Op::Ge => a >= value(b)?,
+// Identify a factor by its role, preserving the surrounding expression
+// and the rounding point of the multiplication.
+fn other_factor<'a>(a: &'a Expr, b: &'a Expr, known: impl Fn(&Expr) -> bool) -> Option<&'a Expr> {
+    if known(a) {
+        Some(b)
+    } else {
+        known(b).then_some(a)
+    }
+}
+
+// Resolve only already prepared scalars and fixed extents. Preserve R's
+// short circuiting, intermediate integer checks and signed double zero.
+// Leave expressions subject to contraction to the original emitter.
+fn stable(d: &Domain, x: &Expr) -> Option<(f64, i32)> {
+    use crate::{INTEGER, LOGICAL, ir::Dimension};
+    let value = |x| stable(d, x);
+    let (n, kind) = match x {
+        Expr::Literal(n, kind) => (*n, *kind),
+        Expr::Scalar(s) if !d.effects.writes(*s) => (d.slots[*s].scalar, d.slots[*s].kind),
+        Expr::Size(dim, s) if d.slots[*s].kind != crate::UNBOUND => {
+            let slot = d.slots[*s];
+            let n = match dim {
+                Dimension::Length => slot.len,
+                Dimension::Rows if slot.matrix != 0 => slot.rows,
+                Dimension::Columns if slot.matrix != 0 => slot.cols,
                 _ => return None,
-            })
+            };
+            (f64::from(n), INTEGER)
+        }
+        Expr::Unary(op, x) => {
+            let (n, ty) = value(x)?;
+            let result = match op {
+                Op::Not => f64::from(n == 0.),
+                Op::Sub => -n,
+                Op::Add => n,
+                Op::Abs => n.abs(),
+                Op::Finite => f64::from(n.is_finite()),
+                Op::Infinite => f64::from(n.is_infinite()),
+                Op::IsNa | Op::IsNan => 0.,
+                _ => return None,
+            };
+            (result, op.result(ty, ty))
+        }
+        Expr::Binary(op, lhs, rhs) => {
+            let (a, left) = value(lhs)?;
+            match op {
+                Op::AndThen if a == 0. => return Some((0., LOGICAL)),
+                Op::OrElse if a != 0. => return Some((1., LOGICAL)),
+                Op::Add | Op::Sub if d.fuse && (super::multiply(lhs) || super::multiply(rhs)) => {
+                    return None;
+                }
+                _ => {}
+            }
+            let (b, right) = value(rhs)?;
+            let result = match op {
+                Op::AndThen | Op::And => f64::from(a != 0. && b != 0.),
+                Op::OrElse | Op::Or => f64::from(a != 0. || b != 0.),
+                Op::Xor => f64::from((a != 0.) != (b != 0.)),
+                Op::Eq => f64::from(a == b),
+                Op::Ne => f64::from(a != b),
+                Op::Lt => f64::from(a < b),
+                Op::Gt => f64::from(a > b),
+                Op::Le => f64::from(a <= b),
+                Op::Ge => f64::from(a >= b),
+                Op::Add => a + b,
+                Op::Sub => a - b,
+                Op::Mul => a * b,
+                Op::Div => a / b,
+                Op::Min => {
+                    if b < a {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                Op::Max => {
+                    if b > a {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                _ => return None,
+            };
+            (result, op.result(left, right))
         }
         _ => return None,
-    })
+    };
+    match kind {
+        INTEGER if n.abs() <= f64::from(i32::MAX) => Some((f64::from(n as i32), kind)),
+        DOUBLE | LOGICAL if !n.is_nan() => Some((n, kind)),
+        _ => None,
+    }
 }
 
 // A traversal is described in logical positions. Check the last
@@ -110,18 +185,27 @@ impl Axis {
 }
 
 impl Domain<'_> {
+    // Workers use coordinates only. The original suffix publishes the
+    // index type, including seq.int's special case for a singleton.
+    fn stride(&self, seq: &Sequence, reverse: bool) -> Option<i64> {
+        match seq {
+            Sequence::Seq { by: Some(x), .. } if self.effects.invariant(x) => {
+                prepared(x, self.slots)
+            }
+            Sequence::Seq { by: Some(_), .. } => None,
+            _ => Some(if reverse { -1 } else { 1 }),
+        }
+    }
+
+    fn unit_step(&self, seq: &Sequence, reverse: bool) -> bool {
+        self.stride(seq, reverse) == Some(if reverse { -1 } else { 1 })
+    }
+
     fn axis(&self, seq: &Sequence) -> Option<Axis> {
         let (lo, hi) = seq.bounds()?;
         let first = self.size(lo)?.checked_sub(1)?;
         let last = self.size(hi)?.checked_sub(1)?;
-        let step = match seq {
-            Sequence::Seq { by: Some(x), .. } if self.effects.invariant(x) => {
-                prepared(x, self.slots)?
-            }
-            Sequence::Seq { by: Some(_), .. } => return None,
-            _ if first > last => -1,
-            _ => 1,
-        };
+        let step = self.stride(seq, first > last)?;
         if step == 0 || (first != last && (step < 0) != (first > last)) {
             return None;
         }
@@ -129,26 +213,38 @@ impl Domain<'_> {
         Some(Axis { len, first, step })
     }
 
-    fn destination(&self, id: usize) -> Option<MatrixInput> {
+    fn destination(
+        &self,
+        id: usize,
+        at: &[Expr],
+        i: usize,
+        axes: [Axis; 2],
+    ) -> Option<MatrixInput> {
+        let (dst, delta) = MatrixInput::subscripts(id, at, i, self.j)?;
         if !matches!(self.slots[id].kind, DOUBLE | crate::INTEGER)
             || self.roles[id] & (VECTOR | WRITE | FILLS) != VECTOR | WRITE
+            || dst.transposed != self.transposed
         {
             return None;
         }
-        Self { dst: id, ..*self }.matrix(id, self.rows, self.cols, false)
+        Self { dst: id, ..*self }.view(dst, delta, axes)
     }
 
     // Canonicalise a proved induction for scheduling only. The original
     // loop still executes the suffix with its own test, step and exit.
-    fn counted(&self, plan: &super::Counted, first: i64) -> Option<Sequence> {
-        if !plan.selectors.0.is_empty()
-            || !self.effects.invariant(plan.stop)
-            || !self.effects.invariant(plan.step.0)
-        {
+    fn counted(&self, plan: &super::Counted, init: &Expr, outer: bool) -> Option<Sequence> {
+        if !plan.selectors.0.is_empty() || !self.effects.invariant(plan.step.0) {
             return None;
         }
         let step = prepared(plan.step.0, self.slots)?;
         let step = if plan.step.1 { -step } else { step };
+        if !outer && (!self.effects.invariant(init) || !self.effects.invariant(plan.stop)) {
+            return self.moving(plan, init, step);
+        }
+        if !self.effects.invariant(plan.stop) {
+            return None;
+        }
+        let first = prepared(init, self.slots)?;
         let bound = prepared(plan.stop, self.slots)?;
         let count = i64::try_from(plan.visits(first, bound, step)?).ok()?;
         if count == 0 || step == 0 {
@@ -163,14 +259,49 @@ impl Domain<'_> {
         if start.min(end) < 1 || start.max(end) > i32::MAX as i64 {
             return None;
         }
-        let number = |n: i64| Expr::Literal(n as f64, crate::INTEGER);
-        Some(Sequence::Seq {
-            from: number(start),
-            to: number(end),
+        Some(Self::sequence(number(start), number(end), step))
+    }
+
+    // An enclosing index can move either end of a triangle. Normalise
+    // only unit steps. The row or sweep proof must still identify the
+    // enclosing counter, direction, and both ends of the visited range.
+    fn moving(&self, plan: &super::Counted, init: &Expr, step: i64) -> Option<Sequence> {
+        let inclusive = match (step, plan.enter) {
+            (1, Op::Le) | (-1, Op::Ge) => true,
+            (1, Op::Lt) | (-1, Op::Gt) | (1 | -1, Op::Ne) => false,
+            _ => return None,
+        };
+        let endpoint = |x: &Expr, delta: i64| {
+            if self.effects.invariant(x) {
+                let n = prepared(x, self.slots)? + delta;
+                return (1..i64::from(i32::MAX)).contains(&n).then(|| number(n));
+            }
+            let (id, shift) = shifted(x)?;
+            // A matrix with multiple rows and columns leaves room for
+            // one step beyond either edge in R's integer range.
+            if id == plan.id || shift.abs() > 1 || (shift + delta).abs() > 1 {
+                return None;
+            }
+            let base = Expr::Scalar(id);
+            Some(match shift + delta {
+                0 => base,
+                n => Expr::Binary(Op::Add, Box::new(base), Box::new(number(n))),
+            })
+        };
+        let advance = if plan.leading { step } else { 0 };
+        let from = endpoint(init, advance)?;
+        let to = endpoint(plan.stop, advance - if inclusive { 0 } else { step })?;
+        Some(Self::sequence(from, to, step))
+    }
+
+    fn sequence(from: Expr, to: Expr, step: i64) -> Sequence {
+        Sequence::Seq {
+            from,
+            to,
             by: Some(number(step)),
             seq_int: true,
             order: [0, 1, 2],
-        })
+        }
     }
 
     fn select(&mut self, stmt: &Stmt) -> Option<Vec<Stmt>> {
@@ -179,7 +310,7 @@ impl Domain<'_> {
             match stmt {
                 Stmt::Block(_) => out.extend(self.select(stmt)?),
                 Stmt::If(test, yes, no) => {
-                    if let Some(v) = stable(self.slots, self.effects, test) {
+                    if let Some((v, _)) = stable(self, test) {
                         self.selected = true;
                         if v != 0. {
                             out.extend(self.select(yes)?);
@@ -206,16 +337,24 @@ impl Domain<'_> {
                     let Stmt::Set(id, at, init) = out.pop()? else {
                         return None;
                     };
-                    if id != plan.id || !at.is_empty() || !self.effects.invariant(&init) {
+                    if id != plan.id || !at.is_empty() {
                         return None;
                     }
-                    let seq = self.counted(&plan, prepared(&init, self.slots)?)?;
+                    let seq = self.counted(&plan, &init, false)?;
                     self.counted_axes |= 1 << id;
+                    if plan.after {
+                        self.post_tested |= 1 << id;
+                    }
                     let body = self.select(&Stmt::Block(plan.payload.to_vec()))?;
                     out.push(Stmt::For(id, seq, Box::new(Stmt::Block(body))));
                     self.selected = true;
                 }
-                Stmt::Set(s, ..) if self.roles[*s] & INDEX == 0 => out.push(stmt.clone()),
+                Stmt::Set(s, at, _) if self.roles[*s] & INDEX == 0 => {
+                    if !at.is_empty() {
+                        self.dst = *s;
+                    }
+                    out.push(stmt.clone());
+                }
                 _ => return None,
             }
         }
@@ -249,8 +388,7 @@ impl Domain<'_> {
     fn extent(&self, seq: &Sequence) -> Option<(usize, bool)> {
         let (a, b) = seq.bounds()?;
         let (a, b) = (self.size(a)?, self.size(b)?);
-        (a.min(b) == 1 && seq.unit_step(a > b, a == b, |x| self.integer(x)))
-            .then_some((a.max(b), a > b))
+        (a.min(b) == 1 && self.unit_step(seq, a > b)).then_some((a.max(b), a > b))
     }
 
     fn matrix(&self, id: usize, rows: usize, cols: usize, trans: bool) -> Option<MatrixInput> {
@@ -279,11 +417,15 @@ impl Domain<'_> {
         self.matrix(input.slot, m, n, input.transposed)
     }
 
-    fn window(&self, x: &Expr, [i, j]: [usize; 2], [a, b]: [Axis; 2]) -> Option<MatrixInput> {
-        let (input, [u, v]) = MatrixInput::layout(x, i, j)?;
+    fn window(&self, x: &Expr, [i, j]: [usize; 2], axes: [Axis; 2]) -> Option<MatrixInput> {
+        let (input, delta) = MatrixInput::layout(x, i, j)?;
         if input.slot == self.dst {
             return None;
         }
+        self.view(input, delta, axes)
+    }
+
+    fn view(&self, input: MatrixInput, [u, v]: [i64; 2], [a, b]: [Axis; 2]) -> Option<MatrixInput> {
         let mut matrix = self.matrix(input.slot, a.shifted(u)?, b.shifted(v)?, input.transposed)?;
         let (row, col) = if matrix.transposed { (v, u) } else { (u, v) };
         matrix.offset = (row + col * i64::from(self.slots[input.slot].rows))
@@ -317,7 +459,9 @@ pub(crate) enum Schedule {
 // Compute structural facts once per compiled kernel. No array addresses
 // or branch outcomes survive the invocation that supplied them.
 pub(crate) struct Candidate {
+    planned_product: bool,
     dst: usize,
+    multiple: bool,
     effects: Effects,
 }
 
@@ -333,7 +477,7 @@ fn assigns_counter(body: &[Stmt], axes: u64) -> bool {
 }
 
 impl Candidate {
-    pub(crate) fn inspect(program: &Program) -> Option<Self> {
+    pub(crate) fn inspect(program: &Program, planned_product: bool) -> Option<Self> {
         let (Stmt::For(_, _, body) | Stmt::While(_, body)) = &program.body else {
             return None;
         };
@@ -346,11 +490,14 @@ impl Candidate {
             .enumerate()
             .filter(|(_, r)| **r & (VECTOR | WRITE) == VECTOR | WRITE);
         let (dst, role) = outputs.next()?;
+        let multiple = outputs.clone().next().is_some();
         if role & FILLS != 0 || outputs.any(|(_, r)| r & FILLS != 0) {
             return None;
         }
         Some(Self {
+            planned_product,
             dst,
+            multiple,
             effects: Effects::default().after(&program.body),
         })
     }
@@ -367,12 +514,13 @@ impl Candidate {
             _ => return None,
         };
         let dst = self.dst;
-        let z = slots[dst];
-        if !matches!(z.kind, DOUBLE | crate::INTEGER)
-            || z.matrix == 0
-            || z.cols < 8
-            || i64::from(z.rows) < super::cost::MIN_PRODUCT_AXIS
-        {
+        let eligible = |z: Slot| {
+            matches!(z.kind, DOUBLE | crate::INTEGER)
+                && z.matrix != 0
+                && z.cols >= 8
+                && i64::from(z.rows) >= super::cost::MIN_PRODUCT_AXIS
+        };
+        if !self.multiple && !eligible(slots[dst]) {
             return None;
         }
         let effects = self.effects;
@@ -380,12 +528,15 @@ impl Candidate {
             slots,
             roles: &program.roles,
             selected: false,
+            planned_product: self.planned_product,
+            transposed: false,
             counted_axes: 0,
+            post_tested: 0,
             effects,
             j,
             dst,
-            cols: z.cols as usize,
-            rows: z.rows as usize,
+            cols: 0,
+            rows: 0,
             fuse,
         };
         let converted;
@@ -396,7 +547,7 @@ impl Candidate {
                 if !matches!(slots[j].kind, crate::INTEGER | DOUBLE) {
                     return None;
                 }
-                let seq = d.counted(&p, prepared(&Expr::Scalar(j), slots)?)?;
+                let seq = d.counted(&p, &Expr::Scalar(j), true)?;
                 d.counted_axes |= 1 << j;
                 converted = (seq, Stmt::Block(p.payload.to_vec()));
                 d.selected = true;
@@ -409,6 +560,20 @@ impl Candidate {
             return None;
         }
         let body = d.select(body)?;
+        // The first syntactic destination may be inactive. Use a store
+        // from the selected body and check every output against its own
+        // physical dimensions. Only selected writes constrain inputs.
+        let z = slots[d.dst];
+        if self.multiple {
+            if !eligible(z) {
+                return None;
+            }
+            if d.selected {
+                d.effects = Effects::inspect(&body).with_counter(j);
+            }
+        }
+        d.cols = z.cols as usize;
+        d.rows = z.rows as usize;
         // After removing each proved reset and step, a counted index
         // must have no ordinary assignments anywhere in the selected tree.
         // Such an assignment could otherwise be mistaken for a scale or seed.
@@ -426,15 +591,20 @@ impl Candidate {
             return None;
         }
         let induction_step = matches!(program.body, Stmt::While(..)).then_some(columns.step);
-        if let Some(mut plan) = contraction::rectangle(&d, seq, &body) {
+        if let Some(mut plan) = contraction::direct(&d, seq, &body) {
             plan.induction_step = induction_step;
             return Some(plan);
         }
-        if columns.bound() > d.cols {
-            return None;
-        }
-        d.cols = columns.bound();
-        if let Some(schedule) = contraction::plan(&d, &body, columns) {
+        let product = |rows, transposed| {
+            let view = Domain {
+                rows,
+                cols: columns.bound(),
+                transposed,
+                ..d
+            };
+            contraction::plan(&view, &body, columns)
+        };
+        if let Some(schedule) = product(d.rows, false).or_else(|| product(d.cols, true)) {
             return Some(Plan {
                 outer: j,
                 induction_step,
@@ -444,9 +614,10 @@ impl Candidate {
                 completed: None,
             });
         }
-        if z.kind != DOUBLE {
+        if z.kind != DOUBLE || columns.bound() > d.cols {
             return None;
         }
+        d.cols = columns.bound();
         let (cols, rev) = d.extent(seq)?;
         if let Some(schedule) = sweep::columns(&d, &body, rev) {
             return Some(Plan {
