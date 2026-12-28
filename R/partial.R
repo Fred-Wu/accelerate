@@ -11,7 +11,9 @@ partial_body <- function(expr, registry) {
         }
     } else if (name == "if") {
         if (length(expr) >= 3L) {
-            if (is.call(expr[[2L]])) expr[[2L]] <- partial_expression(expr[[2L]], registry)
+            test <- expr[[2L]]
+            if (is.call(test) && !simple_test(test))
+                expr[[2L]] <- partial_expression(test, registry)
             for (i in 3L:length(expr)) {
                 if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
             }
@@ -28,6 +30,30 @@ partial_body <- function(expr, registry) {
     expr
 }
 
+# R consumes one value at a branch. Dispatching a separate native plan
+# for a flag, extent or comparison costs more than the test itself.
+# Keep looking for useful work inside reductions and arithmetic chains.
+simple_test <- function(expr) {
+    if (!is.call(expr)) return(TRUE)
+    head <- expr[[1L]]
+    is.symbol(head) &&
+        as.character(head) %in% c("(", "!", "&&", "||", "==", "!=", "<", "<=", ">", ">=",
+                                   "length", "nrow", "ncol", "abs", "[", "[[") &&
+        all(vapply(as.list(expr)[-1L], simple_test, logical(1)))
+}
+
+# A primitive on single cells and constants has no array traversal to
+# amortise operand capture. Leave vector indices and slices eligible.
+single_cell <- function(expr) {
+    number <- function(x)
+        typeof(x) %in% c("integer", "double") && !is.object(x) && length(x) == 1L
+    if (number(expr)) return(TRUE)
+    if (!is.call(expr) || !identical(expr[[1L]], quote(`[`)) ||
+        length(expr) < 3L || !is.symbol(expr[[2L]]) || !is.null(names(expr))) return(FALSE)
+    all(vapply(as.list(expr)[-c(1L, 2L)], function(i)
+        number(i) && is.finite(i) && i >= 1, logical(1)))
+}
+
 partial_expression <- function(expr, registry) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
@@ -36,6 +62,8 @@ partial_expression <- function(expr, registry) {
     name <- if (is.symbol(head)) as.character(head) else ""
     if (name %in% c("length", "nrow", "ncol") && length(expr) == 2L &&
         is.symbol(expr[[2L]])) return(expr)
+    if (name %in% c("+", "-", "*", "/") &&
+        all(vapply(as.list(expr)[-1L], single_cell, logical(1)))) return(expr)
     # A nested block or non-local exit must keep the caller's assignments
     # and return target. The statement visitor handles these at top level.
     symbols <- all.names(expr)

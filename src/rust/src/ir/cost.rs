@@ -81,6 +81,58 @@ pub(crate) fn product_depth(order: [usize; 3]) -> i64 {
 pub(crate) const MIN_PRODUCT_CELLS: i64 = 1 << 14;
 pub(crate) const MIN_PRODUCT_WORK: i64 = 1 << 15;
 
+// A versioned region also pays for inspecting its selectors, staging
+// inputs, and running the original loop over the final columns.
+pub(crate) fn region(cols: usize, work: usize) -> bool {
+    cols >= 4 && cols.saturating_mul(work) >= 2 * MIN_PRODUCT_WORK as usize
+}
+
+// Split both independent axes when one column panel would force
+// repeated packing of a tall input. Prefer taller panels since the
+// right operand carries checks for conditional passes and scaling.
+pub(crate) fn region_block(
+    rows: usize,
+    passes: usize,
+    poll: usize,
+    strip: usize,
+    lanes: usize,
+) -> Option<(usize, usize)> {
+    let area = poll.checked_div(passes)?;
+    if area < strip * lanes {
+        return None;
+    }
+    // Limit the number of times each worker must repack a tall left
+    // operand while keeping the conditional right panel in use longer.
+    let target = (2 * area.isqrt() / strip).max(1) * strip;
+    let height = rows.min(target.min(area / lanes / strip * strip));
+    let width = area / height / lanes * lanes;
+    Some((height, width))
+}
+
+// Bound the number of adjacent register groups streamed per panel.
+pub(crate) const PANEL_GROUPS: usize = 32;
+
+// Keep a complete short traversal in registers. For longer ones,
+// share the cache budget between a left strip and a panel of right
+// operands, accounting for every contribution per logical pass.
+pub(crate) fn panel_shape(
+    terms: usize,
+    passes: usize,
+    strip_depth: usize,
+    cols: usize,
+    cells: usize,
+    rows: usize,
+    lanes: usize,
+) -> (usize, usize) {
+    // Each logical pass may interleave several terms. Both strips must
+    // fit in L1 and the complete right panel must fit its L2 allowance.
+    let budget = cells / terms;
+    let target = cols.div_ceil(lanes).clamp(1, PANEL_GROUPS) * lanes;
+    let depth = passes.min((strip_depth / terms).min(budget / (rows + target)).max(1));
+    let width = ((budget / depth).saturating_sub(rows) / lanes).max(1) * lanes;
+    (width.min(target), depth)
+}
+
 // Leave room for address arithmetic and polling in grouped loops.
 pub(crate) fn registers(arm64: bool) -> usize {
     if arm64 { 28 } else { 14 }
@@ -125,6 +177,24 @@ pub(crate) fn worth_packing(visits: Option<u64>, operations: usize, streams: usi
 #[cfg(test)]
 mod tests {
     use super::LoopCost;
+
+    #[test]
+    fn region_panels_respect_poll_and_cache_budgets() {
+        for strip in [8, 12] {
+            let poll = 1 << 24;
+            for depth in [12, 64, 1000, 2000, poll / (strip * 4)] {
+                let (h, w) = super::region_block(1000, depth, poll, strip, 4).unwrap();
+                assert!(h <= 1000 && (h == 1000 || h % strip == 0));
+                assert!(w >= 4 && w % 4 == 0 && h * w * depth <= poll);
+            }
+            assert!(super::region_block(1000, poll, poll, strip, 4).is_none());
+            for terms in [1, 2, 3, 9] {
+                let (w, d) = super::panel_shape(terms, 511, 256, 243, 32768, strip, 4);
+                assert!(w >= 4 && w % 4 == 0 && d >= 1);
+                assert!(terms * d <= 256 && terms * d * (w + strip) <= 32768);
+            }
+        }
+    }
 
     #[test]
     fn code_size_and_register_pressure_can_independently_limit_unrolling() {

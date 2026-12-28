@@ -10,6 +10,7 @@ impl Emitter<'_, '_> {
         fold: &Fold,
         seed: Local,
         descending: Value,
+        active: Option<super::super::simd::LaneChoice>,
     ) -> Option<()> {
         let mut acc = Number(self.scalar_value(seed), seed.kind);
         let mut terms = Vec::with_capacity(fold.steps.len());
@@ -24,7 +25,9 @@ impl Emitter<'_, '_> {
             terms.push((items, kind));
         }
         let mut first = acc.0;
+        let masks = active.map(|m| self.unpack_pair(m.lanes));
         for lane in 0..2 {
+            let mut other = acc.0;
             if lane == 1 {
                 first = acc.0;
                 self.save_fold(fold, 0, acc);
@@ -42,6 +45,14 @@ impl Emitter<'_, '_> {
                 } else {
                     (acc, item)
                 };
+                if active.is_some_and(|m| m.opposite) {
+                    let op = if *step.op == Op::Add {
+                        Op::Sub
+                    } else {
+                        Op::Add
+                    };
+                    other = self.infix(&op, a, b, step.products)?.0;
+                }
                 acc = self.infix(step.op, a, b, step.products)?;
                 if lane == 1 {
                     self.save_fold(fold, n + 1, acc);
@@ -49,6 +60,10 @@ impl Emitter<'_, '_> {
                 if step.store {
                     acc = acc.for_cell(seed.kind)?;
                 }
+            }
+            if let Some(mask) = masks {
+                let take = self.b.ins().select(descending, mask[1 - lane], mask[lane]);
+                acc.0 = self.b.ins().select(take, acc.0, other);
             }
             if acc.1 != seed.kind {
                 return None;

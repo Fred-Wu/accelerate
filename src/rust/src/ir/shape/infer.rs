@@ -39,7 +39,7 @@ impl Layout {
 }
 
 impl Inference {
-    // A straight-line chain can keep single-definition private arrays
+    // A straight-line chain can keep private arrays
     // in registers. Validate every intermediate before fusing any work.
     fn output(&mut self, stmt: &Stmt) -> Option<Shape> {
         match stmt {
@@ -54,11 +54,16 @@ impl Inference {
                     let Stmt::Set(id, at, expr) = assignment else {
                         return None;
                     };
-                    if *id != self.inputs.len() || !at.is_empty() {
+                    if *id < first || *id > self.inputs.len() || !at.is_empty() {
                         return None;
                     }
                     let shape = self.expr(expr)?;
-                    self.inputs.push(shape);
+                    if *id == self.inputs.len() {
+                        self.inputs.push(shape);
+                    } else if self.inputs[*id] != shape {
+                        // Every definition must have the same access mode.
+                        return None;
+                    }
                 }
                 let output = self.output(last)?;
                 if self.inputs[first..]

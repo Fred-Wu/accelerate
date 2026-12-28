@@ -5,6 +5,7 @@ mod band;
 mod output;
 mod prefix;
 mod products;
+pub(in crate::jit) mod regions;
 
 use band::Band;
 
@@ -360,7 +361,10 @@ impl Strip {
     }
 }
 
-impl Panel {
+struct RegisterKernel {
+    flags: usize,
+}
+impl RegisterKernel {
     // Compile the same register loop at the native vector width. The
     // scalar remainder and guarded columns keep the same zero checks.
     #[cfg(target_arch = "x86_64")]
@@ -413,7 +417,9 @@ impl Panel {
             // SAFETY: both representations contain ROWS adjacent f64 lanes.
             let pairs = |v| unsafe { std::mem::transmute::<[f64; ROWS], Column>(v) };
             let mut acc = sums.map(pairs);
-            let step = |x, y: &[f64; N]| {
+            // Twenty-four accumulator pairs and eight input pairs fill
+            // the vector registers. A second unrolled pass spills a sum.
+            for (&x, y) in a.iter().zip(b) {
                 let u = pairs(x);
                 // Load adjacent coefficients together. Select the lane in
                 // the arithmetic instruction instead of extracting a double.
@@ -442,14 +448,14 @@ impl Panel {
                         }
                     }
                 }
-            };
-            passes(a, b, step);
+            }
             // SAFETY: reverse the layout conversion above.
             return acc.map(|v| unsafe { std::mem::transmute::<Column, [f64; ROWS]>(v) });
         }
         self.accumulate::<N, FMA>(sums, a, b)
     }
-
+}
+impl Panel {
     #[inline(always)]
     fn chunk(&mut self, rows: Range<usize>, cols: Range<usize>, passes: Range<usize>) -> bool {
         let rows = if self.flags & UPPER != 0 {
@@ -695,9 +701,9 @@ impl Panel {
             let x = &a[active.clone()];
             let y = &b[active.clone()];
             let result = if self.flags & FUSE != 0 {
-                self.kernel::<N, true>(seeds, x, y)
+                RegisterKernel { flags: self.flags }.kernel::<N, true>(seeds, x, y)
             } else {
-                self.kernel::<N, false>(seeds, x, y)
+                RegisterKernel { flags: self.flags }.kernel::<N, false>(seeds, x, y)
             };
             // Skipping a zero addend can preserve a negative zero that
             // the original sequence turned positive. Replay those tiles.
@@ -712,7 +718,8 @@ impl Panel {
             active = 0..a.len();
         }
     }
-
+}
+impl RegisterKernel {
     #[inline(always)]
     fn accumulate<const N: usize, const FMA: bool>(
         &self,

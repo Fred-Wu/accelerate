@@ -126,7 +126,69 @@ impl Indirect {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LaneChoice {
+    pub lanes: Value,
+    pub opposite: bool,
+}
+
+pub(super) struct Predicate {
+    pub register: usize,
+    pub targets: u64,
+    pub tests: Vec<Comparison>,
+    pub conditional_inputs: Vec<usize>,
+    pub opposite: bool,
+}
+
+impl Predicate {
+    pub(super) fn active(&self, e: &mut Emitter, values: Value) -> LaneChoice {
+        let mut lanes = self.tests[0].active(e, values);
+        for test in &self.tests[1..] {
+            let valid = test.active(e, values);
+            lanes = e.b.ins().band(lanes, valid);
+        }
+        LaneChoice {
+            lanes,
+            opposite: self.opposite,
+        }
+    }
+}
+
+pub(super) struct Comparison {
+    pub abs: bool,
+    pub comparison: Op,
+    pub limit: Value,
+}
+
+impl Comparison {
+    pub(super) fn active(&self, e: &mut Emitter, values: Value) -> Value {
+        use super::F;
+        let x = if self.abs {
+            e.b.ins().fabs(values)
+        } else {
+            values
+        };
+        // Both comparisons are ordered, including for the complement
+        // of equality. Some vector backends lack OrderedNotEqual.
+        let test = match self.comparison {
+            Op::Lt => F::LessThan,
+            Op::Le => F::LessThanOrEqual,
+            Op::Gt => F::GreaterThan,
+            Op::Ge => F::GreaterThanOrEqual,
+            Op::Eq => F::Equal,
+            Op::Ne => {
+                let less = e.b.ins().fcmp(F::LessThan, x, self.limit);
+                let greater = e.b.ins().fcmp(F::GreaterThan, x, self.limit);
+                return e.b.ins().bor(less, greater);
+            }
+            _ => unreachable!(),
+        };
+        e.b.ins().fcmp(test, x, self.limit)
+    }
+}
+
 pub(super) struct Plan<'a> {
+    pub predicate: Option<Predicate>,
     pub indirect: Vec<Indirect>,
     pub selection: Option<(&'a Expr, Option<&'a Expr>)>,
     pub invert: bool,
@@ -160,6 +222,7 @@ impl<'a> Plan<'a> {
             return None;
         }
         Some(Self {
+            predicate: None,
             indirect: Vec::new(),
             selection: None,
             invert: false,
@@ -324,6 +387,10 @@ impl Emitter<'_, '_> {
         let mut packed = Vec::with_capacity(plan.inputs.len());
         for (id, input) in plan.inputs.iter().copied().enumerate() {
             let mut kind = DOUBLE;
+            let deferred = plan
+                .predicate
+                .as_ref()
+                .is_some_and(|p| p.conditional_inputs.contains(&id));
             let value = match input {
                 // A complete fill may have uninitialised output storage.
                 Input::Fresh => self.broadcast(empty),
@@ -368,7 +435,7 @@ impl Emitter<'_, '_> {
                     };
                     let mut load = |address| {
                         let item = self.load_element(source, address);
-                        if kind != DOUBLE {
+                        if kind != DOUBLE && !deferred {
                             self.require_value(item);
                         }
                         item.0
@@ -388,7 +455,10 @@ impl Emitter<'_, '_> {
                         // A skipped cell is copied unchanged, including the
                         // integer NA sentinel. The predicate still checks it
                         // when it also supplies the comparison input.
-                        if !matches!(plan.selection, Some((_, None))) || plan.reads.contains(&id) {
+                        if !deferred
+                            && (!matches!(plan.selection, Some((_, None)))
+                                || plan.reads.contains(&id))
+                        {
                             let valid = self.b.ins().icmp_imm_s(I::NotEqual, x, i32::MIN as i64);
                             self.guard(valid);
                         }
@@ -406,7 +476,7 @@ impl Emitter<'_, '_> {
                         let pos = self.recycle_index(cursor, len, zero);
                         let address = self.element_address(id, pos);
                         let item = self.load_element(id, address);
-                        if kind != DOUBLE {
+                        if kind != DOUBLE && !deferred {
                             self.require_value(item);
                         }
                         item.0
@@ -439,11 +509,37 @@ impl Emitter<'_, '_> {
                 packed[reg].kind = self.locals[id].kind;
             }
         }
+        let active = plan.predicate.as_ref().map(|p| {
+            let x = self.scalar_value(packed[p.register]);
+            self.check_lanes(x);
+            let choice = p.active(self, x);
+            // Narrow loads preserve the exact R sentinel when widened.
+            // Check it only where the conditional expression reads it.
+            for &reg in &p.conditional_inputs {
+                let value = self.scalar_value(packed[reg]);
+                let na = self.b.ins().f64const(f64::from(i32::MIN));
+                let na = self.splat_pair(na);
+                let missing = self.b.ins().fcmp(super::F::Equal, value, na);
+                let selected = self.b.ins().band(missing, choice.lanes);
+                let any = self.b.ins().vany_true(selected);
+                let valid = self.b.ins().icmp_imm_s(I::Equal, any, 0);
+                self.guard(valid);
+            }
+            choice
+        });
         let original = std::mem::replace(&mut self.locals, packed);
         self.packed_reads.extend(plan.reads.iter().rev());
         for &(id, rhs) in &plan.statements {
+            let masked = plan
+                .predicate
+                .as_ref()
+                .is_some_and(|p| !p.opposite && id < 64 && p.targets & (1 << id) != 0);
+            if masked {
+                self.lane_mask.as_mut()?.active = active.map(|m| m.lanes);
+            }
             if let Some(fold) = plan.folds.iter().find(|f| f.id == id) {
-                self.fold_pair(fold, original[id], descending?)?;
+                self.fold_pair(fold, original[id], descending?, active)?;
+                self.lane_mask.as_mut()?.active = None;
                 continue;
             }
             let mut result = self.expr(rhs)?;
@@ -505,6 +601,9 @@ impl Emitter<'_, '_> {
             if plan.selection.is_none() && (plan.scan.is_some() || !propagate) {
                 self.check_lanes(result.0);
             }
+            if masked {
+                self.lane_mask.as_mut()?.active = None;
+            }
             // A store into a double buffer promotes integer data. Only
             // temporary scalar bindings retain the expression's type.
             if id < original.len() {
@@ -527,6 +626,68 @@ impl Emitter<'_, '_> {
     }
 
     // The original scalar loop handles an odd tail and failed proofs.
+    // Independent stores have identical order and type checks in an
+    // ordered traversal and alongside interleaved reduction registers.
+    pub(super) fn commit_pair(
+        &mut self,
+        plan: &Plan,
+        packed: &[Local],
+        delta: Value,
+        descending: Value,
+    ) -> Option<()> {
+        for &(register, id, output) in &plan.outputs {
+            let value = self.scalar_value(packed[register]);
+            let kind = packed[register].kind;
+            let stream = match output {
+                Output::Buffer(stream) => stream,
+                Output::Scatter(pos) => {
+                    let [x, y] = plan.indirect[pos].destination?;
+                    let [a, b] = self.unpack_pair(value);
+                    self.store(x, kind, a);
+                    self.store(y, kind, b);
+                    self.write(id);
+                    continue;
+                }
+                Output::Map(base) => Stream {
+                    base,
+                    pitch: (kind != DOUBLE).then(|| self.b.ins().iconst(I64, 4)),
+                },
+                Output::Last => {
+                    let [lo, hi] = self.unpack_pair(value);
+                    let last = self.b.ins().select(descending, lo, hi);
+                    let mask = self.lane_mask.take();
+                    self.assign(id, &[], Number(last, packed[register].kind))?;
+                    self.lane_mask = mask;
+                    continue;
+                }
+            };
+            let cells = stream.cells(self, delta);
+            if kind == DOUBLE {
+                self.store_cells(cells, value);
+            } else {
+                let Cells::Strided(lo, step) = cells else {
+                    return None;
+                };
+                let hi = self.b.ins().iadd(lo, step);
+                let [a, b] = self.unpack_pair(value);
+                self.store(lo, kind, a);
+                self.store(hi, kind, b);
+            }
+            if matches!(plan.selection, Some((_, None))) {
+                self.offsets.invalidate(id);
+                let selected = self.b.use_var(packed[register].dirty);
+                for flag in [self.locals[id].read, self.locals[id].dirty] {
+                    let prior = self.b.use_var(flag);
+                    let changed = self.b.ins().bor(prior, selected);
+                    self.b.def_var(flag, changed);
+                }
+            } else {
+                self.write(id);
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn simd_prefix(
         &mut self,
         mut plan: Plan,
@@ -573,57 +734,7 @@ impl Emitter<'_, '_> {
                 }
             }
             let packed = this.packed_body(&plan, delta, Some(descending), propagate)?;
-            for &(register, id, output) in &plan.outputs {
-                let value = this.scalar_value(packed[register]);
-                let kind = packed[register].kind;
-                let stream = match output {
-                    Output::Buffer(stream) => stream,
-                    Output::Scatter(pos) => {
-                        let [x, y] = plan.indirect[pos].destination?;
-                        let [a, b] = this.unpack_pair(value);
-                        this.store(x, kind, a);
-                        this.store(y, kind, b);
-                        this.write(id);
-                        continue;
-                    }
-                    Output::Map(base) => Stream {
-                        base,
-                        pitch: (kind != DOUBLE).then(|| this.b.ins().iconst(I64, 4)),
-                    },
-                    Output::Last => {
-                        let [lo, hi] = this.unpack_pair(value);
-                        let last = this.b.ins().select(descending, lo, hi);
-                        let mask = this.lane_mask.take();
-                        this.assign(id, &[], Number(last, packed[register].kind))?;
-                        this.lane_mask = mask;
-                        continue;
-                    }
-                };
-                let cells = stream.cells(this, delta);
-                if kind == DOUBLE {
-                    this.store_cells(cells, value);
-                } else {
-                    let Cells::Strided(lo, step) = cells else {
-                        return None;
-                    };
-                    let hi = this.b.ins().iadd(lo, step);
-                    let [a, b] = this.unpack_pair(value);
-                    this.store(lo, kind, a);
-                    this.store(hi, kind, b);
-                }
-                if matches!(plan.selection, Some((_, None))) {
-                    this.offsets.invalidate(id);
-                    let selected = this.b.use_var(packed[register].dirty);
-                    for flag in [this.locals[id].read, this.locals[id].dirty] {
-                        let prior = this.b.use_var(flag);
-                        let changed = this.b.ins().bor(prior, selected);
-                        this.b.def_var(flag, changed);
-                    }
-                } else {
-                    this.write(id);
-                }
-            }
-            Some(())
+            this.commit_pair(&plan, &packed, delta, descending)
         };
         let mut completed = limit;
         if let Some((tail, processed)) = conflict {

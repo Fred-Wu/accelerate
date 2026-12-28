@@ -2,7 +2,7 @@
 //! Input shapes are validated before the cache is consulted. No cached
 //! object retains an R data pointer or a particular matrix extent.
 use super::{
-    DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, UNBOUND, VALUE, binding, ffi,
+    DELAYED, FORCED, Invocation, Layout, Program, Shape, Slot, UNBOUND, VALUE, binding, ffi, force,
     literal, peek, value,
 };
 use crate::ir::Stmt;
@@ -34,7 +34,10 @@ fn argument(
             _ => return None,
         }
     };
-    let shape = slot.describe(&x)?;
+    // R decides which operand supplies attributes of the result's dim.
+    let (shape, None) = slot.describe(&x)? else {
+        return None;
+    };
     if shape == Shape::Scalar {
         slot.scalar = literal(&x)?.0;
     }
@@ -126,7 +129,7 @@ impl Invocation {
     pub fn commit_inputs(&self, program: &Program, frame: &Environment) {
         for (name, slot) in program.vars.iter().zip(&self.slots) {
             if slot.delayed {
-                value(name, frame);
+                force(name, frame);
             }
         }
     }
@@ -141,10 +144,7 @@ impl Invocation {
             LOGICAL => SEXPTYPE::LGLSXP,
             _ => return None,
         };
-        let mut output = Robj::alloc_vector(storage, shape.len() as usize);
-        if let Shape::Matrix { rows, cols } = shape {
-            output.set_attrib(dim_symbol(), r!([rows, cols])).ok()?;
-        }
+        let output = shape.allocate(storage, None)?;
         let slot = self.slots.last_mut()?;
         slot.kind = kind;
         slot.len = shape.len();

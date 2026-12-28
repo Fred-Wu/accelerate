@@ -63,6 +63,7 @@ struct Entry {
 struct Cache {
     workers: u64,
     packed_panels: u64,
+    shared_panels: u64,
     entries: Vec<Entry>,
     single_use: bool,
     runs: u64,
@@ -101,13 +102,12 @@ impl Cache {
         let slots = &call.slots;
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
-        let key: Vec<_> = slots.iter().map(|s| s.kind).collect();
         let arithmetic = jit::Arithmetic::current();
         let find = |modes: &[shape::Access]| {
             self.entries.iter().position(|entry| {
                 entry.arithmetic == arithmetic
-                    && entry.types == key
                     && entry.access == modes
+                    && entry.types.iter().copied().eq(slots.iter().map(|s| s.kind))
                     && match (&entry.helper, helper) {
                         (None, None) => true,
                         (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -160,7 +160,7 @@ impl Cache {
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
                     arithmetic,
-                    types: key,
+                    types: slots.iter().map(|s| s.kind).collect(),
                     access: access.to_vec(),
                     helper: helper.clone(),
                     kernel,
@@ -179,12 +179,14 @@ impl Cache {
         let helper = &call.inlined;
         if let Some(counts) = kernel.run(
             &mut call.slots,
-            program.rmath.as_ref(),
+            program,
+            arithmetic,
             helper.as_ref().and_then(|p| p.rmath.as_ref()),
         )? {
             self.runs += 1;
             self.workers += counts.workers;
             self.packed_panels += counts.packed_panels;
+            self.shared_panels += counts.shared_panels;
             self.iterations += counts.iterations;
             self.simd_elements += counts.simd_elements;
             self.update_panels +=
@@ -327,6 +329,12 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     };
     let program = &plan.program;
     if program.scalar.is_some() || !runtime::eligible(program, &frame) {
+        return true.into();
+    }
+    if !first
+        && ptr.get_attrib("multiple_outputs").is_some()
+        && !runtime::prefer_fusion(program, &frame)
+    {
         return true.into();
     }
     let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
@@ -501,6 +509,7 @@ fn stats(ptr: Robj) -> Robj {
             cache.jammed_by_8 as f64,
             cache.workers as f64,
             cache.packed_panels as f64,
+            cache.shared_panels as f64,
         ]);
     }
     let mut result = Robj::from(counts);

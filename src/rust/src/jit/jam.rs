@@ -213,6 +213,7 @@ fn common_value(effects: Effects, x: &Expr) -> Option<bool> {
 }
 
 struct Builder<'a> {
+    fuse: bool,
     outer: usize,
     nested: Vec<(&'a Stmt, *const Stmt)>,
     selectors: [Option<&'a Expr>; 64],
@@ -469,10 +470,25 @@ impl<'a> Builder<'a> {
             }
             Expr::Binary(op, a, b) => {
                 let eager = share.filter(|_| !op.lazy());
+                // Keep the inline product available to the sum emitter.
+                // Sharing its factors preserves a single rounding point.
+                let contract = self.fuse && matches!(op, Op::Add | Op::Sub);
+                let mut operand = |arg: &'a Expr, contract: bool| {
+                    if contract && let Expr::Binary(Op::Mul, x, y) = arg {
+                        self.work += 1;
+                        return Some(Expr::Binary(
+                            Op::Mul,
+                            Box::new(self.expr(x, lane, eager)?),
+                            Box::new(self.expr(y, lane, eager)?),
+                        ));
+                    }
+                    self.expr(arg, lane, eager)
+                };
+                let left = contract && !crate::ir::multiply(b);
                 Expr::Binary(
                     *op,
-                    Box::new(self.expr(a, lane, eager)?),
-                    Box::new(self.expr(b, lane, eager)?),
+                    Box::new(operand(a, left)?),
+                    Box::new(operand(b, contract)?),
                 )
             }
             Expr::Call(target, xs) if target.reorderable => {
@@ -1123,6 +1139,7 @@ impl Emitter<'_, '_> {
         }
         let build = |width| {
             let builder = Builder {
+                fuse: self.arithmetic.fuse(),
                 outer: id,
                 nested: Vec::new(),
                 selectors: [None; 64],

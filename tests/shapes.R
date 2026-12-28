@@ -18,6 +18,27 @@ affine <- function(x, scale, shift = 0.5) {
 g <- accelerate(affine)
 x <- as.double(1:6)
 m <- matrix(x, 2, 3)
+# Arithmetic can inherit attributes on the dimension vector itself.
+# Leave this case to R and reuse the native plan for ordinary matrices.
+annotated <- structure(x, dim = c(rows = 2L, columns = 3L))
+shift <- accelerate(function(x) x + 1)
+stopifnot(identical(shift(annotated), annotated + 1), counts(shift)["runs"] == 0,
+          identical(shift(m), m + 1), counts(shift)["runs"] == 1)
+dimensions <- function(z) {
+    for (i in seq_along(z)) {
+        rows <- nrow(z)
+        cols <- ncol(z)
+        z[i] <- z[i] * 2
+    }
+    list(z, rows, cols)
+}
+read_dims <- accelerate(dimensions)
+stopifnot(identical(read_dims(m), dimensions(m)), counts(read_dims)["runs"] == 1,
+          identical(read_dims(annotated), dimensions(annotated)), counts(read_dims)["runs"] == 1)
+native(function(x, z) {
+    for (i in seq_along(z)) z[i] <- x[i] + ncol(x)
+    z
+}, m, annotated)
 before <- serialize(m, NULL)
 for (input in list(2, x, m, matrix(x, 3, 2), matrix(1, 1, 1), numeric(),
                    matrix(numeric(), 0, 3), matrix(numeric(), 2, 0), x[1:3])) {

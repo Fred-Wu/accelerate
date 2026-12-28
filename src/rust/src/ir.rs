@@ -9,14 +9,16 @@ mod fold;
 mod iteration;
 mod ops;
 mod reduction;
+pub(crate) mod region;
 pub(crate) mod shape;
+pub(crate) mod uniform;
 use crate::{DOUBLE, INTEGER, functions, functions::Target, syntax::StatCall};
 pub(crate) use effects::{Effects, Selectors};
 pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
 pub(crate) use ops::Op;
 pub(crate) use reduction::{
-    Contraction, Factor, MatrixInput, Output, Product, Reduction, accumulator_term, recurrence,
+    Contraction, Factor, MatrixInput, Output, Product, Reduction, recurrence,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

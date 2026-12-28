@@ -57,6 +57,7 @@ struct Run {
 pub struct Counts {
     pub workers: u64,
     pub packed_panels: u64,
+    pub shared_panels: u64,
     pub packed_tiles: u64,
     pub iterations: u64,
     pub calls: u64,
@@ -72,6 +73,7 @@ pub struct Counts {
 
 // The pointer never leaves its owning plan.
 pub struct Kernel {
+    region: Option<crate::ir::region::Candidate>,
     indexed: Option<parallel::Indexed>,
     map_weight: usize,
     module: Option<JITModule>,
@@ -94,7 +96,8 @@ impl Kernel {
     pub fn run(
         &self,
         slots: &mut [Slot],
-        math: Option<&Rmath>,
+        program: &Program,
+        arithmetic: Arithmetic,
         helper: Option<&Rmath>,
     ) -> Result<Option<Counts>, extendr_api::Robj> {
         let mut run = Run {
@@ -107,6 +110,20 @@ impl Kernel {
             counts: Counts::default(),
             panels: Default::default(),
         };
+        let math = program.rmath.as_ref();
+        let mut prefix = 0;
+        if let Some(candidate) = &self.region
+            && let Some(complete) =
+                updates::regions::execute(candidate, program, arithmetic, slots, &mut run)
+        {
+            if !complete {
+                if run.condition != unsafe { extendr_ffi::R_NilValue } {
+                    return Err(unsafe { extendr_api::Robj::from_sexp(run.condition) });
+                }
+                return Ok(None);
+            }
+            prefix = run.counts.simd_elements;
+        }
         let length = self.indexed.as_ref().and_then(|plan| plan.length(slots));
         if self.indexed.is_some() {
             run.map_len = length.unwrap_or(usize::MAX);
@@ -131,6 +148,7 @@ impl Kernel {
                 return Err(extendr_api::Robj::from_sexp(condition));
             }
         }
+        run.counts.simd_elements += prefix;
         Ok((run.completed != 0).then_some(run.counts))
     }
 }
@@ -228,6 +246,7 @@ pub fn compile(
     let map_weight = emitter.map_weight;
     let has_loops = emitter.has_loops;
     let compact_updates = emitter.compact_updates;
+    let packed_root = emitter.packed_root;
     let unrolled = emitter.unrolled;
     let mut stores = std::mem::take(&mut emitter.stores);
     emitter.finish();
@@ -262,7 +281,19 @@ pub fn compile(
     };
     let code = module.get_finalized_function(id);
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+    let region = if cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+        && program.rmath.is_none()
+        && program.helper.is_none()
+        && indexed.is_none()
+    {
+        // A standalone update deliberately kept compact by the cost
+        // model also owns its unchanged traversal.
+        crate::ir::region::Candidate::inspect(program, packed_root || compact_updates)
+    } else {
+        None
+    };
     Some(Kernel {
+        region,
         indexed,
         map_weight,
         module: Some(module),
@@ -369,6 +400,7 @@ struct Emitter<'a, 'b> {
     packed_reads: Vec<usize>,
     simd_elements: Variable,
     compact_updates: bool,
+    packed_root: bool,
     // Boxed loop bodies keep their identity when grouped statements move.
     // These addresses are comparison keys only, never dereferenced.
     visits: Vec<(*const Stmt, u64)>,
@@ -476,6 +508,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             packed_reads: Vec::new(),
             simd_elements,
             compact_updates: false,
+            packed_root: false,
             visits: Vec::new(),
             single_span: None,
             blocked_panels,
@@ -1019,12 +1052,22 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.infix(op, a, b, [false; 2])
     }
 
+    // Arithmetic on checked double lanes. The caller owns the NaN
+    // guard, so ordered folds can check once at the final store.
+    fn binary_double(&mut self, op: Op, x: Value, y: Value, inline: [bool; 2]) -> Value {
+        match op {
+            Op::Add | Op::Sub => self.sum(x, y, op == Op::Sub, inline),
+            Op::Mul => self.b.ins().fmul(x, y),
+            Op::Div => self.b.ins().fdiv(x, y),
+            _ => unreachable!(),
+        }
+    }
+
     fn infix(&mut self, op: &Op, a: Number, b: Number, inline: [bool; 2]) -> Option<Number> {
         let (x, y) = (a.0, b.0);
         let kind = op.result(a.1, b.1);
         let value = match op {
-            Op::Add if kind == DOUBLE => self.sum(x, y, false, inline),
-            Op::Sub if kind == DOUBLE => self.sum(x, y, true, inline),
+            op if kind == DOUBLE && op.arithmetic() => self.binary_double(*op, x, y, inline),
             Op::Add => self.b.ins().fadd(x, y),
             Op::Sub => self.b.ins().fsub(x, y),
             Op::Mul => self.b.ins().fmul(x, y),

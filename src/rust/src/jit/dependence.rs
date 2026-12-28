@@ -3,6 +3,7 @@
 //! source order and check dynamic distances once per loop invocation.
 mod affine;
 mod selectors;
+mod uniform;
 use super::sequence::Items;
 use super::simd::{Alias, Indirect, Input, Output, Plan, Selector, Stream};
 use super::{
@@ -15,6 +16,7 @@ use affine::{Location, Span, Terms};
 #[derive(Default)]
 struct Usage {
     input: bool,
+    read_outside_fold: bool,
     first_write: Option<usize>,
     last_read: Option<usize>,
     last_write: usize,
@@ -58,6 +60,7 @@ enum Choice<'a> {
 }
 
 pub(super) struct Loop<'a> {
+    uniform: Option<uniform::Version<'a>>,
     plan: Plan<'a>,
     alternatives: Vec<(Choice<'a>, Loop<'a>)>,
     addresses: Vec<Access>,
@@ -82,6 +85,9 @@ impl Loop<'_> {
 
     pub(super) fn observe(&mut self, id: usize, position: Value) {
         self.terms.selectors.push((id, position));
+        if let Some(other) = self.uniform.as_mut().and_then(|v| v.other.as_mut()) {
+            other.observe(id, position);
+        }
         for (_, other) in &mut self.alternatives {
             other.observe(id, position);
         }
@@ -129,7 +135,21 @@ impl Emitter<'_, '_> {
         body: &'a [Stmt],
         values: Option<(Items, Value)>,
     ) -> Option<Loop<'a>> {
-        self.analyze_pairs(counter, body, values, 0)
+        let mut single = body;
+        while let [Stmt::Block(stmts)] = single {
+            single = stmts;
+        }
+        let mut fallback = None;
+        for mut version in uniform::Version::eligible(self, counter, single, values) {
+            if let Some(mut plan) =
+                self.analyze_pairs(counter, body, values, 0, Some(&version.guard))
+            {
+                version.other = fallback.map(Box::new);
+                plan.uniform = Some(version);
+                fallback = Some(plan);
+            }
+        }
+        fallback.or_else(|| self.analyze_pairs(counter, body, values, 0, None))
     }
 
     fn analyze_pairs<'a>(
@@ -138,6 +158,7 @@ impl Emitter<'_, '_> {
         body: &'a [Stmt],
         values: Option<(Items, Value)>,
         skip: usize,
+        uniform: Option<&crate::ir::uniform::Guard<'a>>,
     ) -> Option<Loop<'a>> {
         if self.checked_path || self.counts.is_some() {
             return None;
@@ -175,7 +196,9 @@ impl Emitter<'_, '_> {
             _ => None,
         };
         let mut condition = None;
-        if let Some((test, yes, no, invert)) = selection {
+        if let Some(guard) = &uniform {
+            statements.extend_from_slice(&guard.body);
+        } else if let Some((test, yes, no, invert)) = selection {
             let [yes @ Stmt::Set(dst, out, rhs)] = crate::ir::statements(yes) else {
                 return None;
             };
@@ -345,7 +368,7 @@ impl Emitter<'_, '_> {
                     {
                         // At most two neighbours can be candidates. Keep the
                         // independent plan for lookahead and non-unit steps.
-                        let other = self.analyze_pairs(counter, body, values, n + 1)?;
+                        let other = self.analyze_pairs(counter, body, values, n + 1, None)?;
                         alternatives.push((Choice::ScanStep(step), other));
                         scan = Some((id, input, op, n == 1));
                         rhs = term;
@@ -413,6 +436,7 @@ impl Emitter<'_, '_> {
                         addresses.len() - 1
                     });
                 addresses[register].usage.record(pos, write);
+                addresses[register].usage.read_outside_fold |= !write && !reduction;
                 Some(registers + register)
             })?;
             plan.uses_prefix |= uses_prefix;
@@ -465,7 +489,11 @@ impl Emitter<'_, '_> {
         if !replay {
             setup.clear();
         }
+        if uniform.is_some() && (!ordered || !alternatives.is_empty()) {
+            return None;
+        }
         Some(Loop {
+            uniform: None,
             alternatives,
             plan,
             addresses,
@@ -573,6 +601,9 @@ impl Emitter<'_, '_> {
         count: Value,
         unit: bool,
     ) -> Option<Value> {
+        if let Some(guard) = traversal.uniform.take() {
+            return guard.prefix(self, traversal, first, stride, count, unit);
+        }
         if let Some((choice, mut other)) = traversal.alternatives.pop() {
             other.values = traversal.values;
             let condition = match choice {

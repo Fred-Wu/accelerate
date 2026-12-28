@@ -159,13 +159,13 @@ local({
         qr <- accelerate:::loop_stats(qr_fast)[[1L]]
         fits <- accelerate:::loop_stats(ols_fast)
         retries <- qr[["retries"]] + sum(vapply(fits, `[[`, numeric(1L), "retries"))
-        # The length check, reflector loop and triangular solve all run.
-        # The branch for an explicit Q is unused with qr_factor().
-        active <- sum(vapply(fits, `[[`, numeric(1L), "runs") == 6)
-        stopifnot(qr["runs"] == 6, retries == 0, active == 3L)
+        # R checks the length. Each fit applies the reflectors and solves
+        # the triangular system, skipping the explicit Q loop in between.
+        runs <- vapply(fits, `[[`, numeric(1L), "runs", USE.NAMES = FALSE)
+        stopifnot(qr["runs"] == 6, retries == 0, identical(runs, c(6, 0, 6)))
         print(data.frame(arch = R.version$arch, rows = n, columns = p, first_s = first,
                          jit_s = qr_jit, cached_median_s = reuse, qr_runs = qr[["runs"]],
-                         ols_plans = active, retries, qr_simd = qr[["simd_elements"]] / 6,
+                         ols_plans = sum(runs > 0), retries, qr_simd = qr[["simd_elements"]] / 6,
                          qr_panels = qr[["update_panels"]] / 6), row.names = FALSE)
         return(invisible(NULL))
     }

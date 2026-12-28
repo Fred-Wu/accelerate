@@ -1,7 +1,7 @@
 //! Recognise an integer induction variable with one unconditional step.
 //! The test may precede the iteration (while) or follow it (repeat).
 use super::{Emitter, Expr, I, InstBuilder, LoopIndex, Stmt, Value, bounds::Limits};
-use crate::ir::{Counted, Effects, Op, exit_test};
+use crate::ir::{Counted, Effects, exit_test};
 use crate::{DOUBLE, INTEGER};
 
 // Use the same inclusive, strict and reachable exits as counted_steps.
@@ -35,21 +35,8 @@ pub(super) fn span(
             n(init)?
         }
     };
-    let distance = n(p.stop)? - first;
     let step = n(p.step.0)?;
-    let step = if p.step.1 { -step } else { step };
-    if p.enter == Op::Ne {
-        let count = distance.checked_div(step)?;
-        return (count > 0 && count * step == distance).then_some(count as u64);
-    }
-    let ascending = matches!(p.enter, Op::Lt | Op::Le);
-    if step == 0 || ascending != (step > 0) {
-        return None;
-    }
-    let inclusive = matches!(p.enter, Op::Le | Op::Ge);
-    let span = if ascending { distance } else { -distance } + i64::from(inclusive);
-    let count = (span.max(0) as u64).div_ceil(step.unsigned_abs());
-    Some(count.max(u64::from(p.after)))
+    p.visits(first, n(p.stop)?, if p.step.1 { -step } else { step })
 }
 
 // A counted inner loop with a common starting value and step can

@@ -171,9 +171,13 @@ impl Emitter<'_, '_> {
                 }
             })
         };
+        // Record the outer loop's packing decision before emitting any
+        // nested fallbacks. The versioned schedule uses it on each call.
         if !packed && let Some(nest) = self.product_nest(id, sequence, body) {
+            self.packed_root |= !self.nested;
             self.run_product(nest, start, ordinary)
         } else {
+            self.packed_root |= packed && !self.nested;
             ordinary(self)
         }
     }
@@ -462,8 +466,9 @@ impl Emitter<'_, '_> {
                     };
                 }
                 let (from, to) = (values[0]?, values[1]?);
-                // seq.int with a literal unit step and distinct, integral
-                // endpoints returns integers even for double arguments.
+                // With a literal unit step, seq.int returns integers on
+                // distinct integral endpoints. A tie returns one of the
+                // operands, so two integer endpoints are safe as well.
                 let unit = match by.as_ref().and_then(crate::ir::step_value) {
                     Some(1) => Some(I::SignedLessThan),
                     Some(-1) => Some(I::SignedGreaterThan),
@@ -478,6 +483,12 @@ impl Emitter<'_, '_> {
                     let a = self.endpoint(from)?;
                     let b = self.endpoint(to)?;
                     let valid = self.b.ins().icmp(cc, a, b);
+                    let valid = if from.1 == INTEGER && to.1 == INTEGER {
+                        let equal = self.b.ins().icmp(I::Equal, a, b);
+                        self.b.ins().bor(valid, equal)
+                    } else {
+                        valid
+                    };
                     self.guard(valid);
                     self.integer_range(a, b)
                 } else {
