@@ -543,6 +543,3 @@ extendr_module! {
     fn scalar_result;
     fn stats;
 }
-
-// Keep the metadata name expected by rextendr's document binary.
-pub use get_accelerate_native_metadata as get_accelerate_metadata;

@@ -3,9 +3,9 @@ LIBDIR = $(TARGET_DIR)/@LIBDIR@
 STATLIB = $(LIBDIR)/libaccelerate.a
 PKG_LIBS = -L$(LIBDIR) -laccelerate
 
-all: $(SHLIB) rust_clean
+all: $(SHLIB) wrappers rust_clean
 
-.PHONY: $(STATLIB)
+.PHONY: $(STATLIB) wrappers
 
 $(SHLIB): $(STATLIB)
 
@@ -38,15 +38,10 @@ $(STATLIB):
 	export PATH="$(PATH):$(HOME)/.cargo/bin" && \
 	@PANIC_EXPORTS@RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build @CRAN_FLAGS@ --lib @PROFILE@ --manifest-path=./rust/Cargo.toml --target-dir="$(TARGET_DIR)" @TARGET@
 
-	# NOTE: env (RUSTFLAGS, @PANIC_EXPORTS@) and @PROFILE@ must match the
-	# `cargo build --lib` invocation above; otherwise cargo treats this as a
-	# fresh fingerprint and rebuilds every dependency from scratch (#1087).
-	export CARGO_HOME="$(CARGOTMP)" && \
-	export PATH="$(PATH):$(HOME)/.cargo/bin" && \
-	@PANIC_EXPORTS@RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo run @CRAN_FLAGS@ --bin document @PROFILE@ --manifest-path=./rust/Cargo.toml --target-dir="$(TARGET_DIR)" @TARGET@
-
-	# Always clean up CARGOTMP
-	rm -Rf "$(CARGOTMP)";
+wrappers: $(SHLIB)
+	if [ -n "$$ROXYGEN_PKG" ]; then \
+		"$(R_HOME)/bin/Rscript" --vanilla ../tools/document.R "$(R_PACKAGE_NAME)" "$(SHLIB)" ../R/extendr-wrappers.R; \
+	fi
 
 rust_clean: $(SHLIB)
 	rm -Rf "$(CARGOTMP)" "$(VENDOR_DIR)" @CLEAN_TARGET@

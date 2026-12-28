@@ -61,8 +61,8 @@ fn main() {
             .expect("deployment target");
         bridge.env(key, version);
 
-        // R can select GNU C++ on macOS. Cargo also links the bridge into
-        // extendr's document executable, where cc otherwise assumes libc++.
+        // R can select GNU C++ on macOS. Cargo's test binaries also need
+        // that runtime when linking the bridge, where cc assumes libc++.
         let compiler = bridge.get_compiler();
         if compiler.is_like_gnu() {
             let output = compiler
