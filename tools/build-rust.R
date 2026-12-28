@@ -38,7 +38,7 @@ if (mode == "--test") {
     # The development rlib contains this crate and its Rcpp bridge. The
     # staticlib also includes Rust's own runtime and dependency objects.
     listing <- file.path(target, "accelerate.ll")
-    run("rustc", "--lib", "--frozen", "-j", "2", "--manifest-path", "rust/Cargo.toml",
+    run("rustc", "--lib", "--crate-type", "rlib", "--frozen", "-j", "2", "--manifest-path", "rust/Cargo.toml",
         "--", "-Ccodegen-units=1", shQuote(paste0("--emit=llvm-ir=", listing)))
     archive <- file.path(target, "debug", "libaccelerate.rlib")
     symbols <- system2("nm", c("-g", shQuote(archive)), stdout = TRUE, stderr = TRUE)

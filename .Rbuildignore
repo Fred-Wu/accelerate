@@ -6,7 +6,7 @@
 ^src/vendor$
 ^src/rust/vendor$
 ^src/Makevars(\.win)?$
-^tools/(?!(config|msrv)\.R$)
+^tools/(?!(config|document|msrv)\.R$)
 ^accelerate.*\.tar\.gz$
 ^accelerate\.Rcheck$
 ^accelerate_.*\.tgz$
