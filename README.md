@@ -50,7 +50,7 @@ We used vectors of 1,000,000 doubles and 1,000 × 1,000 matrices on an Apple M1 
 | Matrix column sums                 | `colSums(a)`            |      0.809 ms |              4.361 ms |             **0.132 ms** |
 | Cholesky factorisation             | `chol(spd)`             |  **2.756 ms** |             20.983 ms |                 9.397 ms |
 
-The first call includes `accelerate()` and JIT compilation. In the default `"relaxed"` mode, **accelerate** used two threads for Cholesky and one for each other operation. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
+The first call includes `accelerate()` and JIT compilation. In `"relaxed"` mode, **accelerate** used two threads for Cholesky and one for each other operation. After warm-up, we alternated 31 calls per method and took the median. The table shows the median of five fresh R sessions. All results agreed with base R at a tolerance of `1e-9`.
 
 <details>
 <summary>R code for the vector and matrix operations</summary>
@@ -121,17 +121,17 @@ Each ordinary least squares (OLS) fit uses the same 1,000,000 rows and 50 column
 | Method                                                  | Numeric mode      | First fit | Cached median |
 | ------------------------------------------------------- | ----------------- | --------: | ------------: |
 | `ols()` with `qr_factor()`                              | —                 | 158.188 s |             — |
-| Accelerated `ols()` with `qr_factor()`                  | Relaxed (default) |   0.749 s |       0.694 s |
+| Accelerated `ols()` with `qr_factor()`                  | Relaxed           |   0.749 s |       0.694 s |
 | Accelerated `ols()` with `qr_factor()`                  | Strict            |   0.956 s |       0.906 s |
 | `ols()` with RcppArmadillo QR                           | —                 |   3.051 s |             — |
-| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed (default) |   0.646 s |       0.629 s |
+| Accelerated `ols()` with RcppArmadillo QR via `native=` | Relaxed           |   0.646 s |       0.629 s |
 | Accelerated `ols()` with RcppArmadillo QR via `native=` | Strict            |   0.652 s |       0.638 s |
 | Base R `qr.solve()`                                     | —                 |   0.852 s |             — |
 | `stats::lm.fit()`                                       | —                 |   0.863 s |             — |
 
 Each fit recomputes QR. First fits include `accelerate()` and JIT compilation where applicable. Cached times are medians of five more fits. Timings exclude data generation and compilation of the Rcpp export.
 
-The default `"relaxed"` mode can change rounding and summation order for speed. Use `options(accelerate.numeric.mode = "strict")` to preserve R’s rounding and order. In this benchmark, strict coefficients matched the corresponding R loops bit for bit. Across all methods, the largest absolute coefficient difference from `lm.fit()` was `4.42e-14`.
+The default `"strict"` mode preserves R’s operation order and rounds each operation separately. Setting `options(accelerate.numeric.mode = "relaxed")` allows changes in rounding and summation order for speed. In this benchmark, strict coefficients matched the corresponding R loops bit for bit. Across all methods, the largest absolute coefficient difference from `lm.fit()` was `4.42e-14`.
 
 <details open>
 <summary>R code for both QR implementations and the OLS fits</summary>
