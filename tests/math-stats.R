@@ -416,6 +416,127 @@ local({
     }
 })
 
+# An intervening R call can hide either end of a flag dependency. The
+# producer must continue to run natively, including on cached invocations.
+local({
+    old <- options("accelerate.numeric.mode")
+    on.exit(options(old))
+    a <- 2 * (1 + 2^-27)
+    b <- 1 - 2^-27
+    check <- function(f, ..., plans = 1L) {
+        values <- list(...)
+        expected <- do.call(f, values)
+        stopifnot(identical(do.call(compiler::cmpfun(f), values), expected))
+        g <- accelerate(f)
+        for (mode in c("strict", "ordered", "relaxed")) {
+            options(accelerate.numeric.mode = mode)
+            stopifnot(identical(do.call(g, values), expected))
+        }
+        counts <- accelerate:::loop_stats(g)
+        stopifnot(length(counts) == plans, all(vapply(counts, function(s)
+            s["runs"] == 3 && s["retries"] == 0 && !"iterations" %in% names(s),
+            logical(1))))
+    }
+    check(function(a, b) {
+        z <- a * b - 1
+        read_flag <- function() z
+        flag <- read_flag()
+        pnorm(1, lower.tail = flag)
+    }, a, b, plans = 2L)
+    check(function(a, b) {
+        z <- a * b - 1
+        assign("flag", z)
+        pnorm(1, lower.tail = flag)
+    }, a, b, plans = 2L)
+    check(function(a, b, key) {
+        z <- a * b - 1
+        flag <- get(key)
+        dnorm(1, log = flag)
+    }, a, b, "z", plans = 2L)
+    check(function(a, b) {
+        z <- a * b - 1
+        read_flag <- function(value = z) value
+        pnorm(1, log.p = read_flag())
+    }, a, b)
+    check(function(a, b) {
+        z <- a * b - 1
+        read_flag <- function(value = get("z")) value
+        pnorm(1, lower.tail = read_flag())
+    }, a, b)
+    check(function(a, b) {
+        z <- a * b - 1
+        (function() pnorm(1, lower.tail = z))()
+    }, a, b)
+    check(function(a, b, fun) {
+        z <- a * b - 1
+        fun(1, 0, 1, z)
+    }, a, b, pnorm)
+    check(function(a, b, fetch) {
+        z <- a * b - 1
+        flag <- fetch("z")
+        pnorm(1, lower.tail = flag)
+    }, a, b, get, plans = 2L)
+    check(function(a, b) {
+        z <- a * b - 1
+        pnorm <- stats::pexp
+        (pnorm)(1, 1, z)
+    }, a, b)
+    check(function(a, b, key, fun) {
+        z <- a * b - 1
+        assign(key, fun)
+        sum(1, 1, z)
+    }, a, b, "sum", stats::pexp)
+    # A distribution can replace another distribution or a base function
+    # after planning, changing which position contains the flag.
+    local({
+        f <- function(a, b) {
+            z <- a * b - 1
+            pnorm(1, 1, z[1L])
+        }
+        g <- accelerate(f)
+        h <- function(a, b) {
+            z <- a * b - 1
+            sum(1, 1, z)
+        }
+        k <- accelerate(h)
+        pnorm <- stats::pexp
+        sum <- stats::pexp
+        x <- rep(a, 3L)
+        for (mode in c("strict", "ordered", "relaxed")) {
+            options(accelerate.numeric.mode = mode)
+            stopifnot(identical(g(x, b), f(x, b)), identical(k(a, b), h(a, b)))
+        }
+        counts <- accelerate:::loop_stats(g)[[1L]]
+        stopifnot(counts["runs"] == 3, counts["retries"] == 0)
+    })
+    check(function(a, b, normal) {
+        z <- a * b - 1
+        cdf <- if (normal) stats::pnorm else stats::plogis
+        cdf(1, lower.tail = z)
+    }, a, b, TRUE)
+    check(function(a, b) {
+        z <- a * b - 1
+        cdf <- if (z >= 1) function(q, flag) stats::pnorm(q, lower.tail = flag) else
+            function(q, flag) stats::pnorm(q, lower.tail = !flag)
+        cdf(1, TRUE)
+    }, a, b)
+    check(function(a, b) {
+        z <- a * b - 1
+        vapply(z, function(flag) pnorm(1, lower.tail = flag), numeric(1))
+    }, matrix(a, 3L, 5L), b)
+    check(function(a, b) {
+        z <- a * b - 1
+        vapply(1:3, pnorm, numeric(1), lower.tail = z)
+    }, a, b)
+    check(function(a, b) {
+        z <- a * b - 1
+        first <- second <- 0
+        (z >= 1) && (first <- 1)
+        (z < 1) || (second <- 1)
+        pnorm(1, lower.tail = first, log.p = second)
+    }, a, b, plans = 2L)
+})
+
 local({
     f <- function(flag) pnorm(1, lower.tail = flag)
     g <- accelerate(f)
