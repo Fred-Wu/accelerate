@@ -270,7 +270,10 @@ visible_primitives <- function(checks, leading) {
         ns <- if (generic == "median") asNamespace("stats") else .BaseNamespaceEnv
         table <- get(".__S3MethodsTable__.", ns, inherits = FALSE)
         default <- paste0(generic, ".default")
-        if (any(vapply(checks$methods[[generic]], exists, logical(1),
+        # S3 can also see methods on the search path when the caller's
+        # lexical lookup reached the base namespace first.
+        if (!base_visible(checks$methods[[generic]], globalenv()) ||
+            any(vapply(checks$methods[[generic]], exists, logical(1),
                        envir = table, inherits = FALSE)) ||
             !identical(table[[default]], ns[[default]])) return(FALSE)
     }

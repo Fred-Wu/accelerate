@@ -227,6 +227,18 @@ local({
     stopifnot(identical(accelerate(constructed)(c()), constructed(c())))
 })
 
+# A package function can pick up an unregistered global S3 method after
+# its arithmetic plans were prepared. Preserve the original call for Ops.
+local({
+    f <- function(x) (mean(x) + 1) * 2
+    environment(f) <- asNamespace("stats")
+    g <- accelerate(f)
+    assign("mean.numeric", function(x, ...) structure(1, class = "partial_global"), globalenv())
+    assign("*.partial_global", function(e1, e2) substitute(e1), globalenv())
+    on.exit(rm(list = c("mean.numeric", "*.partial_global"), envir = globalenv()))
+    stopifnot(identical(g(1), f(1)))
+})
+
 # An arbitrary R call can produce a classed result after another call
 # has already run. A retry must preserve both promises without replay.
 local({

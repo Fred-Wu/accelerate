@@ -357,6 +357,15 @@ local({
         flags <- a * b + c
         pnorm(1, lower.tail = flags[1L], ...)
     }
+    aliased <- function(a, b, c) {
+        cdf <- stats::pnorm
+        flags <- a * b + c
+        cdf(1, lower.tail = flags[1L])
+    }
+    positional <- function(a, b, c, cdf = stats::pnorm) {
+        flags <- a * b + c
+        cdf(1, 0, 1, flags[1L])
+    }
     reduced <- function(x) {
         s <- 0
         for (i in seq_along(x)) s <- s + x[i]
@@ -387,7 +396,8 @@ local({
         do.call(native, c(list(conditional), as.list(values)))
         do.call(native, c(list(branch), as.list(values)))
         native(guarded, c(0, values[1L], 0), rep(values[2L], 3L), rep(values[3L], 3L))
-        do.call(native, c(list(forwarded), lapply(values, rep, 3L)))
+        for (f in list(forwarded, aliased, positional))
+            do.call(native, c(list(f), lapply(values, rep, 3L)))
         native(mapped(quote(psmirnov(0.5, c(3, 4),
             lower.tail = x[1L] * x[2L] + x[3L] >= 1))), values)
         for (f in list(staged, stored, skipped, stopped)) {

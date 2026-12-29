@@ -70,16 +70,25 @@ flag_registry <- function(registry, expr, params = NULL) {
     inputs <- character()
     definitions <- Filter(length, lapply(params, all.vars))
     producers <- character()
-    visit <- function(x, control = character()) {
-        if (!is.call(x)) return()
-        head <- x[[1L]]
+    reference <- function(head) {
         while (is.call(head) && length(head) == 2L && identical(head[[1L]], quote(`(`)))
             head <- head[[2L]]
         if (is.call(head) && length(head) == 3L && is.symbol(head[[1L]]) &&
             as.character(head[[1L]]) %in% c("::", ":::") &&
             (identical(head[[2L]], quote(stats)) || identical(head[[2L]], "stats")))
             head <- head[[3L]]
-        name <- if (is.symbol(head) || is.character(head)) as.character(head)[1L] else ""
+        if (is.symbol(head) || is.character(head)) as.character(head)[1L] else ""
+    }
+    # A local name can refer to the same stats wrapper. Use its formals
+    # solely to trace inputs. R still resolves and invokes the local name.
+    remember <- function(target, rhs) {
+        fun <- distributions[[reference(rhs)]]
+        if (!is.null(fun)) distributions[[target]] <<- fun
+    }
+    for (i in seq_along(defaults)) remember(names(defaults)[i], defaults[[i]])
+    visit <- function(x, control = character()) {
+        if (!is.call(x)) return()
+        name <- reference(x[[1L]])
         if (name %in% c("if", "while") && length(x) >= 3L)
             control <- union(control, all.vars(x[[2L]]))
         # A jump can suppress writes outside the guarding branch, including
@@ -92,6 +101,7 @@ flag_registry <- function(registry, expr, params = NULL) {
             target <- if (is.character(lhs)) lhs else all.vars(lhs)[1L]
             rhs <- x[[3L]]
             if (length(target) == 1L && !is.na(target) && nzchar(target)) {
+                if (name != "for" && !is.call(lhs)) remember(target, rhs)
                 definitions[[target]] <<- unique(c(definitions[[target]], control,
                                                    all.vars(lhs)[-1L], all.vars(rhs)))
                 # Always trace the sequence and any control dependencies.
