@@ -6,6 +6,7 @@ use extendr_api::prelude::*;
 pub struct Scalar {
     pub arity: usize,
     pub has_assignments: bool,
+    pub has_flag_input: bool,
     // Whole functions retain their dispatcher for inlining. An expression
     // evaluated in a continuing R frame has no function dispatcher.
     pub dispatch: Robj,
@@ -65,11 +66,13 @@ pub fn parse_scalar(
     if initial_inputs.iter().any(|&id| id >= arity) {
         initial_inputs.clear();
     }
+    let has_flag_input = parser.has_flag_input;
     Some(parser.finish(
         body,
         Some(Scalar {
             arity,
             has_assignments,
+            has_flag_input,
             dispatch,
             initial_inputs,
         }),

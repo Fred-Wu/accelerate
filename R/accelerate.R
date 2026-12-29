@@ -13,6 +13,7 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
+    if (computed_distribution_flag(original, formals(f))) return(f)
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
@@ -69,6 +70,7 @@ prepare_loop <- function(expr, native, caller) {
             if (is.null(f)) head else f
         })
     }
+    if (computed_distribution_flag(expr)) return(expr)
     state <- rewrite_state(bindings$registry, NULL)
     rewrite_statement(expr, state, once = TRUE)
 }

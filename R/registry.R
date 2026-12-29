@@ -8,6 +8,7 @@
 
 .onLoad <- function(libname, pkgname) {
     providers <- rcpp_providers()
+    .session$distributions <- list()
     # R selects these entries by the presence of ncp or mu. Keep the
     # alternative with its R export so it shares that export's binding check.
     alternatives <- c(beta = "nbeta", chisq = "nchisq", f = "nf",
@@ -31,6 +32,8 @@
         if ("..." %in% names(params)) params[["..."]] <- NULL
         record <- list(target = item$target, params = params, package = package,
                        alternative = item$alternative, primitive = is.primitive(f))
+        if (item$stats && any(names(params) %in% distribution_options))
+            .session$distributions[[name]] <- f
         .registry[[name]] <- record
         .registry[[paste0(package, "::", name)]] <- record
     }
@@ -40,6 +43,8 @@
         f <- getExportedValue("stats", name)
         record <- list(target = NULL, params = formals(f), package = "stats",
                        namespace = environment(f))
+        if (any(names(record$params) %in% distribution_options))
+            .session$distributions[[name]] <- f
         .registry[[name]] <- record
         .registry[[paste0("stats::", name)]] <- record
     }
@@ -50,6 +55,65 @@
         options(accelerate.threads = 2L)
     if (is.null(getOption("accelerate.showPlan")))
         options(accelerate.showPlan = FALSE)
+}
+
+distribution_options <- c("lower.tail", "log.p", "log")
+
+# A one-ulp change before integer conversion can reverse a probability
+# tail. Check numerical flags before splitting off any vector producers.
+computed_distribution_flag <- function(expr, params = NULL) {
+    distributions <- .session$distributions
+    defaults <- as.expression(as.list(params))
+    symbols <- c(all.names(expr), all.names(defaults))
+    if (!any(symbols %in% c(names(distributions), "::", ":::"))) return(FALSE)
+
+    # Direct scalar and indexed inputs retain the native integer conversion.
+    direct <- function(x) {
+        if (!is.call(x)) return(TRUE)
+        op <- x[[1L]]
+        is.symbol(op) && (identical(op, quote(`[`)) ||
+            (length(x) == 2L && as.character(op) %in% c("(", "+", "-"))) &&
+            all(vapply(as.list(x)[-1L], direct, logical(1)))
+    }
+    dependent <- function(x) !identical(x, quote(expr = )) && (is.call(x) || is.symbol(x))
+    written <- names(params)[vapply(params, dependent, logical(1))]
+    inputs <- character()
+    visit <- function(x) {
+        if (!is.call(x)) return(FALSE)
+        head <- x[[1L]]
+        while (is.call(head) && length(head) == 2L && identical(head[[1L]], quote(`(`)))
+            head <- head[[2L]]
+        if (is.call(head) && length(head) == 3L && is.symbol(head[[1L]]) &&
+            as.character(head[[1L]]) %in% c("::", ":::") &&
+            (identical(head[[2L]], quote(stats)) || identical(head[[2L]], "stats")))
+            head <- head[[3L]]
+        name <- if (is.symbol(head) || is.character(head)) as.character(head)[1L] else ""
+        if (name %in% c("<-", "=", "<<-") && length(x) == 3L) {
+            lhs <- x[[2L]]
+            written <<- c(written, if (is.character(lhs)) lhs else all.vars(lhs)[1L])
+        } else if (name == "for" && length(x) == 4L) {
+            seq <- x[[3L]]
+            if (!is.call(seq) || !is.symbol(seq[[1L]]) ||
+                !as.character(seq[[1L]]) %in% c("seq_along", "seq_len"))
+                written <<- c(written, as.character(x[[2L]]))
+        }
+        fun <- distributions[[name]]
+        if (!is.null(fun)) {
+            # Match the stats signature without evaluating the arguments.
+            matched <- tryCatch(suppressWarnings(match.call(fun, x, envir = emptyenv())),
+                                error = function(e) NULL)
+            if (is.null(matched)) return(TRUE)
+            for (key in intersect(names(matched), distribution_options)) {
+                if (identical(matched[[key]], quote(expr = ))) next
+                flag <- matched[[key]]
+                if (!direct(flag)) return(TRUE)
+                inputs <<- c(inputs, all.vars(flag))
+            }
+        }
+        for (i in seq_along(x)[-1L]) if (visit(x[[i]])) return(TRUE)
+        FALSE
+    }
+    visit(expr) || any(vapply(defaults, visit, logical(1))) || any(inputs %in% written)
 }
 
 # Rcpp and extendr produce a .Call expression with a literal address, a

@@ -8,7 +8,7 @@ native <- function(f, ...) {
     actual <- do.call(g, inputs)
     expected <- do.call(f, inputs)
     counts <- accelerate:::loop_stats(g)[[1L]]
-    stopifnot(identical(actual, expected), counts["runs"] == 1,
+    stopifnot(identical(actual, expected), !is.null(counts), counts["runs"] == 1,
               counts["retries"] == 0, !"iterations" %in% names(counts))
     invisible(g)
 }
@@ -227,6 +227,82 @@ observe <- function(f, x) {
     })
     list(ans, messages)
 }
+
+# A one-ulp difference can cross the integer boundary of an Rmath flag.
+# Compare results and warnings with ordinary and byte-compiled R, including
+# a producer that would otherwise run in a separate vector kernel.
+local({
+    old <- options("accelerate.numeric.mode")
+    on.exit(options(old))
+    eps <- rep(.Machine$double.eps, 3L)
+    tail <- function(z) pnorm(1, 0, 1, z)
+    computed <- function(call) {
+        f <- function(x) {
+            u <- log1p(x)
+            y <- numeric(length(x))
+            for (i in seq_along(x)) y[i] <- CALL
+            y
+        }
+        body(f) <- do.call(substitute, list(body(f), list(CALL = call)))
+        f
+    }
+    cases <- list(
+        computed(quote(pnorm(1, lower.tail = u[i] / x[i]))),
+        computed(quote(stats::dnorm(1, log = u[i] / x[i]))),
+        computed(quote(qnorm(0.1, log.p = u[i] / x[i]))),
+        computed(quote(stats::pnorm(1, , , u[i] / x[i]))),
+        function(x) {
+            flag <- log1p(x) / x
+            alias <- flag
+            pnorm(1, lower.tail = alias[1L])
+        },
+        function(x) {
+            "flag" <- log1p(x) / x
+            (stats::pnorm)(1, lower.tail = flag[1L])
+        },
+        function(x, flag = u[1L]) {
+            u <- log1p(x) / x
+            pnorm(1, lower.tail = flag)
+        },
+        function(x) {
+            flag <- numeric(length(x))
+            u <- log1p(x)
+            for (i in seq_along(x)) flag[i] <- u[i] / x[i]
+            for (i in seq_along(x)) x[i] <- pnorm(1, lower.tail = flag[i])
+            x
+        })
+    check <- function(f, x) {
+        expected <- observe(f, x)
+        g <- accelerate(f)
+        stopifnot(identical(observe(compiler::cmpfun(f), x), expected),
+                  identical(observe(g, x), expected))
+    }
+    # The separate multiplication rounds to one. Contracting the sum
+    # rounds down to its predecessor on machines with fused arithmetic.
+    values <- c(1 + 2^-27, 1 - 2^-27, -2^-54)
+    through <- function(x, fun) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- fun(x[1L] * x[2L] + x[3L])
+        out
+    }
+    mapped_tail <- accelerate(through)
+    helpers <- list(tail, accelerate(tail))
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        for (f in cases) check(f, eps)
+        check(function(x) pnorm(1, lower.tail = x[1L] * x[2L] + x[3L]), values)
+        scalar <- function(a, b, c) pnorm(1, lower.tail = a * b + c)
+        args <- as.list(values)
+        stopifnot(identical(do.call(accelerate(scalar), args), do.call(scalar, args)))
+        for (fun in helpers)
+            stopifnot(identical(mapped_tail(values, fun), through(values, fun)))
+        out <- numeric(length(values))
+        accelerate(for (i in seq_along(values))
+            out[i] <- pnorm(1, lower.tail = values[1L] * values[2L] + values[3L]))
+        stopifnot(identical(out, through(values, tail)))
+    }
+})
+
 local({
     f <- function(flag) pnorm(1, lower.tail = flag)
     g <- accelerate(f)

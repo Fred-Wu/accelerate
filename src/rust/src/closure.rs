@@ -190,7 +190,8 @@ impl Site {
             let original = parts.next()?;
             // Only functions with assignments carry an extra argument for
             // array calls. Inlining checks reads in the original scalar body.
-            if parts.next().is_some() != scalar.has_assignments
+            if scalar.has_flag_input
+                || parts.next().is_some() != scalar.has_assignments
                 || parts.next().is_some()
                 || unsafe { scalar.dispatch.get() != head.get() }
                 || scalar.arity != self.inputs.len()
@@ -330,8 +331,8 @@ impl Check<'_> {
                 // Reuse the package's scalar catalogue only to recognise
                 // pure base/stats calls. R evaluates the actual expressions.
                 let mut f = functions::resolve(functions::lookup(expr, self.registry)?)?;
-                f.arguments(expr)?;
-                if f.target.draw_kind.is_some() {
+                let matched = f.arguments(expr)?;
+                if f.target.draw_kind.is_some() || f.has_flag_input(&matched) {
                     return None;
                 }
                 match f.binding {
