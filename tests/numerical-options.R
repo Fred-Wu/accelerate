@@ -39,6 +39,106 @@ local({
     flags <- c(TRUE, FALSE)
     stopifnot(same(separate(x, y, flags), list(default, pnorm(c(1, -1)))),
               stats(separate)["runs"] == 2)
+    # Check result bindings on each invocation, including after restoring
+    # the ordinary result constructor. Both modes stay native.
+    local({
+        result <- accelerate(function(x, y) {
+            s <- 0
+            for (i in seq_along(x)) s <- s + x[i] * y[i]
+            list(s)
+        })
+        stopifnot(same(result(x, y), list(default)))
+        list <- function(value) stats::pnorm(1, lower.tail = value - 1)
+        stopifnot(same(result(x, y), pnorm(-1)))
+        rm(list)
+        stopifnot(same(result(x, y), list(default)), stats(result)["kernels"] == 2,
+                  stats(result)["runs"] == 3, stats(result)["retries"] == 0)
+    })
+    promised <- accelerate(function(x, y, other) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i] * y[i]
+        list(s, other)
+    })
+    stopifnot(same(promised(x, y, { 42 }), list(1, 42)),
+              same(promised(x, y, 42), list(default, 42)),
+              stats(promised)["runs"] == 2, stats(promised)["retries"] == 0)
+    # R evaluates the range before assigning the new counter. The old
+    # value can come from a reduction in a different kernel.
+    bound <- accelerate(function(x) {
+        i <- 0
+        y <- 0
+        for (j in seq_along(x)) i <- i + x[j]
+        for (i in seq_len(i)) y <- pnorm(1, lower.tail = i - 1L)
+        y
+    })
+    # A statement before the kernel can still observe its final stores.
+    observed <- NULL
+    deferred <- accelerate(function(x) {
+        on.exit(observed <<- pnorm(1, lower.tail = s - 1))
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        s
+    })
+    seeded <- accelerate(function(x, init = {
+        on.exit(observed <<- pnorm(1, lower.tail = s - 1))
+        0
+    }) {
+        s <- init
+        for (i in seq_along(x)) s <- s + x[i]
+        s
+    })
+    stopifnot(same(bound(x), pnorm(-1)),
+              accelerate:::loop_stats(bound)[[1L]]["runs"] == 1,
+              deferred(x) == 1, same(observed, pnorm(-1)),
+              stats(deferred)["runs"] == 1, stats(deferred)["retries"] == 0)
+    observed <- NULL
+    stopifnot(seeded(x) == 1, same(observed, pnorm(-1)),
+              stats(seeded)["runs"] == 1, stats(seeded)["retries"] == 0)
+    # Even a dimension query before a kernel can run an R method.
+    length.observer <- function(x) {
+        do.call(on.exit, list(quote(observed <<- pnorm(1, lower.tail = s - 1))),
+                envir = parent.frame())
+        2L
+    }
+    initialized <- accelerate(function(x, data) {
+        n <- length(data)
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        s
+    })
+    data <- structure(1, class = "observer")
+    observed <- NULL
+    stopifnot(initialized(x, x) == default, initialized(x, data) == 1,
+              same(observed, pnorm(-1)), initialized(x, x) == default,
+              stats(initialized)["runs"] == 3, stats(initialized)["retries"] == 0)
+    replaced <- accelerate(function(x, s) {
+        n <- length(s)
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        s
+    })
+    observed <- NULL
+    stopifnot(replaced(x, data) == 1, same(observed, pnorm(-1)),
+              stats(replaced)["runs"] == 1, stats(replaced)["retries"] == 0)
+    # A write may read the incoming slot first, or may never execute.
+    incoming <- accelerate(function(x, y = s) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        for (j in seq_len(1L)) y <- pnorm(1, lower.tail = y - 1)
+        y
+    })
+    skipped <- accelerate(function(x, y = s) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        for (j in seq_len(0L)) y <- 1
+        for (k in seq_len(1L)) z <- pnorm(1, lower.tail = y - 1)
+        z
+    })
+    for (fun in list(incoming, skipped)) {
+        stopifnot(same(fun(x), pnorm(-1)))
+        producer <- accelerate:::loop_stats(fun)[[1L]]
+        stopifnot(producer["runs"] == 1, producer["retries"] == 0)
+    }
     cell <- function(x, j, n) {
         for (i in seq_len(n)) x[j] <- x[j] + x[i]
         x

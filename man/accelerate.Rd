@@ -103,11 +103,8 @@ names. Normal R conventions apply for \code{ncp}, gamma \code{rate} or
 log flags. Prefer \code{TRUE} and \code{FALSE} for \code{lower.tail},
 \code{log} and \code{log.p}. The numeric options of Rmath distributions
 are truncated toward zero, so a value just below one can select the
-opposite tail from one. The compiler preserves the order of operations
-that feed these options in every mode. Values passed to an unknown R
-function can also require strict arithmetic because it may use them
-as distribution options. Dynamic binding changes such as \code{assign()}
-can require strict arithmetic throughout a function or standalone block.
+opposite tail from one. A compiled calculation with a variable flag
+uses strict arithmetic in every mode.
 
 For random generation, request one variate per call, for example
 \code{rnorm(1)} or \code{rpois(1, lambda)}. Compiled draws use R's
@@ -212,7 +209,12 @@ The three modes are
     each operation separately.}
 }
 The compiler reads this option on each invocation and caches code separately
-for each mode. In relaxed mode, the result can depend on the thread limit.
+for each mode. The selected mode applies to independent numerical results.
+Intermediate expressions, loops mixed with other R code and loops in
+functions with executable argument defaults can still run natively.
+They use strict arithmetic because R may observe their intermediate
+values. In relaxed mode, the result can
+depend on the thread limit.
 Rounding differences can grow when terms nearly cancel, change a comparison
 or affect a poorly conditioned result. Check results against a reference
 at a tolerance appropriate to the data. No fixed error bound is guaranteed.

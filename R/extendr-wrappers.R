@@ -15,6 +15,8 @@ native_matches <- function(frame, parameters, functions) .Call(wrap__native_matc
 
 plan <- function(expr, registry = .session$registry, single_use = FALSE) .Call(wrap__plan, expr, registry, single_use)
 
+link_outputs <- function(steps) .Call(wrap__link_outputs, steps)
+
 needs_r <- function(ptr, frame, first) .Call(wrap__needs_r, ptr, frame, first)
 
 can_scan <- function(ptr, frame) .Call(wrap__can_scan, ptr, frame)

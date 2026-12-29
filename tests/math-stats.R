@@ -448,6 +448,19 @@ local({
         assign("flag", z)
         pnorm(1, lower.tail = flag)
     }, a, b, plans = 2L)
+    # Neither the consumer nor the binding it reads appears in the kernel.
+    # Exercise contraction and reduction order across the same boundary.
+    product_tail <- function() stats::pnorm(1, lower.tail = get("z", parent.frame()))
+    sum_tail <- function() stats::pnorm(1, lower.tail = get("s", parent.frame()) - 1)
+    check(function(a, b) {
+        z <- a * b - 1
+        product_tail()
+    }, a, b)
+    check(function(x) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        sum_tail()
+    }, c(1e16, 1, -1e16, 1, numeric(13L)))
     check(function(a, b, key) {
         z <- a * b - 1
         flag <- get(key)

@@ -13,14 +13,13 @@ partial_body <- function(expr, registry) {
         if (length(expr) >= 3L) {
             test <- expr[[2L]]
             if (is.call(test) && !simple_test(test))
-                expr[[2L]] <- partial_expression(test, expression_registry(registry))
+                expr[[2L]] <- partial_expression(test, registry)
             for (i in 3L:length(expr)) {
                 if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], registry)
             }
         }
     } else if (name %in% c("<-", "=")) {
         if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]])) {
-            registry <- expression_registry(registry, as.character(expr[[2L]]))
             expr[[3L]] <- partial_body(expr[[3L]], registry)
         }
     } else if (name == "return") {

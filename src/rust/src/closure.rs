@@ -190,7 +190,7 @@ impl Site {
             let original = parts.next()?;
             // Only functions with assignments carry an extra argument for
             // array calls. Inlining checks reads in the original scalar body.
-            if scalar.has_flag_input
+            if program.strict
                 || parts.next().is_some() != scalar.has_assignments
                 || parts.next().is_some()
                 || unsafe { scalar.dispatch.get() != head.get() }

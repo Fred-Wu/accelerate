@@ -7,7 +7,6 @@ use extendr_api::prelude::*;
 pub enum StatArg {
     Constant,
     Scalar(Expr),
-    Flag(Expr),
     Vector(usize),
 }
 
@@ -74,7 +73,6 @@ impl Parser<'_> {
                     StatArg::Constant
                 }
                 _ if runtime::literal(&value).is_some() => StatArg::Constant,
-                "lower.tail" | "log.p" | "log" => StatArg::Flag(self.expr(&value, depth + 1)?),
                 _ => StatArg::Scalar(self.expr(&value, depth + 1)?),
             };
             args.push(arg);

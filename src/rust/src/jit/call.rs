@@ -154,7 +154,7 @@ impl Emitter<'_, '_> {
                 // have pre-evaluated arguments in source order.
                 debug_assert!(evaluated.is_empty());
                 signature.params.push(AbiParam::new(I32));
-                params.push(self.with_strict_arithmetic(|this| this.distribution_flag(arg))?);
+                params.push(self.distribution_flag(arg)?);
                 continue;
             }
             let Number(value, arg_kind) = match evaluated.get(i) {

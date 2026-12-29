@@ -82,23 +82,9 @@ impl<'a> Parser<'a> {
         for r in &mut self.roles {
             *r &= !SCALAR;
         }
-        // A producer may execute in a different kernel from the flag.
-        // Partial expressions have no named output and carry a boolean.
-        let strict = self
-            .registry
-            .as_robj()
-            .get_attrib("flag_sources")
-            .is_some_and(|sources| {
-                sources.as_bool() == Some(true)
-                    || sources.as_str_iter().is_some_and(|mut names| {
-                        names.any(|name| {
-                            self.vars
-                                .iter()
-                                .zip(&self.roles)
-                                .any(|(var, role)| role & WRITE != 0 && var.as_str() == name)
-                        })
-                    })
-            });
+        // A flag can depend on an earlier store, reduction or branch anywhere
+        // in this kernel. Preserve rounding across the complete computation.
+        let strict = self.has_flag_input || self.calls_stats_r;
         Program {
             strict,
             scalar,

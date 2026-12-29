@@ -13,9 +13,8 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
-    bindings$registry <- flag_registry(bindings$registry, original, formals(f))
     state <- rewrite_state(bindings$registry, names(formals(f)))
-    rewritten <- rewrite_statement(original, state)
+    rewritten <- rewrite_kernels(original, state, params = formals(f))
     ptr <- NULL
     if (!state$r_loop && identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
@@ -70,9 +69,8 @@ prepare_loop <- function(expr, native, caller) {
             if (is.null(f)) head else f
         })
     }
-    bindings$registry <- flag_registry(bindings$registry, expr)
     state <- rewrite_state(bindings$registry, NULL)
-    rewrite_statement(expr, state, once = TRUE)
+    rewrite_kernels(expr, state, once = TRUE)
 }
 
 # Inspect and bind the same unqualified call sites. Captured syntax and
@@ -103,6 +101,59 @@ rewrite_state <- function(registry, params) {
     state$r_loop <- FALSE
     state$formals <- params
     state
+}
+
+# Relax rounding only for a complete numerical block. An R statement
+# anywhere in the block can arrange to read an intermediate value later.
+rewrite_kernels <- function(expr, state, once = FALSE, params = NULL) {
+    code <- rewrite_statement(expr, state, once)
+    # Executable defaults are part of the surrounding R computation.
+    if (identical(code, expr) || any(vapply(params, is.call, logical(1L)))) return(code)
+    parts <- if (is.call(code) && identical(code[[1L]], quote(`{`)))
+        as.list(code)[-1L] else list(code)
+    steps <- vector("list", length(parts))
+    for (i in seq_along(parts)) {
+        step <- kernel_step(parts[[i]], i == length(parts))
+        if (is.null(step)) return(code)
+        steps[[i]] <- step
+    }
+    link_outputs(steps)
+    code
+}
+
+# The only surrounding operations are slot initialization, buffer allocation
+# and returning results. R performs them in the original function frame.
+kernel_step <- function(x, last) {
+    if (last && is.symbol(x)) return(list(character(), list(x), NULL))
+    if (!is.call(x)) return(NULL)
+    head <- x[[1L]]
+    if (identical(head, dispatch_loop) || identical(head, dispatch_fused)) {
+        if (typeof(x[[2L]]) == "externalptr") return(x[[2L]])
+        return(NULL)
+    }
+    if (!is.symbol(head)) return(NULL)
+    ops <- as.character(head)
+    if (last) {
+        if (!ops %in% c("list", "c", "return", "invisible")) return(NULL)
+        args <- as.list(x)[-1L]
+        if (!all(vapply(args, is.symbol, logical(1L)))) return(NULL)
+        return(list(ops, args, NULL))
+    }
+    if (!ops %in% c("<-", "=") || length(x) != 3L || !is.symbol(x[[2L]])) return(NULL)
+    rhs <- x[[3L]]
+    while (is.call(rhs)) {
+        if (length(rhs) != 2L || !is.symbol(rhs[[1L]])) return(NULL)
+        op <- as.character(rhs[[1L]])
+        if (!op %in% c("+", "-", "length", "nrow", "ncol", "numeric", "double",
+                       "integer", "logical")) return(NULL)
+        ops <- c(ops, op)
+        rhs <- rhs[[2L]]
+    }
+    if (is.symbol(rhs)) inputs <- list(rhs)
+    else if (typeof(rhs) %in% c("integer", "double", "logical") && !is.object(rhs))
+        inputs <- list()
+    else return(NULL)
+    list(ops, inputs, x[[2L]])
 }
 
 # Only visit statement positions. Calls such as quote(), substitute() and

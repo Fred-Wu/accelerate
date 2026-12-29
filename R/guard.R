@@ -17,7 +17,7 @@ guarded_loop <- function(expr, state) {
     probe <- expr
     branch[[3L]] <- call("break")
     probe[[4L]] <- branch
-    ptr <- plan(probe, expression_registry(state$registry))
+    ptr <- plan(probe, state$registry)
     if (is.null(ptr)) return(expr)
 
     # Keep the loop in the original frame. Calls to the three scan
