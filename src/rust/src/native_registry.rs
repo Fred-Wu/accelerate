@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_char, c_void};
 #[derive(Clone, Copy)]
 pub enum Kind {
     Double,
-    Flag,
+    Int,
 }
 
 #[derive(Clone)]
@@ -50,7 +50,7 @@ unsafe extern "C" fn add(
         .iter()
         .map(|c| match c {
             b'd' => Some(Kind::Double),
-            b'l' => Some(Kind::Flag),
+            b'l' => Some(Kind::Int),
             _ => None,
         })
         .collect::<Option<Vec<_>>>();

@@ -3,13 +3,12 @@ mod functions;
 mod ir;
 mod jit;
 mod native_registry;
-mod outputs;
 mod runtime;
 use ir::shape;
 mod syntax;
 
 use extendr_api::prelude::*;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -84,7 +83,6 @@ struct Cache {
 }
 
 struct Plan {
-    outputs: OnceCell<Rc<outputs::Checks>>,
     program: Rc<syntax::Program>,
     cache: RefCell<Cache>,
 }
@@ -94,7 +92,6 @@ impl Cache {
         &mut self,
         program: &syntax::Program,
         call: &mut runtime::Invocation,
-        arithmetic: jit::Arithmetic,
     ) -> Result<bool, Robj> {
         // Keep one full grid of three storage types by three numeric modes.
         const CAPACITY: usize = 9;
@@ -105,6 +102,7 @@ impl Cache {
         let slots = &call.slots;
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
+        let arithmetic = jit::Arithmetic::current();
         let find = |modes: &[shape::Access]| {
             self.entries.iter().position(|entry| {
                 entry.arithmetic == arithmetic
@@ -302,7 +300,6 @@ fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) 
 fn make_plan(parsed: Option<syntax::Program>, single_use: bool) -> Robj {
     match parsed {
         Some(program) => ExternalPtr::new(Plan {
-            outputs: OnceCell::new(),
             program: Rc::new(program),
             cache: RefCell::new(Cache {
                 single_use,
@@ -323,11 +320,6 @@ fn get_plan(ptr: &Robj) -> Option<&Plan> {
     }
     let plan: &ExternalPtr<Plan> = ptr.try_into().ok()?;
     plan.try_addr().ok()
-}
-
-#[extendr]
-fn link_outputs(steps: List) {
-    outputs::link(steps);
 }
 
 #[extendr]
@@ -353,7 +345,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
         }
         return true.into();
     };
-    match execute(plan, &mut call, &frame) {
+    match execute(plan, &mut call) {
         Ok(true) => {
             call.commit(program, &frame);
             false.into()
@@ -448,7 +440,7 @@ fn scalar_result(
                 .map_or_else(|| ().into(), Into::into);
         }
     };
-    match execute(plan, &mut call, &frame) {
+    match execute(plan, &mut call) {
         Ok(true) => {
             // An expression in a larger R body must finish its argument
             // reads before the following statement can rebind their sources.
@@ -462,12 +454,12 @@ fn scalar_result(
     }
 }
 
-fn execute(plan: &Plan, call: &mut runtime::Invocation, frame: &Environment) -> Result<bool, Robj> {
+fn execute(plan: &Plan, call: &mut runtime::Invocation) -> Result<bool, Robj> {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let Ok(mut cache) = plan.cache.try_borrow_mut() else {
             return Ok(false);
         };
-        cache.run(&plan.program, call, plan.arithmetic(frame))
+        cache.run(&plan.program, call)
     }))
     .unwrap_or(Ok(false));
     if !matches!(result, Ok(true)) {
@@ -511,7 +503,7 @@ fn seek(ptr: Robj, frame: Environment, start: i32, end: i32) -> Robj {
         return start.into();
     }
     call.slots[*index].start = start - 1;
-    match execute(plan, &mut call, &frame) {
+    match execute(plan, &mut call) {
         Ok(true) => (call.slots[*index].scalar as i32).into(),
         Ok(false) => start.into(),
         Err(condition) => condition,
@@ -580,7 +572,6 @@ extendr_module! {
     fn user_target;
     fn native_matches;
     fn plan;
-    fn link_outputs;
     fn needs_r;
     fn can_scan;
     fn seek;

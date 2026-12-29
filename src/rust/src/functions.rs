@@ -1,8 +1,5 @@
 //! Match R arguments once, while planning the loop.
-use crate::{
-    native_registry::{Kind, Native},
-    runtime,
-};
+use crate::{native_registry::Native, runtime};
 use extendr_api::prelude::*;
 
 // R's public argument conventions can differ from the scalar library ABI.
@@ -166,15 +163,6 @@ pub fn intrinsic(call: &Robj) -> Option<(Symbol, bool, Vec<Robj>)> {
 }
 
 impl Function {
-    // A helper's actual arguments are evaluated by the enclosing kernel.
-    // Only a fixed distribution option is independent of that arithmetic.
-    pub fn has_flag_input(&self, args: &[Argument]) -> bool {
-        self.target.native.args.iter().zip(args).any(|(kind, arg)| {
-            matches!(kind, Kind::Flag)
-                && matches!(arg, Argument::Supplied(x) if runtime::literal(x).is_none())
-        })
-    }
-
     // Rmath can signal a condition directly even when the result is finite.
     pub fn can_signal(&self) -> bool {
         match self.binding {

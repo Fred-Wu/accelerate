@@ -1,5 +1,5 @@
 use super::{
-    AbiParam, DOUBLE, Emitter, Expr, F, F64, I32, I64, INTEGER, InstBuilder, LOGICAL, Number, Value,
+    AbiParam, DOUBLE, Emitter, Expr, F, F64, I32, I64, INTEGER, InstBuilder, Number, Value,
 };
 use crate::functions::{Adjustment, Target, VectorMath};
 use crate::native_registry::Kind;
@@ -49,33 +49,6 @@ impl Emitter<'_, '_> {
         let bound = self.b.ins().f64const(limit);
         let use_small = self.b.ins().fcmp(test, magnitude, bound);
         self.b.ins().select(use_small, small, ordinary)
-    }
-
-    fn distribution_flag(&mut self, arg: &Expr) -> Option<Value> {
-        // Includes the logical defaults of stats wrappers.
-        if let Expr::Literal(x @ (0. | 1.), _) = arg {
-            return Some(self.b.ins().iconst(I32, *x as i64));
-        }
-        if matches!(arg, Expr::Element(id, _) if self.locals[*id].kind == LOGICAL)
-            || self.integer_expr(arg)
-        {
-            let value = self.integer_value(arg)?;
-            return Some(self.b.ins().ireduce(I32, value));
-        }
-        let Number(value, kind) = self.expr(arg)?;
-        if kind == LOGICAL {
-            let test = self.truth(value);
-            return Some(self.b.ins().uextend(I32, test));
-        }
-        // stats applies asInteger() to numeric options. Preserve truncation
-        // toward zero and leave exceptional values and warnings to R.
-        if kind == DOUBLE {
-            let limit = self.b.ins().f64const(-(i32::MIN as f64));
-            let magnitude = self.b.ins().fabs(value);
-            let valid = self.b.ins().fcmp(F::LessThan, magnitude, limit);
-            self.guard(valid);
-        }
-        Some(self.b.ins().fcvt_to_sint_sat(I32, value))
     }
 
     // Load on the first executed draw so skipped branches leave the seed
@@ -149,14 +122,6 @@ impl Emitter<'_, '_> {
             }
         }
         for (i, (kind, arg)) in native.args.iter().zip(args).enumerate() {
-            if matches!(kind, Kind::Flag) {
-                // Distribution calls are closures. Only eager base primitives
-                // have pre-evaluated arguments in source order.
-                debug_assert!(evaluated.is_empty());
-                signature.params.push(AbiParam::new(I32));
-                params.push(self.distribution_flag(arg)?);
-                continue;
-            }
             let Number(value, arg_kind) = match evaluated.get(i) {
                 Some(value) => (*value)?,
                 None => self.expr(arg)?,
@@ -181,8 +146,24 @@ impl Emitter<'_, '_> {
             if target.preserve_integer {
                 result_kind = arg_kind.max(result_kind);
             }
-            signature.params.push(AbiParam::new(F64));
-            params.push(value);
+            match kind {
+                Kind::Double => {
+                    signature.params.push(AbiParam::new(F64));
+                    params.push(value);
+                }
+                Kind::Int => {
+                    signature.params.push(AbiParam::new(I32));
+                    // A C int takes the evaluated value truncated toward zero.
+                    // Let R handle missing values and out-of-range conversions.
+                    if arg_kind == DOUBLE {
+                        let limit = self.b.ins().f64const(-(i32::MIN as f64));
+                        let magnitude = self.b.ins().fabs(value);
+                        let valid = self.b.ins().fcmp(F::LessThan, magnitude, limit);
+                        self.guard(valid);
+                    }
+                    params.push(self.b.ins().fcvt_to_sint_sat(I32, value));
+                }
+            }
         }
         signature.returns.push(AbiParam::new(F64));
         let sig = self.b.import_signature(signature);

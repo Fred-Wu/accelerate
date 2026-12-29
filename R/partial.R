@@ -19,9 +19,8 @@ partial_body <- function(expr, registry) {
             }
         }
     } else if (name %in% c("<-", "=")) {
-        if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]])) {
+        if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]]))
             expr[[3L]] <- partial_body(expr[[3L]], registry)
-        }
     } else if (name == "return") {
         if (length(expr) == 2L && is.call(expr[[2L]]))
             expr[[2L]] <- partial_body(expr[[2L]], registry)

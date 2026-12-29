@@ -114,6 +114,52 @@ local({
               identical(accelerate(function(x, scale) scale(x))(3), 6))
 })
 
+# Evaluate arithmetic in the selected mode before passing the result to
+# a provider, a built-in routine, an R helper or an inlined helper.
+local({
+    saved <- options("accelerate.numeric.mode")
+    on.exit(options(saved))
+    x <- c(2 * (1 + 2^-27), 1 - 2^-27)
+    multiply <- accelerate(function(a, b) a * b - 1)
+    direct <- accelerate(function(a, b) pnorm(1, lower.tail = a * b - 1))
+    indirect <- accelerate(function(a, b) {
+        z <- a * b - 1
+        read <- function() z
+        value <- read()
+        pnorm(1, lower.tail = value)
+    })
+    provider <- accelerate(function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- test_fun(x[1L] * x[2L] - 1)
+        y
+    }, native = list(test_fun = step_provider))
+    apply <- accelerate(function(x, fun) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fun(x[1L] * x[2L] - 1)
+        y
+    })
+    probability <- function(z) pnorm(1, 0, 1, z)
+    compiled <- accelerate(probability)
+    a <- x[1L]
+    b <- x[2L]
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        value <- multiply(a, b)
+        expected <- probability(value)
+        stopifnot(identical(provider(x), rep(cpp_step(value), length(x))),
+                  identical(direct(a, b), expected), identical(indirect(a, b), expected),
+                  identical(apply(x, probability), rep(expected, length(x))),
+                  identical(apply(x, compiled), rep(expected, length(x))))
+    }
+    for (fun in list(multiply, provider, direct, indirect)) {
+        for (s in accelerate:::loop_stats(fun))
+            stopifnot(s["runs"] == 3, s["kernels"] == 3, s["retries"] == 0)
+    }
+    s <- stats_of(apply)
+    stopifnot(s["runs"] == 6, s["retries"] == 0, s["direct"] == 3 * length(x),
+              s["inlined"] == 3 * length(x))
+})
+
 # Compare scalar calls with Rcpp and vector calls with R. Check exp directly
 # because its rounding at the final input can disappear in the sum.
 local({

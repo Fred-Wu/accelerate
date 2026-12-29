@@ -103,8 +103,9 @@ names. Normal R conventions apply for \code{ncp}, gamma \code{rate} or
 log flags. Prefer \code{TRUE} and \code{FALSE} for \code{lower.tail},
 \code{log} and \code{log.p}. The numeric options of Rmath distributions
 are truncated toward zero, so a value just below one can select the
-opposite tail from one. A compiled calculation with a variable flag
-uses strict arithmetic in every mode.
+opposite tail from one. The selected numerical mode also applies to
+arithmetic in function arguments. If rounding can change a computed
+option, use \code{"strict"} to preserve the order of operations.
 
 For random generation, request one variate per call, for example
 \code{rnorm(1)} or \code{rpois(1, lambda)}. Compiled draws use R's
@@ -185,7 +186,10 @@ little room for improvement over R's own byte compiler.
 Surrounding code runs in R. Unsupported syntax, masked operators,
 classed inputs, unsafe argument evaluation, changes in storage type,
 missing values and exceptional calculations can cause the original
-numerical work to run in R. R calls with observable effects are never replayed.
+numerical work to run in R. When R retries an expression or loop,
+it recomputes the arithmetic inside it. A different rounding order can
+change both the result and any warnings near a domain boundary.
+R calls with observable effects are never replayed.
 The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
@@ -209,12 +213,7 @@ The three modes are
     each operation separately.}
 }
 The compiler reads this option on each invocation and caches code separately
-for each mode. The selected mode applies to independent numerical results.
-Intermediate expressions, loops mixed with other R code and loops in
-functions with executable argument defaults can still run natively.
-They use strict arithmetic because R may observe their intermediate
-values. In relaxed mode, the result can
-depend on the thread limit.
+for each mode. In relaxed mode, the result can depend on the thread limit.
 Rounding differences can grow when terms nearly cancel, change a comparison
 or affect a poorly conditioned result. Check results against a reference
 at a tolerance appropriate to the data. No fixed error bound is guaranteed.

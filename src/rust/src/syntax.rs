@@ -12,7 +12,6 @@ use crate::ir::{Dimension, Expr, Op, Sequence, Stmt};
 
 pub struct Program {
     pub body: Stmt,
-    pub strict: bool,
     pub vars: Vec<Symbol>,
     pub ops: Vec<Symbol>,
     pub stats: Vec<(Symbol, bool)>,
@@ -39,7 +38,6 @@ struct Parser<'a> {
     stats: Vec<(Symbol, bool)>,
     rmath: Option<runtime::Rmath>,
     calls_stats_r: bool,
-    has_flag_input: bool,
     allow_helper: bool,
     helper: Option<closure::Site>,
     roles: Vec<u8>,
@@ -70,7 +68,6 @@ impl<'a> Parser<'a> {
             stats: Vec::new(),
             rmath: None,
             calls_stats_r: false,
-            has_flag_input: false,
             allow_helper,
             helper: None,
             users: Vec::new(),
@@ -82,11 +79,7 @@ impl<'a> Parser<'a> {
         for r in &mut self.roles {
             *r &= !SCALAR;
         }
-        // A flag can depend on an earlier store, reduction or branch anywhere
-        // in this kernel. Preserve rounding across the complete computation.
-        let strict = self.has_flag_input || self.calls_stats_r;
         Program {
-            strict,
             scalar,
             body,
             vars: self.vars,
@@ -230,7 +223,6 @@ impl<'a> Parser<'a> {
             }
             let mut function = functions::resolve(record)?;
             let args = function.arguments(x)?;
-            self.has_flag_input |= function.has_flag_input(&args);
             let magnitude = matches!(function.binding, functions::Binding::Base)
                 && function.name.as_str() == "abs";
             self.nodes += args.len();
