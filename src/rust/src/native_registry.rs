@@ -70,17 +70,12 @@ unsafe extern "C" fn add(
 pub fn rcpp() -> List {
     let mut providers = Providers::new();
     unsafe { accelerate_register_rcpp((&raw mut providers).cast(), add) };
-    List::from_pairs(
-        providers
-            .into_iter()
-            .map(|(name, native, stats)| {
-                (
-                    name,
-                    Robj::from(list!(target = ExternalPtr::new(native), stats = stats)),
-                )
-            })
-            .collect::<Vec<_>>(),
-    )
+    List::from_pairs(providers.into_iter().map(|(name, native, stats)| {
+        (
+            name,
+            Robj::from(list!(target = ExternalPtr::new(native), stats = stats)),
+        )
+    }))
 }
 
 // Native providers use the versioned tag in the installed C++ and Rust

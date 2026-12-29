@@ -195,23 +195,21 @@ current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
 When the package loads, it sets \code{accelerate.numeric.mode} to
-\code{"relaxed"} and \code{accelerate.threads} to \code{2L} unless you
+\code{"strict"} and \code{accelerate.threads} to \code{2L} unless you
 have already set them. Use \code{getOption("accelerate.numeric.mode")}
 or \code{getOption("accelerate.threads")} to inspect the settings.
 
-Use \code{options(accelerate.numeric.mode = "strict")} to preserve
-operation and summation order. Use \code{compiler::cmpfun(f)} as the
-reference for unqualified scalar math calls.
-The three modes are
+Use \code{compiler::cmpfun(f)} as the reference for unqualified scalar
+math calls. Choose an arithmetic mode with \code{options(accelerate.numeric.mode = "strict")}.
 \describe{
-  \item{\code{"relaxed"} (default)}{The compiler may split a sum into
-    partial sums and combine them. It may also round a multiplication
-    and the following addition or subtraction just once.}
+  \item{\code{"strict"} (default)}{The compiler keeps the original order
+    and rounds each operation separately.}
   \item{\code{"ordered"}}{The compiler keeps sums in their original order.
-    It may still round a multiplication and addition or subtraction once.}
-  \item{\code{"strict"}}{The compiler keeps the original order and rounds
-    each operation separately.}
+    It may round a multiplication and the following addition or subtraction once.}
+  \item{\code{"relaxed"}}{The compiler may also split a sum into partial
+    sums and combine them.}
 }
+Removing the option restores strict arithmetic.
 The compiler reads this option on each invocation and caches code separately
 for each mode. In relaxed mode, the result can depend on the thread limit.
 Rounding differences can grow when terms nearly cancel, change a comparison

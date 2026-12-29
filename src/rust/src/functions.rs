@@ -401,7 +401,7 @@ pub fn resolve(record: Record) -> Option<Function> {
             arithmetic: matches!(binding, Binding::Base)
                 && matches!(name.as_str(), "^" | "%%" | "%/%"),
             preserve_integer: matches!(binding, Binding::Base)
-                && matches!(name.as_str(), "abs" | "%%" | "%/%"),
+                && matches!(name.as_str(), "%%" | "%/%"),
         },
         name,
         qualified,

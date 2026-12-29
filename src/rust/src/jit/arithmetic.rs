@@ -6,9 +6,9 @@ use cranelift_codegen::ir::{Opcode, ValueDef};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Arithmetic {
+    #[default]
     Strict,
     Ordered,
-    #[default]
     Relaxed,
 }
 
@@ -16,8 +16,8 @@ impl Arithmetic {
     pub(crate) fn current() -> Self {
         let mode = crate::runtime::option(c"accelerate.numeric.mode");
         match mode.as_str() {
-            Some("strict") => Self::Strict,
             Some("ordered") => Self::Ordered,
+            Some("relaxed") => Self::Relaxed,
             _ => Self::default(),
         }
     }

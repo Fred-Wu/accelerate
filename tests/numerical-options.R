@@ -1,11 +1,12 @@
 library(accelerate)
 
-stopifnot(identical(getOption("accelerate.numeric.mode"), "relaxed"),
+stopifnot(identical(getOption("accelerate.numeric.mode"), "strict"),
           identical(getOption("accelerate.threads"), 2L))
 
 local({
-    saved <- options(accelerate.threads = 1L)
+    saved <- options("accelerate.numeric.mode", "accelerate.threads")
     on.exit(options(saved))
+    options(accelerate.threads = 1L)
     same <- function(x, y) identical(x, y, num.eq = FALSE, single.NA = FALSE)
     close <- function(x, y) isTRUE(all.equal(x, y, tolerance = 1e-11))
     stats <- function(g) Reduce(`+`, accelerate:::loop_stats(g))
@@ -20,13 +21,17 @@ local({
     g <- accelerate(dot)
     x <- c(1e16, 1, -1e16, 1, numeric(13L))
     y <- rep(1, length(x))
-    # The default, explicit relaxed mode and a later reset share a kernel.
+    f <- accelerate(function(x, y, z) z - x * y)
+    a <- rep(1 + 2^-27, 17L)
+    b <- rep(1 - 2^-27, 17L)
+    # The default, explicit strict mode and a later reset share a kernel.
     default <- g(x, y)
-    stopifnot(default == if (paired) 2 else 1)
+    stopifnot(default == 1, all(f(a, b, 1) == 0))
     options(accelerate.numeric.mode = "strict")
-    stopifnot(g(x, y) == 1)
+    stopifnot(same(g(x, y), default), stats(g)["kernels"] == 1)
     options(accelerate.numeric.mode = "relaxed")
-    stopifnot(same(g(x, y), default), stats(g)["kernels"] == 2)
+    relaxed <- g(x, y)
+    stopifnot(relaxed == if (paired) 2 else 1, stats(g)["kernels"] == 2)
     # A reduction has the same rounding when its result becomes an argument.
     probability <- accelerate(function(x, y) {
         s <- 0
@@ -35,7 +40,7 @@ local({
     })
     for (mode in c("strict", "ordered", "relaxed")) {
         options(accelerate.numeric.mode = mode)
-        expected <- if (mode == "relaxed") default else 1
+        expected <- if (mode == "relaxed") relaxed else default
         stopifnot(same(probability(x, y), pnorm(1, lower.tail = expected - 1)))
     }
     stopifnot(stats(probability)["runs"] == 6, stats(probability)["retries"] == 0)
@@ -60,9 +65,6 @@ local({
     stopifnot(stats(signed_sum)["runs"] == 8, stats(signed_sum)["retries"] == 0)
     options(accelerate.numeric.mode = "ordered")
     stopifnot(g(x, y) == 1)
-    f <- accelerate(function(x, y, z) z - x * y)
-    a <- rep(1 + 2^-27, 17L)
-    b <- rep(1 - 2^-27, 17L)
     value <- f(a, b, 1)
     stopifnot(all(value == 2^-54) || all(value == 0))
     if (R.version$arch %in% c("aarch64", "arm64")) stopifnot(all(value == 2^-54))
@@ -123,8 +125,9 @@ local({
               stats(g)["kernels"] == 3, stats(g)["retries"] == 0)
 
     options(accelerate.numeric.mode = NULL)
-    stopifnot(same(g(x, y), default), same(f(a, b, 1), value),
-              stats(g)["kernels"] == 3, stats(g)["retries"] == 0)
+    stopifnot(same(g(x, y), default), all(f(a, b, 1) == 0),
+              stats(g)["kernels"] == 3, stats(g)["retries"] == 0,
+              stats(f)["kernels"] == 2, stats(f)["retries"] == 0)
     options(accelerate.numeric.mode = "strict")
 
     # Dividing work at a non-cycle boundary must preserve recycling, full
