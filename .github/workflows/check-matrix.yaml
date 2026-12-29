@@ -115,10 +115,14 @@ jobs:
         timeout-minutes: 10
         shell: Rscript {0}
         run: |
-          options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = 120)
-          install.packages(c("rcmdcheck", "Rcpp"), type = "source", Ncpus = 2L)
-          stopifnot(requireNamespace("rcmdcheck", quietly = TRUE),
-                    requireNamespace("Rcpp", quietly = TRUE))
+          options(timeout = 120)
+          needed <- c("rcmdcheck", "Rcpp")
+          for (repo in c("https://cloud.r-project.org", "https://cran.r-project.org")) {
+            install.packages(needed, repos = repo, type = "source", Ncpus = 2L)
+            needed <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+            if (!length(needed)) break
+          }
+          if (length(needed)) stop("Missing check dependencies: ", paste(needed, collapse = ", "))
           sessionInfo()
       - name: Verify toolchain and bundled Rust sources
         run: Rscript tools/ci/prepare-build.R
