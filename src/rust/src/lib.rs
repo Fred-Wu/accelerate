@@ -102,7 +102,11 @@ impl Cache {
         let slots = &call.slots;
         let helper = &call.inlined;
         // Dimensions and lengths are checked on every invocation.
-        let arithmetic = jit::Arithmetic::current();
+        let arithmetic = if program.strict || helper.as_ref().is_some_and(|p| p.strict) {
+            jit::Arithmetic::Strict
+        } else {
+            jit::Arithmetic::current()
+        };
         let find = |modes: &[shape::Access]| {
             self.entries.iter().position(|entry| {
                 entry.arithmetic == arithmetic

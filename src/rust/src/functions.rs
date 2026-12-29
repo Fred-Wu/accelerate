@@ -11,6 +11,16 @@ pub enum Adjustment {
     ScaleFromRate(usize),
     Factorial,
     BesselScale,
+    VectorMath { rule: VectorMath, qualified: bool },
+}
+
+// R's vector math primitives use small-argument formulas. Scalar
+// bytecode operations use the underlying math library directly.
+#[derive(Clone, Copy)]
+pub enum VectorMath {
+    Identity(f64),
+    Exp,
+    Cos,
 }
 
 #[derive(Clone)]
@@ -218,6 +228,22 @@ impl Function {
     // and an omitted ncp use different Rmath routines.
     fn adapt(&mut self, args: &mut Vec<Option<Argument>>) -> Option<()> {
         let supplied = |arg: &Option<Argument>| matches!(arg, Some(Argument::Supplied(_)));
+        let rule = match self.name.as_str() {
+            "exp" => Some(VectorMath::Exp),
+            "cos" => Some(VectorMath::Cos),
+            "expm1" | "log1p" => Some(VectorMath::Identity(f64::EPSILON)),
+            "sin" | "asin" => Some(VectorMath::Identity((3. * f64::EPSILON).sqrt())),
+            "tan" | "atan" => Some(VectorMath::Identity((1.5 * f64::EPSILON).sqrt())),
+            "sinh" | "tanh" | "asinh" | "atanh" => Some(VectorMath::Identity(0.)),
+            _ => None,
+        };
+        if let Some(rule) = rule {
+            self.target.adjustment = Some(Adjustment::VectorMath {
+                rule,
+                qualified: self.qualified,
+            });
+            return Some(());
+        }
         match self.name.as_str() {
             "dexp" | "pexp" | "qexp" | "rexp" => {
                 self.target.adjustment = Some(Adjustment::ScaleFromRate(1));

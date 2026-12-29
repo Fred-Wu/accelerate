@@ -114,15 +114,22 @@ local({
               identical(accelerate(function(x, scale) scale(x))(3), 6))
 })
 
-# A tiny final input must not restart a vector expression in R. Check the
-# delegated result directly, since rounding can disappear in the final sum.
+# Compare scalar calls with Rcpp and vector calls with R. Check exp directly
+# because its rounding at the final input can disappear in the sum.
 local({
     old_mode <- options(accelerate.numeric.mode = "strict")
     on.exit(options(old_mode))
     z <- c(1, 0.2, 0, 1e-8)
+    scalar <- accelerate(function(x) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- exp(-x[i])
+        out
+    })
+    stopifnot(identical(scalar(z), cpp_exp(-z), num.eq = FALSE),
+              stats_of(scalar)["runs"] == 1, stats_of(scalar)["retries"] == 0)
     e <- accelerate(function(x) exp(-x))
     g <- accelerate(function(x) sqrt(x) * pnorm(x) + exp(-x))
-    expected <- cpp_exp(-z)
+    expected <- exp(-z)
     stopifnot(identical(e(z), expected, num.eq = FALSE),
               stats_of(e)["runs"] == 1, stats_of(e)["retries"] == 0)
     first <- g(z)

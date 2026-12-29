@@ -54,6 +54,9 @@ impl Emitter<'_, '_> {
             args.push(match arg {
                 StatArg::Constant => Input::Constant,
                 StatArg::Scalar(expr) => Input::Scalar(self.expr(expr)?),
+                StatArg::Flag(expr) => {
+                    Input::Scalar(self.with_strict_arithmetic(|this| this.expr(expr))?)
+                }
                 StatArg::Vector(id) => {
                     if self.locals[*id].role & WRITE != 0 {
                         return None;

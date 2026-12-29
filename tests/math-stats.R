@@ -99,6 +99,9 @@ local({
     on.exit(compiler::enableJIT(old))
     eps <- .Machine$double.eps
     z <- c(-0, 0, eps, -eps, sqrt(eps), -sqrt(eps), 0.0002, -1e-8)
+    limits <- c(eps, sqrt(eps), sqrt(3 * eps), sqrt(1.5 * eps), sqrt(sqrt(12 * eps)))
+    near <- c(limits * (1 - eps), limits, limits * (1 + eps))
+    points <- c(-0, 0, near, -near)
     for (op in c("log1p", "expm1", "exp", "sin", "asin", "atan", "tan", "cos",
                  "sinh", "asinh", "tanh", "atanh")) {
         f <- mapped(call(op, quote(x[i])))
@@ -110,7 +113,16 @@ local({
         counts <- accelerate:::loop_stats(g)[[1L]]
         stopifnot(counts["runs"] == 2, counts["retries"] == 0,
                   !"iterations" %in% names(counts))
+
+        # R's vector math primitives use different small-argument formulas.
+        vector <- function(x) NULL
+        body(vector) <- call(op, quote(x))
+        for (input in list(points, matrix(points, 2L))) {
+            compiled <- native(vector, input)
+            stopifnot(identical(compiled(input), vector(input), num.eq = FALSE))
+        }
     }
+    native(function(x) log1p(x + 0) / x, rep(eps, 3L))
 })
 
 # Every density, probability and quantile, including R's alternative
@@ -189,6 +201,10 @@ local({
         options(accelerate.numeric.mode = mode)
         native(function(x) pnorm(x, lower.tail = 0.5), 1)
         native(function(x) dnorm(x, log = -0.5), 1)
+        for (flag in list(TRUE, FALSE, 0L, 1L))
+            native(function(x, flag) pnorm(x, lower.tail = flag), x, flag)
+        native(mapped(quote(pnorm(1, lower.tail = x[i]))), c(TRUE, FALSE))
+        native(mapped(quote(dnorm(1, log = x[i] > 0))), c(-1, 1))
         native(function(x, flag) stats::pnorm(x, log.p = flag), x, 0.75)
         native(mapped(quote(pnorm(1, lower.tail = x[i], log.p = -x[i]))),
                c(-2.5, -1, -0.5, 0, 0.5, 1, 1.5, 2147483647.5))
@@ -220,6 +236,7 @@ local({
 # Invalid domains and missing observations must preserve R's warnings and
 # retry with the original data, even after earlier iterations wrote results.
 observe <- function(f, x) {
+    force(x)
     messages <- character()
     ans <- withCallingHandlers(f(x), warning = function(w) {
         messages <<- c(messages, conditionMessage(w))
@@ -276,10 +293,75 @@ local({
         g <- accelerate(f)
         stopifnot(identical(observe(compiler::cmpfun(f), x), expected),
                   identical(observe(g, x), expected))
+        accelerate:::loop_stats(g)
+    }
+    ran_natively <- function(counts, n = 2L) {
+        stopifnot(length(counts) == n, all(vapply(counts, function(s)
+            s["runs"] == 1 && s["retries"] == 0 && !"iterations" %in% names(s),
+            logical(1))))
     }
     # The separate multiplication rounds to one. Contracting the sum
     # rounds down to its predecessor on machines with fused arithmetic.
     values <- c(1 + 2^-27, 1 - 2^-27, -2^-54)
+    staged <- function(a, b, c) {
+        raw <- a * b + c
+        flags <- raw
+        y <- numeric(length(a))
+        for (i in seq_along(a)) y[i] <- pnorm(1, lower.tail = flags[i])
+        y
+    }
+    stored <- function(a, b, c) {
+        flags <- numeric(length(a))
+        for (i in seq_along(a)) flags[i] <- a[i] * b[i] + c[i]
+        y <- numeric(length(a))
+        for (i in seq_along(a)) y[i] <- pnorm(1, lower.tail = flags[i])
+        y
+    }
+    skipped <- function(a, b, c) {
+        test <- a * b + c
+        flags <- numeric(length(a))
+        for (i in seq_along(a)) {
+            if (test[i] < 1) next
+            flags[i] <- 1
+        }
+        pnorm(1, lower.tail = flags[1L])
+    }
+    stopped <- function(a, b, c) {
+        for (i in seq_along(a))
+            if (a[i] * b[i] + c[i] < 1) break
+        pnorm(1, lower.tail = i - 1)
+    }
+    bounded <- function(a, b, c) {
+        n <- 2 * (a * b + c)
+        for (i in seq_len(n)) last <- i
+        pnorm(1, lower.tail = i - 1)
+    }
+    conditional <- function(a, b, c) {
+        test <- a * b + c
+        i <- 0L
+        if (test >= 1) for (i in seq_along(a)) last <- i
+        pnorm(1, lower.tail = i)
+    }
+    guarded <- function(a, b, c) {
+        flag <- 0
+        for (i in seq_along(a))
+            if (a[i] * b[i] + c[i] >= 1) flag <- sum(a[i])
+        pnorm(1, lower.tail = flag)
+    }
+    branch <- function(a, b, c) {
+        flag <- 0
+        if (a * b + c >= 1) "flag" <- 1
+        pnorm(1, lower.tail = flag)
+    }
+    forwarded <- function(a, b, c, ...) {
+        flags <- a * b + c
+        pnorm(1, lower.tail = flags[1L], ...)
+    }
+    reduced <- function(x) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        pnorm(1, lower.tail = s - 1)
+    }
     through <- function(x, fun) {
         out <- numeric(length(x))
         for (i in seq_along(x)) out[i] <- fun(x[1L] * x[2L] + x[3L])
@@ -289,11 +371,32 @@ local({
     helpers <- list(tail, accelerate(tail))
     for (mode in c("strict", "ordered", "relaxed")) {
         options(accelerate.numeric.mode = mode)
-        for (f in cases) check(f, eps)
+        counts <- lapply(cases, check, x = eps)
+        ran_natively(counts[[1L]])
+        ran_natively(counts[[2L]])
+        # The invalid quantile returns to R once for its warnings.
+        stopifnot(counts[[3L]][[1L]]["runs"] == 1,
+                  counts[[3L]][[2L]]["retries"] == 1)
         check(function(x) pnorm(1, lower.tail = x[1L] * x[2L] + x[3L]), values)
+        native(function(x) pnorm(1, lower.tail = base::log1p(x) / x), eps[1L])
+        native(mapped(quote(pnorm(1, lower.tail = base::log1p(x[i]) / x[i]))), eps)
         scalar <- function(a, b, c) pnorm(1, lower.tail = a * b + c)
-        args <- as.list(values)
-        stopifnot(identical(do.call(accelerate(scalar), args), do.call(scalar, args)))
+        do.call(native, c(list(scalar), as.list(values)))
+        g <- do.call(native, c(list(bounded), as.list(values)))
+        ran_natively(accelerate:::loop_stats(g), 3L)
+        do.call(native, c(list(conditional), as.list(values)))
+        do.call(native, c(list(branch), as.list(values)))
+        native(guarded, c(0, values[1L], 0), rep(values[2L], 3L), rep(values[3L], 3L))
+        do.call(native, c(list(forwarded), lapply(values, rep, 3L)))
+        native(mapped(quote(psmirnov(0.5, c(3, 4),
+            lower.tail = x[1L] * x[2L] + x[3L] >= 1))), values)
+        for (f in list(staged, stored, skipped, stopped)) {
+            for (args in list(lapply(values, rep, 17L), lapply(values, matrix, 3L, 5L))) {
+                g <- do.call(native, c(list(f), args))
+                ran_natively(accelerate:::loop_stats(g))
+            }
+        }
+        ran_natively(check(reduced, c(1e16, 1, -1e16, 1, numeric(13L))))
         for (fun in helpers)
             stopifnot(identical(mapped_tail(values, fun), through(values, fun)))
         out <- numeric(length(values))

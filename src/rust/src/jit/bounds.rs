@@ -276,7 +276,7 @@ impl Scan<'_> {
             }
             Expr::Stat(call) => {
                 for arg in &call.args {
-                    if let StatArg::Scalar(expr) = arg {
+                    if let StatArg::Scalar(expr) | StatArg::Flag(expr) = arg {
                         self.expression(expr);
                     }
                 }

@@ -392,9 +392,8 @@ impl Emitter<'_, '_> {
         Some(self.sequence(sequence)?.0)
     }
 
-    // A fused operation can change a bound or select a different cell.
-    // Its dependency check must see the same subscript as the bound itself.
-    fn with_sequence_arithmetic<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
+    // A fused operation can change a bound, a subscript or a distribution flag.
+    pub(super) fn with_strict_arithmetic<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
         let mode = std::mem::replace(&mut self.arithmetic, super::Arithmetic::Strict);
         let result = emit(self);
         self.arithmetic = mode;
@@ -402,11 +401,11 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn sequence_value(&mut self, expr: &Expr) -> Option<Number> {
-        self.with_sequence_arithmetic(|this| this.expr(expr))
+        self.with_strict_arithmetic(|this| this.expr(expr))
     }
 
     pub(super) fn sequence_index(&mut self, id: usize, at: &[Expr]) -> Option<Value> {
-        self.with_sequence_arithmetic(|this| this.element_index(id, at))
+        self.with_strict_arithmetic(|this| this.element_index(id, at))
     }
 
     pub(super) fn sequence(&mut self, sequence: &Sequence) -> Option<(Value, Items)> {

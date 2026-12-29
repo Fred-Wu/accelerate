@@ -27,6 +27,18 @@ local({
     stopifnot(g(x, y) == 1)
     options(accelerate.numeric.mode = "relaxed")
     stopifnot(same(g(x, y), default), stats(g)["kernels"] == 2)
+    # Reusing an exact loop index for a supplied flag leaves the preceding
+    # independent reduction in the requested mode.
+    separate <- accelerate(function(x, y, flags) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i] * y[i]
+        out <- numeric(length(flags))
+        for (i in seq_len(length(flags))) out[i] <- pnorm(1, lower.tail = flags[i])
+        list(s, out)
+    })
+    flags <- c(TRUE, FALSE)
+    stopifnot(same(separate(x, y, flags), list(default, pnorm(c(1, -1)))),
+              stats(separate)["runs"] == 2)
     cell <- function(x, j, n) {
         for (i in seq_len(n)) x[j] <- x[j] + x[i]
         x

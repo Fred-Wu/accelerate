@@ -59,27 +59,19 @@
 
 distribution_options <- c("lower.tail", "log.p", "log")
 
-# A one-ulp change before integer conversion can reverse a probability
-# tail. Check numerical flags before splitting off any vector producers.
-computed_distribution_flag <- function(expr, params = NULL) {
+# Track the local definitions that feed distribution flags across separate
+# arithmetic plans. A change of one ulp can cross an integer boundary.
+flag_registry <- function(registry, expr, params = NULL) {
     distributions <- .session$distributions
     defaults <- as.expression(as.list(params))
     symbols <- c(all.names(expr), all.names(defaults))
-    if (!any(symbols %in% c(names(distributions), "::", ":::"))) return(FALSE)
+    if (!any(symbols %in% c(names(distributions), "::", ":::"))) return(registry)
 
-    # Direct scalar and indexed inputs retain the native integer conversion.
-    direct <- function(x) {
-        if (!is.call(x)) return(TRUE)
-        op <- x[[1L]]
-        is.symbol(op) && (identical(op, quote(`[`)) ||
-            (length(x) == 2L && as.character(op) %in% c("(", "+", "-"))) &&
-            all(vapply(as.list(x)[-1L], direct, logical(1)))
-    }
-    dependent <- function(x) !identical(x, quote(expr = )) && (is.call(x) || is.symbol(x))
-    written <- names(params)[vapply(params, dependent, logical(1))]
     inputs <- character()
-    visit <- function(x) {
-        if (!is.call(x)) return(FALSE)
+    definitions <- Filter(length, lapply(params, all.vars))
+    producers <- character()
+    visit <- function(x, control = character()) {
+        if (!is.call(x)) return()
         head <- x[[1L]]
         while (is.call(head) && length(head) == 2L && identical(head[[1L]], quote(`(`)))
             head <- head[[2L]]
@@ -88,32 +80,74 @@ computed_distribution_flag <- function(expr, params = NULL) {
             (identical(head[[2L]], quote(stats)) || identical(head[[2L]], "stats")))
             head <- head[[3L]]
         name <- if (is.symbol(head) || is.character(head)) as.character(head)[1L] else ""
-        if (name %in% c("<-", "=", "<<-") && length(x) == 3L) {
+        if (name %in% c("if", "while") && length(x) >= 3L)
+            control <- union(control, all.vars(x[[2L]]))
+        # A jump can suppress writes outside the guarding branch, including
+        # writes in later iterations. Include the loop's inputs in that case.
+        if (name %in% c("for", "while", "repeat") &&
+            any(c("break", "next") %in% all.names(x)))
+            control <- union(control, all.vars(x))
+        if (name %in% c("<-", "=", "<<-", "for") && length(x) >= 3L) {
             lhs <- x[[2L]]
-            written <<- c(written, if (is.character(lhs)) lhs else all.vars(lhs)[1L])
-        } else if (name == "for" && length(x) == 4L) {
-            seq <- x[[3L]]
-            if (!is.call(seq) || !is.symbol(seq[[1L]]) ||
-                !as.character(seq[[1L]]) %in% c("seq_along", "seq_len"))
-                written <<- c(written, as.character(x[[2L]]))
+            target <- if (is.character(lhs)) lhs else all.vars(lhs)[1L]
+            rhs <- x[[3L]]
+            if (length(target) == 1L && !is.na(target) && nzchar(target)) {
+                definitions[[target]] <<- unique(c(definitions[[target]], control,
+                                                   all.vars(lhs)[-1L], all.vars(rhs)))
+                # Always trace the sequence and any control dependencies.
+                # A complete counted traversal assigns exact indices, so
+                # reusing its counter need not change a separate reduction.
+                if (name != "for" || length(control) || !is.call(rhs) ||
+                    !is.symbol(rhs[[1L]]) ||
+                    !as.character(rhs[[1L]]) %in% c("seq_along", "seq_len"))
+                    producers <<- union(producers, target)
+            }
+            if (name == "for") control <- union(control, all.vars(rhs))
         }
         fun <- distributions[[name]]
         if (!is.null(fun)) {
-            # Match the stats signature without evaluating the arguments.
             matched <- tryCatch(suppressWarnings(match.call(fun, x, envir = emptyenv())),
                                 error = function(e) NULL)
-            if (is.null(matched)) return(TRUE)
-            for (key in intersect(names(matched), distribution_options)) {
-                if (identical(matched[[key]], quote(expr = ))) next
-                flag <- matched[[key]]
-                if (!direct(flag)) return(TRUE)
-                inputs <<- c(inputs, all.vars(flag))
-            }
+            # Dots can prevent static matching. Protect the supplied inputs
+            # and leave the original call and argument matching to R.
+            if (is.null(matched)) inputs <<- union(inputs, all.vars(x))
+            for (key in intersect(names(matched), distribution_options))
+                inputs <<- union(inputs, all.vars(matched[[key]]))
         }
-        for (i in seq_along(x)[-1L]) if (visit(x[[i]])) return(TRUE)
-        FALSE
+        for (i in seq_along(x)[-1L]) visit(x[[i]], control)
     }
-    visit(expr) || any(vapply(defaults, visit, logical(1))) || any(inputs %in% written)
+    visit(expr)
+    for (i in seq_along(defaults)) visit(defaults[[i]])
+
+    # Follow aliases, array stores and loop-carried assignments to a fixed
+    # point. Keep the session registry shared when no local work feeds a flag.
+    sources <- intersect(inputs, names(definitions))
+    if (!length(sources)) return(registry)
+    repeat {
+        reads <- unlist(definitions[sources], use.names = FALSE)
+        more <- setdiff(intersect(reads, names(definitions)), sources)
+        if (!length(more)) break
+        sources <- c(sources, more)
+    }
+    sources <- intersect(sources, producers)
+    if (!length(sources)) return(registry)
+    with_flag_sources(registry, sources)
+}
+
+with_flag_sources <- function(registry, sources) {
+    local <- list2env(as.list(registry, all.names = TRUE), parent = emptyenv())
+    attributes(local) <- attributes(registry)
+    attr(local, "flag_sources") <- sources
+    local
+}
+
+# Detached right-hand sides retain their assignment's arithmetic policy.
+# A separate branch test has no output slot and can suppress multiple writes.
+expression_registry <- function(registry, output = NULL) {
+    sources <- attr(registry, "flag_sources")
+    if (is.character(sources) && (is.null(output) || output %in% sources))
+        with_flag_sources(registry, TRUE)
+    else registry
 }
 
 # Rcpp and extendr produce a .Call expression with a literal address, a
@@ -326,6 +360,7 @@ argument_dispatch <- function(expr, state) {
     cache$functions <- lapply(entries, `[[`, "fun")
     cache$entries <- entries
     cache$registry <- list2env(as.list(state$registry, all.names = TRUE), parent = emptyenv())
+    attr(cache$registry, "flag_sources") <- attr(state$registry, "flag_sources")
     cache$expr <- expr
     cache$plans <- new.env(parent = emptyenv())
     cache
