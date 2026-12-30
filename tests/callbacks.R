@@ -60,51 +60,19 @@ reenter <- function(z) each_fast(c(z, z + 1), identity)[2L]
 stopifnot(identical(each_fast(c(1, 2), reenter), c(2, 3)))
 stopifnot(identical(each_fast(values, stats::pnorm), each(values, stats::pnorm)))
 
-# Calls stay in the loop's frame with ordinary R promises and lookup.
+# Loops with forwarded dots or an unsupported qualified call stay in R.
 map <- function(x, fun, ...) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- fun(x[i], ...)
     y
 }
-mapped <- accelerate(map)
-stopifnot(identical(formals(mapped), formals(map)),
-          identical(environment(mapped), environment(map)),
-          identical(mapped(numeric(), stop("unused")), numeric()))
-
-events <- list()
-record <- function(value, extra) {
-    frame <- parent.frame()
-    stopifnot(identical(substitute(value), quote(x[i])))
-    events[[length(events) + 1L]] <<- list(frame$i, value, frame$y)
-    if (is.na(value)) return(0)
-    value * 2
-}
-input <- c(3, NA, 6)
-expected <- map(input, record, stop("unused argument"))
-expected_events <- events
-events <- list()
-stopifnot(identical(mapped(input, record, stop("unused argument")), expected),
-          identical(events, expected_events), length(events) == 3L)
-stopifnot(is.null(accelerate:::loop_stats(mapped)), identical(body(mapped), body(map)))
-
-# A callback can change the function binding and the next input.
-replace <- function(value) {
-    force(value)
-    frame <- parent.frame()
-    frame$fun <- function(value) value * 3
-    frame$x[2] <- 10
-    value
-}
-stopifnot(identical(mapped(c(2, 4, 5), replace), c(2, 30, 15)))
 qualified <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- stats::median(x[i], na.rm = FALSE)
     y
 }
-qualified_fast <- accelerate(qualified)
-stopifnot(identical(qualified(input), qualified_fast(input)),
-          is.null(accelerate:::loop_stats(qualified_fast)),
-          identical(body(qualified_fast), body(qualified)))
+stopifnot(identical(accelerate(map), map),
+          identical(accelerate(qualified), qualified))
 
 # Capturing a promise can delay the actual read until after the loop.
 capture <- function(x, fun) {
@@ -114,25 +82,9 @@ capture <- function(x, fun) {
 }
 delay <- function(z) function() z
 read_back <- function(fs) vapply(fs, function(f) f(), numeric(1))
+input <- c(3, NA, 6)
 stopifnot(identical(read_back(accelerate(capture)(input, delay)),
                     read_back(capture(input, delay))))
-
-# Warnings, errors, on.exit and side effects must never be repeated.
-events <- character()
-fail <- function(v) {
-    events <<- c(events, as.character(v))
-    on.exit(events <<- c(events, "exit"))
-    if (v == 1) warning("first")
-    if (v == 2) stop("second")
-    v
-}
-error <- tryCatch(withCallingHandlers(mapped(1:4, fail), warning = function(w) {
-    events <<- c(events, conditionMessage(w))
-    invokeRestart("muffleWarning")
-}), error = conditionMessage)
-stopifnot(identical(error, "second"),
-          identical(events, c("1", "first", "exit", "2", "exit")),
-          identical(mapped(1:3, function(x) x + 1), c(2, 3, 4)))
 
 # Branches, local helpers, early return, and state shared across callbacks.
 scan <- function(x, step) {
