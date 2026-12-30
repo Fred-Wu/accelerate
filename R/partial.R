@@ -41,18 +41,6 @@ simple_test <- function(expr) {
         all(vapply(as.list(expr)[-1L], simple_test, logical(1)))
 }
 
-# A primitive on single cells and constants has no array traversal to
-# amortise dispatch. Leave vector indices and slices eligible.
-single_cell <- function(expr) {
-    number <- function(x)
-        typeof(x) %in% c("integer", "double") && !is.object(x) && length(x) == 1L
-    if (number(expr)) return(TRUE)
-    if (!is.call(expr) || !identical(expr[[1L]], quote(`[`)) ||
-        length(expr) < 3L || !is.symbol(expr[[2L]]) || !is.null(names(expr))) return(FALSE)
-    all(vapply(as.list(expr)[-c(1L, 2L)], function(i)
-        number(i) && is.finite(i) && i >= 1, logical(1)))
-}
-
 partial_expression <- function(expr, registry) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
@@ -61,8 +49,6 @@ partial_expression <- function(expr, registry) {
     name <- if (is.symbol(head)) as.character(head) else ""
     if (name %in% c("length", "nrow", "ncol") && length(expr) == 2L &&
         is.symbol(expr[[2L]])) return(expr)
-    if (name %in% c("+", "-", "*", "/") &&
-        all(vapply(as.list(expr)[-1L], single_cell, logical(1)))) return(expr)
     # A nested block or non-local exit must keep the caller's assignments
     # and return target. The statement visitor handles these at top level.
     symbols <- all.names(expr)

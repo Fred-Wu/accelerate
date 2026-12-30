@@ -274,7 +274,7 @@ loop_stats <- function(f) {
             return(list(result))
         }
         if (!is.symbol(x[[1L]]) && !is.call(x[[1L]]) &&
-            !identical(x[[1L]], base::`if`) && !identical(x[[1L]], base::`{`)) return(NULL)
+            !identical(x[[1L]], base::`{`)) return(NULL)
         unlist(lapply(as.list(x)[-1L], visit), recursive = FALSE)
     }
     visit(body(f))

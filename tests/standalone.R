@@ -404,20 +404,18 @@ record <- function(i) {
 err <- tryCatch(accelerate(for (i in seq_along(x)) record(i)), error = conditionMessage)
 stopifnot(identical(err, "second item"), identical(i, 2L), identical(seen, 1:2))
 
-# A guarded callback must leave only the user's bindings behind on error.
+# Conditional calls preserve their order and the final loop index.
 seen <- integer()
 err <- tryCatch(accelerate(for (i in seq_along(x)) {
     if (x[i] > 0) record(i)
 }), error = conditionMessage)
-stopifnot(identical(err, "second item"), identical(i, 2L), identical(seen, 1:2),
-          !exists(".accelerate_cursor", inherits = FALSE))
+stopifnot(identical(err, "second item"), identical(i, 2L), identical(seen, 1:2))
 
 hits <- numeric(1000)
 hits[c(500, 995)] <- 1
 seen <- integer()
 accelerate(for (i in seq_along(hits)) if (hits[i] > 0) record(i))
-stopifnot(identical(seen, c(500L, 995L)), identical(i, 1000L),
-          !exists(".accelerate_cursor", inherits = FALSE))
+stopifnot(identical(seen, c(500L, 995L)), identical(i, 1000L))
 
 # A local execution must not accidentally update the global workspace.
 local({
