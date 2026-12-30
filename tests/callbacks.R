@@ -404,10 +404,46 @@ local({
         x + z
     }
     for (f in list(unused, conditional, overwrite)) {
+        helper <- accelerate(f)
         input <- 1
         expected <- run(c(1, 2), input, f)
         input <- 1
-        stopifnot(identical(fast(c(1, 2), input, accelerate(f)), expected), expected[[2L]] == 5)
+        stopifnot(identical(fast(c(1, 2), input, helper), expected), expected[[2L]] == 5)
     }
     stopifnot(accelerate:::loop_stats(fast)[[1L]]["runs"] == 0)
+    eager <- accelerate(function(x, z) x + z)
+    input <- 1
+    stopifnot(identical(fast(c(1, 2), input, eager), list(c(2, 3), 1)),
+              accelerate:::loop_stats(fast)[[1L]]["inlined"] == 2)
+})
+
+# A default is resolved in the current frame on first use. The loop
+# index can already have replaced the name used by that default.
+local({
+    step <- accelerate(function(z) exp(z))
+    fn <- function(z) z + 20
+    map <- function(n, x, fn = step) {
+        y <- numeric(n)
+        for (step in seq_len(n)) y[step] <- fn(x[step])
+        y
+    }
+    fast <- accelerate(map)
+    x <- c(1, 2)
+    stopifnot(identical(fast(2, x, step), map(2, x, step)),
+              identical(fast(2, x), map(2, x)),
+              identical(fast(2, x), c(21, 22)),
+              accelerate:::loop_stats(fast)[[1L]]["inlined"] == 2)
+})
+
+# A variadic argument can share its spelling with a lexical binding.
+# R supplies the function and the numerical value from the actual call.
+local({
+    assign("..1", accelerate(function(z) z + 1))
+    assign("..2", 99)
+    scale <- accelerate(function(x, factor) x * factor)
+    apply <- function(...) {
+        x <- c(1, 2)
+        list(each_fast(x, ..1), scale(x, ..2))
+    }
+    stopifnot(identical(apply(function(z) z + 10, 3), list(c(11, 12), c(3, 6))))
 })

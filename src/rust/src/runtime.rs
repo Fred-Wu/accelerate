@@ -187,24 +187,16 @@ pub fn function_argument(sym: &Symbol, frame: &Environment) -> Option<Robj> {
         DELAYED => {}
         _ => return None,
     }
-    unsafe {
-        let expr = Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get()));
-        if expr.is_function() {
-            return Some(expr);
-        }
-        let name = expr.as_symbol()?;
-        let mut env = R_DelayedBindingEnvironment(sym.get(), frame.get());
-        while !env.is_null() && env != ffi::R_NilValue && env != ffi::R_EmptyEnv {
-            match R_GetBindingType(name.get(), env) {
-                UNBOUND => env = ffi::get_parent_env(env),
-                VALUE | FORCED => {
-                    return Some(Robj::from_sexp(R_getVar(name.get(), env, Rboolean::FALSE)));
-                }
-                _ => return None,
-            }
-        }
+    let expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
+    if expr.is_function() {
+        return Some(expr);
     }
-    None
+    // A symbolic default is evaluated in this invocation. A loop write
+    // can change its meaning before the first call, just as for data.
+    let name = expr.as_symbol()?;
+    let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) }
+        .as_environment()?;
+    direct_value(&name, env, frame)
 }
 
 // A provider's R symbol is cleared on DLL unload. Compare the actual
@@ -376,9 +368,6 @@ fn kind(x: &Robj) -> Option<i32> {
 // inspect an existing plain list and a literal, in-range position.
 fn list_element(arg: &Robj, index: &Robj, env: Environment, frame: &Environment) -> Option<Robj> {
     let name = arg.as_symbol()?;
-    if name.as_str().starts_with("..") {
-        return None;
-    }
     let (n, INTEGER | DOUBLE) = literal(index)? else {
         return None;
     };
@@ -439,6 +428,10 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
 // Match lexical lookup without crossing an active or unforced binding.
 // A default argument can refer back to the current frame.
 fn direct_value(name: &Symbol, mut scope: Environment, frame: &Environment) -> Option<Robj> {
+    // R resolves ..1 and similar references through the caller's dots.
+    if name.as_str().starts_with("..") {
+        return None;
+    }
     while unsafe { scope.get() != frame.get() && scope.get() != ffi::R_EmptyEnv } {
         match binding(name, &scope) {
             UNBOUND => scope = scope.parent()?,

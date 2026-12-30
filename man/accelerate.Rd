@@ -176,9 +176,10 @@ numerical work to run in R. When R retries an expression or loop,
 it recomputes the arithmetic inside it. A different rounding order can
 change both the result and any warnings near a domain boundary.
 R calls with observable effects are never replayed.
-The cache is local to the returned function and the
-current R process. Create a fresh accelerated function after serialization
-to enable native execution again.
+The cache is local to the returned function and the current R process.
+Save the original R function and call \code{accelerate()} again after
+loading it or upgrading the package. A saved accelerated function may
+refer to internal functions that changed between releases.
 
 When the package loads, it sets \code{accelerate.numeric.mode} to
 \code{"strict"} and \code{accelerate.threads} to \code{2L} unless you

@@ -243,6 +243,27 @@ stopifnot(identical(session_map(x, cpp_step), x * 2),
           stats_of(session_map)["runs"] == 1,
           !"iterations" %in% names(stats_of(session_map)))
 native_register(cpp_functions)
+
+# A prior write in the loop can change a lazy default before its first
+# call. An explicit argument still resolves in the caller's environment.
+local({
+    fn <- function(z) z + 20
+    map <- function(n, x, fn = cpp_step) {
+        y <- numeric(n)
+        for (i in seq_len(n)) {
+            cpp_step <- x[i]
+            y[i] <- fn(x[i])
+        }
+        y
+    }
+    fast <- accelerate(map)
+    values <- c(1, 2)
+    stopifnot(identical(fast(2, values, cpp_step), c(2, 4)),
+              identical(fast(2, values), map(2, values)),
+              identical(fast(2, values), c(21, 22)),
+              stats_of(fast)["runs"] == 1)
+})
+
 f <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) {
