@@ -4,10 +4,9 @@ r_min <- sub("^R \\(>= ([0-9.]+)\\)$", "\\1", description[1, "Depends"])
 rcpp_min <- sub("^Rcpp \\(>= ([0-9.-]+)\\)$", "\\1", description[1, "LinkingTo"])
 rust_min <- sub('^rust-version = "([0-9.]+)"$', "\\1",
                 grep("^rust-version =", readLines("src/rust/Cargo.toml"), value = TRUE))
-stopifnot(length(rust_min) == 1L,
-          all(vapply(c("Cargo", "rustc"), function(tool)
-              grepl(paste0(tool, " (>= ", rust_min, ")"),
-                    description[1, "SystemRequirements"], fixed = TRUE), logical(1))))
+source("tools/msrv.R")
+cargo_min <- tool_minimum("Cargo")
+stopifnot(identical(rust_min, tool_minimum("rustc")))
 
 verify <- function(name, actual, required) {
     actual <- numeric_version(actual)
@@ -19,7 +18,6 @@ verify <- function(name, actual, required) {
 }
 
 rust <- system2("rustc", "-vV", stdout = TRUE)
-cargo <- system2("cargo", "--version", stdout = TRUE)
 host <- sub("^host: ", "", grep("^host: ", rust, value = TRUE))
 stopifnot(length(host) == 1L, .Machine$sizeof.pointer == 8L)
 message("Rust host ", host)
@@ -28,8 +26,6 @@ if (.Platform$OS.type == "windows" && host != "x86_64-pc-windows-gnu") {
 }
 verify("R", getRversion(), r_min)
 verify("Rcpp", packageVersion("Rcpp"), rcpp_min)
-verify("rustc", strsplit(rust[1], " ")[[1]][2], rust_min)
-verify("cargo", strsplit(cargo[1], " ")[[1]][2], rust_min)
 
 # Exercise the installation checks independently of the runner's toolchain.
 check_versions <- function(cargo, rustc) {
@@ -42,9 +38,9 @@ check_versions <- function(cargo, rustc) {
         TRUE
     }, error = conditionMessage)
 }
-stopifnot(isTRUE(check_versions(rust_min, rust_min)),
+stopifnot(isTRUE(check_versions(cargo_min, rust_min)),
           startsWith(check_versions("1.0.0", rust_min), "Cargo >="),
-          startsWith(check_versions(rust_min, "1.0.0"), "rustc >="),
+          startsWith(check_versions(cargo_min, "1.0.0"), "rustc >="),
           grepl("cannot determine", check_versions("unknown", rust_min), ignore.case = TRUE))
 
 # The generated Makevars uses both files for offline builds. Standalone
