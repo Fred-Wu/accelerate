@@ -288,21 +288,25 @@ local({
     stopifnot(identical(accelerate(direct)(1), direct(1)))
 })
 
-# A generic can acquire a registered method after the plan is cached.
+# A local S3 method can change a generic's result after the arithmetic
+# plan is cached. Classed results must dispatch through R.
 local({
     `*.partial_method` <- function(e1, e2) substitute(e1)
     mean.environment <- function(x, ...) structure(4, class = "partial_method")
-    f <- function(x) (mean(x) + 1) * 2
-    g <- accelerate(f)
-    mid <- function(x) (stats::median(x) + 1) * 2
-    h <- accelerate(mid)
-    stopifnot(identical(g(1:10), f(1:10)), identical(g(new.env()), f(new.env())))
-    table <- get(".__S3MethodsTable__.", .BaseNamespaceEnv)
-    previous <- table$mean.integer
-    on.exit(if (is.null(previous)) rm("mean.integer", envir = table) else
-        registerS3method("mean", "integer", previous, envir = .BaseNamespaceEnv))
-    registerS3method("mean", "integer", mean.environment, envir = .BaseNamespaceEnv)
-    stopifnot(identical(g(1:10), f(1:10)), identical(h(1:10), mid(1:10)))
+    f <- function(x) {
+        value <- mean(x)
+        (value + 1) * 2
+    }
+    mid <- function(x) {
+        value <- stats::median(x)
+        (value + 1) * 2
+    }
+    g <- check(f, 1:10, expected = 1)
+    h <- check(mid, 1:10, expected = 1)
+    mean.integer <- median.integer <- mean.environment
+    stopifnot(identical(g(new.env()), f(new.env())),
+              identical(g(1:10), f(1:10)), identical(h(1:10), mid(1:10)),
+              identical(runs(g), 1), identical(runs(h), 1))
 })
 
 # A warning can run R code between arguments, after the input checks.
