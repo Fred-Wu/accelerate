@@ -110,7 +110,7 @@ impl Expr {
             Self::Unary(_, x) => x.bindings(),
             Self::Binary(_, x, y) => x.bindings() | y.bindings(),
             Self::Call(_, args) => operands(args),
-            Self::Stat(_) | Self::Helper(..) => u64::MAX,
+            Self::Helper(..) => u64::MAX,
         }
     }
 }

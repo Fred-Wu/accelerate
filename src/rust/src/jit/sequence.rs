@@ -29,7 +29,7 @@ pub(super) enum Items {
 
 impl Emitter<'_, '_> {
     pub(super) fn for_loop(&mut self, id: usize, sequence: &Sequence, body: &Stmt) -> Option<()> {
-        // A guard search can resume partway through a sequence.
+        // Worker partitions and tiled updates may resume within a sequence.
         let start = self.dim(id, offset_of!(Slot, start));
         self.for_from(id, sequence, body, start)
     }

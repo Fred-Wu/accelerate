@@ -5,7 +5,6 @@ use super::{Emitter, Expr, F, F64, I, I64, InstBuilder, Slot, Stmt, Value};
 use crate::{
     DOUBLE,
     ir::{Effects, Sequence},
-    syntax::StatArg,
 };
 #[cfg(test)]
 use crate::{INTEGER, ir::Op};
@@ -272,13 +271,6 @@ impl Scan<'_> {
             Expr::Call(_, args) | Expr::Helper(_, args) => {
                 for arg in args {
                     self.expression(arg);
-                }
-            }
-            Expr::Stat(call) => {
-                for arg in &call.args {
-                    if let StatArg::Scalar(expr) = arg {
-                        self.expression(expr);
-                    }
                 }
             }
             Expr::Literal(..) | Expr::Scalar(..) | Expr::Size(..) => {}

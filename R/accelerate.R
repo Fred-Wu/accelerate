@@ -16,7 +16,7 @@ accelerate <- function(f, native = NULL) {
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
-    if (!state$r_loop && identical(original, rewritten) && length(state$formals)) {
+    if (identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
                            bindings$registry, dispatch_scalar)
         if (!is.null(ptr)) {
@@ -36,9 +36,6 @@ accelerate <- function(f, native = NULL) {
         # Keep dispatch for functions that already have an application class.
         if (!is.object(f)) f <- new_accelerate(f)
     }
-    # Keep ordinary calls in their original frame. R's byte compiler
-    # preserves promises, function lookup and non-local control flow.
-    if (state$r_loop) return(compiler::cmpfun(f))
     f
 }
 
@@ -96,11 +93,7 @@ map_calls <- function(expr, resolve) {
 }
 
 rewrite_state <- function(registry, params) {
-    state <- new.env(parent = emptyenv())
-    state$registry <- registry
-    state$r_loop <- FALSE
-    state$formals <- params
-    state
+    list(registry = registry, formals = params)
 }
 
 # Only visit statement positions. Calls such as quote(), substitute() and
@@ -111,8 +104,7 @@ rewrite_statement <- function(expr, state, once = FALSE) {
     if (op %in% c("for", "while", "repeat")) {
         cache <- argument_dispatch(expr, state)
         if (!is.null(cache)) {
-            # Unsupported or unmatched function arguments retain the usual
-            # compiled callback and nested-loop paths.
+            # Unmatched arguments can still permit inlining or nested plans.
             fallback <- rewrite_r_loop(expr, op, state)
             return(loop_call(cache, expr, fallback))
         }
@@ -123,8 +115,7 @@ rewrite_statement <- function(expr, state, once = FALSE) {
         if (isTRUE(attr(ptr, "typed_reuse")))
             return(loop_call(ptr, expr, rewrite_r_loop(expr, op, state)))
 
-        # Leave the original loop as a promise in the caller. R can then
-        # byte-compile the fallback along with the surrounding function.
+        # R can byte-compile the original loop with the enclosing function.
         return(loop_call(ptr, expr))
     }
     if (op == "{" && length(expr) > 2L) expr <- fused_passes(expr, state, once)
@@ -140,19 +131,18 @@ rewrite_statement <- function(expr, state, once = FALSE) {
 }
 
 rewrite_r_loop <- function(expr, op, state) {
-    state$r_loop <- TRUE
     # An enclosing R loop can execute an inner plan repeatedly, even in
     # a standalone block. Give those plans the same policy as functions.
     body_pos <- switch(op, "for" = 4L, "while" = 3L, "repeat" = 2L)
     if (length(expr) == body_pos && is.call(expr[[body_pos]])) {
         child <- rewrite_statement(expr[[body_pos]], state)
         if (identical(child, expr[[body_pos]])) {
-            fallback <- if (op == "for") guarded_loop(expr, state) else expr
-            return(callback_loop(expr, fallback, state$registry))
+            ptr <- inline_plan(expr, state$registry)
+            if (!is.null(ptr)) return(loop_call(ptr, expr))
         }
         expr[[body_pos]] <- child
     }
-    return(expr)
+    expr
 }
 
 # R interrupts have no error message. Give the caller's interrupt handlers
@@ -211,7 +201,7 @@ dispatch_scalar <- function(ptr, original, statements) {
     value
 }
 
-# A guarded or nested fallback has its own dispatcher. Keep the plain loop
+# A nested fallback can have its own dispatcher. Keep the plain loop
 # available if forcing the sequence input changes an operator binding.
 loop_call <- function(ptr, expr, fallback = expr) {
     args <- list(dispatch_loop, ptr, fallback)
@@ -251,12 +241,11 @@ loop_stats <- function(f) {
                 "fixed_updates", "unrolled_by_2", "unrolled_by_4", "reduction_tiles",
                 "jammed_by_2", "jammed_by_4", "jammed_by_8", "workers", "packed_panels",
                 "shared_panels")
-    helper <- c(counters, "iterations", "direct", "inlined")
+    helper <- c(counters, "iterations", "inlined")
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
-        operands <- identical(x[[1L]], dispatch_operands)
-        if (operands || identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
-            identical(x[[1L]], dispatch_scalar) || identical(x[[1L]], advance_scan)) {
+        if (identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
+            identical(x[[1L]], dispatch_scalar)) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {
                 results <- lapply(as.list(ptr$plans), stats)
@@ -265,9 +254,8 @@ loop_stats <- function(f) {
                 result <- stats(ptr)
             }
             if (is.null(result)) return(NULL)
-            # A mapped argument or guarded loop can select a nested plan.
-            if (result[2L] == 0 && identical(x[[1L]], dispatch_loop) &&
-                (is.environment(ptr) || length(result) == length(helper))) {
+            # A mapped argument can select a nested plan.
+            if (result[2L] == 0 && identical(x[[1L]], dispatch_loop) && is.environment(ptr)) {
                 other <- visit(x[[3L]])
                 if (length(other)) return(other)
             }
@@ -283,14 +271,10 @@ loop_stats <- function(f) {
                     return(c(list(result), children))
                 }
             }
-            if (operands) {
-                children <- unlist(lapply(as.list(x)[-(1:3)], visit), recursive = FALSE)
-                return(c(children, list(result)))
-            }
             return(list(result))
         }
         if (!is.symbol(x[[1L]]) && !is.call(x[[1L]]) &&
-            !identical(x[[1L]], base::`if`) && !identical(x[[1L]], base::`{`)) return(NULL)
+            !identical(x[[1L]], base::`{`)) return(NULL)
         unlist(lapply(as.list(x)[-1L], visit), recursive = FALSE)
     }
     visit(body(f))

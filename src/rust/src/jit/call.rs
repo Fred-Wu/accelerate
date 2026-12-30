@@ -185,7 +185,13 @@ impl Emitter<'_, '_> {
         };
         let value = if let Some((finish, arg)) = deferred {
             let param = self.expr(arg)?.0;
-            self.r_api(finish as *const (), &[value, param], Some(F64))?
+            let mut signature = Signature::new(self.b.func.signature.call_conv);
+            signature.params.extend([AbiParam::new(F64); 2]);
+            signature.returns.push(AbiParam::new(F64));
+            let sig = self.b.import_signature(signature);
+            let address = self.b.ins().iconst(I64, finish as *const () as i64);
+            let call = self.b.ins().call_indirect(sig, address, &[value, param]);
+            self.b.inst_results(call)[0]
         } else {
             value
         };

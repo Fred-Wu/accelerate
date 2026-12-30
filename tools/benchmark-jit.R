@@ -59,4 +59,42 @@ for (label in names(cases)) {
           row.names = FALSE, digits = 4L)
 }
 
+# Compare the same scalar kernel with each form of helper lookup.
+local({
+    twice <- accelerate(function(z) 2 * z)
+    direct <- accelerate(function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- twice(x[i])
+        y
+    })
+    map <- accelerate(function(x, fn = twice) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fn(x[i])
+        y
+    })
+    forward <- function(x, ...) map(x, ..1)
+    x <- seq_len(100000L) / 100000
+    expected <- 2 * x
+    time <- function(f, run) {
+        stopifnot(identical(run(), expected))
+        counts <- function() accelerate:::loop_stats(f)[[1L]]
+        before <- counts()
+        ms <- replicate(9L, {
+            start <- as.numeric(Sys.time())
+            result <- run()
+            elapsed <- as.numeric(Sys.time()) - start
+            stopifnot(identical(result, expected))
+            elapsed * 1000
+        })
+        delta <- counts() - before
+        stopifnot(delta["runs"] == length(ms), delta["retries"] == 0,
+                  delta["inlined"] == length(x) * length(ms))
+        median(ms)
+    }
+    print(c(direct_ms = time(direct, function() direct(x)),
+            explicit_ms = time(map, function() map(x, twice)),
+            default_ms = time(map, function() map(x)),
+            forwarded_ms = time(map, function() forward(x, twice))))
+})
+
 options(old_mode)

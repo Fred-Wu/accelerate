@@ -1,6 +1,6 @@
 mod arguments;
 mod buffers;
-pub use arguments::{function_promise, plain_operand};
+pub use arguments::function_promise;
 pub use buffers::FunctionCall;
 
 use super::{
@@ -27,6 +27,12 @@ unsafe extern "C" {
     fn R_GetBindingType(sym: SEXP, env: SEXP) -> i32;
     fn R_DelayedBindingExpression(sym: SEXP, env: SEXP) -> SEXP;
     fn R_DelayedBindingEnvironment(sym: SEXP, env: SEXP) -> SEXP;
+    fn R_DotsExist(env: SEXP) -> Rboolean;
+    fn R_DotsLength(env: SEXP) -> i32;
+    fn R_GetDotType(i: i32, env: SEXP) -> i32;
+    fn R_DotsElt(i: i32, env: SEXP) -> SEXP;
+    fn R_DotDelayedExpression(i: i32, env: SEXP) -> SEXP;
+    fn R_DotDelayedEnvironment(i: i32, env: SEXP) -> SEXP;
     fn R_EnvironmentIsLocked(env: SEXP) -> Rboolean;
     fn R_BindingIsLocked(sym: SEXP, env: SEXP) -> Rboolean;
     fn R_getAttribCount(x: SEXP) -> isize;
@@ -161,6 +167,11 @@ const VALUE: i32 = 1;
 const DELAYED: i32 = 3;
 const FORCED: i32 = 4;
 
+// R_DotType_t has its own numbering in Rinternals.h.
+const DOT_VALUE: i32 = 0;
+const DOT_DELAYED: i32 = 2;
+const DOT_FORCED: i32 = 3;
+
 fn binding(sym: &Symbol, env: &Environment) -> i32 {
     unsafe { R_GetBindingType(sym.get(), env.get()) }
 }
@@ -179,26 +190,61 @@ pub fn registered(sym: &Symbol, registry: &Environment) -> Option<Robj> {
     (binding(sym, registry) == VALUE).then(|| value(sym, registry))
 }
 
-// Look through a direct function argument without running user code.
-// Other promises and active bindings keep R's evaluation order.
-pub fn function_argument(sym: &Symbol, frame: &Environment) -> Option<Robj> {
+// Locate a proper ... binding without invoking active bindings on the way.
+fn dots_env(mut env: Environment) -> Option<Environment> {
+    let dots = dots_symbol();
+    while unsafe { env.get() != ffi::R_EmptyEnv } {
+        match binding(&dots, &env) {
+            UNBOUND => env = env.parent()?,
+            VALUE if unsafe { R_DotsExist(env.get()) == Rboolean::TRUE } => return Some(env),
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Inspect a function argument without forcing it. Registered functions first
+// select a candidate by identity, then validate it with the selected program.
+pub fn function_argument(
+    sym: &Symbol,
+    frame: &Environment,
+    program: Option<&Program>,
+) -> Option<Robj> {
     match binding(sym, frame) {
         VALUE | FORCED => return Some(value(sym, frame)),
         DELAYED => {}
         _ => return None,
     }
-    unsafe {
-        let expr = Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get()));
+    let mut expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
+    let mut scope = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) };
+    // Bound chains of forwarded ..n arguments just like nested expressions.
+    for _ in 0..64 {
         if expr.is_function() {
             return Some(expr);
         }
         let name = expr.as_symbol()?;
-        let mut env = R_DelayedBindingEnvironment(sym.get(), frame.get());
-        while !env.is_null() && env != ffi::R_NilValue && env != ffi::R_EmptyEnv {
-            match R_GetBindingType(name.get(), env) {
-                UNBOUND => env = ffi::get_parent_env(env),
-                VALUE | FORCED => {
-                    return Some(Robj::from_sexp(R_getVar(name.get(), env, Rboolean::FALSE)));
+        let env = scope.as_environment()?;
+        let Some(index) = name.as_str().strip_prefix("..") else {
+            // A default is looked up in this invocation. A counter or other
+            // assignment can shadow its source before the first call.
+            let stop = program.is_some_and(|p| p.writes(&name)).then_some(frame);
+            return direct_value(&name, env, stop);
+        };
+        if !index.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let i = index.parse::<i32>().ok()?;
+        let dots = dots_env(env)?;
+        unsafe {
+            let env = dots.get();
+            if i < 1 || i > R_DotsLength(env) {
+                return None;
+            }
+            match R_GetDotType(i, env) {
+                DOT_VALUE | DOT_FORCED => return Some(Robj::from_sexp(R_DotsElt(i, env))),
+                DOT_DELAYED => {
+                    expr = Robj::from_sexp(R_DotDelayedExpression(i, env));
+                    scope = Robj::from_sexp(R_DotDelayedEnvironment(i, env));
                 }
                 _ => return None,
             }
@@ -209,7 +255,11 @@ pub fn function_argument(sym: &Symbol, frame: &Environment) -> Option<Robj> {
 
 // A provider's R symbol is cleared on DLL unload. Compare the actual
 // closure, including when an accelerated function survives a redefinition.
-fn user_binding(user: &crate::functions::UserBinding, frame: &Environment) -> bool {
+fn user_binding(
+    user: &crate::functions::UserBinding,
+    frame: &Environment,
+    program: &Program,
+) -> bool {
     if [&user.owner, &user.export].iter().any(|ptr| {
         !ptr.is_external_pointer() || unsafe { ffi::R_ExternalPtrAddr(ptr.get()) }.is_null()
     }) {
@@ -231,7 +281,7 @@ fn user_binding(user: &crate::functions::UserBinding, frame: &Environment) -> bo
             match R_GetBindingType(user.name.get(), env) {
                 UNBOUND if user.namespace.is_none() => env = ffi::get_parent_env(env),
                 DELAYED if env == frame.get() => {
-                    return function_argument(&user.name, frame)
+                    return function_argument(&user.name, frame, Some(program))
                         .is_some_and(|f| f.get() == user.function.get());
                 }
                 VALUE | FORCED => {
@@ -248,7 +298,10 @@ pub fn eligible(program: &Program, frame: &Environment) -> bool {
     unmasked(&program.ops, frame)
         && (!program.draws()
             || (rollback_safe_seed() && program.vars.iter().all(|s| s.as_str() != ".Random.seed")))
-        && program.users.iter().all(|user| user_binding(user, frame))
+        && program
+            .users
+            .iter()
+            .all(|user| user_binding(user, frame, program))
         && program
             .stats
             .iter()
@@ -302,16 +355,6 @@ pub fn stats_binding(sym: &Symbol, qualified: bool, frame: &Environment) -> bool
             }
         }
         false
-    }
-}
-
-// A leading argument is evaluated before an inner primitive is resolved.
-// Only plain reads can share the enclosing operator visibility check.
-pub fn simple_read(name: &Symbol, frame: &Environment) -> bool {
-    match binding(name, frame) {
-        VALUE | FORCED => true,
-        DELAYED => peek(name, frame).is_some(),
-        _ => false,
     }
 }
 
@@ -373,19 +416,6 @@ pub fn sequence_promise(program: &Program, frame: &Environment) -> Option<Symbol
         })
 }
 
-// A search skips whole iterations. It must neither force promises nor
-// skip an observable assignment to a locked or active index binding.
-pub fn search_ready(program: &Program, frame: &Environment) -> bool {
-    program.vars.iter().zip(&program.roles).all(|(sym, role)| {
-        let state = binding(sym, frame);
-        if role & (INDEX | CALLABLE) != 0 {
-            matches!(state, UNBOUND | VALUE | FORCED)
-        } else {
-            matches!(state, VALUE | FORCED)
-        }
-    })
-}
-
 fn kind(x: &Robj) -> Option<i32> {
     Some(match x.rtype() {
         Rtype::Doubles => DOUBLE,
@@ -399,13 +429,10 @@ fn kind(x: &Robj) -> Option<i32> {
 // inspect an existing plain list and a literal, in-range position.
 fn list_element(arg: &Robj, index: &Robj, env: Environment, frame: &Environment) -> Option<Robj> {
     let name = arg.as_symbol()?;
-    if name.as_str().starts_with("..") {
-        return None;
-    }
     let (n, INTEGER | DOUBLE) = literal(index)? else {
         return None;
     };
-    let x = direct_value(&name, env, frame)?;
+    let x = direct_value(&name, env, Some(frame))?;
     if x.is_object() || x.is_s4() || x.is_altrep() {
         return None;
     }
@@ -456,13 +483,17 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
         };
     }
     let name = expr.as_symbol()?;
-    direct_value(&name, env, frame)
+    direct_value(&name, env, Some(frame))
 }
 
 // Match lexical lookup without crossing an active or unforced binding.
-// A default argument can refer back to the current frame.
-fn direct_value(name: &Symbol, mut scope: Environment, frame: &Environment) -> Option<Robj> {
-    while unsafe { scope.get() != frame.get() && scope.get() != ffi::R_EmptyEnv } {
+// Stop before a frame in which the loop could change the binding.
+fn direct_value(name: &Symbol, mut scope: Environment, stop: Option<&Environment>) -> Option<Robj> {
+    // R resolves ..1 and similar references through the caller's dots.
+    if name.as_str().starts_with("..") {
+        return None;
+    }
+    while unsafe { scope.get() != ffi::R_EmptyEnv && stop.is_none_or(|e| scope.get() != e.get()) } {
         match binding(name, &scope) {
             UNBOUND => scope = scope.parent()?,
             VALUE | FORCED => return Some(value(name, &scope)),
@@ -552,7 +583,6 @@ fn prepare_slot(
         return None;
     }
     if role & WRITE == 0 {
-        slot.object = unsafe { x.get().cast() };
         if role & READ_ELEMENTS != 0 {
             slot.data = unsafe { ffi::DATAPTR_RO(x.get()).cast_mut() };
         }
@@ -681,8 +711,7 @@ pub struct Invocation {
 impl Invocation {
     pub fn prepare(program: &Program, frame: &Environment) -> Option<Self> {
         // Check the closure before allocating any private output buffers.
-        // A general R helper should cost only one check at loop entry.
-        let helper = if let Some(site) = &program.helper {
+        let inlined = if let Some(site) = &program.helper {
             let mut delayed = 0u64;
             for (i, sym) in program.vars.iter().enumerate() {
                 // The sequence always forces its own input.
@@ -690,10 +719,7 @@ impl Invocation {
                     delayed |= 1 << i;
                 }
             }
-            Some((
-                site.id,
-                site.prepare(&program.vars[site.id], frame, delayed)?,
-            ))
+            Some(site.prepare(program, frame, delayed)?)
         } else {
             None
         };
@@ -716,20 +742,6 @@ impl Invocation {
             }
             slots.push(slot);
             roots.push(root);
-        }
-        let mut inlined = None;
-        if let Some((id, target)) = helper {
-            // The callable slot roots a private R call when needed.
-            let slot = &mut slots[id];
-            match target {
-                crate::closure::Target::R(call, kind) => {
-                    slot.kind = kind;
-                    slot.object = unsafe { call.get().cast() };
-                    slot.data = unsafe { frame.get().cast() };
-                    roots[id] = call;
-                }
-                crate::closure::Target::Inline(program) => inlined = Some(program),
-            }
         }
         Some(Self {
             slots,
@@ -774,13 +786,13 @@ impl Invocation {
 
 // Resolve the current helper without forcing unused arguments or running
 // active bindings. Commit forces a direct promise only when the call ran.
-pub fn callback_function(sym: &Symbol, frame: &Environment) -> Option<Function> {
+pub fn helper_function(sym: &Symbol, frame: &Environment, program: &Program) -> Option<Function> {
     let mut env = frame.clone();
     while unsafe { env.get() != ffi::R_EmptyEnv } {
         match binding(sym, &env) {
             VALUE | FORCED => return value(sym, &env).as_function(),
             DELAYED if unsafe { env.get() == frame.get() } => {
-                return function_argument(sym, frame)?.as_function();
+                return function_argument(sym, frame, Some(program))?.as_function();
             }
             UNBOUND => env = env.parent()?,
             _ => return None,

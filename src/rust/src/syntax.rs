@@ -3,9 +3,7 @@ use super::{
     runtime,
 };
 use extendr_api::prelude::*;
-mod parse_stats;
 mod scalar;
-pub use parse_stats::{StatArg, StatCall};
 pub use scalar::{Scalar, parse_scalar};
 
 use crate::ir::{Dimension, Expr, Op, Sequence, Stmt};
@@ -25,6 +23,13 @@ pub struct Program {
 }
 
 impl Program {
+    pub fn writes(&self, name: &Symbol) -> bool {
+        self.vars
+            .iter()
+            .zip(&self.roles)
+            .any(|(var, role)| role & WRITE != 0 && var == name)
+    }
+
     pub fn draws(&self) -> bool {
         self.rmath.as_ref().is_some_and(|math| math.draws)
     }
@@ -37,7 +42,6 @@ struct Parser<'a> {
     ops: Vec<Symbol>,
     stats: Vec<(Symbol, bool)>,
     rmath: Option<runtime::Rmath>,
-    calls_stats_r: bool,
     allow_helper: bool,
     helper: Option<closure::Site>,
     roles: Vec<u8>,
@@ -67,7 +71,6 @@ impl<'a> Parser<'a> {
             ops: Vec::new(),
             stats: Vec::new(),
             rmath: None,
-            calls_stats_r: false,
             allow_helper,
             helper: None,
             users: Vec::new(),
@@ -217,11 +220,7 @@ impl<'a> Parser<'a> {
             let (value, kind) = runtime::literal(x)?;
             return Some(Expr::Literal(value, kind));
         }
-        if let Some(record) = functions::lookup(x, self.registry) {
-            if record.data.elt(0).ok()?.is_null() {
-                return self.stat_call(x, record, depth);
-            }
-            let mut function = functions::resolve(record)?;
+        if let Some(mut function) = functions::lookup(x, self.registry) {
             let args = function.arguments(x)?;
             let magnitude = matches!(function.binding, functions::Binding::Base)
                 && function.name.as_str() == "abs";
@@ -346,7 +345,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .map(|a| self.expr(a, depth))
                     .collect::<Option<Vec<_>>>()?;
-                self.helper = Some(closure::Site::new(id, &args, self.registry));
+                self.helper = Some(closure::Site::new(id, &args));
                 Expr::Helper(id, args)
             }
             _ => return None,
@@ -427,15 +426,11 @@ pub fn parse(x: &Robj, registry: &Environment, allow_helper: bool) -> Option<Pro
     let body = parser.statement(x, 0)?;
     if allow_helper {
         parser.helper.as_ref()?;
-        if !parser.users.is_empty() || parser.calls_stats_r {
+        if !parser.users.is_empty() || parser.rmath.as_ref().is_some_and(|m| m.draws) {
             return None;
         }
-        parser.calls_stats_r = true;
+        // A scalar helper can introduce Rmath calls at loop entry.
         runtime::Rmath::protect(&mut parser.rmath);
-    }
-    // An R call must never run while a native RNG stream is open.
-    if parser.calls_stats_r && parser.rmath.as_ref().is_some_and(|m| m.draws) {
-        return None;
     }
     if parser.vars.is_empty() || !matches!(body, Stmt::For(..) | Stmt::While(..)) {
         return None;

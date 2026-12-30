@@ -1,7 +1,7 @@
 library(accelerate)
 
-# The user's ordinary function is called from the generated loop for
-# every input. Require positive execution counters as well as equality.
+# Only a helper explicitly given to accelerate() carries a scalar plan.
+# The loop can use that plan by name or through a function argument.
 each <- function(x, fun) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- fun(x[i])
@@ -9,40 +9,43 @@ each <- function(x, fun) {
 }
 each_fast <- accelerate(each)
 twice <- function(z) 2 * z + 1
-original <- body(twice)
-values <- c(3, -2, 0, NA_real_, NaN, Inf, -Inf)
-stopifnot(identical(each_fast(values, twice), each(values, twice)),
-          identical(body(twice), original))
-counts <- accelerate:::loop_stats(each_fast)[[1L]]
-stopifnot(counts["kernels"] == 1, counts["runs"] == 1, counts["retries"] == 0,
-          counts["iterations"] == length(values), counts["direct"] == length(values))
-
-# Named functions and function arguments use the current binding. A
-# replacement that observes promises must leave the native loop entirely.
-direct_call <- function(x) {
+values <- c(3, -2, 0, Inf, -Inf)
+by_name <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- twice(x[i])
     list(y, i)
 }
-direct_fast <- accelerate(direct_call)
-stopifnot(identical(direct_fast(values), direct_call(values)),
-          accelerate:::loop_stats(direct_fast)[[1L]]["direct"] == length(values))
+fast <- accelerate(by_name)
+stopifnot(identical(fast(values), by_name(values)),
+          identical(each_fast(values, twice), each(values, twice)))
+twice <- accelerate(twice)
+stopifnot(identical(fast(values), by_name(values)),
+          identical(each_fast(values, twice), each(values, twice)))
+for (g in list(fast, each_fast)) {
+    counts <- accelerate:::loop_stats(g)[[1L]]
+    stopifnot(counts["kernels"] == 1, counts["runs"] == 1, counts["retries"] == 0,
+              counts["iterations"] == length(values), counts["inlined"] == length(values))
+}
+missing <- c(NA_real_, NaN)
+stopifnot(identical(fast(missing), by_name(missing)))
+
+# Replacing the binding must preserve promises and the caller's frame.
 seen <- integer()
 twice <- function(z) {
     seen <<- c(seen, parent.frame()$i)
     stopifnot(identical(substitute(z), quote(x[i])))
     z - 1
 }
-stopifnot(identical(direct_fast(c(2, 3)), list(c(1, 2), 2L)),
+stopifnot(identical(fast(c(2, 3)), list(c(1, 2), 2L)),
           identical(seen, 1:2))
-counts <- accelerate:::loop_stats(direct_fast)[[1L]]
+counts <- accelerate:::loop_stats(fast)[[1L]]
 stopifnot(counts["runs"] == 1, counts["iterations"] == length(values),
-          counts["direct"] == length(values))
-stopifnot(identical(direct_fast(numeric()), list(numeric(), NULL)),
+          counts["inlined"] == length(values))
+stopifnot(identical(fast(numeric()), list(numeric(), NULL)),
           identical(unserialize(serialize(each_fast, NULL))(values, identity), values))
 
 local({
-    helper <- function(z) z + 1
+    helper <- accelerate(function(z) z + 1)
     check <- accelerate(function(x, fn) {
         y <- numeric(length(x))
         for (i in seq_along(x)) y[i] <- fn(x[i])
@@ -191,8 +194,7 @@ retry <- accelerate(function(x) {
 stopifnot(identical(retry(matrix(c(1, 2, 3, NA), 2)), c(3, NA_real_)),
           hits == 2L, accelerate:::loop_stats(retry)[[1L]]["retries"] == 1)
 
-# Native searches stop at each matching index. Callback changes to the
-# next input must be visible, even when execution switches back to R.
+# R callbacks can change later inputs and determine which calls run.
 selected <- function(x, fun) {
     y <- numeric(length(x))
     for (i in seq_along(x)) {
@@ -217,53 +219,32 @@ change <- function(z) {
 expected <- selected(x, change)
 events <- integer()
 stopifnot(identical(select_fast(x, change), expected),
-          identical(events, c(500L, 1900L, 1901L, 2900L)),
-          accelerate:::loop_stats(select_fast)[[1L]]["runs"] == 3)
+          identical(events, c(500L, 1900L, 1901L, 2900L)))
 stopifnot(identical(select_fast(numeric(), stop("unused")), list(numeric(), NULL)),
           identical(select_fast(numeric(1000), stop("unused")), list(numeric(1000), 1000L)),
           identical(select_fast(1:5, identity), selected(1:5, identity)))
 
-# A scan must keep the caller's bindings intact on every control path.
+# A loop with output runs in the original frame. Surrounding numerical
+# statements can still run as independent kernels.
 local({
-    inspect <- function(x) {
-        for (i in seq_along(x)) if (x[i] > 0) return(ls(all.names = TRUE))
-        NULL
+    report <- function(x) {
+        z <- x * 2
+        for (i in seq_along(z)) if (z[i] > 0) cat(i, "\n")
+        z + 1
     }
-    fast <- accelerate(inspect)
-    for (at in c(1L, 2L, 600L, 1000L)) {
-        values <- numeric(1000)
-        values[at] <- 1
-        stopifnot(identical(fast(values), inspect(values)))
-    }
-    stopifnot(accelerate:::loop_stats(fast)[[1L]]["runs"] > 0)
-    observe <- function() sys.frame(-1L)$i
-    first <- function(x) {
-        for (i in seq_along(x)) if (x[i] > 0) return(observe())
-    }
-    found <- accelerate(first)
-    stopifnot(identical(found(1), first(1)), identical(found(x), first(x)))
-    capture <- function(x, fun) {
-        for (i in seq_along(x)) if (x[i] > 0) {
-            on.exit(fun())
-            break
-        }
-        ls(all.names = TRUE)
-    }
-    seen <- NULL
-    record <- function() seen <<- ls(parent.frame(), all.names = TRUE)
-    expected <- capture(x, record)
-    expected_exit <- seen
-    seen <- NULL
-    stopifnot(identical(accelerate(capture)(x, record), expected),
-              identical(seen, expected_exit))
+    fast <- accelerate(report)
+    actual <- capture.output(result <- fast(x))
+    expected <- capture.output(reference <- report(x))
+    stopifnot(identical(result, reference), identical(actual, expected),
+              identical(vapply(accelerate:::loop_stats(fast), function(s)
+                  unname(s["runs"]), numeric(1)), c(1, 1)))
 })
 
 # A later bad condition must not run an earlier callback a second time.
 x[1500L] <- NA_real_
 events <- integer()
 failure <- tryCatch({ select_fast(x, change); FALSE }, error = function(e) TRUE)
-stopifnot(failure, identical(events, 500L),
-          accelerate:::loop_stats(select_fast)[[1L]]["retries"] == 1)
+stopifnot(failure, identical(events, 500L))
 x[1500L] <- 0
 
 # A callback may throw or make a nested invocation of the same function.
@@ -308,26 +289,14 @@ masked <- local({
     }
 })
 stopifnot(identical(accelerate(masked)(x, identity), masked(x, identity)))
-shadow <- selected
-environment(shadow) <- list2env(list(`repeat` = function(...) stop("masked repeat")),
-                               parent = environment(selected))
-stopifnot(identical(accelerate(shadow)(x, identity), selected(x, identity)))
-local({
-    # Falling back to an unbraced loop must not introduce a call to `{`.
-    `{` <- function(...) stop("masked brace")
-    first <- function(x) for (i in seq_along(x)) if (x[i] > 0) return(i)
-    fast <- accelerate(first)
-    stopifnot(identical(fast(c(-1, 2)), 2L))
-})
 cutoff <- accelerate(function(x, threshold, fun) {
     for (i in seq_along(x)) if (x[i] > threshold) return(fun(i))
     NULL
 })
 stopifnot(identical(cutoff(x, 10, identity), 1600L),
-          accelerate:::loop_stats(cutoff)[[1L]]["runs"] == 1,
           identical(cutoff(numeric(), stop("unused"), stop("unused")), NULL))
 
-# One ordinary R call per iteration with state and two indexed arguments.
+# Inline a scalar update with state and two indexed arguments.
 # Changing a closure must not reuse a stale function or result type.
 local({
     run <- function(x, z, fn) {
@@ -344,15 +313,16 @@ local({
         if (next_s > z) s <- max(0, next_s - z) else s <- next_s
         s
     }
-    add <- function(s, x, z) s + x + z
+    update <- accelerate(update)
+    add <- accelerate(function(s, x, z) s + x + z)
     fast <- accelerate(run)
     x <- c(2, 3, -1, 5)
     z <- c(3, 4, 3, 6)
     counts <- function() accelerate:::loop_stats(fast)[[1L]]
     stopifnot(identical(fast(x, z, update), run(x, z, update)),
               identical(fast(x, z, add), run(x, z, add)),
-              counts()["runs"] == 2, counts()["direct"] == 2 * length(x),
-              counts()["kernels"] == 1, counts()["retries"] == 0)
+              counts()["runs"] == 2, counts()["inlined"] == 2 * length(x),
+              counts()["kernels"] == 2, counts()["retries"] == 0)
 
     # The helper's lexical bindings and the caller's promises are observable.
     seen <- integer()
@@ -379,10 +349,9 @@ local({
                         list(numeric(), 0, NULL)))
 })
 
-# A direct helper can return a logical test, use a stats call, or be
-# skipped by a branch. Count actual direct calls separately from iterations.
+# Count executed calls in a predicate and a conditional update.
 local({
-    predicate <- function(x, cutoff) dnorm(x) >= cutoff
+    predicate <- accelerate(function(x, cutoff) dnorm(x) >= cutoff)
     filter <- function(x, cutoff) {
         out <- logical(length(x))
         for (i in seq_along(x)) {
@@ -393,8 +362,8 @@ local({
     x <- c(-1, 0, 2, 10)
     fast <- accelerate(filter)
     stopifnot(identical(fast(x, 0.24), filter(x, 0.24)),
-              accelerate:::loop_stats(fast)[[1L]]["direct"] == length(x))
-    transform <- function(x) x * 2
+              accelerate:::loop_stats(fast)[[1L]]["inlined"] == length(x))
+    transform <- accelerate(function(x) x * 2)
     subset <- function(x) {
         y <- numeric(length(x))
         for (i in seq_along(x)) {
@@ -406,7 +375,7 @@ local({
     g <- accelerate(subset)
     stopifnot(identical(g(x), subset(x)))
     counts <- accelerate:::loop_stats(g)[[1L]]
-    stopifnot(counts["iterations"] == length(x), counts["direct"] == sum(x > 0))
+    stopifnot(counts["iterations"] == length(x), counts["inlined"] == sum(x > 0))
 
     # A standalone loop resolves the same closure and leaves the index in R.
     y <- numeric(length(x))
@@ -435,10 +404,94 @@ local({
         x + z
     }
     for (f in list(unused, conditional, overwrite)) {
+        helper <- accelerate(f)
         input <- 1
         expected <- run(c(1, 2), input, f)
         input <- 1
-        stopifnot(identical(fast(c(1, 2), input, f), expected), expected[[2L]] == 5)
+        stopifnot(identical(fast(c(1, 2), input, helper), expected), expected[[2L]] == 5)
     }
     stopifnot(accelerate:::loop_stats(fast)[[1L]]["runs"] == 0)
+    eager <- accelerate(function(x, z) x + z)
+    input <- 1
+    stopifnot(identical(fast(c(1, 2), input, eager), list(c(2, 3), 1)),
+              accelerate:::loop_stats(fast)[[1L]]["inlined"] == 2)
+})
+
+# The same plan can inline a helper supplied directly, by default or
+# through dots. Recheck the binding even after the kernel has been cached.
+local({
+    twice <- accelerate(function(z) 2 * z)
+    map <- accelerate(function(x, fn = twice) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fn(x[i])
+        y
+    })
+    forward <- function(x, ...) map(x, ..1)
+    again <- function(x, ...) forward(x, ..2)
+    x <- c(-1, 0, 3)
+    counts <- function() accelerate:::loop_stats(map)[[1L]]
+    stopifnot(identical(map(x), 2 * x),
+              identical(map(x, twice), 2 * x),
+              identical(forward(x, twice), 2 * x),
+              identical(again(x, stop("unused"), twice), 2 * x),
+              counts()["kernels"] == 1, counts()["runs"] == 4,
+              counts()["inlined"] == 4 * length(x), counts()["retries"] == 0)
+    twice <- accelerate(function(z) z + 3)
+    stopifnot(identical(map(x), x + 3), counts()["kernels"] == 2,
+              counts()["runs"] == 5)
+    twice <- function(z) z - 1
+    stopifnot(identical(map(x), x - 1), counts()["runs"] == 5,
+              identical(forward(numeric(), stop("unused")), numeric()),
+              identical(forward(numeric()), numeric()))
+})
+
+# Only calls taken by the loop force the default or forwarded promise.
+local({
+    positive <- accelerate(function(x, fn = step) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- fn(x[i])
+        step <<- function(z) z + 10
+        fn(3)
+    })
+    forward <- function(x, ...) positive(x, ..1)
+    for (x in list(c(0, -1), c(0, 1))) {
+        expected <- if (any(x > 0)) 6 else 13
+        step <- accelerate(function(z) 2 * z)
+        stopifnot(identical(positive(x), expected))
+        step <- accelerate(function(z) 2 * z)
+        stopifnot(identical(forward(x, step), expected))
+    }
+    counts <- accelerate:::loop_stats(positive)[[1L]]
+    stopifnot(counts["runs"] == 4, counts["inlined"] == 2)
+})
+
+# A default is resolved in the current frame on first use. The loop
+# index can already have replaced the name used by that default.
+local({
+    step <- accelerate(function(z) exp(z))
+    fn <- function(z) z + 20
+    map <- function(n, x, fn = step) {
+        y <- numeric(n)
+        for (step in seq_len(n)) y[step] <- fn(x[step])
+        y
+    }
+    fast <- accelerate(map)
+    x <- c(1, 2)
+    stopifnot(identical(fast(2, x, step), map(2, x, step)),
+              identical(fast(2, x), map(2, x)),
+              identical(fast(2, x), c(21, 22)),
+              accelerate:::loop_stats(fast)[[1L]]["inlined"] == 2)
+})
+
+# A variadic argument can share its spelling with a lexical binding.
+# R supplies the function and the numerical value from the actual call.
+local({
+    assign("..1", accelerate(function(z) z + 1))
+    assign("..2", 99)
+    scale <- accelerate(function(x, factor) x * factor)
+    apply <- function(...) {
+        x <- c(1, 2)
+        list(each_fast(x, ..1), scale(x, ..2))
+    }
+    stopifnot(identical(apply(function(z) z + 10, 3), list(c(11, 12), c(3, 6))))
 })

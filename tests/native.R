@@ -115,7 +115,8 @@ local({
 })
 
 # Evaluate arithmetic in the selected mode before passing the result to
-# a provider, a built-in routine, an R helper or an inlined helper.
+# a provider, a built-in routine or an inlined helper. Ordinary helpers
+# keep the enclosing loop and its argument arithmetic in R.
 local({
     saved <- options("accelerate.numeric.mode")
     on.exit(options(saved))
@@ -148,7 +149,7 @@ local({
         expected <- probability(value)
         stopifnot(identical(provider(x), rep(cpp_step(value), length(x))),
                   identical(direct(a, b), expected), identical(indirect(a, b), expected),
-                  identical(apply(x, probability), rep(expected, length(x))),
+                  identical(apply(x, probability), rep(probability(a * b - 1), length(x))),
                   identical(apply(x, compiled), rep(expected, length(x))))
     }
     for (fun in list(multiply, provider, direct, indirect)) {
@@ -156,7 +157,7 @@ local({
             stopifnot(s["runs"] == 3, s["kernels"] == 3, s["retries"] == 0)
     }
     s <- stats_of(apply)
-    stopifnot(s["runs"] == 6, s["retries"] == 0, s["direct"] == 3 * length(x),
+    stopifnot(s["runs"] == 3, s["retries"] == 0,
               s["inlined"] == 3 * length(x))
 })
 
@@ -242,6 +243,49 @@ stopifnot(identical(session_map(x, cpp_step), x * 2),
           stats_of(session_map)["runs"] == 1,
           !"iterations" %in% names(stats_of(session_map)))
 native_register(cpp_functions)
+
+# A symbolic default and a forwarded function select the same registered
+# scalar addresses as explicit arguments, including after a change of target.
+local({
+    step <- cpp_step
+    map <- accelerate(function(x, fn = step) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fn(x[i])
+        y
+    })
+    forward <- function(x, ...) map(x, ..1)
+    forced <- function(x, ...) {
+        force(..2)
+        map(x, ..2)
+    }
+    stopifnot(identical(map(x), 2 * x),
+              identical(forward(x, cpp_step), 2 * x),
+              identical(forced(x, stop("unused"), cpp_shift), x + 1))
+    step <- cpp_shift
+    stopifnot(identical(map(x), x + 1), stats_of(map)["runs"] == 4,
+              stats_of(map)["kernels"] == 2, stats_of(map)["retries"] == 0)
+})
+
+# A prior write in the loop can change a lazy default before its first
+# call. An explicit argument still resolves in the caller's environment.
+local({
+    fn <- function(z) z + 20
+    map <- function(n, x, fn = cpp_step) {
+        y <- numeric(n)
+        for (i in seq_len(n)) {
+            cpp_step <- x[i]
+            y[i] <- fn(x[i])
+        }
+        y
+    }
+    fast <- accelerate(map)
+    values <- c(1, 2)
+    stopifnot(identical(fast(2, values, cpp_step), c(2, 4)),
+              identical(fast(2, values), map(2, values)),
+              identical(fast(2, values), c(21, 22)),
+              stats_of(fast)["runs"] == 1)
+})
+
 f <- function(x) {
     y <- numeric(length(x))
     for (i in seq_along(x)) {

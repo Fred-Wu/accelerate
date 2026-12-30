@@ -37,7 +37,6 @@ const CALLABLE: u8 = 128;
 #[derive(Clone, Copy, Default)]
 struct Slot {
     data: *mut c_void,
-    object: *mut c_void,
     scalar: f64,
     len: i32,
     matrix: i32,
@@ -77,7 +76,6 @@ struct Cache {
     jammed_by_2: u64,
     jammed_by_4: u64,
     jammed_by_8: u64,
-    calls: u64,
     inlined: u64,
     compile_seconds: f64,
 }
@@ -197,11 +195,7 @@ impl Cache {
             self.jammed_by_2 += counts.jammed_by_2;
             self.jammed_by_4 += counts.jammed_by_4;
             self.jammed_by_8 += counts.jammed_by_8;
-            if helper.is_some() {
-                self.inlined += counts.calls;
-            } else {
-                self.calls += counts.calls;
-            }
+            self.inlined += counts.calls;
             Ok(true)
         } else {
             self.retries += 1;
@@ -245,7 +239,8 @@ fn native_matches(frame: Environment, parameters: List, functions: List) -> Robj
         let Some(name) = parameter.as_symbol() else {
             return ().into();
         };
-        let Some(f) = runtime::function_argument(&name, &frame) else {
+        // Select a candidate plan. eligible() checks its writes before execution.
+        let Some(f) = runtime::function_argument(&name, &frame, None) else {
             return ().into();
         };
         let Some(i) = functions
@@ -275,12 +270,8 @@ fn plan(
 }
 
 #[extendr]
-fn callback_plan(expr: Robj, registry: Environment, direct: bool) -> Robj {
-    let mut parsed = syntax::parse(&expr, &registry, true);
-    if let Some(site) = parsed.as_mut().and_then(|p| p.helper.as_mut()) {
-        site.allow_r = direct;
-    }
-    make_plan(parsed, false)
+fn inline_plan(expr: Robj, registry: Environment) -> Robj {
+    make_plan(syntax::parse(&expr, &registry, true), false)
 }
 
 #[extendr]
@@ -355,68 +346,14 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     }
 }
 
-// Rewriting the operands of a base primitive is safe only while a
-// user-defined function cannot capture them or change their evaluation order.
 #[extendr]
-fn base_visible(
-    names: Vec<String>,
-    frame: Environment,
-    #[extendr(default = "NULL")] leading: Nullable<List>,
-    #[extendr(default = "NULL")] inputs: Nullable<List>,
-) -> bool {
+fn base_visible(names: Vec<String>, frame: Environment) -> bool {
     let ops: Vec<_> = names.into_iter().map(Symbol::from_string).collect();
     runtime::unmasked(&ops, &frame)
-        && leading.into_option().is_none_or(|args| {
-            args.values().all(|arg| {
-                arg.as_symbol()
-                    .is_some_and(|name| runtime::simple_read(&name, &frame))
-            })
-        })
-        && inputs.into_option().is_none_or(|args| {
-            args.values()
-                .all(|arg| runtime::plain_operand(&arg, &frame))
-        })
-}
-
-// Substitute the dispatcher's already forced ... promises into the
-// resolved primitive calls. An unevaluated subtree still belongs to R.
-#[extendr]
-fn retry_operands(expr: Robj, dots: Robj) -> Robj {
-    fn restore(x: Robj, dots: &Robj) -> Robj {
-        if let Some(call) = x.as_language()
-            && call.values().next().is_some_and(|head| head.is_primitive())
-        {
-            let args: Vec<_> = call.values().map(|arg| restore(arg, dots)).collect();
-            return Language::from_values(args).into();
-        }
-        if x.is_symbol() {
-            // R's public pairlist accessors also accept ... objects.
-            // The dispatch frame owns the promises throughout this call.
-            unsafe {
-                let mut node = dots.get();
-                while node != extendr_ffi::R_NilValue {
-                    if extendr_ffi::TAG(node) == x.get() {
-                        return Robj::from_sexp(extendr_ffi::CAR(node));
-                    }
-                    node = extendr_ffi::CDR(node);
-                }
-            }
-        }
-        x
-    }
-    if dots.rtype() == Rtype::Dot {
-        restore(expr, &dots)
-    } else {
-        expr
-    }
 }
 
 #[extendr]
-fn scalar_result(
-    ptr: Robj,
-    frame: Environment,
-    #[extendr(default = "NULL")] operands: Nullable<List>,
-) -> Robj {
+fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let Some(plan) = get_plan(&ptr) else {
         return ().into();
     };
@@ -427,14 +364,10 @@ fn scalar_result(
     if !runtime::eligible(program, &frame) {
         return ().into();
     }
-    let saved = operands.into_option();
-    let inputs = saved.as_ref().map_or(&[][..], List::as_slice);
-    let mut call = match runtime::Invocation::prepare_function(program, &frame, inputs) {
+    let mut call = match runtime::Invocation::prepare_function(program, &frame) {
         Some(runtime::FunctionCall::Compiled(call)) => call,
         // Return the plan to request the statement alternative in its R frame.
         Some(runtime::FunctionCall::Statements) => return ptr,
-        // Saved operands have already run. Resume with those exact values.
-        None if !inputs.is_empty() => return ().into(),
         None => {
             return runtime::function_promise(program, &frame)
                 .map_or_else(|| ().into(), Into::into);
@@ -469,48 +402,6 @@ fn execute(plan: &Plan, call: &mut runtime::Invocation) -> Result<bool, Robj> {
 }
 
 #[extendr]
-fn can_scan(ptr: Robj, frame: Environment) -> bool {
-    get_plan(&ptr)
-        .is_some_and(|plan| !plan.program.draws() && runtime::eligible(&plan.program, &frame))
-        && runtime::unmasked(&["repeat", "{", "next"].map(Symbol::from_string), &frame)
-}
-
-// Search a numeric guard up to the first iteration needing R. The plan
-// contains only "for (i in seq_along(x)) if (test) break". No writes
-// escape this invocation. R performs the actual iteration in its own frame.
-#[extendr]
-fn seek(ptr: Robj, frame: Environment, start: i32, end: i32) -> Robj {
-    let Some(plan) = get_plan(&ptr) else {
-        return start.into();
-    };
-    let program = &plan.program;
-    let ir::Stmt::For(index, ir::Sequence::Count(ir::Expr::Size(_, input)), _) = &program.body
-    else {
-        return start.into();
-    };
-    if start < 1
-        || start >= end
-        || program.draws()
-        || !runtime::eligible(program, &frame)
-        || !runtime::search_ready(program, &frame)
-    {
-        return start.into();
-    }
-    let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
-        return start.into();
-    };
-    if call.slots[*input].len != end {
-        return start.into();
-    }
-    call.slots[*index].start = start - 1;
-    match execute(plan, &mut call) {
-        Ok(true) => (call.slots[*index].scalar as i32).into(),
-        Ok(false) => start.into(),
-        Err(condition) => condition,
-    }
-}
-
-#[extendr]
 fn stats(ptr: Robj) -> Robj {
     let Some(plan) = get_plan(&ptr) else {
         return ().into();
@@ -527,11 +418,7 @@ fn stats(ptr: Robj) -> Robj {
         cache.compile_seconds,
     ];
     if plan.program.helper.is_some() {
-        counts.extend([
-            cache.iterations as f64,
-            cache.calls as f64,
-            cache.inlined as f64,
-        ]);
+        counts.extend([cache.iterations as f64, cache.inlined as f64]);
     } else {
         counts.extend([
             cache.simd_elements as f64,
@@ -573,12 +460,9 @@ extendr_module! {
     fn native_matches;
     fn plan;
     fn needs_r;
-    fn can_scan;
-    fn seek;
-    fn callback_plan;
+    fn inline_plan;
     fn scalar_plan;
     fn base_visible;
-    fn retry_operands;
     fn scalar_result;
     fn stats;
 }
