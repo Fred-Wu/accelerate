@@ -12,7 +12,7 @@ mod reduction;
 pub(crate) mod region;
 pub(crate) mod shape;
 pub(crate) mod uniform;
-use crate::{DOUBLE, INTEGER, functions, functions::Target, syntax::StatCall};
+use crate::{DOUBLE, INTEGER, functions, functions::Target};
 pub(crate) use effects::{Effects, Selectors};
 pub(crate) use fold::{Fold, same_cell, same_index};
 pub(crate) use iteration::{Counted, exit_test, literal, shifted, single, split_shift, step_value};
@@ -35,7 +35,6 @@ pub enum Expr {
     Element(usize, Vec<Expr>),
     Size(Dimension, usize),
     Call(Box<functions::Target>, Vec<Expr>),
-    Stat(Box<StatCall>),
     Helper(usize, Vec<Expr>),
     Unary(Op, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),

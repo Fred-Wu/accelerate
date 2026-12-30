@@ -34,16 +34,6 @@
         .registry[[name]] <- record
         .registry[[paste0(package, "::", name)]] <- record
     }
-    # These stats exports have no scalar Rmath address. Keep the original
-    # R function and its formal names for calls from compiled expressions.
-    for (name in c("pbirthday", "qbirthday", "nextn", "psmirnov", "qsmirnov")) {
-        f <- getExportedValue("stats", name)
-        record <- list(target = NULL, params = formals(f), package = "stats",
-                       namespace = environment(f))
-        .registry[[name]] <- record
-        .registry[[paste0("stats::", name)]] <- record
-    }
-
     if (is.null(getOption("accelerate.numeric.mode")))
         options(accelerate.numeric.mode = "strict")
     if (is.null(getOption("accelerate.threads")))

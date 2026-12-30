@@ -1,7 +1,7 @@
 library(accelerate)
 
 # Check a compiled numerical loop, including the type of the last result.
-# A callback driver can also report a successful run, but counts iterations.
+# An inlined helper has its own iteration counters.
 native <- function(f, ...) {
     g <- accelerate(f)
     inputs <- list(...)
@@ -159,16 +159,6 @@ for (family in names(families)) {
 }
 native(mapped(quote(ptukey(x[i], nmeans = 4, df = 11, nranges = 2))), x)
 native(mapped(quote(qtukey(x[i], 5, 12, lower.tail = FALSE))), c(0.1, 0.4, 0.9))
-# These functions use the original stats exports inside a compiled expression.
-native(mapped(quote(pbirthday(x[i]))), 1:12)
-native(mapped(quote(stats::qbirthday(prob = x[i]))), c(0.1, 0.5, 0.9))
-native(mapped(quote(nextn(x[i], factors = c(2, 3)))), 3:12)
-native(mapped(quote(stats::qsmirnov(x[i], sizes = c(3, 4)))), c(0.1, 0.5, 0.9))
-native(function(x, sizes) {
-    y <- numeric(length(x))
-    for (i in seq_along(x)) y[i] <- 1 - psmirnov(x[i], sizes)
-    y
-}, c(0.1, 0.3, 0.7), c(3, 4))
 native(mapped(quote(stats::pgamma(shape = 2, q = x[i], log.p = TRUE))), x)
 native(mapped(quote(stats::dexp(x[i]))), x)
 native(mapped(quote(qnbinom(x[i], 3, mu = 6, lower.tail = FALSE))), x)

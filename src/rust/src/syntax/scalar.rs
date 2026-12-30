@@ -32,8 +32,7 @@ pub fn parse_scalar(
     let body = parser.tail(body, 0)?;
     // Element-wise expressions share this scalar body. Explicit subscripts,
     // mutations of measured inputs and effects require the original context.
-    if parser.calls_stats_r
-        || !parser.users.is_empty()
+    if !parser.users.is_empty()
         || parser.rmath.as_ref().is_some_and(|math| math.draws)
         || parser
             .ops

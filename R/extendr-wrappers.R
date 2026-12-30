@@ -17,19 +17,13 @@ plan <- function(expr, registry = .session$registry, single_use = FALSE) .Call(w
 
 needs_r <- function(ptr, frame, first) .Call(wrap__needs_r, ptr, frame, first)
 
-can_scan <- function(ptr, frame) .Call(wrap__can_scan, ptr, frame)
-
-seek <- function(ptr, frame, start, end) .Call(wrap__seek, ptr, frame, start, end)
-
-callback_plan <- function(expr, registry, direct) .Call(wrap__callback_plan, expr, registry, direct)
+inline_plan <- function(expr, registry) .Call(wrap__inline_plan, expr, registry)
 
 scalar_plan <- function(expr, params, registry, dispatch) .Call(wrap__scalar_plan, expr, params, registry, dispatch)
 
-base_visible <- function(names, frame, leading = NULL, inputs = NULL) .Call(wrap__base_visible, names, frame, leading, inputs)
+base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
 
-retry_operands <- function(expr, dots) .Call(wrap__retry_operands, expr, dots)
-
-scalar_result <- function(ptr, frame, operands = NULL) .Call(wrap__scalar_result, ptr, frame, operands)
+scalar_result <- function(ptr, frame) .Call(wrap__scalar_result, ptr, frame)
 
 stats <- function(ptr) .Call(wrap__stats, ptr)
 

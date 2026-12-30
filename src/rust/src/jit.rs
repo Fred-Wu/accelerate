@@ -4,7 +4,6 @@ mod bounds;
 mod call;
 mod counted;
 mod dependence;
-mod emit_stats;
 mod hardware;
 pub(super) use hardware::HOST;
 mod helper;
@@ -964,8 +963,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Expr::Call(target, args) if self.lane_mask.is_none() => self.call(target, args)?,
             Expr::Call(..) => return None,
-            Expr::Stat(call) => self.stat(call)?,
-            Expr::Helper(id, args) => self.helper(*id, args, allow_missing)?,
+            Expr::Helper(id, args) => self.helper(*id, args)?,
             Expr::Unary(op, arg) if op.predicate() => self.predicate(op, arg)?,
             Expr::Unary(op, arg) => {
                 let Number(x, kind) = self.expr(arg)?;
@@ -1238,8 +1236,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 if !indices.is_empty() && self.update(*id, indices, expr)? {
                     return Some(true);
                 }
-                let direct = !indices.is_empty() && matches!(expr, Expr::Helper(..));
-                let rhs = self.expr_value(expr, direct)?;
+                let rhs = self.expr(expr)?;
                 self.assign(*id, indices, rhs)?;
             }
             Stmt::If(expr, yes, no) => {

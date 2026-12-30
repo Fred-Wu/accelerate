@@ -113,10 +113,9 @@ generator and advance the seed on successful completion. Multiple
 variates per call, Box-Muller normals and user-defined generators use
 ordinary R execution.
 
-Compiled loops can also invoke \code{stats} for \code{pbirthday},
-\code{qbirthday}, \code{nextn}, \code{psmirnov} and \code{qsmirnov}
-on a scalar input. These calls evaluate the original R functions.
-Simulation and vector summaries use ordinary R execution.
+R evaluates calls without a registered scalar target, including
+\code{pbirthday}, \code{qbirthday}, \code{nextn}, \code{psmirnov}
+and \code{qsmirnov}.
 
 Mappings in \code{native} are local to the standalone call or the
 returned function. A standalone mapping applies at function call sites
@@ -154,34 +153,21 @@ scalar and both branches must agree on result shape and storage type.
 R handles names, dimension names, incompatible shapes, partial recycling,
 reductions and matrix products.
 
-A function can combine compiled arithmetic with ordinary R or package
-calls. For example, in \code{function(x, b, y) (y - x \%*\% b)^2},
+A function can combine compiled arithmetic with ordinary R calls.
+For example, in \code{function(x, b, y) { p <- x \%*\% b; (y - p)^2 }},
 R computes the matrix product and the compiler can combine subtraction
-and squaring in one pass. A later expression can run natively even when
-an earlier expression requires R. The compiler leaves arguments to
-ordinary R closures intact because those functions may inspect the
-original expressions or skip evaluation.
+and squaring in one pass. An expression containing an unsupported
+operation stays intact in R. R's JIT settings govern automatic byte
+compilation of the surrounding function.
 
-A loop can pass individual elements to the same accelerated function.
-Pass it as an argument to the loop or refer to it by name. For one
-eligible call site with positional arguments the loop compiler can
-inline the helper body. A standalone call to the same function uses
-its own compiled code.
-
-Loops can also call ordinary R functions, including functions exported by
-packages. For \code{seq_along(x)} and \code{seq_len(n)}, compiled code can
-pass scalar doubles to an ordinary R helper, for example
-\code{s <- step(s, x[i])}. R evaluates the original helper. The compiled
-loop handles indices, state updates and output writes. This path supports
-one helper call site with positional arguments and a double or logical
-result. The compiler checks the current closure at loop entry. Helpers that
-inspect promises, use nonlocal state or have observable side effects
-keep the original R loop. Eligible numerical inner loops can still run as
-machine code.
-For \code{for (i in seq_along(x))}
-loops with a numerical condition guarding the body, the compiler can search
-for the next matching index between R calls. Frequent calls can leave
-little room for improvement over R's own byte compiler.
+To compile a loop that calls your own scalar helper, explicitly accelerate
+the helper, for example \code{twice <- accelerate(function(z) z * 2)}.
+The compiler can inline one eligible call site with positional arguments,
+such as \code{y[i] <- twice(x[i])}. The loop can refer to the accelerated
+helper by name or receive it as an argument. Each invocation checks the
+current function binding. R executes loops requiring ordinary R functions
+or side effects such as \code{cat(i)}. Eligible numerical inner loops
+can still run as machine code.
 
 Surrounding code runs in R. Unsupported syntax, masked operators,
 classed inputs, unsafe argument evaluation, changes in storage type,
@@ -219,8 +205,7 @@ at a tolerance appropriate to the data. No fixed error bound is guaranteed.
 \code{options(accelerate.threads = 2L)} sets the default upper limit
 for large independent numerical loops, including the calling thread.
 Use \code{1L} for serial execution. The limit is capped by the available
-parallelism and 32 threads. R callbacks and interrupt checks run on the
-calling thread. These options apply to package kernels. External providers
+parallelism and 32 threads. Interrupt checks run on the calling thread. These options apply to package kernels. External providers
 control their own arithmetic and threading.
 
 Compilation and input checks can outweigh the benefit for short loops.

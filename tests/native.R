@@ -115,7 +115,8 @@ local({
 })
 
 # Evaluate arithmetic in the selected mode before passing the result to
-# a provider, a built-in routine, an R helper or an inlined helper.
+# a provider, a built-in routine or an inlined helper. Ordinary helpers
+# keep the enclosing loop and its argument arithmetic in R.
 local({
     saved <- options("accelerate.numeric.mode")
     on.exit(options(saved))
@@ -148,7 +149,7 @@ local({
         expected <- probability(value)
         stopifnot(identical(provider(x), rep(cpp_step(value), length(x))),
                   identical(direct(a, b), expected), identical(indirect(a, b), expected),
-                  identical(apply(x, probability), rep(expected, length(x))),
+                  identical(apply(x, probability), rep(probability(a * b - 1), length(x))),
                   identical(apply(x, compiled), rep(expected, length(x))))
     }
     for (fun in list(multiply, provider, direct, indirect)) {
@@ -156,7 +157,7 @@ local({
             stopifnot(s["runs"] == 3, s["kernels"] == 3, s["retries"] == 0)
     }
     s <- stats_of(apply)
-    stopifnot(s["runs"] == 6, s["retries"] == 0, s["direct"] == 3 * length(x),
+    stopifnot(s["runs"] == 3, s["retries"] == 0,
               s["inlined"] == 3 * length(x))
 })
 

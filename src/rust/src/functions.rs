@@ -297,14 +297,7 @@ fn native_target(ptr: &Robj) -> Option<Native> {
     native.try_addr().ok().cloned()
 }
 
-pub struct Record {
-    pub name: Symbol,
-    pub namespace: Option<Symbol>,
-    pub data: List,
-    embedded: bool,
-}
-
-pub fn lookup(call: &Robj, registry: &Environment) -> Option<Record> {
+pub fn lookup(call: &Robj, registry: &Environment) -> Option<Function> {
     let head = call.as_language()?.iter().next()?.1;
     let (name, namespace) = if let Some(name) = head.as_symbol() {
         (name, None)
@@ -331,22 +324,8 @@ pub fn lookup(call: &Robj, registry: &Environment) -> Option<Record> {
         Some(pkg) => Symbol::from_string(format!("{}::{}", pkg.as_str(), name.as_str())),
         None => name.clone(),
     };
-    let data = runtime::registered(&key, registry)?.as_list()?;
-    Some(Record {
-        name,
-        namespace,
-        data,
-        embedded: head.is_function(),
-    })
-}
-
-pub fn resolve(record: Record) -> Option<Function> {
-    let Record {
-        name,
-        namespace,
-        data: record,
-        embedded,
-    } = record;
+    let record = runtime::registered(&key, registry)?.as_list()?;
+    let embedded = head.is_function();
     let qualified = namespace.is_some();
     let native = native_target(&record.elt(0).ok()?)?;
     let params = record.elt(1).ok()?.as_pairlist()?;

@@ -1,6 +1,6 @@
 mod arguments;
 mod buffers;
-pub use arguments::{function_promise, plain_operand};
+pub use arguments::function_promise;
 pub use buffers::FunctionCall;
 
 use super::{
@@ -305,16 +305,6 @@ pub fn stats_binding(sym: &Symbol, qualified: bool, frame: &Environment) -> bool
     }
 }
 
-// A leading argument is evaluated before an inner primitive is resolved.
-// Only plain reads can share the enclosing operator visibility check.
-pub fn simple_read(name: &Symbol, frame: &Environment) -> bool {
-    match binding(name, frame) {
-        VALUE | FORCED => true,
-        DELAYED => peek(name, frame).is_some(),
-        _ => false,
-    }
-}
-
 pub fn unmasked(ops: &[Symbol], frame: &Environment) -> bool {
     // The frame roots its entire parent chain. Inspect bindings without
     // allocating an extendr handle for every environment on the search path.
@@ -371,19 +361,6 @@ pub fn sequence_promise(program: &Program, frame: &Environment) -> Option<Symbol
                 && peek(sym, frame).is_none())
             .then(|| sym.clone())
         })
-}
-
-// A search skips whole iterations. It must neither force promises nor
-// skip an observable assignment to a locked or active index binding.
-pub fn search_ready(program: &Program, frame: &Environment) -> bool {
-    program.vars.iter().zip(&program.roles).all(|(sym, role)| {
-        let state = binding(sym, frame);
-        if role & (INDEX | CALLABLE) != 0 {
-            matches!(state, UNBOUND | VALUE | FORCED)
-        } else {
-            matches!(state, VALUE | FORCED)
-        }
-    })
 }
 
 fn kind(x: &Robj) -> Option<i32> {
@@ -552,7 +529,6 @@ fn prepare_slot(
         return None;
     }
     if role & WRITE == 0 {
-        slot.object = unsafe { x.get().cast() };
         if role & READ_ELEMENTS != 0 {
             slot.data = unsafe { ffi::DATAPTR_RO(x.get()).cast_mut() };
         }
@@ -681,8 +657,7 @@ pub struct Invocation {
 impl Invocation {
     pub fn prepare(program: &Program, frame: &Environment) -> Option<Self> {
         // Check the closure before allocating any private output buffers.
-        // A general R helper should cost only one check at loop entry.
-        let helper = if let Some(site) = &program.helper {
+        let inlined = if let Some(site) = &program.helper {
             let mut delayed = 0u64;
             for (i, sym) in program.vars.iter().enumerate() {
                 // The sequence always forces its own input.
@@ -690,10 +665,7 @@ impl Invocation {
                     delayed |= 1 << i;
                 }
             }
-            Some((
-                site.id,
-                site.prepare(&program.vars[site.id], frame, delayed)?,
-            ))
+            Some(site.prepare(&program.vars[site.id], frame, delayed)?)
         } else {
             None
         };
@@ -716,20 +688,6 @@ impl Invocation {
             }
             slots.push(slot);
             roots.push(root);
-        }
-        let mut inlined = None;
-        if let Some((id, target)) = helper {
-            // The callable slot roots a private R call when needed.
-            let slot = &mut slots[id];
-            match target {
-                crate::closure::Target::R(call, kind) => {
-                    slot.kind = kind;
-                    slot.object = unsafe { call.get().cast() };
-                    slot.data = unsafe { frame.get().cast() };
-                    roots[id] = call;
-                }
-                crate::closure::Target::Inline(program) => inlined = Some(program),
-            }
         }
         Some(Self {
             slots,
@@ -774,7 +732,7 @@ impl Invocation {
 
 // Resolve the current helper without forcing unused arguments or running
 // active bindings. Commit forces a direct promise only when the call ran.
-pub fn callback_function(sym: &Symbol, frame: &Environment) -> Option<Function> {
+pub fn helper_function(sym: &Symbol, frame: &Environment) -> Option<Function> {
     let mut env = frame.clone();
     while unsafe { env.get() != ffi::R_EmptyEnv } {
         match binding(sym, &env) {

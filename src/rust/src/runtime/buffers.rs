@@ -16,23 +16,15 @@ pub enum FunctionCall {
     Statements,
 }
 
-fn argument(
-    name: &Symbol,
-    frame: &Environment,
-    saved: Option<&Robj>,
-) -> Option<(Slot, Robj, Shape)> {
+fn argument(name: &Symbol, frame: &Environment) -> Option<(Slot, Robj, Shape)> {
     let mut slot = Slot::default();
-    let x = if let Some(saved) = saved {
-        saved.clone()
-    } else {
-        match binding(name, frame) {
-            DELAYED => {
-                slot.delayed = true;
-                peek(name, frame)?
-            }
-            VALUE | FORCED => value(name, frame),
-            _ => return None,
+    let x = match binding(name, frame) {
+        DELAYED => {
+            slot.delayed = true;
+            peek(name, frame)?
         }
+        VALUE | FORCED => value(name, frame),
+        _ => return None,
     };
     // R decides which operand supplies attributes of the result's dim.
     let (shape, None) = slot.describe(&x)? else {
@@ -45,18 +37,13 @@ fn argument(
 }
 
 impl Invocation {
-    pub fn prepare_function(
-        program: &Program,
-        frame: &Environment,
-        operands: &[Robj],
-    ) -> Option<FunctionCall> {
+    pub fn prepare_function(program: &Program, frame: &Environment) -> Option<FunctionCall> {
         let scalar = program.scalar.as_ref()?;
         let arity = scalar.arity;
         // Compiled local variables must never shadow an existing binding.
-        if operands.len() > arity
-            || program.vars[arity..]
-                .iter()
-                .any(|name| binding(name, frame) != UNBOUND)
+        if program.vars[arity..]
+            .iter()
+            .any(|name| binding(name, frame) != UNBOUND)
         {
             return None;
         }
@@ -70,10 +57,8 @@ impl Invocation {
         let mut slots = Vec::with_capacity(program.roles.len());
         let mut roots = Vec::with_capacity(arity + 1);
         let mut shapes = Vec::with_capacity(arity);
-        // Saved eager operands occupy the leading parameter slots. All
-        // other inputs and operator bindings belong to the original frame.
-        for (i, name) in program.vars[..arity].iter().enumerate() {
-            let Some((slot, x, shape)) = argument(name, frame, operands.get(i)) else {
+        for name in &program.vars[..arity] {
+            let Some((slot, x, shape)) = argument(name, frame) else {
                 // A later promise can require R even when the first array
                 // expression can run natively on its own.
                 return (scalar.has_assignments && shapes.iter().any(|&s| s != Shape::Scalar))

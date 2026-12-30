@@ -44,10 +44,10 @@ stopifnot(identical(fast(x, step_fast), inventory(x, step)),
           identical(fast(x, increase_fast), inventory(x, increase)),
           identical(fast(x, step_fast), inventory(x, step)),
           counts(fast)["kernels"] == 2, counts(fast)["inlined"] == 3 * length(x),
-          counts(fast)["direct"] == 0, counts(fast)["retries"] == 0,
+          counts(fast)["retries"] == 0,
           counts(step_fast)["runs"] == 2, counts(increase_fast)["runs"] == 0,
           identical(fast(x, step), inventory(x, step)),
-          counts(fast)["direct"] == length(x),
+          counts(fast)["inlined"] == 3 * length(x),
           identical(fast(numeric(), stop("unused")), numeric()))
 
 local({
@@ -151,7 +151,7 @@ local({
     for (f in list(each, reverse, scan, until)) {
         g <- accelerate(f)
         stopifnot(identical(g(x), sum(x)), counts(g)["inlined"] == length(x),
-                  counts(g)["iterations"] == length(x), counts(g)["direct"] == 0)
+                  counts(g)["iterations"] == length(x))
     }
     positive <- accelerate(function(x) {
         s <- 0
@@ -160,7 +160,7 @@ local({
     })
     stopifnot(identical(positive(c(2, -3, 4)), 6), counts(positive)["inlined"] == 2,
               counts(positive)["iterations"] == 3)
-    # The nested scan fallback must retain the original sequence operator.
+    # Forcing the sequence input must retain the original sequence operator.
     stopifnot(identical(positive({
         seq_along <- function(x) 1L
         c(2, -3, 4)
