@@ -45,7 +45,7 @@
     }
 
     if (is.null(getOption("accelerate.numeric.mode")))
-        options(accelerate.numeric.mode = "relaxed")
+        options(accelerate.numeric.mode = "strict")
     if (is.null(getOption("accelerate.threads")))
         options(accelerate.threads = 2L)
     if (is.null(getOption("accelerate.showPlan")))

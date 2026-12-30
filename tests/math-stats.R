@@ -8,7 +8,7 @@ native <- function(f, ...) {
     actual <- do.call(g, inputs)
     expected <- do.call(f, inputs)
     counts <- accelerate:::loop_stats(g)[[1L]]
-    stopifnot(identical(actual, expected), counts["runs"] == 1,
+    stopifnot(identical(actual, expected), !is.null(counts), counts["runs"] == 1,
               counts["retries"] == 0, !"iterations" %in% names(counts))
     invisible(g)
 }
@@ -99,6 +99,9 @@ local({
     on.exit(compiler::enableJIT(old))
     eps <- .Machine$double.eps
     z <- c(-0, 0, eps, -eps, sqrt(eps), -sqrt(eps), 0.0002, -1e-8)
+    limits <- c(eps, sqrt(eps), sqrt(3 * eps), sqrt(1.5 * eps), sqrt(sqrt(12 * eps)))
+    near <- c(limits * (1 - eps), limits, limits * (1 + eps))
+    points <- c(-0, 0, near, -near)
     for (op in c("log1p", "expm1", "exp", "sin", "asin", "atan", "tan", "cos",
                  "sinh", "asinh", "tanh", "atanh")) {
         f <- mapped(call(op, quote(x[i])))
@@ -110,7 +113,16 @@ local({
         counts <- accelerate:::loop_stats(g)[[1L]]
         stopifnot(counts["runs"] == 2, counts["retries"] == 0,
                   !"iterations" %in% names(counts))
+
+        # R's vector math primitives use different small-argument formulas.
+        vector <- function(x) NULL
+        body(vector) <- call(op, quote(x))
+        for (input in list(points, matrix(points, 2L))) {
+            compiled <- native(vector, input)
+            stopifnot(identical(compiled(input), vector(input), num.eq = FALSE))
+        }
     }
+    native(function(x) log1p(x + 0) / x, rep(eps, 3L))
 })
 
 # Every density, probability and quantile, including R's alternative
@@ -180,6 +192,27 @@ native(function(x, shift, scale, lower) {
     s
 }, c(-1, x), 0.5, 2, FALSE)
 
+# stats truncates numeric distribution options to C integers. Exercise
+# literals, supplied flags and changing flags in a single compiled loop.
+local({
+    old <- options("accelerate.numeric.mode")
+    on.exit(options(old))
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        native(function(x) pnorm(x, lower.tail = 0.5), 1)
+        native(function(x) dnorm(x, log = -0.5), 1)
+        for (flag in list(TRUE, FALSE, 0L, 1L))
+            native(function(x, flag) pnorm(x, lower.tail = flag), x, flag)
+        native(mapped(quote(pnorm(1, lower.tail = x[i]))), c(TRUE, FALSE))
+        native(mapped(quote(dnorm(1, log = x[i] > 0))), c(-1, 1))
+        native(function(x, flag) stats::pnorm(x, log.p = flag), x, 0.75)
+        native(mapped(quote(pnorm(1, lower.tail = x[i], log.p = -x[i]))),
+               c(-2.5, -1, -0.5, 0, 0.5, 1, 1.5, 2147483647.5))
+        native(mapped(quote(qexp(0.25, lower.tail = x[i]))), c(0.5, -0.5, 1))
+        native(mapped(quote(dbinom(1, 3, 0.4, log = x[i]))), c(-1.5, 0.5, 2))
+    }
+})
+
 # A cached kernel must respect changed bindings, including active bindings.
 local({
     f <- mapped(quote(pnorm(x[i])))
@@ -203,6 +236,7 @@ local({
 # Invalid domains and missing observations must preserve R's warnings and
 # retry with the original data, even after earlier iterations wrote results.
 observe <- function(f, x) {
+    force(x)
     messages <- character()
     ans <- withCallingHandlers(f(x), warning = function(w) {
         messages <<- c(messages, conditionMessage(w))
@@ -210,6 +244,81 @@ observe <- function(f, x) {
     })
     list(ans, messages)
 }
+
+# A one-ulp difference can cross the integer boundary of an Rmath flag.
+# Compare results and warnings with ordinary and byte-compiled R, including
+# a producer that would otherwise run in a separate vector kernel.
+local({
+    old <- options("accelerate.numeric.mode")
+    on.exit(options(old))
+    eps <- rep(.Machine$double.eps, 3L)
+    computed <- function(call) {
+        f <- function(x) {
+            u <- log1p(x)
+            y <- numeric(length(x))
+            for (i in seq_along(x)) y[i] <- CALL
+            y
+        }
+        body(f) <- do.call(substitute, list(body(f), list(CALL = call)))
+        f
+    }
+    cases <- list(
+        computed(quote(pnorm(1, lower.tail = u[i] / x[i]))),
+        computed(quote(stats::dnorm(1, log = u[i] / x[i]))),
+        computed(quote(qnorm(0.1, log.p = u[i] / x[i]))),
+        computed(quote(stats::pnorm(1, , , u[i] / x[i]))),
+        function(x) {
+            flag <- log1p(x) / x
+            alias <- flag
+            pnorm(1, lower.tail = alias[1L])
+        },
+        function(x) {
+            "flag" <- log1p(x) / x
+            (stats::pnorm)(1, lower.tail = flag[1L])
+        },
+        function(x, flag = u[1L]) {
+            u <- log1p(x) / x
+            pnorm(1, lower.tail = flag)
+        },
+        function(x) {
+            flag <- numeric(length(x))
+            u <- log1p(x)
+            for (i in seq_along(x)) flag[i] <- u[i] / x[i]
+            for (i in seq_along(x)) x[i] <- pnorm(1, lower.tail = flag[i])
+            x
+        })
+    check <- function(f, x) {
+        expected <- observe(f, x)
+        g <- accelerate(f)
+        stopifnot(identical(observe(compiler::cmpfun(f), x), expected),
+                  identical(observe(g, x), expected))
+        accelerate:::loop_stats(g)
+    }
+    ran_natively <- function(counts, n = 2L) {
+        stopifnot(length(counts) == n, all(vapply(counts, function(s)
+            s["runs"] == 1 && s["retries"] == 0 && !"iterations" %in% names(s),
+            logical(1))))
+    }
+    for (mode in c("strict", "ordered", "relaxed")) {
+        options(accelerate.numeric.mode = mode)
+        counts <- lapply(cases, check, x = eps)
+        ran_natively(counts[[1L]])
+        ran_natively(counts[[2L]])
+        # The invalid quantile returns to R once for its warnings.
+        stopifnot(counts[[3L]][[1L]]["runs"] == 1,
+                  counts[[3L]][[2L]]["retries"] == 1)
+        native(function(x) pnorm(1, lower.tail = base::log1p(x) / x), eps[1L])
+        native(mapped(quote(pnorm(1, lower.tail = base::log1p(x[i]) / x[i]))), eps)
+    }
+})
+
+local({
+    f <- function(flag) pnorm(1, lower.tail = flag)
+    g <- accelerate(f)
+    for (flag in c(2^31, -2^31, Inf, -Inf, NA_real_, NaN))
+        stopifnot(identical(observe(g, flag), observe(f, flag)))
+    stopifnot(identical(g(0.5), f(0.5)))
+})
 for (expr in alist(stats::pnorm(x[i], lower.tail = FALSE), pnorm(x[i], sd = -1),
                    qnorm(x[i]), log(x[i]), sqrt(x[i]), gamma(x[i]),
                    dpois(x[i], 2), choose(5, x[i]), dgamma(x[i], 3, rate = -1))) {

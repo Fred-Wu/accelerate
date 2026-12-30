@@ -25,7 +25,9 @@ callback_plan <- function(expr, registry, direct) .Call(wrap__callback_plan, exp
 
 scalar_plan <- function(expr, params, registry, dispatch) .Call(wrap__scalar_plan, expr, params, registry, dispatch)
 
-base_visible <- function(names, frame, leading = NULL) .Call(wrap__base_visible, names, frame, leading)
+base_visible <- function(names, frame, leading = NULL, inputs = NULL) .Call(wrap__base_visible, names, frame, leading, inputs)
+
+retry_operands <- function(expr, dots) .Call(wrap__retry_operands, expr, dots)
 
 scalar_result <- function(ptr, frame, operands = NULL) .Call(wrap__scalar_result, ptr, frame, operands)
 

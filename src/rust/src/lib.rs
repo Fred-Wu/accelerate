@@ -362,6 +362,7 @@ fn base_visible(
     names: Vec<String>,
     frame: Environment,
     #[extendr(default = "NULL")] leading: Nullable<List>,
+    #[extendr(default = "NULL")] inputs: Nullable<List>,
 ) -> bool {
     let ops: Vec<_> = names.into_iter().map(Symbol::from_string).collect();
     runtime::unmasked(&ops, &frame)
@@ -371,6 +372,43 @@ fn base_visible(
                     .is_some_and(|name| runtime::simple_read(&name, &frame))
             })
         })
+        && inputs.into_option().is_none_or(|args| {
+            args.values()
+                .all(|arg| runtime::plain_operand(&arg, &frame))
+        })
+}
+
+// Substitute the dispatcher's already forced ... promises into the
+// resolved primitive calls. An unevaluated subtree still belongs to R.
+#[extendr]
+fn retry_operands(expr: Robj, dots: Robj) -> Robj {
+    fn restore(x: Robj, dots: &Robj) -> Robj {
+        if let Some(call) = x.as_language()
+            && call.values().next().is_some_and(|head| head.is_primitive())
+        {
+            let args: Vec<_> = call.values().map(|arg| restore(arg, dots)).collect();
+            return Language::from_values(args).into();
+        }
+        if x.is_symbol() {
+            // R's public pairlist accessors also accept ... objects.
+            // The dispatch frame owns the promises throughout this call.
+            unsafe {
+                let mut node = dots.get();
+                while node != extendr_ffi::R_NilValue {
+                    if extendr_ffi::TAG(node) == x.get() {
+                        return Robj::from_sexp(extendr_ffi::CAR(node));
+                    }
+                    node = extendr_ffi::CDR(node);
+                }
+            }
+        }
+        x
+    }
+    if dots.rtype() == Rtype::Dot {
+        restore(expr, &dots)
+    } else {
+        expr
+    }
 }
 
 #[extendr]
@@ -540,6 +578,7 @@ extendr_module! {
     fn callback_plan;
     fn scalar_plan;
     fn base_visible;
+    fn retry_operands;
     fn scalar_result;
     fn stats;
 }

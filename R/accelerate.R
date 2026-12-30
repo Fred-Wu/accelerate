@@ -13,7 +13,7 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
-    state <- rewrite_state(original, bindings$registry, names(formals(f)))
+    state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (!state$r_loop && identical(original, rewritten) && length(state$formals)) {
@@ -69,8 +69,7 @@ prepare_loop <- function(expr, native, caller) {
             if (is.null(f)) head else f
         })
     }
-    state <- rewrite_state(expr, bindings$registry, NULL)
-    state$standalone <- TRUE
+    state <- rewrite_state(bindings$registry, NULL)
     rewrite_statement(expr, state, once = TRUE)
 }
 
@@ -96,14 +95,11 @@ map_calls <- function(expr, resolve) {
     expr
 }
 
-rewrite_state <- function(original, registry, params) {
+rewrite_state <- function(registry, params) {
     state <- new.env(parent = emptyenv())
     state$registry <- registry
     state$r_loop <- FALSE
     state$formals <- params
-    state$names <- params
-    state$original <- original
-    state$standalone <- FALSE
     state
 }
 

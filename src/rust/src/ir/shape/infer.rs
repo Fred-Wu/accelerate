@@ -132,7 +132,7 @@ impl Inference {
             let [a, b] = args else { return None };
             return self.expr(a)?.combine(self.expr(b)?);
         }
-        // Rmath vectorizes its numeric arguments. Flags are scalar options.
+        // Rmath vectorizes double parameters and takes scalar C int options.
         // For equal lengths Rmath copies the first longest argument's
         // attributes. Leave mixed shapes and ambiguous empty cases to R.
         let mut result = Shape::Scalar;
@@ -141,7 +141,7 @@ impl Inference {
             if shape == Shape::Scalar {
                 continue;
             }
-            if matches!(kind, Kind::Flag)
+            if matches!(kind, Kind::Int)
                 || (i == 2 && matches!(target.adjustment, Some(Adjustment::BesselScale)))
                 || (i != 0 && shape.len() <= 1)
                 || (result != Shape::Scalar && shape != result)

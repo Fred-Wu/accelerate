@@ -20,37 +20,25 @@ guarded_loop <- function(expr, state) {
     ptr <- plan(probe, state$registry)
     if (is.null(ptr)) return(expr)
 
-    if (state$standalone) {
-        # A one-shot plan owns its cursor. Keep it out of the caller's
-        # workspace even if the body throws or transfers control.
-        key <- cursor <- new.env(parent = emptyenv())
-    } else {
-        # A reusable function needs a fresh cursor in each invocation.
-        key <- ".accelerate_cursor"
-        if (!is.null(state$original)) {
-            state$names <- c(state$names, all.names(state$original))
-            state$original <- NULL
-        }
-        while (key %in% state$names) key <- paste0(key, "_")
-        state$names <- c(state$names, key)
-        cursor <- as.name(key)
-    }
+    # Keep the loop in the original frame. Calls to the three scan
+    # helpers at this level have the same depth. Recursion uses its own
+    # slot, and a non-local exit leaves only two numbers for reuse.
+    cursors <- new.env(parent = emptyenv())
     tail <- expr
-    tail[[3L]] <- as.call(list(scan_tail, cursor))
+    tail[[3L]] <- as.call(list(scan_tail, cursors))
     out <- substitute(
-        if (INIT(PLAN, KEY, SEQ)) {
+        if (INIT(PLAN, CURSORS, SEQ)) {
             repeat {
-                if (ADVANCE(PLAN, CURSOR, INDEX)) {
+                if (ADVANCE(PLAN, CURSORS, INDEX)) {
                     TAIL
                     break
                 }
                 BODY
             }
-            CLEANUP(KEY)
         },
-        list(INIT = begin_scan, KEY = key, SEQ = seq, ADVANCE = advance_scan,
-             PLAN = ptr, CURSOR = cursor, INDEX = as.character(expr[[2L]]),
-             TAIL = tail, BODY = expr[[4L]], CLEANUP = end_scan))
+        list(INIT = begin_scan, SEQ = seq, ADVANCE = advance_scan,
+             PLAN = ptr, CURSORS = cursors, INDEX = as.character(expr[[2L]]),
+             TAIL = tail, BODY = expr[[4L]]))
     # Use base if and attach the original loop directly. The caller may
     # have masked either `if` or `{`.
     out[[1L]] <- base::`if`
@@ -58,26 +46,19 @@ guarded_loop <- function(expr, state) {
     out
 }
 
-begin_scan <- function(ptr, key, sequence) {
-    frame <- parent.frame()
-    if (!can_scan(ptr, frame)) return(FALSE)
-    if (is.environment(key)) {
-        cursor <- key
-    } else {
-        if (exists(key, frame, inherits = FALSE)) return(FALSE)
-        cursor <- new.env(parent = emptyenv())
-    }
-    cursor$sequence <- sequence
-    cursor$start <- 1L
-    if (is.character(key)) assign(key, cursor, frame)
+begin_scan <- function(ptr, cursors, sequence) {
+    if (!can_scan(ptr, parent.frame())) return(FALSE)
+    # An unmasked seq_along() always supplies the consecutive indices.
+    cursors[[as.character(sys.nframe())]] <- c(1L, length(sequence))
     TRUE
 }
 
-advance_scan <- function(ptr, cursor, index) {
+advance_scan <- function(ptr, cursors, index) {
     frame <- parent.frame()
-    if (!is.integer(cursor$sequence) || is.object(cursor$sequence)) return(TRUE)
-    n <- length(cursor$sequence)
-    start <- cursor$start
+    key <- as.character(sys.nframe())
+    cursor <- cursors[[key]]
+    start <- cursor[[1L]]
+    n <- cursor[[2L]]
     if (start >= n || n > .Machine$integer.max) return(TRUE)
     # The first test runs in R so any promises it needs are forced
     # at the original use site, including a caller-supplied threshold.
@@ -85,7 +66,7 @@ advance_scan <- function(ptr, cursor, index) {
         if (exists(index, frame, inherits = FALSE) &&
             (bindingIsActive(index, frame) || bindingIsLocked(index, frame)))
             return(TRUE)
-        cursor$start <- 2L
+        cursors[[key]] <- c(2L, n)
         assign(index, 1L, frame)
         return(FALSE)
     }
@@ -93,22 +74,20 @@ advance_scan <- function(ptr, cursor, index) {
     if (!is.integer(hit)) signal_failure(hit)
     # A failed guard returns start. Keep every unexamined iteration.
     if (hit == start) return(TRUE)
-    cursor$start <- hit
     # Short gaps cost more to dispatch than to run in R bytecode.
     # This only selects the engine for the remaining iterations.
-    if (hit == n || hit - start < 256L) return(TRUE)
-    cursor$start <- hit + 1L
+    if (hit == n || hit - start < 256L) {
+        cursors[[key]] <- c(hit, n)
+        return(TRUE)
+    }
+    cursors[[key]] <- c(hit + 1L, n)
     assign(index, hit, frame)
     FALSE
 }
 
-scan_tail <- function(cursor) {
-    if (cursor$start == 1L) cursor$sequence else cursor$start:length(cursor$sequence)
-}
-
-end_scan <- function(key) {
-    frame <- parent.frame()
-    if (is.character(key) && !environmentIsLocked(frame) && exists(key, frame, inherits = FALSE))
-        rm(list = key, envir = frame)
-    invisible(NULL)
+scan_tail <- function(cursors) {
+    cursor <- cursors[[as.character(sys.nframe())]]
+    start <- cursor[[1L]]
+    n <- cursor[[2L]]
+    if (start == 1L) seq_len(n) else start:n
 }

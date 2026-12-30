@@ -33,7 +33,6 @@ impl Op {
             "-" => Self::Sub,
             "*" => Self::Mul,
             "/" => Self::Div,
-            "abs" => Self::Abs,
             "!" => Self::Not,
             "==" => Self::Eq,
             "!=" => Self::Ne,

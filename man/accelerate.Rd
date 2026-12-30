@@ -83,10 +83,13 @@ Special functions include \code{gamma}, \code{lgamma}, \code{digamma},
 \code{beta}, \code{lbeta}, \code{choose}, \code{lchoose}, \code{besselI},
 \code{besselJ}, \code{besselK} and \code{besselY}.
 
-Compiled expressions and loops use the results returned by their scalar
-math routines, including those from Rcpp and Rmath. For inputs near zero,
-rounding and the sign of zero can differ from R's vector functions. These
-differences can affect comparisons and division by zero.
+For unqualified scalar calls such as \code{log1p(x[i])}, the compiler
+follows R bytecode. Even in strict mode, interpreted R can round a tiny
+argument differently or return zero with a different sign. At
+\code{x <- .Machine$double.eps}, for example, scalar \code{log1p(x) / x}
+can be just below one in bytecode and exactly one in the interpreter.
+Element-wise vector and matrix calls and qualified calls such as
+\code{base::log1p(x)} use R's primitive rules near zero.
 
 For distributions, use the \code{d}, \code{p}, \code{q} or \code{r}
 prefix for \code{norm}, \code{lnorm},
@@ -97,7 +100,12 @@ and \code{signrank}. The studentized range supports \code{ptukey} and
 \code{qtukey}. Use scalar arguments with positional or exact argument
 names. Normal R conventions apply for \code{ncp}, gamma \code{rate} or
 \code{scale}, negative binomial \code{prob} or \code{mu}, and tail and
-log flags.
+log flags. Prefer \code{TRUE} and \code{FALSE} for \code{lower.tail},
+\code{log} and \code{log.p}. The numeric options of Rmath distributions
+are truncated toward zero, so a value just below one can select the
+opposite tail from one. The selected numerical mode also applies to
+arithmetic in function arguments. If rounding can change a computed
+option, use \code{"strict"} to preserve the order of operations.
 
 For random generation, request one variate per call, for example
 \code{rnorm(1)} or \code{rpois(1, lambda)}. Compiled draws use R's
@@ -178,28 +186,30 @@ little room for improvement over R's own byte compiler.
 Surrounding code runs in R. Unsupported syntax, masked operators,
 classed inputs, unsafe argument evaluation, changes in storage type,
 missing values and exceptional calculations can cause the original
-numerical work to run in R. R calls with observable effects are never replayed.
+numerical work to run in R. When R retries an expression or loop,
+it recomputes the arithmetic inside it. A different rounding order can
+change both the result and any warnings near a domain boundary.
+R calls with observable effects are never replayed.
 The cache is local to the returned function and the
 current R process. Create a fresh accelerated function after serialization
 to enable native execution again.
 
 When the package loads, it sets \code{accelerate.numeric.mode} to
-\code{"relaxed"} and \code{accelerate.threads} to \code{2L} unless you
+\code{"strict"} and \code{accelerate.threads} to \code{2L} unless you
 have already set them. Use \code{getOption("accelerate.numeric.mode")}
 or \code{getOption("accelerate.threads")} to inspect the settings.
 
-Use \code{options(accelerate.numeric.mode = "strict")} when you need
-the same rounding and summation order as the original R code.
-The three modes are
+Use \code{compiler::cmpfun(f)} as the reference for unqualified scalar
+math calls. Choose an arithmetic mode with \code{options(accelerate.numeric.mode = "strict")}.
 \describe{
-  \item{\code{"relaxed"} (default)}{The compiler may split a sum into
-    partial sums and combine them. It may also round a multiplication
-    and the following addition or subtraction just once.}
+  \item{\code{"strict"} (default)}{The compiler keeps the original order
+    and rounds each operation separately.}
   \item{\code{"ordered"}}{The compiler keeps sums in their original order.
-    It may still round a multiplication and addition or subtraction once.}
-  \item{\code{"strict"}}{The compiler keeps the original order and rounds
-    each operation separately.}
+    It may round a multiplication and the following addition or subtraction once.}
+  \item{\code{"relaxed"}}{The compiler may also split a sum into partial
+    sums and combine them.}
 }
+Removing the option restores strict arithmetic.
 The compiler reads this option on each invocation and caches code separately
 for each mode. In relaxed mode, the result can depend on the thread limit.
 Rounding differences can grow when terms nearly cancel, change a comparison

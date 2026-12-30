@@ -71,9 +71,9 @@ partial_expression <- function(expr, registry) {
         return(expr)
     # A compiled expression in a continuing R frame commits its input
     # reads. Leave branch selection to R and compile the surrounding math.
-    inputs <- all.vars(expr)
-    if (length(inputs) && !any(symbols %in% c("if", "&&", "||"))) {
-        ptr <- scalar_plan(expr, lapply(inputs, as.name), registry, NULL)
+    variables <- all.vars(expr)
+    if (length(variables) && !any(symbols %in% c("if", "&&", "||"))) {
+        ptr <- scalar_plan(expr, lapply(variables, as.name), registry, NULL)
         if (!is.null(ptr)) return(as.call(list(dispatch_scalar, ptr, expr)))
     }
 
@@ -87,7 +87,7 @@ partial_expression <- function(expr, registry) {
         inputs <- lapply(region$inputs, partial_expression, registry = registry)
         operators <- region$operators
         leading <- region$leading
-        fallback <- list(expr = region$retry)
+        fallback <- list(expr = region$retry, original = expr)
         inner <- as.call(c(list(dispatch_operands, region$ptr, fallback), inputs))
     } else {
         inner <- expr
@@ -97,7 +97,70 @@ partial_expression <- function(expr, registry) {
         if (identical(inner, expr)) return(expr)
         operators <- op
     }
-    as.call(list(base::`if`, as.call(list(visible_primitives, operators, leading)), inner, expr))
+    checks <- operand_checks(expr, operators)
+    check <- as.call(list(visible_primitives, checks, leading))
+    as.call(list(base::`if`, check, inner, expr))
+}
+
+# Calls can create objects even when all inputs are unclassed. Record
+# the call sites before rewriting so each invocation checks its bindings.
+operand_checks <- function(expr, operators) {
+    inputs <- list()
+    methods <- list()
+    late_read <- FALSE
+    numeric_ops <- c("(", "[", ":", "+", "-", "*", "/", "^", "%*%", "crossprod",
+                     "tcrossprod", "==", "!=", "<", "<=", ">", ">=", "!", "&", "|",
+                     "sum", "prod", "min", "max", "mean", "rev", "solve", "t",
+                     "length", "nrow", "ncol")
+    visit <- function(x) {
+        if (!is.call(x)) {
+            if (!identical(x, quote(expr = )) && (is.object(x) || isS4(x) ||
+                !typeof(x) %in% c("integer", "double", "logical", "character")))
+                inputs[length(inputs) + 1L] <<- list(x)
+            return()
+        }
+        head <- x[[1L]]
+        # A warning from an earlier argument can run a handler before
+        # R reads the next binding, even for otherwise pure arithmetic.
+        if (length(x) > 3L || (length(x) == 3L &&
+            (is.symbol(x[[2L]]) || is.call(x[[2L]])) &&
+            (is.symbol(x[[3L]]) || is.call(x[[3L]]))))
+            late_read <<- TRUE
+        qualified <- is.call(head) && length(head) == 3L &&
+            identical(head[[1L]], quote(`::`)) && identical(head[[2L]], quote(base))
+        op <- if (qualified) head[[3L]] else head
+        name <- if (is.symbol(op)) as.character(op) else ""
+        # UseMethod can find a user method even for an implicit class.
+        generic <- name
+        if (is.call(head) && identical(head[[1L]], quote(`::`)) &&
+            length(head) == 3L && is.symbol(head[[3L]])) {
+            operators <<- c(operators, "::")
+            generic <- as.character(head[[3L]])
+        }
+        # Default methods can invoke another generic. A trimmed mean
+        # can call median(), which in turn uses sort() and mean().
+        generics <- switch(generic,
+            mean = if (length(x) > 2L) c("mean", "median", "sort") else "mean",
+            median = c("median", "sort", "mean"),
+            solve = c("solve", "as.matrix"),
+            rev = "rev", t = "t")
+        for (method in generics) {
+            classes <- c("matrix", "array", "integer", "double", "numeric", "logical", "character", "NULL")
+            methods[[method]] <<- paste(method, classes, sep = ".")
+            operators <<- c(operators, methods[[method]])
+            if (method != "median") operators <<- c(operators, paste0(method, ".default"))
+        }
+        if (name %in% numeric_ops || !is.null(.registry[[paste0("base::", name)]])) {
+            operators <<- c(operators, if (qualified) "::" else name)
+        } else {
+            inputs[[length(inputs) + 1L]] <<- x
+        }
+        # The selection check inspects both the list and its selected value.
+        if (name %in% c("$", "[[")) return()
+        for (i in seq_along(x)[-1L]) visit(x[[i]])
+    }
+    visit(expr)
+    list(operators = unique(operators), inputs = inputs, methods = methods, late_read = late_read)
 }
 
 # Return the binding that controls lookup. An explicit base:: call
@@ -190,8 +253,29 @@ operand_plan <- function(expr, operators, registry, used = all.names(expr)) {
          retry = retry, operators = operators, leading = leading)
 }
 
-visible_primitives <- function(operators, leading = NULL) {
-    base_visible(operators, parent.frame(), leading)
+visible_primitives <- function(checks, leading) {
+    if (!base_visible(checks$operators, parent.frame(), leading, checks$inputs))
+        return(FALSE)
+    if (checks$late_read) {
+        if (length(globalCallingHandlers()) || !is.null(getOption("warning.expression")))
+            return(FALSE)
+        for (i in seq_len(sys.nframe() - 1L))
+            if (identical(sys.function(i), withCallingHandlers)) return(FALSE)
+    }
+    # Registered methods need not be visible on the lexical search path.
+    # Registration can change after accelerate() prepared the expression.
+    for (generic in names(checks$methods)) {
+        ns <- if (generic == "median") asNamespace("stats") else .BaseNamespaceEnv
+        table <- get(".__S3MethodsTable__.", ns, inherits = FALSE)
+        default <- paste0(generic, ".default")
+        # S3 can also see methods on the search path when the caller's
+        # lexical lookup reached the base namespace first.
+        if (!base_visible(checks$methods[[generic]], globalenv()) ||
+            any(vapply(checks$methods[[generic]], exists, logical(1),
+                       envir = table, inherits = FALSE)) ||
+            !identical(table[[default]], ns[[default]])) return(FALSE)
+    }
+    TRUE
 }
 
 # Each saved operand runs in the caller, once, in argument order. The
@@ -200,7 +284,33 @@ dispatch_operands <- function(ptr, fallback, ...) {
     values <- list(...)
     frame <- parent.frame()
     result <- scalar_result(ptr, frame, values)
-    if (is.null(result)) return(eval(fallback$expr, envir = values, enclos = frame))
+    if (is.null(result)) {
+        # R's method dispatcher needs the original expression as well as
+        # its value. Reuse the forced arguments in the caller's frame.
+        retry <- retry_operands(fallback$expr, get("...", inherits = FALSE))
+        # A primitive reports its evaluated call on failure. Replace
+        # that call before R prints the contents of a forced argument.
+        report <- function(condition) {
+            original <- retry_source(conditionCall(condition), retry, fallback$original)
+            if (is.null(original)) return()
+            condition$call <- original
+            if (inherits(condition, "error")) stop(condition)
+            warning(condition)
+            invokeRestart("muffleWarning")
+        }
+        return(withCallingHandlers(do.call(base::`{`, list(retry), envir = frame),
+                                   simpleWarning = report, simpleError = report))
+    }
     if (inherits(result, "condition")) signal_failure(result)
     result
+}
+
+retry_source <- function(call, retry, original) {
+    if (!is.call(retry) || !is.primitive(retry[[1L]])) return(NULL)
+    if (identical(call, retry)) return(original)
+    for (i in seq_along(retry)[-1L]) {
+        source <- retry_source(call, retry[[i]], original[[i]])
+        if (!is.null(source)) return(source)
+    }
+    NULL
 }
