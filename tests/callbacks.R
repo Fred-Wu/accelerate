@@ -417,6 +417,54 @@ local({
               accelerate:::loop_stats(fast)[[1L]]["inlined"] == 2)
 })
 
+# The same plan can inline a helper supplied directly, by default or
+# through dots. Recheck the binding even after the kernel has been cached.
+local({
+    twice <- accelerate(function(z) 2 * z)
+    map <- accelerate(function(x, fn = twice) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fn(x[i])
+        y
+    })
+    forward <- function(x, ...) map(x, ..1)
+    again <- function(x, ...) forward(x, ..2)
+    x <- c(-1, 0, 3)
+    counts <- function() accelerate:::loop_stats(map)[[1L]]
+    stopifnot(identical(map(x), 2 * x),
+              identical(map(x, twice), 2 * x),
+              identical(forward(x, twice), 2 * x),
+              identical(again(x, stop("unused"), twice), 2 * x),
+              counts()["kernels"] == 1, counts()["runs"] == 4,
+              counts()["inlined"] == 4 * length(x), counts()["retries"] == 0)
+    twice <- accelerate(function(z) z + 3)
+    stopifnot(identical(map(x), x + 3), counts()["kernels"] == 2,
+              counts()["runs"] == 5)
+    twice <- function(z) z - 1
+    stopifnot(identical(map(x), x - 1), counts()["runs"] == 5,
+              identical(forward(numeric(), stop("unused")), numeric()),
+              identical(forward(numeric()), numeric()))
+})
+
+# Only calls taken by the loop force the default or forwarded promise.
+local({
+    positive <- accelerate(function(x, fn = step) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) if (x[i] > 0) y[i] <- fn(x[i])
+        step <<- function(z) z + 10
+        fn(3)
+    })
+    forward <- function(x, ...) positive(x, ..1)
+    for (x in list(c(0, -1), c(0, 1))) {
+        expected <- if (any(x > 0)) 6 else 13
+        step <- accelerate(function(z) 2 * z)
+        stopifnot(identical(positive(x), expected))
+        step <- accelerate(function(z) 2 * z)
+        stopifnot(identical(forward(x, step), expected))
+    }
+    counts <- accelerate:::loop_stats(positive)[[1L]]
+    stopifnot(counts["runs"] == 4, counts["inlined"] == 2)
+})
+
 # A default is resolved in the current frame on first use. The loop
 # index can already have replaced the name used by that default.
 local({

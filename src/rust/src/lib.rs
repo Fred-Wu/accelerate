@@ -239,7 +239,8 @@ fn native_matches(frame: Environment, parameters: List, functions: List) -> Robj
         let Some(name) = parameter.as_symbol() else {
             return ().into();
         };
-        let Some(f) = runtime::function_argument(&name, &frame) else {
+        // Select a candidate plan. eligible() checks its writes before execution.
+        let Some(f) = runtime::function_argument(&name, &frame, None) else {
             return ().into();
         };
         let Some(i) = functions

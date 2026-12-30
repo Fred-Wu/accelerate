@@ -244,6 +244,28 @@ stopifnot(identical(session_map(x, cpp_step), x * 2),
           !"iterations" %in% names(stats_of(session_map)))
 native_register(cpp_functions)
 
+# A symbolic default and a forwarded function select the same registered
+# scalar addresses as explicit arguments, including after a change of target.
+local({
+    step <- cpp_step
+    map <- accelerate(function(x, fn = step) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- fn(x[i])
+        y
+    })
+    forward <- function(x, ...) map(x, ..1)
+    forced <- function(x, ...) {
+        force(..2)
+        map(x, ..2)
+    }
+    stopifnot(identical(map(x), 2 * x),
+              identical(forward(x, cpp_step), 2 * x),
+              identical(forced(x, stop("unused"), cpp_shift), x + 1))
+    step <- cpp_shift
+    stopifnot(identical(map(x), x + 1), stats_of(map)["runs"] == 4,
+              stats_of(map)["kernels"] == 2, stats_of(map)["retries"] == 0)
+})
+
 # A prior write in the loop can change a lazy default before its first
 # call. An explicit argument still resolves in the caller's environment.
 local({

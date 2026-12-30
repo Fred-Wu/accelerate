@@ -41,7 +41,7 @@ fn constructor(expr: &Robj, env: &Environment, frame: &Environment, depth: usize
     }
     let Some(call) = expr.as_language() else {
         if let Some(name) = expr.as_symbol() {
-            return direct_value(&name, env.clone(), frame)
+            return direct_value(&name, env.clone(), Some(frame))
                 .is_some_and(|x| plain_kind(&x).is_some());
         }
         return plain_kind(expr).is_some();

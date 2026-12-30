@@ -14,7 +14,7 @@ unsafe extern "C" {
 }
 
 pub struct Site {
-    pub id: usize,
+    id: usize,
     inputs: Vec<u64>,
 }
 
@@ -26,8 +26,13 @@ impl Site {
         }
     }
 
-    pub fn prepare(&self, name: &Symbol, frame: &Environment, delayed: u64) -> Option<Rc<Program>> {
-        let fun = runtime::helper_function(name, frame)?;
+    pub fn prepare(
+        &self,
+        caller: &Program,
+        frame: &Environment,
+        delayed: u64,
+    ) -> Option<Rc<Program>> {
+        let fun = runtime::helper_function(&caller.vars[self.id], frame, caller)?;
         if fun.sexptype() != extendr_ffi::SEXPTYPE::CLOSXP {
             return None;
         }

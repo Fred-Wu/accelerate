@@ -23,6 +23,13 @@ pub struct Program {
 }
 
 impl Program {
+    pub fn writes(&self, name: &Symbol) -> bool {
+        self.vars
+            .iter()
+            .zip(&self.roles)
+            .any(|(var, role)| role & WRITE != 0 && var == name)
+    }
+
     pub fn draws(&self) -> bool {
         self.rmath.as_ref().is_some_and(|math| math.draws)
     }

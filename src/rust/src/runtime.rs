@@ -27,6 +27,12 @@ unsafe extern "C" {
     fn R_GetBindingType(sym: SEXP, env: SEXP) -> i32;
     fn R_DelayedBindingExpression(sym: SEXP, env: SEXP) -> SEXP;
     fn R_DelayedBindingEnvironment(sym: SEXP, env: SEXP) -> SEXP;
+    fn R_DotsExist(env: SEXP) -> Rboolean;
+    fn R_DotsLength(env: SEXP) -> i32;
+    fn R_GetDotType(i: i32, env: SEXP) -> i32;
+    fn R_DotsElt(i: i32, env: SEXP) -> SEXP;
+    fn R_DotDelayedExpression(i: i32, env: SEXP) -> SEXP;
+    fn R_DotDelayedEnvironment(i: i32, env: SEXP) -> SEXP;
     fn R_EnvironmentIsLocked(env: SEXP) -> Rboolean;
     fn R_BindingIsLocked(sym: SEXP, env: SEXP) -> Rboolean;
     fn R_getAttribCount(x: SEXP) -> isize;
@@ -161,6 +167,11 @@ const VALUE: i32 = 1;
 const DELAYED: i32 = 3;
 const FORCED: i32 = 4;
 
+// R_DotType_t has its own numbering in Rinternals.h.
+const DOT_VALUE: i32 = 0;
+const DOT_DELAYED: i32 = 2;
+const DOT_FORCED: i32 = 3;
+
 fn binding(sym: &Symbol, env: &Environment) -> i32 {
     unsafe { R_GetBindingType(sym.get(), env.get()) }
 }
@@ -179,29 +190,76 @@ pub fn registered(sym: &Symbol, registry: &Environment) -> Option<Robj> {
     (binding(sym, registry) == VALUE).then(|| value(sym, registry))
 }
 
-// Look through a direct function argument without running user code.
-// Other promises and active bindings keep R's evaluation order.
-pub fn function_argument(sym: &Symbol, frame: &Environment) -> Option<Robj> {
+// Locate a proper ... binding without invoking active bindings on the way.
+fn dots_env(mut env: Environment) -> Option<Environment> {
+    let dots = dots_symbol();
+    while unsafe { env.get() != ffi::R_EmptyEnv } {
+        match binding(&dots, &env) {
+            UNBOUND => env = env.parent()?,
+            VALUE if unsafe { R_DotsExist(env.get()) == Rboolean::TRUE } => return Some(env),
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Inspect a function argument without forcing it. Registered functions first
+// select a candidate by identity, then validate it with the selected program.
+pub fn function_argument(
+    sym: &Symbol,
+    frame: &Environment,
+    program: Option<&Program>,
+) -> Option<Robj> {
     match binding(sym, frame) {
         VALUE | FORCED => return Some(value(sym, frame)),
         DELAYED => {}
         _ => return None,
     }
-    let expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
-    if expr.is_function() {
-        return Some(expr);
+    let mut expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
+    let mut scope = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) };
+    // Bound chains of forwarded ..n arguments just like nested expressions.
+    for _ in 0..64 {
+        if expr.is_function() {
+            return Some(expr);
+        }
+        let name = expr.as_symbol()?;
+        let env = scope.as_environment()?;
+        let Some(index) = name.as_str().strip_prefix("..") else {
+            // A default is looked up in this invocation. A counter or other
+            // assignment can shadow its source before the first call.
+            let stop = program.is_some_and(|p| p.writes(&name)).then_some(frame);
+            return direct_value(&name, env, stop);
+        };
+        if !index.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let i = index.parse::<i32>().ok()?;
+        let dots = dots_env(env)?;
+        unsafe {
+            let env = dots.get();
+            if i < 1 || i > R_DotsLength(env) {
+                return None;
+            }
+            match R_GetDotType(i, env) {
+                DOT_VALUE | DOT_FORCED => return Some(Robj::from_sexp(R_DotsElt(i, env))),
+                DOT_DELAYED => {
+                    expr = Robj::from_sexp(R_DotDelayedExpression(i, env));
+                    scope = Robj::from_sexp(R_DotDelayedEnvironment(i, env));
+                }
+                _ => return None,
+            }
+        }
     }
-    // A symbolic default is evaluated in this invocation. A loop write
-    // can change its meaning before the first call, just as for data.
-    let name = expr.as_symbol()?;
-    let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) }
-        .as_environment()?;
-    direct_value(&name, env, frame)
+    None
 }
 
 // A provider's R symbol is cleared on DLL unload. Compare the actual
 // closure, including when an accelerated function survives a redefinition.
-fn user_binding(user: &crate::functions::UserBinding, frame: &Environment) -> bool {
+fn user_binding(
+    user: &crate::functions::UserBinding,
+    frame: &Environment,
+    program: &Program,
+) -> bool {
     if [&user.owner, &user.export].iter().any(|ptr| {
         !ptr.is_external_pointer() || unsafe { ffi::R_ExternalPtrAddr(ptr.get()) }.is_null()
     }) {
@@ -223,7 +281,7 @@ fn user_binding(user: &crate::functions::UserBinding, frame: &Environment) -> bo
             match R_GetBindingType(user.name.get(), env) {
                 UNBOUND if user.namespace.is_none() => env = ffi::get_parent_env(env),
                 DELAYED if env == frame.get() => {
-                    return function_argument(&user.name, frame)
+                    return function_argument(&user.name, frame, Some(program))
                         .is_some_and(|f| f.get() == user.function.get());
                 }
                 VALUE | FORCED => {
@@ -240,7 +298,10 @@ pub fn eligible(program: &Program, frame: &Environment) -> bool {
     unmasked(&program.ops, frame)
         && (!program.draws()
             || (rollback_safe_seed() && program.vars.iter().all(|s| s.as_str() != ".Random.seed")))
-        && program.users.iter().all(|user| user_binding(user, frame))
+        && program
+            .users
+            .iter()
+            .all(|user| user_binding(user, frame, program))
         && program
             .stats
             .iter()
@@ -371,7 +432,7 @@ fn list_element(arg: &Robj, index: &Robj, env: Environment, frame: &Environment)
     let (n, INTEGER | DOUBLE) = literal(index)? else {
         return None;
     };
-    let x = direct_value(&name, env, frame)?;
+    let x = direct_value(&name, env, Some(frame))?;
     if x.is_object() || x.is_s4() || x.is_altrep() {
         return None;
     }
@@ -422,17 +483,17 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
         };
     }
     let name = expr.as_symbol()?;
-    direct_value(&name, env, frame)
+    direct_value(&name, env, Some(frame))
 }
 
 // Match lexical lookup without crossing an active or unforced binding.
-// A default argument can refer back to the current frame.
-fn direct_value(name: &Symbol, mut scope: Environment, frame: &Environment) -> Option<Robj> {
+// Stop before a frame in which the loop could change the binding.
+fn direct_value(name: &Symbol, mut scope: Environment, stop: Option<&Environment>) -> Option<Robj> {
     // R resolves ..1 and similar references through the caller's dots.
     if name.as_str().starts_with("..") {
         return None;
     }
-    while unsafe { scope.get() != frame.get() && scope.get() != ffi::R_EmptyEnv } {
+    while unsafe { scope.get() != ffi::R_EmptyEnv && stop.is_none_or(|e| scope.get() != e.get()) } {
         match binding(name, &scope) {
             UNBOUND => scope = scope.parent()?,
             VALUE | FORCED => return Some(value(name, &scope)),
@@ -658,7 +719,7 @@ impl Invocation {
                     delayed |= 1 << i;
                 }
             }
-            Some(site.prepare(&program.vars[site.id], frame, delayed)?)
+            Some(site.prepare(program, frame, delayed)?)
         } else {
             None
         };
@@ -725,13 +786,13 @@ impl Invocation {
 
 // Resolve the current helper without forcing unused arguments or running
 // active bindings. Commit forces a direct promise only when the call ran.
-pub fn helper_function(sym: &Symbol, frame: &Environment) -> Option<Function> {
+pub fn helper_function(sym: &Symbol, frame: &Environment, program: &Program) -> Option<Function> {
     let mut env = frame.clone();
     while unsafe { env.get() != ffi::R_EmptyEnv } {
         match binding(sym, &env) {
             VALUE | FORCED => return value(sym, &env).as_function(),
             DELAYED if unsafe { env.get() == frame.get() } => {
-                return function_argument(sym, frame)?.as_function();
+                return function_argument(sym, frame, Some(program))?.as_function();
             }
             UNBOUND => env = env.parent()?,
             _ => return None,
