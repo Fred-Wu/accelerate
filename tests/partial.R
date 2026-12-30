@@ -127,7 +127,8 @@ local({
               identical(tryCatch(g(day, day), error = conditionCall),
                         tryCatch(f(day, day), error = conditionCall)),
               identical(runs(g), 1),
-              identical(g(1:4, 3), f(1:4, 3)), identical(runs(g), 2))
+              identical(g(1:4, 3), f(1:4, 3)), identical(runs(g), 2),
+              plans(g)[[1L]]["kernels"] == 1)
 })
 
 # The same indices can yield a different input to the cached arithmetic.

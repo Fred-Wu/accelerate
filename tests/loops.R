@@ -396,7 +396,10 @@ lookup <- function(sequence, value, fast) {
         s
     }
     body(f) <- do.call(substitute, list(body(f), list(SEQUENCE = sequence)))
-    if (fast) f <- accelerate(f)
+    if (fast) {
+        f <- accelerate(f)
+        stopifnot(length(accelerate:::loop_stats(f)) == 1L)
+    }
     f({
         seq_len <- seq_along <- length <- nrow <- function(x) 42L
         `:` <- function(x, y) 42L
