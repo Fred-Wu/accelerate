@@ -2,16 +2,13 @@
 requirements <- read.dcf("DESCRIPTION", fields = "SystemRequirements")[1L]
 parts <- strsplit(requirements, ",[[:space:]]*")[[1L]]
 
-tool_minimum <- function(tool) {
+check_tool <- function(tool) {
   rule <- grep(paste0("^", tool, " "), parts, value = TRUE, ignore.case = TRUE)
   pattern <- "^[^ ]+ [(]>= ([0-9]+[.][0-9]+([.][0-9]+)?)[)]$"
   if (length(rule) != 1L || !grepl(pattern, rule))
     stop("Expected a minimum version for ", tool, " in DESCRIPTION", call. = FALSE)
-  sub(pattern, "\\1", rule)
-}
+  minimum <- sub(pattern, "\\1", rule)
 
-check_tool <- function(tool) {
-  minimum <- tool_minimum(tool)
   command <- tolower(tool)
   output <- tryCatch(system2(command, "--version", stdout = TRUE),
                      error = function(e) character())

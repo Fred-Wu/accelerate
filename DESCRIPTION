@@ -30,7 +30,7 @@ Depends: R (>= 4.6.0)
 Imports: methods
 LinkingTo: Rcpp (>= 1.1.1-1.1)
 Suggests: Rcpp
-SystemRequirements: Cargo (>= 1.85), rustc (>= 1.97), C++17, 64-bit platform
+SystemRequirements: Cargo (>= 1.97), rustc (>= 1.97), C++17, 64-bit platform
 NeedsCompilation: yes
 Config/rextendr/version: 0.5.0
 Config/roxygen2/version: 8.1.1
