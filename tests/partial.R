@@ -99,45 +99,19 @@ check(function(x) {
     out * 3
 }, as.double(1:9), expected = c(1, 1))
 
-# Mixed expressions retain R's order, warnings and lazy evaluation.
-local({
-    events <- character()
-    take <- function(label, x) {
-        events <<- c(events, label)
-        x
-    }
-    f <- function(x, y) take("left", x) + take("right", y)
-    g <- accelerate(f)
-    stopifnot(identical(g(1:4, 1:2), 1:4 + 1:2),
-              identical(events, c("left", "right")))
-    events <- character()
-    warnings <- character()
-    answer <- withCallingHandlers(g(1:3, 1:2), warning = function(w) {
-        warnings <<- c(warnings, conditionMessage(w))
-        invokeRestart("muffleWarning")
-    })
-    stopifnot(identical(answer, suppressWarnings(1:3 + 1:2)), length(warnings) == 1,
-              identical(events, c("left", "right")))
-    events <- character()
-    roots <- accelerate(function(x) sqrt(take("root", x)))
-    stopifnot(identical(suppressWarnings(roots(c(4, -1))), c(2, NaN)),
-              identical(events, "root"))
-    events <- character()
-    stopifnot(inherits(try(g(stop("error"), stop("unused")), silent = TRUE), "try-error"),
-              identical(events, "left"))
-})
-local({
-    g <- accelerate(function(x) sum(x + 1))
-    sum <- function(x) substitute(x)
-    stopifnot(identical(g(stop("unused")), quote(x + 1)))
-})
+# Leave mixed expressions, captured syntax and non-local exits intact.
+for (f in list(
+    function(x, y, fun) fun(x) + fun(y),
+    function(x, fun) sqrt(fun(x)),
+    function(x) sum(x + 1),
+    function(x, fun) fun(x * 2),
+    function(x) quote(x + 1),
+    function(x) FALSE && rev(x) > 1,
+    function(x) sum(return(x * 2)) + 1,
+    function(x) sqrt(x = rev(x) * 2),
+    function(x) (sqrt(rev(x)) + 2) * 3
+)) stopifnot(identical(accelerate(f), f))
 
-# Calls that capture syntax, skipped branches and non-local exits stay in R.
-capture <- function(x) substitute(x)
-stopifnot(identical(accelerate(function(x) capture(x * 2))(stop("unused")), quote(x * 2)),
-          identical(accelerate(function(x) quote(x + 1))(stop("unused")), quote(x + 1)),
-          identical(accelerate(function(x) FALSE && rev(x) > 1)(stop("unused")), FALSE),
-          identical(accelerate(function(x) sum(return(x * 2)) + 1)(1:3), (1:3) * 2))
 copy <- unserialize(serialize(accelerate(residuals_sq), NULL))
 stopifnot(identical(copy(x, y), residuals_sq(x, y)))
 
@@ -174,24 +148,6 @@ local({
         stopifnot(identical(tryCatch(g(1:10), error = conditionCall),
                             tryCatch(f(1:10), error = conditionCall)),
                   identical(runs(g), 1))
-    }
-})
-
-# Mixed expressions retain the original call in warnings and errors.
-local({
-    observe <- function(expr) {
-        messages <- list()
-        value <- tryCatch(withCallingHandlers(expr, warning = function(w) {
-            messages[[length(messages) + 1L]] <<- w
-            invokeRestart("muffleWarning")
-        }), error = identity)
-        list(value, messages)
-    }
-    for (f in list(function(x) sqrt(x = rev(x) * 2), function(x) (sqrt(rev(x)) + 2) * 3)) {
-        g <- accelerate(f)
-        x <- c(-9876.5, 123, 457)
-        stopifnot(identical(observe(g(x)), observe(f(x))),
-                  identical(observe(g("private")), observe(f("private"))))
     }
 })
 

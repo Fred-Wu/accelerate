@@ -60,7 +60,7 @@ reenter <- function(z) each_fast(c(z, z + 1), identity)[2L]
 stopifnot(identical(each_fast(c(1, 2), reenter), c(2, 3)))
 stopifnot(identical(each_fast(values, stats::pnorm), each(values, stats::pnorm)))
 
-# Loops with forwarded dots or an unsupported qualified call stay in R.
+# Unsupported callback signatures, result types and control flow stay in R.
 map <- function(x, fun, ...) {
     y <- numeric(length(x))
     for (i in seq_along(x)) y[i] <- fun(x[i], ...)
@@ -71,22 +71,11 @@ qualified <- function(x) {
     for (i in seq_along(x)) y[i] <- stats::median(x[i], na.rm = FALSE)
     y
 }
-stopifnot(identical(accelerate(map), map),
-          identical(accelerate(qualified), qualified))
-
-# Capturing a promise can delay the actual read until after the loop.
 capture <- function(x, fun) {
     result <- vector("list", length(x))
     for (i in seq_along(x)) result[[i]] <- fun(x[i])
     result
 }
-delay <- function(z) function() z
-read_back <- function(fs) vapply(fs, function(f) f(), numeric(1))
-input <- c(3, NA, 6)
-stopifnot(identical(read_back(accelerate(capture)(input, delay)),
-                    read_back(capture(input, delay))))
-
-# Branches, local helpers, early return, and state shared across callbacks.
 scan <- function(x, step) {
     i <- 0L
     s <- 0
@@ -98,9 +87,6 @@ scan <- function(x, step) {
     }
     list(i, s)
 }
-step <- function(s, x) s * 2 + x
-stopifnot(identical(accelerate(scan)(c(-1, 2, 3, 4, 5), step), list(4L, 18)))
-
 repeat_loop <- function(x) {
     i <- 0L
     get_next <- function() x[i]
@@ -110,7 +96,27 @@ repeat_loop <- function(x) {
     }
     i
 }
-stopifnot(identical(accelerate(repeat_loop)(c(1, 2, 0)), 3L))
+skip <- function(x, fun) {
+    seen <- integer()
+    for (i in seq_along(x)) {
+        if (x[i] <= 0) next
+        seen <- c(seen, i)
+        if (fun(i)) break
+        i <- -1L
+    }
+    list(seen, i)
+}
+collect <- function(x, fun) {
+    out <- numeric()
+    for (i in seq_along(x)) if (x[i] > 0) out <- c(out, fun(i))
+    out
+}
+cutoff <- function(x, threshold, fun) {
+    for (i in seq_along(x)) if (x[i] > threshold) return(fun(i))
+    NULL
+}
+for (f in list(map, qualified, capture, scan, repeat_loop, skip, collect, cutoff))
+    stopifnot(identical(accelerate(f), f))
 
 # R can call different functions in each iteration. The numeric loop in
 # the same body should compile once and pick up new data on each entry.
@@ -210,43 +216,16 @@ stopifnot(identical(failure, "failed"), identical(events, c(500L, 1600L)))
 nested_call <- function(z) select_fast(c(1, 0), identity)[[1L]][1L] + z
 stopifnot(identical(select_fast(x, nested_call), selected(x, nested_call)))
 
-# A leading next, break, a changed index and a callback that resizes the
-# sequence must all keep the original sequence and R control flow.
-skip <- function(x, fun) {
-    seen <- integer()
-    for (i in seq_along(x)) {
-        if (x[i] <= 0) next
-        seen <- c(seen, i)
-        if (fun(i)) break
-        i <- -1L
-    }
-    list(seen, i)
-}
-skip_fast <- accelerate(skip)
-resize <- function(index) {
-    frame <- parent.frame()
-    frame$x <- c(frame$x, 1)
-    FALSE
-}
-stopifnot(identical(skip_fast(x, function(i) i == 1600L), list(c(500L, 1600L), 1600L)),
-          identical(skip_fast(x, resize), skip(x, resize)))
-
-# Ordinary function lookup applies to masked selectors and predicates.
-masked <- local({
-    seq_along <- function(x) rev(base::seq_along(x))
-    function(x, fun) {
-        out <- numeric()
-        for (i in seq_along(x)) if (x[i] > 0) out <- c(out, fun(i))
-        out
-    }
+# Only the accelerated helper can run in the cached native loop.
+local({
+    add <- function(z) z + 1
+    fast_add <- accelerate(add)
+    expected <- selected(x, add)
+    runs <- function() accelerate:::loop_stats(select_fast)[[1L]]["runs"]
+    stopifnot(identical(select_fast(x, add), expected), runs() == 0,
+              identical(select_fast(x, fast_add), expected), runs() == 1,
+              identical(select_fast(x, add), expected), runs() == 1)
 })
-stopifnot(identical(accelerate(masked)(x, identity), masked(x, identity)))
-cutoff <- accelerate(function(x, threshold, fun) {
-    for (i in seq_along(x)) if (x[i] > threshold) return(fun(i))
-    NULL
-})
-stopifnot(identical(cutoff(x, 10, identity), 1600L),
-          identical(cutoff(numeric(), stop("unused"), stop("unused")), NULL))
 
 # Inline a scalar update with state and two indexed arguments.
 # Changing a closure must not reuse a stale function or result type.
