@@ -203,6 +203,15 @@ local_fun <- accelerate(apply_fun, native = list(fun = cpp_step))
 stopifnot(identical(local_fun(x), x * 2), identical(local_fun(x, cpp_shift), x + 1),
           identical(local_fun(x, function(z) z - 7), x - 7))
 
+# Supplying a native default can replace formals even when the body stays in R.
+local({
+    old <- compiler::enableJIT(0L)
+    on.exit(compiler::enableJIT(old))
+    f <- compiler::cmpfun(function(x, fun) list(1 / sin(x), fun(x)))
+    g <- accelerate(f, native = list(fun = cpp_step))
+    stopifnot(identical(g(-0), f(-0, cpp_step), num.eq = FALSE))
+})
+
 # Standalone calls keep aliases out of the caller, including during retries.
 out <- numeric(length(x))
 accelerate(for (i in seq_along(x)) out[i] <- test_fun(x[i]),

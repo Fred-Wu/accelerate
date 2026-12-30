@@ -209,6 +209,13 @@ fn rcpp_providers() -> List {
     native_registry::rcpp()
 }
 
+// R's body() returns the source expression for both kinds of closure.
+#[extendr]
+fn has_bytecode(f: Function) -> bool {
+    f.body()
+        .is_some_and(|body| body.sexptype() == extendr_ffi::SEXPTYPE::BCODESXP)
+}
+
 // Keep the closure alive for as long as R formats its address. The pointer
 // borrows the closure and has no finalizer or callable native entry point.
 #[extendr]
@@ -455,6 +462,7 @@ fn stats(ptr: Robj) -> Robj {
 extendr_module! {
     mod accelerate_native;
     fn rcpp_providers;
+    fn has_bytecode;
     fn closure_pointer;
     fn user_target;
     fn native_matches;

@@ -10,6 +10,7 @@ accelerate <- function(f, native = NULL) {
     if (!is.function(f)) stop("Expected a function or a for loop", call. = FALSE)
     if (is.primitive(f)) return(f)
 
+    compiled <- has_bytecode(f)
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
@@ -36,6 +37,9 @@ accelerate <- function(f, native = NULL) {
         # Keep dispatch for functions that already have an application class.
         if (!is.object(f)) f <- new_accelerate(f)
     }
+    # Replacing the body or formals can discard the input's bytecode.
+    # Keep its evaluation mode for expressions and loops that run in R.
+    if (compiled && !has_bytecode(f)) f <- compiler::cmpfun(f)
     f
 }
 
