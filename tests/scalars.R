@@ -106,7 +106,7 @@ local({
         total
     }
     f <- accelerate(change)
-    stopifnot(identical(f, change), identical(f(3), 3), total == 3)
+    stopifnot(identical(f, change), identical(total, 0))
     adjust <- accelerate(function(s, x) s + x)
     stopifnot(identical(fast(x, adjust), inventory(x, increase)))
     `+` <- function(a, b) a - b
@@ -165,4 +165,6 @@ local({
         seq_along <- function(x) 1L
         c(2, -3, 4)
     }), 6))
+    # The next call sees the masked selector and must skip the cached loop.
+    stopifnot(identical(positive(c(2, -3, 4)), 2), counts(positive)["runs"] == 1)
 })

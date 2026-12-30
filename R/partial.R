@@ -42,7 +42,6 @@ simple_test <- function(expr) {
 }
 
 partial_expression <- function(expr, registry) {
-    if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     # Existing compiled loops and embedded dispatchers own their fallbacks.
     if (!is.symbol(head) && !is.call(head)) return(expr)

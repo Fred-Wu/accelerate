@@ -396,7 +396,10 @@ lookup <- function(sequence, value, fast) {
         s
     }
     body(f) <- do.call(substitute, list(body(f), list(SEQUENCE = sequence)))
-    if (fast) f <- accelerate(f)
+    if (fast) {
+        f <- accelerate(f)
+        stopifnot(length(accelerate:::loop_stats(f)) == 1L)
+    }
     f({
         seq_len <- seq_along <- length <- nrow <- function(x) 42L
         `:` <- function(x, y) 42L
@@ -407,9 +410,16 @@ for (sequence in alist(seq_along(x), seq_len(length(x)), seq_len(nrow(x)))) {
     value <- matrix(1:4, 2)
     stopifnot(identical(lookup(sequence, value, TRUE), lookup(sequence, value, FALSE)))
 }
-for (sequence in alist(seq_len(x), 1:x, x:1, x:length(x))) {
+for (sequence in alist(seq_len(x), 1:x, x:1)) {
     stopifnot(identical(lookup(sequence, 3L, TRUE), lookup(sequence, 3L, FALSE)))
 }
+
+dependent_range <- function(x) {
+    s <- 0
+    for (i in x:length(x)) s <- s + i
+    s
+}
+stopifnot(identical(accelerate(dependent_range), dependent_range))
 
 nested <- accelerate(function(x, y) {
     s <- 0

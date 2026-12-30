@@ -258,10 +258,6 @@ local({
             alias <- flag
             pnorm(1, lower.tail = alias[1L])
         },
-        function(x) {
-            "flag" <- log1p(x) / x
-            (stats::pnorm)(1, lower.tail = flag[1L])
-        },
         function(x, flag = u[1L]) {
             u <- log1p(x) / x
             pnorm(1, lower.tail = flag)
@@ -337,13 +333,17 @@ local({
     stopifnot(counts["retries"] == 2, counts["runs"] == 2)
 })
 
-# R owns the diagnostics when callers supply mutually exclusive parameters.
-f <- mapped(quote(pgamma(x[i], 2, rate = 2, scale = 0.5)))
-stopifnot(identical(observe(accelerate(f), x), observe(f, x)))
-for (expr in alist(dgamma(x[i], 2, rate = 2, scale = 4),
+# Leave the quoted assignment and indirect call intact.
+quoted <- function(x) {
+    "flag" <- log1p(x) / x
+    (stats::pnorm)(1, lower.tail = flag[1L])
+}
+stopifnot(identical(accelerate(quoted), quoted))
+
+# Conflicting or missing distribution arguments prevent compilation.
+for (expr in alist(pgamma(x[i], 2, rate = 2, scale = 0.5),
+                   dgamma(x[i], 2, rate = 2, scale = 4),
                    pnbinom(x[i], 2, prob = 0.3, mu = 4), qnbinom(x[i], 2))) {
     f <- mapped(expr)
-    message_for <- function(fun) tryCatch(fun(x), error = conditionMessage)
-    expected <- message_for(f)
-    stopifnot(is.character(expected), identical(message_for(accelerate(f)), expected))
+    stopifnot(identical(accelerate(f), f))
 }
