@@ -83,11 +83,11 @@ Special functions include \code{gamma}, \code{lgamma}, \code{digamma},
 \code{beta}, \code{lbeta}, \code{choose}, \code{lchoose}, \code{besselI},
 \code{besselJ}, \code{besselK} and \code{besselY}.
 
-For unqualified scalar calls such as \code{log1p(x[i])}, the compiler
-follows R bytecode. Even in strict mode, interpreted R can round a tiny
+Unqualified scalar calls such as \code{log1p(x[i])} use the underlying
+math library directly. Even in strict mode, interpreted R can round a tiny
 argument differently or return zero with a different sign. At
 \code{x <- .Machine$double.eps}, for example, scalar \code{log1p(x) / x}
-can be just below one in bytecode and exactly one in the interpreter.
+can be just below one in a native kernel and exactly one in the interpreter.
 Element-wise vector and matrix calls and qualified calls such as
 \code{base::log1p(x)} use R's primitive rules near zero.
 
@@ -186,8 +186,7 @@ When the package loads, it sets \code{accelerate.numeric.mode} to
 have already set them. Use \code{getOption("accelerate.numeric.mode")}
 or \code{getOption("accelerate.threads")} to inspect the settings.
 
-Use \code{compiler::cmpfun(f)} as the reference for unqualified scalar
-math calls. Choose an arithmetic mode with \code{options(accelerate.numeric.mode = "strict")}.
+Choose an arithmetic mode with \code{options(accelerate.numeric.mode = "strict")}.
 \describe{
   \item{\code{"strict"} (default)}{The compiler keeps the original order
     and rounds each operation separately.}
@@ -200,8 +199,9 @@ Removing the option restores strict arithmetic.
 The compiler reads this option on each invocation and caches code separately
 for each mode. In relaxed mode, the result can depend on the thread limit.
 Rounding differences can grow when terms nearly cancel, change a comparison
-or affect a poorly conditioned result. Check results against a reference
-at a tolerance appropriate to the data. No fixed error bound is guaranteed.
+or affect a poorly conditioned result. Compare the accelerated and original
+R functions on the same inputs using a tolerance appropriate to the data.
+No fixed error bound is guaranteed.
 
 \code{options(accelerate.threads = 2L)} sets the default upper limit
 for large independent numerical loops, including the calling thread.

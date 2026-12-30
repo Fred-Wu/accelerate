@@ -92,11 +92,8 @@ for (op in c("besselI", "besselJ", "besselK", "besselY")) {
 native(mapped(quote(besselI(x[i], 1, expon.scaled = TRUE))), x)
 native(mapped(quote(besselK(x[i], 2, TRUE))), x)
 
-# Tiny arguments keep the scalar routine's rounding, including signed zero.
-# Byte-compiling the R wrapper must not change the result or force a retry.
+# Compare scalar math on tiny arguments with the original R loop.
 local({
-    old <- compiler::enableJIT(0L)
-    on.exit(compiler::enableJIT(old))
     eps <- .Machine$double.eps
     z <- c(-0, 0, eps, -eps, sqrt(eps), -sqrt(eps), 0.0002, -1e-8)
     limits <- c(eps, sqrt(eps), sqrt(3 * eps), sqrt(1.5 * eps), sqrt(sqrt(12 * eps)))
@@ -106,12 +103,11 @@ local({
                  "sinh", "asinh", "tanh", "atanh")) {
         f <- mapped(call(op, quote(x[i])))
         g <- accelerate(f)
-        actual <- g(z)
+        actual <- g(z)[[1L]]
         expected <- f(z)[[1L]]
-        stopifnot(all(abs(actual[[1L]] - expected) <= 2 * eps * abs(expected)),
-                  identical(actual, compiler::cmpfun(g)(z), num.eq = FALSE))
+        stopifnot(all(abs(actual - expected) <= 2 * eps * abs(expected)))
         counts <- accelerate:::loop_stats(g)[[1L]]
-        stopifnot(counts["runs"] == 2, counts["retries"] == 0,
+        stopifnot(counts["runs"] == 1, counts["retries"] == 0,
                   !"iterations" %in% names(counts))
 
         # R's vector math primitives use different small-argument formulas.
@@ -236,8 +232,8 @@ observe <- function(f, x) {
 }
 
 # A one-ulp difference can cross the integer boundary of an Rmath flag.
-# Compare results and warnings with ordinary and byte-compiled R, including
-# a producer that would otherwise run in a separate vector kernel.
+# Compare results and warnings with the original R function, including
+# arguments computed in a separate vector kernel.
 local({
     old <- options("accelerate.numeric.mode")
     on.exit(options(old))
@@ -280,8 +276,7 @@ local({
     check <- function(f, x) {
         expected <- observe(f, x)
         g <- accelerate(f)
-        stopifnot(identical(observe(compiler::cmpfun(f), x), expected),
-                  identical(observe(g, x), expected))
+        stopifnot(identical(observe(g, x), expected))
         accelerate:::loop_stats(g)
     }
     ran_natively <- function(counts, n = 2L) {

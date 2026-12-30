@@ -364,44 +364,6 @@ local({
     }, c(a = 1, b = 2), expected = c(0, 1))
 })
 
-# The R interpreter and byte compiler can differ on scalar math. When
-# automatic byte compilation is disabled R retains its own evaluation mode.
-local({
-    old <- compiler::enableJIT(0L)
-    on.exit(compiler::enableJIT(old))
-    f <- function(x) {
-        out <- list()
-        for (i in seq_along(x)) out[[i]] <- 1 / sin(x[i])
-        out
-    }
-    apply <- function(x, fun) {
-        out <- numeric(length(x))
-        for (i in seq_along(x)) out[i] <- fun(1 / sin(x[i]))
-        out
-    }
-    fast <- accelerate(apply)
-    compiled <- compiler::cmpfun(apply)
-    preserved <- accelerate(compiled)
-    stopifnot(identical(accelerate(f)(-0), f(-0)),
-              identical(fast(-0, identity), apply(-0, identity)),
-              identical(compiler::cmpfun(fast)(-0, identity), compiled(-0, identity)),
-              identical(preserved(-0, identity), compiled(-0, identity)),
-              accelerate:::loop_stats(preserved)[[1L]]["runs"] == 0)
-
-    # An independent numerical statement still runs natively alongside
-    # the byte-compiled R loop.
-    mixed <- compiler::cmpfun(function(x) {
-        z <- x * 2
-        out <- list()
-        for (i in seq_along(x)) out[[i]] <- 1 / sin(x[i])
-        list(z, out)
-    })
-    fast <- accelerate(mixed)
-    x <- c(-0, 0, 0.25)
-    stopifnot(identical(fast(x), mixed(x), num.eq = FALSE),
-              accelerate:::loop_stats(fast)[[1L]]["runs"] == 1)
-})
-
 # A leading argument keeps its original value. A later read of the same
 # name must see any change made by the call that supplied an operand.
 local({

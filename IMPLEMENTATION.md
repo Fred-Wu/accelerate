@@ -352,7 +352,7 @@ The `workers` counter counts newly started worker threads. Reusing a worker for 
 
 ### Partial compilation
 
-`R/partial.R` visits local assignments, conditions, branches, returns and result expressions. It passes a complete numerical expression to the scalar parser. Each plan has its own input bindings and cache. R performs the assignments and evaluates calls containing unsupported operations in the original frame. The session's R JIT setting governs automatic byte compilation. If replacing the body or formals of a byte-compiled function discards its bytecode, `accelerate()` recompiles the rewritten closure with `compiler::cmpfun()` to preserve bytecode evaluation in R.
+`R/partial.R` visits local assignments, conditions, branches, returns and result expressions. It passes a complete numerical expression to the scalar parser. Each plan has its own input bindings and cache. R performs the assignments and evaluates calls containing unsupported operations in the original frame. The session's R JIT setting governs automatic byte compilation.
 
 In this example R evaluates the matrix product, the compiled expression subtracts and squares in one traversal, and R computes the sum.
 

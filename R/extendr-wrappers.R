@@ -7,8 +7,6 @@ NULL
 
 rcpp_providers <- function() .Call(wrap__rcpp_providers)
 
-has_bytecode <- function(f) .Call(wrap__has_bytecode, f)
-
 closure_pointer <- function(f) .Call(wrap__closure_pointer, f)
 
 user_target <- function(ptr, arity) .Call(wrap__user_target, ptr, arity)
