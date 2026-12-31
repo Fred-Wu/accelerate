@@ -13,21 +13,22 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
+    bindings$scope <- environment(f)
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
-                           bindings$registry, dispatch_scalar)
+                           bindings$registry, dispatch_scalar, bindings$scope)
         if (!is.null(ptr)) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
             # Preserve separate statements when the array chain cannot be fused.
             if (isTRUE(attr(ptr, "has_assignments")))
-                rewritten[[4L]] <- partial_body(original, bindings$registry)
+                rewritten[[4L]] <- partial_body(original, bindings)
         }
     }
-    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
+    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings)
     if (!identical(original, rewritten)) {
         attrs <- attributes(f)
         body(f) <- rewritten
@@ -191,6 +192,9 @@ dispatch_scalar <- function(ptr, original, statements) {
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
         if (is.null(value)) {
+            # Calls crossing a function boundary only materialise literal
+            # inputs. Their original lexical bindings are still valid.
+            if (isTRUE(attr(ptr, "function_calls"))) return(original)
             retry <- resolved_prefix(substitute(original), input)
             return(do.call(base::`{`, list(retry), envir = frame))
         }

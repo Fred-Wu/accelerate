@@ -46,8 +46,11 @@
 # registered symbol in the package namespace, or a name and PACKAGE.
 provider_symbol <- function(f) {
     expr <- body(f)
-    if (is.call(expr) && identical(expr[[1L]], quote(`{`)) && length(expr) == 2L)
+    ops <- list(quote(.Call))
+    if (is.call(expr) && identical(expr[[1L]], quote(`{`)) && length(expr) == 2L) {
+        ops[[2L]] <- expr[[1L]]
         expr <- expr[[2L]]
+    }
     if (!is.call(expr) || !identical(expr[[1L]], quote(.Call)))
         stop("Expected an Rcpp or extendr export", call. = FALSE)
     # Only direct exports forward each formal unchanged, in native order.
@@ -57,8 +60,12 @@ provider_symbol <- function(f) {
     if (!identical(unname(actual), expected))
         stop("Expected a direct scalar export", call. = FALSE)
     symbol <- expr[[2L]]
+    name <- value <- NULL
     if (is.symbol(symbol)) {
-        symbol <- get(as.character(symbol), environment(f))
+        if (as.character(symbol) %in% names(formals(f)))
+            stop("Expected a fixed native symbol", call. = FALSE)
+        name <- symbol
+        value <- symbol <- get(as.character(name), environment(f))
     } else if (is.character(symbol) && is.character(expr$PACKAGE)) {
         symbol <- getNativeSymbolInfo(symbol, PACKAGE = expr$PACKAGE)
     }
@@ -66,14 +73,16 @@ provider_symbol <- function(f) {
     if (typeof(symbol) != "externalptr" ||
         !inherits(symbol, c("NativeSymbol", "RegisteredNativeSymbol")))
         stop("Cannot identify the provider's native symbol", call. = FALSE)
-    symbol
+    # A wrapper can look up a different symbol while the original DLL
+    # remains loaded. Keep the binding for the runtime identity check.
+    list(address = symbol, name = name, value = value, ops = ops)
 }
 
 # One library can publish several typed scalar entry points.
 provider_records <- function(provider, envir, use_provider = TRUE) {
     if (!is.function(provider) || is.primitive(provider) || length(formals(provider)))
         stop("Expected a registration function with no arguments", call. = FALSE)
-    owner <- provider_symbol(provider)
+    owner <- provider_symbol(provider)$address
     entries <- provider()
     keys <- names(entries)
     if (!is.list(entries) || !length(entries) || is.null(keys) ||

@@ -3,6 +3,7 @@ use super::{
     runtime,
 };
 use extendr_api::prelude::*;
+mod inline;
 mod scalar;
 pub use scalar::{Scalar, parse_scalar};
 
@@ -37,6 +38,8 @@ impl Program {
 
 struct Parser<'a> {
     registry: &'a Environment,
+    scope: Option<Environment>,
+    calls: Vec<inline::Call>,
     users: Vec<functions::UserBinding>,
     vars: Vec<Symbol>,
     ops: Vec<Symbol>,
@@ -60,6 +63,8 @@ impl<'a> Parser<'a> {
     fn new(registry: &'a Environment, allow_helper: bool) -> Self {
         Self {
             nodes: 1,
+            scope: None,
+            calls: Vec::new(),
             formals: 0,
             measured: 0,
             dimension_reads: 0,
@@ -132,7 +137,11 @@ impl<'a> Parser<'a> {
         if matches!(head.as_str(), "seq" | "seq.int") {
             let seq_int = head.as_str() == "seq.int";
             self.operator(head);
-            let args = functions::match_arguments(x, &["from", "to", "by"], false)?;
+            let args = functions::match_arguments(
+                x,
+                &["from", "to", "by"],
+                functions::Matching::Primitive,
+            )?;
             self.nodes += args.iter().flatten().count();
             if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
@@ -242,7 +251,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 functions::Binding::User(binding) => {
-                    if !function.qualified && !binding.embedded {
+                    // Loop-free calls check their lexical binding before running.
+                    // Only a loop can consume a delayed function argument.
+                    if self.scope.is_none() && !function.qualified && !binding.embedded {
                         function.target.callable =
                             Some(self.var(binding.name.as_robj(), CALLABLE)?);
                     }
@@ -255,9 +266,7 @@ impl<'a> Parser<'a> {
                 .into_iter()
                 .map(|arg| match arg {
                     functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
-                    functions::Argument::Default(value) => {
-                        Some(Expr::Literal(value, super::DOUBLE))
-                    }
+                    functions::Argument::Default((value, kind)) => Some(Expr::Literal(value, kind)),
                 })
                 .collect::<Option<_>>()?;
             // Keep the usual operator and argument checks. Only the base
@@ -284,6 +293,13 @@ impl<'a> Parser<'a> {
             } else {
                 Expr::Unary(op, a)
             });
+        }
+        if self.scope.is_some()
+            && let Some(name) = x.as_language()?.values().next()?.as_symbol()
+            && !matches!(name.as_str(), "(" | "[" | "length" | "nrow" | "ncol")
+            && Op::parse(name.as_str()).is_none()
+        {
+            return self.inline_call(x, name, depth);
         }
         let op_count = self.ops.len();
         let (op, args) = self.call(x, depth)?;

@@ -85,6 +85,12 @@ pub struct Rmath {
 }
 
 impl Rmath {
+    pub fn include(slot: &mut Option<Self>, other: &Self) {
+        let math = Self::protect(slot);
+        math.wilcox |= other.wilcox;
+        math.signrank |= other.signrank;
+    }
+
     pub fn protect(slot: &mut Option<Self>) -> &mut Self {
         slot.get_or_insert_with(|| Self {
             classes: r!(["warning", "error", "interrupt"]),
@@ -259,11 +265,31 @@ fn user_binding(
     user: &crate::functions::UserBinding,
     frame: &Environment,
     program: &Program,
+    enclosing_loop: Option<(&Program, &Environment)>,
 ) -> bool {
     if [&user.owner, &user.export].iter().any(|ptr| {
         !ptr.is_external_pointer() || unsafe { ffi::R_ExternalPtrAddr(ptr.get()) }.is_null()
     }) {
         return false;
+    }
+    let Some(scope) = user
+        .function
+        .as_function()
+        .and_then(|fun| fun.environment())
+    else {
+        return false;
+    };
+    if !base_operators(&user.export_ops, &scope) {
+        return false;
+    }
+    if let Some((name, expected)) = &user.export_binding {
+        let (caller, env) = enclosing_loop.unwrap_or((program, frame));
+        let stop = caller.writes(name).then_some(env);
+        if !direct_value(name, scope, stop)
+            .is_some_and(|value| unsafe { value.get() == expected.get() })
+        {
+            return false;
+        }
     }
     if user.embedded {
         return true;
@@ -280,7 +306,7 @@ fn user_binding(
         while !env.is_null() && env != ffi::R_NilValue && env != ffi::R_EmptyEnv {
             match R_GetBindingType(user.name.get(), env) {
                 UNBOUND if user.namespace.is_none() => env = ffi::get_parent_env(env),
-                DELAYED if env == frame.get() => {
+                DELAYED if env == frame.get() && program.scalar.is_none() => {
                     return function_argument(&user.name, frame, Some(program))
                         .is_some_and(|f| f.get() == user.function.get());
                 }
@@ -294,18 +320,33 @@ fn user_binding(
     false
 }
 
-pub fn eligible(program: &Program, frame: &Environment) -> bool {
+pub fn eligible(
+    program: &Program,
+    frame: &Environment,
+    enclosing_loop: Option<(&Program, &Environment)>,
+) -> bool {
+    // An inlined call can close over the loop's own frame. A write there
+    // can replace a function anywhere in the nested lexical lookup chain.
+    let stable = |name: &Symbol| {
+        enclosing_loop.is_none_or(|(caller, scope)| {
+            !caller.writes(name) || direct_value(name, frame.clone(), Some(scope)).is_some()
+        })
+    };
     unmasked(&program.ops, frame)
+        && program.scalar.as_ref().is_none_or(|s| {
+            s.calls
+                .iter()
+                .all(|call| stable(&call.name) && call.valid(frame, enclosing_loop))
+        })
         && (!program.draws()
             || (rollback_safe_seed() && program.vars.iter().all(|s| s.as_str() != ".Random.seed")))
-        && program
-            .users
-            .iter()
-            .all(|user| user_binding(user, frame, program))
-        && program
-            .stats
-            .iter()
-            .all(|(sym, qualified)| stats_binding(sym, *qualified, frame))
+        && program.users.iter().all(|user| {
+            (user.embedded || user.namespace.is_some() || stable(&user.name))
+                && user_binding(user, frame, program, enclosing_loop)
+        })
+        && program.stats.iter().all(|(sym, qualified)| {
+            (*qualified || stable(sym)) && stats_binding(sym, *qualified, frame)
+        })
 }
 
 // A bare stats name must still resolve to the package export on every
@@ -359,13 +400,16 @@ pub fn stats_binding(sym: &Symbol, qualified: bool, frame: &Environment) -> bool
 }
 
 pub fn unmasked(ops: &[Symbol], frame: &Environment) -> bool {
+    unsafe { R_EnvironmentIsLocked(frame.get()) != Rboolean::TRUE && base_operators(ops, frame) }
+}
+
+// Native exports can live in a locked package namespace. Checking the
+// operators there only requires inspecting the chain of bindings.
+fn base_operators(ops: &[Symbol], frame: &Environment) -> bool {
     // The frame roots its entire parent chain. Inspect bindings without
     // allocating an extendr handle for every environment on the search path.
     unsafe {
         let mut env = frame.get();
-        if R_EnvironmentIsLocked(env) == Rboolean::TRUE {
-            return false;
-        }
         while env != ffi::R_BaseEnv && env != ffi::R_BaseNamespace {
             if env == ffi::R_EmptyEnv
                 || ops
@@ -488,7 +532,11 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
 
 // Match lexical lookup without crossing an active or unforced binding.
 // Stop before a frame in which the loop could change the binding.
-fn direct_value(name: &Symbol, mut scope: Environment, stop: Option<&Environment>) -> Option<Robj> {
+pub(crate) fn direct_value(
+    name: &Symbol,
+    mut scope: Environment,
+    stop: Option<&Environment>,
+) -> Option<Robj> {
     // R resolves ..1 and similar references through the caller's dots.
     if name.as_str().starts_with("..") {
         return None;

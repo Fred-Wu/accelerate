@@ -1,6 +1,6 @@
 \name{native_register}
 \alias{native_register}
-\title{Register native scalar functions for numerical loops}
+\title{Register native scalar functions for numerical expressions and loops}
 \usage{
 native_register(..., envir = parent.frame())
 }
@@ -15,7 +15,7 @@ native_register(..., envir = parent.frame())
 \description{
 Register functions for subsequent calls to \code{\link{accelerate}} in this
 session. The name on the left of each mapping is the function name used
-in the loop. For a mapping local to one standalone loop or function, pass
+in the expression or loop. For a mapping local to one loop or function, pass
 \code{native = list(test_fun = cpp_fun)} to \code{accelerate} directly.
 }
 \details{
@@ -29,7 +29,9 @@ uses the mapping name to select the export.
 Use \code{accelerate::scalar(&function_name)} in C++ or
 \code{accelerate_scalar!(function_name, f64)} in Rust. In Rust, specify
 one \code{f64} per parameter and use the C calling convention.
-All functions must accept one or more scalar doubles and return a double.
+Direct calls in expressions and loops require one or more scalar
+double arguments and a single double result. Functions with vector
+or matrix inputs or outputs need no scalar registration.
 The provider must supply the corresponding native address for each R export.
 Compile the provider and functions together in the same library.
 

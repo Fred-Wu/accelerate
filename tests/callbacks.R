@@ -314,6 +314,28 @@ local({
     stopifnot(identical(y, 2 * x), identical(i, length(x)))
 })
 
+# A loop counter can replace a function captured by a nested call. Only
+# the version that resolves the name outside the loop's frame stays valid.
+local({
+    d <- function(x) x + 100
+    outer <- function(x) d(x)
+    h <- accelerate(function(x) outer(x))
+    run <- function(x, use_local) {
+        d <- function(x) x * x
+        if (use_local) {
+            inner <- function(x) d(x)
+            h <- accelerate(function(x) inner(x))
+        }
+        y <- numeric(length(x))
+        for (d in seq_along(x)) y[d] <- h(x[d])
+        y
+    }
+    g <- accelerate(run)
+    stats <- function() accelerate:::loop_stats(g)[[1L]]
+    stopifnot(identical(g(1:4, FALSE), run(1:4, FALSE)), stats()["runs"] == 1,
+              identical(g(1:4, TRUE), run(1:4, TRUE)), stats()["runs"] == 1)
+})
+
 # Precomputing an ignored, conditional or overwritten argument could force a
 # promise before the enclosing function changes its source binding.
 local({

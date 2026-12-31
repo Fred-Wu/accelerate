@@ -126,6 +126,11 @@ impl Emitter<'_, '_> {
                 Some(value) => (*value)?,
                 None => self.expr(arg)?,
             };
+            // Native wrappers differ on converting logical values to
+            // doubles. Let the wrapper decide, including for comparisons.
+            if target.scalar_only && arg_kind == super::LOGICAL {
+                return None;
+            }
             let value = match target.adjustment {
                 Some(Adjustment::ScaleFromRate(index)) if i + offset == index => {
                     let one = self.b.ins().f64const(1.);

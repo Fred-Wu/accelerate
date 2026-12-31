@@ -9,7 +9,8 @@ use extendr_api::prelude::*;
 
 pub fn function_promise(program: &Program, frame: &Environment) -> Option<Symbol> {
     let mut first = None;
-    for &id in &program.scalar.as_ref()?.initial_inputs {
+    let scalar = program.scalar.as_ref()?;
+    for &id in &scalar.initial_inputs {
         let name = &program.vars[id];
         match binding(name, frame) {
             DELAYED if peek(name, frame).is_none() => {
@@ -19,6 +20,12 @@ pub fn function_promise(program: &Program, frame: &Environment) -> Option<Symbol
                     Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), frame.get()))
                 }
                 .as_environment()?;
+                // A warning handler could replace a function or an operator
+                // inside it after R has already resolved the original call.
+                // Only materialise simple numeric literals across a call.
+                if !scalar.calls.is_empty() || !program.users.is_empty() {
+                    return literal_vector(&expr, &env).then(|| name.clone());
+                }
                 // A constructor can warn. Commit earlier reads before a
                 // calling handler can change the bindings they refer to.
                 return constructor(&expr, &env, frame, 0).then(|| first.unwrap_or(name).clone());
@@ -31,6 +38,19 @@ pub fn function_promise(program: &Program, frame: &Environment) -> Option<Symbol
         }
     }
     None
+}
+
+fn literal_vector(expr: &Robj, env: &Environment) -> bool {
+    let Some(call) = expr.as_language() else {
+        return false;
+    };
+    let mut parts = call.iter();
+    let Some(op) = parts.next().and_then(|(_, x)| x.as_symbol()) else {
+        return false;
+    };
+    matches!(op.as_str(), "c" | ":")
+        && unmasked(&[op], env)
+        && parts.all(|(tag, x)| tag.is_empty() && super::literal(&x).is_some())
 }
 
 // Inspect only the syntax and existing data. R supplies the actual values,

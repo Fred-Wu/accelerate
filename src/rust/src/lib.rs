@@ -275,14 +275,26 @@ fn inline_plan(expr: Robj, registry: Environment) -> Robj {
 }
 
 #[extendr]
-fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
-    let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch);
+fn scalar_plan(
+    expr: Robj,
+    params: List,
+    registry: Environment,
+    dispatch: Robj,
+    scope: Environment,
+) -> Robj {
+    let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch, scope);
+    let calls = parsed.as_ref().is_some_and(|p| {
+        !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
+    });
     let assignments = parsed
         .as_ref()
         .and_then(|p| p.scalar.as_ref())
         .is_some_and(|s| s.has_assignments);
     let mut ptr = make_plan(parsed, false);
     if assignments && ptr.set_attrib("has_assignments", true).is_err() {
+        return ().into();
+    }
+    if calls && ptr.set_attrib("function_calls", true).is_err() {
         return ().into();
     }
     ptr
@@ -319,7 +331,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
         return true.into();
     };
     let program = &plan.program;
-    if program.scalar.is_some() || !runtime::eligible(program, &frame) {
+    if program.scalar.is_some() || !runtime::eligible(program, &frame, None) {
         return true.into();
     }
     if !first
@@ -361,7 +373,7 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let Some(scalar) = &program.scalar else {
         return ().into();
     };
-    if !runtime::eligible(program, &frame) {
+    if !runtime::eligible(program, &frame, None) {
         return ().into();
     }
     let mut call = match runtime::Invocation::prepare_function(program, &frame) {

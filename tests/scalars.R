@@ -168,3 +168,118 @@ local({
     # The next call sees the masked selector and must skip the cached loop.
     stopifnot(identical(positive(c(2, -3, 4)), 2), counts(positive)["runs"] == 1)
 })
+
+# A call in a numerical expression compiles into the caller's kernel.
+local({
+    d <- function(x) x * x
+    f <- function(x) d(x) + 1
+    g <- accelerate(f)
+    for (x in list(3, TRUE, 1:9, matrix(seq(-1, 1, length.out = 12), 3), numeric())) {
+        before <- counts(g)["runs"]
+        stopifnot(identical(g(x), f(x)), counts(g)["runs"] == before + 1)
+    }
+    d <- function(x) x - 1
+    stopifnot(identical(g(3), 3), counts(g)["runs"] == 5)
+    # An equivalent definition can reuse the original kernel.
+    d <- function(x) x * x
+    n <- counts(g)["kernels"]
+    stopifnot(identical(g(3), 10), counts(g)["runs"] == 6,
+              counts(g)["kernels"] == n)
+    d <- accelerate(d)
+    h <- accelerate(f)
+    stopifnot(identical(h(3), 10), counts(h)["runs"] == 1, counts(d)["runs"] == 0)
+})
+
+# Nested calls bind arguments by position or exact name. Local assignments
+# belong to the called function even when the caller uses the same names.
+local({
+    scale <- function(x, factor = 2) {
+        tmp <- x * factor
+        tmp + 1
+    }
+    transform <- function(z) sqrt(scale(z))
+    f <- function(x, tmp) transform(x) + scale(factor = tmp, x = x)
+    g <- accelerate(f)
+    x <- matrix(1:12, 4)
+    tmp <- c(2, 3)
+    default_call <- accelerate(function(x) scale(x, factor = ) + 1)
+    stopifnot(identical(default_call(5), 12), counts(default_call)["runs"] == 1)
+    digits <- function(a = 1, b = 2) a + b * 10
+    mixed <- accelerate(function(x) digits(a = , x) + digits(x, a = ))
+    stopifnot(identical(mixed(3), 46), counts(mixed)["runs"] == 1)
+    stopifnot(identical(g(x, tmp), f(x, tmp)), counts(g)["runs"] == 1,
+              identical(g(3, 2), f(3, 2)), counts(g)["runs"] == 2)
+    scale <- function(x, factor = 2) x - factor
+    stopifnot(identical(g(3, 2), f(3, 2)), counts(g)["runs"] == 2)
+})
+
+# Statement-level compilation preserves the original call on a retry.
+local({
+    square <- function(x) (x * x)
+    f <- function(x) {
+        v <- square(x) + 1
+        list(v)
+    }
+    g <- accelerate(f)
+    missing <- c(NA_real_, 2)
+    stopifnot(identical(g(3), list(10)), counts(g)["runs"] == 1,
+              identical(g(missing), list(c(NA_real_, 5))),
+              counts(g)["retries"] == 1)
+    square <- function(x) {
+        calls <<- calls + 1L
+        x + 1
+    }
+    calls <- 0L
+    stopifnot(identical(g(3), list(5)), calls == 1L, counts(g)["runs"] == 1)
+})
+
+# A warning handler can rebind the function after its call has begun.
+local({
+    square <- function(x) x * x
+    g <- accelerate(function(x) square(x) + 1)
+    stopifnot(identical(g(3), 10))
+    value <- withCallingHandlers(g(matrix(1:3, 2, 2)), warning = function(w) {
+        square <<- function(x) x
+        invokeRestart("muffleWarning")
+    })
+    stopifnot(identical(value, matrix(c(2, 5, 10, 2), 2)),
+              identical(g(3), 4), counts(g)["runs"] == 1)
+})
+
+# A local calculation can read an earlier promise before the final
+# expression reads its first operand. Keep this order through nested calls.
+local({
+    combine <- function(a, b) {
+        tmp <- a + 1
+        b + tmp
+    }
+    outer <- function(x, y) combine(x, y)
+    g <- accelerate(function(x, y) outer(x, y) + 1)
+    stopifnot(identical(g(2, 3), 7), counts(g)["runs"] == 1)
+    result <- g({ c <- function(...) 100; 2 }, c(1, 2))
+    stopifnot(identical(result, 104), counts(g)["runs"] == 1)
+})
+
+# A product used across a call, assignment or return rounds before the
+# next operation, including on machines with fused multiply-add.
+local({
+    old <- options(accelerate.numeric.mode = "ordered")
+    on.exit(options(old))
+    multiply <- function(x, y) x * y
+    offset <- function(x) x - 1
+    calculate <- function(x, y) {
+        product <- x * y
+        product - 1
+    }
+    for (f in list(function(x, y) multiply(x, y) - 1,
+                   function(x, y) offset(x * y),
+                   function(x, y) calculate(x, y))) {
+        g <- accelerate(f)
+        for (n in c(1L, 17L)) {
+            x <- rep(1 + 2^-27, n)
+            y <- rep(1 - 2^-27, n)
+            stopifnot(identical(g(x, y), numeric(n)))
+        }
+        stopifnot(counts(g)["runs"] == 2)
+    }
+})

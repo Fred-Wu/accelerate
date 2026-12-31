@@ -244,6 +244,17 @@ stopifnot(identical(session_map(x, cpp_step), x * 2),
           !"iterations" %in% names(stats_of(session_map)))
 native_register(cpp_functions)
 
+# Loop-free expressions use the registered address only for scalar arguments.
+scalar_call <- accelerate(function(x) cpp_shift(cpp_step(x)) + 1)
+local_call <- accelerate(function(x) step(x) + 1, native = list(step = step_provider))
+cell <- matrix(3, 1, 1)
+stopifnot(identical(scalar_call(3), 8), stats_of(scalar_call)["runs"] == 1,
+          identical(local_call(3), 7), stats_of(local_call)["runs"] == 1,
+          identical(local_call(cell), cpp_step(cell) + 1),
+          stats_of(local_call)["runs"] == 1,
+          identical(local_call(4), 9), stats_of(local_call)["kernels"] == 1,
+          stats_of(local_call)["runs"] == 2)
+
 # A symbolic default and a forwarded function select the same registered
 # scalar addresses as explicit arguments, including after a change of target.
 local({
@@ -400,12 +411,14 @@ stopifnot(is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))),
           identical(accelerate(mapped, native = list(test_fun = cpp_step))(x), 2 * x))
 native_register(cpp_functions)
 
-# After unloading, both functions reach R's own invalid-symbol error.
+# After unloading, the original calls reach R's invalid-symbol error.
 dlls <- setdiff(names(getLoadedDLLs()), before)
 dll <- grep("^sourceCpp_", dlls, value = TRUE)
 stopifnot(length(dll) == 1L)
 dyn.unload(getLoadedDLLs()[[dll]][["path"]])
-stopifnot(fails(f(x)), fails(g(x)), counts()["runs"] == 4,
+stopifnot(fails(scalar_call(3)), fails(local_call(3)),
+          stats_of(scalar_call)["runs"] == 1, stats_of(local_call)["runs"] == 2,
+          fails(f(x)), fails(g(x)), counts()["runs"] == 4,
           fails(override(x)), fails(dynamic(x, cpp_step)),
           stats_of(dynamic)["runs"] == 3)
 

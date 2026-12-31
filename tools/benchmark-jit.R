@@ -97,4 +97,33 @@ local({
             forwarded_ms = time(map, function() forward(x, twice))))
 })
 
+# Compare a named function call with the same arithmetic written in place.
+local({
+    square <- function(x) x * x
+    original <- function(x) square(x) + 1
+    named <- accelerate(original)
+    direct <- accelerate(function(x) x * x + 1)
+    compare <- function(x, n) {
+        expected <- original(x)
+        time <- function(f) {
+            stopifnot(identical(f(x), expected, num.eq = FALSE))
+            median(replicate(7L, {
+                start <- as.numeric(Sys.time())
+                for (i in seq_len(n)) value <- f(x)
+                elapsed <- as.numeric(Sys.time()) - start
+                stopifnot(identical(value, expected, num.eq = FALSE))
+                elapsed * 1e6 / n
+            }))
+        }
+        runs <- function(f) accelerate:::loop_stats(f)[[1L]][["runs"]]
+        before <- c(runs(named), runs(direct))
+        result <- c(r_us = time(original), named_us = time(named), direct_us = time(direct))
+        stopifnot(all(c(runs(named), runs(direct)) - before == 1 + 7 * n))
+        result
+    }
+    x <- seq_len(1048576L) / 1048576
+    print(rbind(scalar = compare(3, 2000L), vector = compare(x, 5L),
+                matrix = compare(matrix(x, 1024), 5L)))
+})
+
 options(old_mode)
