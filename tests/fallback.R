@@ -154,6 +154,42 @@ local({
               is.character(select(add, x, stop("unused"))))
 })
 
+# A calculated vector or scalar default is validated on its first use
+# and reused. Empty loops and skipped branches need no second argument.
+local({
+    normalize <- function(x, n = length(x)) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- x[i] / n
+        y
+    }
+    weighted <- function(x, weights) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] > 0) s <- s + x[i] * weights[i]
+        s
+    }
+    x <- c(-1, 0, 2, 3)
+    g <- accelerate(normalize)
+    h <- accelerate(weighted)
+    stopifnot(identical(g(x), normalize(x)), identical(h(x, x^2), weighted(x, x^2)),
+              identical(g(numeric(), stop("unused")), numeric()),
+              identical(h(c(-1, 0), stop("unused")), 0))
+    calls <- 0L
+    weights <- function(x) {
+        calls <<- calls + 1L
+        x^2
+    }
+    stopifnot(identical(h(x, weights(x)), weighted(x, x^2)), calls == 1L,
+              startsWith(tryCatch(h(x, data.frame(a = x)), error = conditionMessage),
+                         "Unsupported numerical input: data.frame"))
+    ptr <- accelerate:::plan(quote(for (i in seq_along(x)) s <- s + x[i] * z[i]))
+    path <- function(x, z) {
+        s <- 0
+        accelerate:::needs_r(ptr, environment(), TRUE)
+    }
+    stopifnot(isTRUE(attr(path(x, x^2), "delayed")),
+              isTRUE(attr(path(x, rep(1, length(x))), "delayed")))
+})
+
 # A failed subscript guard must discard *all* earlier native writes.
 grow <- function(x) {
     y <- x

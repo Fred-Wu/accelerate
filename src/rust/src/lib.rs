@@ -262,7 +262,21 @@ fn plan(
 ) -> Robj {
     let parsed = syntax::parse(&expr, &registry, false);
     let typed = parsed.as_ref().is_some_and(|p| p.typed_reuse);
+    let reads = parsed.as_ref().map(|p| {
+        p.vars
+            .iter()
+            .zip(&p.roles)
+            .filter(|(_, role)| **role & (WRITE | CALLABLE) == 0)
+            .map(|(sym, _)| sym.as_str().to_owned())
+            .collect::<Vec<_>>()
+    });
     let mut ptr = make_plan(parsed, single_use);
+    if let Some(reads) = reads
+        && !reads.is_empty()
+        && ptr.set_attrib("read_only", reads).is_err()
+    {
+        return ().into();
+    }
     if typed && ptr.set_attrib("typed_reuse", true).is_err() {
         return ().into();
     }

@@ -128,17 +128,18 @@ result_expression <- function(expr, bindings) {
             return(list(native = x, expected = if (direct) base::.Call else entry$fun))
         }
         args <- as.list(x)[-1L]
-        # Only eager numerical primitives may force several operands. A
-        # registered math wrapper with one argument has no ordering choice.
+        # A registered math wrapper may have literal options alongside
+        # its numerical input. Only primitives can force several expressions.
         if (is.null(entry)) {
             if (!is.symbol(x[[1L]])) return(NULL)
             operator <- get0(name, baseenv(), inherits = FALSE)
             if (typeof(operator) != "builtin") return(NULL)
-        } else if (!entry$primitive && length(args) != 1L) return(NULL)
+        }
         if (any(names(args) %in% c(".plan", ".original")) ||
             any(vapply(args, identical, logical(1), quote(expr = )))) return(NULL)
-        take <- if (separate) seq_along(args) else
-            which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
+        expressions <- which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
+        if (isFALSE(entry$primitive) && length(expressions) != 1L) return(NULL)
+        take <- if (separate) seq_along(args) else expressions
         children <- lapply(args[take], build, depth = depth + 1L, separate = separate)
         if (all(vapply(children, is.null, logical(1)))) return(NULL)
         # A condition raised while forcing the export can refer to the

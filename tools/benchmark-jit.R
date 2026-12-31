@@ -138,15 +138,15 @@ local({
     bad <- x
     bad[n %/% 2L] <- -1
     named <- setNames(x, as.character(seq_len(n)))
-    compare <- function(f, x, retry = FALSE) {
+    compare <- function(f, x, retry = FALSE, run = function(fn) fn(x)) {
         force(x)
         g <- accelerate(f)
-        expected <- suppressWarnings(f(x))
+        expected <- suppressWarnings(run(f))
         time <- function(fn) {
-            stopifnot(identical(suppressWarnings(fn(x)), expected))
+            stopifnot(identical(suppressWarnings(run(fn)), expected))
             median(replicate(9L, {
                 start <- as.numeric(Sys.time())
-                value <- suppressWarnings(fn(x))
+                value <- suppressWarnings(run(fn))
                 elapsed <- as.numeric(Sys.time()) - start
                 stopifnot(identical(value, expected))
                 1000 * elapsed
@@ -177,9 +177,21 @@ local({
         for (i in seq_along(x)) if (x[i] != 0) s <- s + sqrt(x[i])
         s
     }
+    normalize <- function(x, n = length(x)) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- x[i] / n
+        y
+    }
+    weighted <- function(x, z) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i] * z[i]
+        s
+    }
     print(rbind(sqrt_retry = compare(roots, bad, TRUE),
                 conditional_retry = compare(conditional, bad, TRUE),
-                named_add = compare(add, named), named_sum = compare(total, named)))
+                named_add = compare(add, named), named_sum = compare(total, named),
+                scalar_default = compare(normalize, x),
+                calculated_vector = compare(weighted, x, run = function(fn) fn(x, x^2))))
 })
 
 options(old_mode)

@@ -395,11 +395,47 @@ loop_call <- function(ptr, expr, fallback = expr, state = NULL) {
     if (!is.environment(ptr))
         args$checked <- checked_expression(fallback, all.vars(expr), state$nullable,
                                            registry = state$registry)
+    # Compile a loop with one lazy, validated value per read-only operand.
+    # Only substitute data symbols, never function names.
+    keys <- attr(ptr, "read_only")
+    if (length(keys) && identical(expr, fallback)) {
+        aliases <- paste0("..accelerate_input_", seq_along(keys))
+        names(aliases) <- keys
+        replace <- function(x) {
+            if (is.symbol(x) && as.character(x) %in% keys)
+                return(as.name(aliases[[as.character(x)]]))
+            if (is.call(x))
+                for (i in seq_along(x)[-1L]) x[i] <- list(replace(x[[i]]))
+            x
+        }
+        if (!any(aliases %in% all.names(expr))) {
+            args$delayed <- replace(expr)
+            args$aliases <- aliases
+        }
+    }
     as.call(args)
 }
 
+# R memoises each validated argument on its first read. Loop counters,
+# accumulators and array writes continue to use the original frame.
+retry_delayed <- function(expr, aliases, frame) {
+    install <- function(key) {
+        force(key)
+        delayedAssign(aliases[[key]], numerical_input(get(key, frame)), assign.env = frame)
+    }
+    installed <- character()
+    on.exit(suspendInterrupts(rm(list = installed, envir = frame)))
+    suspendInterrupts(for (key in names(aliases)) {
+        install(key)
+        installed <- c(installed, aliases[[key]])
+    })
+    operands <- lapply(names(aliases), as.name)
+    names(operands) <- aliases
+    retry_numerical(expr, operands)
+}
+
 # Embedding this closure keeps dispatch independent of names in the caller.
-dispatch_loop <- function(ptr, original, plain, checked) {
+dispatch_loop <- function(ptr, original, plain, checked, delayed, aliases) {
     frame <- parent.frame()
     if (is.environment(ptr)) {
         ptr <- argument_plan(ptr, frame)
@@ -421,6 +457,10 @@ dispatch_loop <- function(ptr, original, plain, checked) {
         }
         if (is.null(input)) {
             if (isTRUE(result)) return(original)
+            if (isTRUE(attr(result, "delayed")) && !missing(delayed) &&
+                !environmentIsLocked(frame) &&
+                !any(vapply(aliases, exists, logical(1L), envir = frame, inherits = FALSE)))
+                return(retry_delayed(delayed, aliases, frame))
             if (!missing(checked)) return(retry_numerical(checked))
         }
         if (is.character(result)) {

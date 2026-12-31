@@ -585,22 +585,43 @@ fn numerical_operand(sym: &Symbol, frame: &Environment) -> bool {
 // which may belong to skipped branches or an empty loop.
 pub fn loop_fallback(program: &Program, frame: &Environment) -> Robj {
     let inputs = program.body.live_in(0);
-    if program
-        .vars
-        .iter()
-        .zip(&program.roles)
-        .enumerate()
-        .all(|(i, (sym, &role))| {
-            if inputs & (1 << i) == 0 {
-                matches!(binding(sym, frame), UNBOUND | VALUE | FORCED | DELAYED)
-            } else {
-                role & CALLABLE == 0 && numerical_operand(sym, frame)
+    let mut delayed = false;
+    for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
+        let state = binding(sym, frame);
+        if inputs & (1 << i) == 0 {
+            if !matches!(state, UNBOUND | VALUE | FORCED | DELAYED) {
+                return checked_inputs(program);
             }
-        })
-    {
-        true.into()
+        } else if role & CALLABLE != 0 {
+            return checked_inputs(program);
+        } else if !numerical_operand(sym, frame) {
+            // R evaluates a read-only argument once, on demand. Its
+            // validation can share the same lifetime as the argument.
+            if state != DELAYED || role & WRITE != 0 {
+                return checked_inputs(program);
+            }
+            // Leave statement blocks and assignments in their original
+            // evaluation context. They can change later calls in the loop.
+            let expr =
+                unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
+            if let Some(call) = expr.as_language()
+                && let Some(head) = call.iter().next().and_then(|(_, x)| x.as_symbol())
+                && matches!(
+                    head.as_str(),
+                    "{" | "<-" | "=" | "<<-" | "if" | "for" | "while" | "repeat"
+                )
+            {
+                return checked_inputs(program);
+            }
+            delayed = true;
+        }
+    }
+    if delayed {
+        let mut result = checked_inputs(program);
+        let _ = result.set_attrib("delayed", true);
+        result
     } else {
-        checked_inputs(program)
+        true.into()
     }
 }
 

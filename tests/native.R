@@ -158,6 +158,18 @@ local({
                   copy_count() == n + 1L)
         stopifnot(identical(fast(1:3), f(1:3)), copy_count() == n + 3L)
     }
+    # Literal distribution options leave one expression to evaluate.
+    for (f in list(function(x) dnorm(copy(x), log = TRUE) + 1,
+                   function(x) stats::pnorm(copy(x) + 1, sd = 2))) {
+        fast <- accelerate(f)
+        n <- copy_count()
+        cube <- array(1:8, c(2, 2, 2))
+        message <- tryCatch(fast(cube), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: array"),
+                  copy_count() == n + 1L,
+                  identical(fast(1:3), f(1:3)), copy_count() == n + 3L,
+                  stats_of(fast)["runs"] == 1)
+    }
     null <- accelerate(function(x) copy(x) + NULL)
     stopifnot(startsWith(tryCatch(null(custom), error = conditionMessage),
                          "Unsupported numerical input: table_input"))
