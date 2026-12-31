@@ -1,5 +1,5 @@
-//! Expand numerical R calls before shape inference. Keep lexical lookup
-//! separate for each function, including when two functions use the same names.
+//! Inline explicit accelerate() plans before shape inference. Keep lexical
+//! lookup separate for each function, including when names coincide.
 use super::{Expr, Parser, Program, Stmt};
 use crate::{closure, functions, ir, runtime};
 use extendr_api::prelude::*;
@@ -69,8 +69,8 @@ impl Parser<'_> {
         }
         let fun = runtime::direct_value(&name, self.scope.clone()?, None)?.as_function()?;
         let (formals, body) = closure::definition(&fun)?;
-        let scope = fun.environment()?;
-        if !runtime::unmasked(&[], &scope) || formals.len() > 64 {
+        let program = closure::accelerated(&formals, &body)?;
+        if !runtime::unmasked(&[], &fun.environment()?) {
             return None;
         }
         let names: Vec<_> = formals.names().collect();
@@ -90,25 +90,6 @@ impl Parser<'_> {
             args.push(rounded(value));
         }
 
-        let program = if let Some(program) = closure::accelerated(&formals, &body) {
-            program
-        } else {
-            if fun.is_object() {
-                return None;
-            }
-            let params = names
-                .into_iter()
-                .map(Symbol::from_string)
-                .collect::<Vec<_>>();
-            Rc::new(super::scalar::parse_function(
-                &body,
-                &params,
-                self.registry,
-                ().into(),
-                scope,
-                depth + 1,
-            )?)
-        };
         self.nodes += program.scalar.as_ref()?.nodes;
         if self.nodes > ir::MAX_NODES {
             return None;

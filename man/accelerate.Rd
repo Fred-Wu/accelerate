@@ -139,13 +139,12 @@ and a final expression or tail \code{return()}. For example,
 The result has logical, integer or double storage according to the
 expression. Matrices retain their dimensions.
 
-When a loop-free expression calls an R function by name, the compiler
-can combine the called function's arithmetic with the surrounding
-operations. For example, given \code{d <- function(x) x * x},
-\code{accelerate(function(x) d(x) + 1)} can calculate the result in
-one pass. You can use an ordinary or previously accelerated function.
-R handles calls that depend on unsupported operations, side effects
-or changed function bindings. Use the original function to debug calls
+For a loop-free expression such as \code{d(x) + 1}, first call
+\code{accelerate()} on your function \code{d}, then on the function
+that calls it. The compiler can combine the supported operations in
+both functions into one pass. If \code{d} is an ordinary R function,
+R evaluates the whole expression. R also handles unsupported operations,
+side effects and changed bindings. Use the original function to debug calls
 or inspect the call stack. Inlined calls skip the R debugger, and
 fallback can add a frame to the stack.
 
@@ -225,6 +224,10 @@ Compare results and timings on representative inputs before relying on
 acceleration.
 }
 \examples{
+d <- accelerate(function(x) x * x)
+g <- accelerate(function(x) d(x) + 1)
+stopifnot(identical(g(3), 10))
+
 transform_values <- accelerate(function(x, a) sqrt(x * x + a))
 x <- matrix(1:6, nrow = 2)
 a <- c(1, 2)

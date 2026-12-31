@@ -101,7 +101,8 @@ local({
 local({
     square <- function(x) x * x
     original <- function(x) square(x) + 1
-    named <- accelerate(original)
+    d <- accelerate(square)
+    named <- accelerate(function(x) d(x) + 1)
     direct <- accelerate(function(x) x * x + 1)
     compare <- function(x, n) {
         expected <- original(x)
@@ -118,7 +119,8 @@ local({
         runs <- function(f) accelerate:::loop_stats(f)[[1L]][["runs"]]
         before <- c(runs(named), runs(direct))
         result <- c(r_us = time(original), named_us = time(named), direct_us = time(direct))
-        stopifnot(all(c(runs(named), runs(direct)) - before == 1 + 7 * n))
+        stopifnot(all(c(runs(named), runs(direct)) - before == 1 + 7 * n),
+                  runs(d) == 0)
         result
     }
     x <- seq_len(1048576L) / 1048576

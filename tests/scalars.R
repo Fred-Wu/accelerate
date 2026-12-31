@@ -169,42 +169,44 @@ local({
     stopifnot(identical(positive(c(2, -3, 4)), 2), counts(positive)["runs"] == 1)
 })
 
-# A call in a numerical expression compiles into the caller's kernel.
+# Only an explicitly accelerated R function can be inlined into its caller.
 local({
-    d <- function(x) x * x
+    square <- function(x) x * x
+    d <- square
     f <- function(x) d(x) + 1
+    stopifnot(identical(accelerate(f), f))
+    d <- accelerate(d)
     g <- accelerate(f)
     for (x in list(3, TRUE, 1:9, matrix(seq(-1, 1, length.out = 12), 3), numeric())) {
         before <- counts(g)["runs"]
-        stopifnot(identical(g(x), f(x)), counts(g)["runs"] == before + 1)
+        stopifnot(identical(g(x), square(x) + 1), counts(g)["runs"] == before + 1,
+                  counts(d)["runs"] == 0)
     }
-    d <- function(x) x - 1
-    stopifnot(identical(g(3), 3), counts(g)["runs"] == 5)
-    # An equivalent definition can reuse the original kernel.
-    d <- function(x) x * x
+    # Restoring the ordinary function must also stop a cached native call.
+    saved <- d
+    d <- square
+    stopifnot(identical(g(3), 10), counts(g)["runs"] == 5)
+    d <- saved
     n <- counts(g)["kernels"]
     stopifnot(identical(g(3), 10), counts(g)["runs"] == 6,
               counts(g)["kernels"] == n)
-    d <- accelerate(d)
-    h <- accelerate(f)
-    stopifnot(identical(h(3), 10), counts(h)["runs"] == 1, counts(d)["runs"] == 0)
 })
 
 # Nested calls bind arguments by position or exact name. Local assignments
 # belong to the called function even when the caller uses the same names.
 local({
-    scale <- function(x, factor = 2) {
+    scale <- accelerate(function(x, factor = 2) {
         tmp <- x * factor
         tmp + 1
-    }
-    transform <- function(z) sqrt(scale(z))
+    })
+    transform <- accelerate(function(z) sqrt(scale(z)))
     f <- function(x, tmp) transform(x) + scale(factor = tmp, x = x)
     g <- accelerate(f)
     x <- matrix(1:12, 4)
     tmp <- c(2, 3)
     default_call <- accelerate(function(x) scale(x, factor = ) + 1)
     stopifnot(identical(default_call(5), 12), counts(default_call)["runs"] == 1)
-    digits <- function(a = 1, b = 2) a + b * 10
+    digits <- accelerate(function(a = 1, b = 2) a + b * 10)
     mixed <- accelerate(function(x) digits(a = , x) + digits(x, a = ))
     stopifnot(identical(mixed(3), 46), counts(mixed)["runs"] == 1)
     stopifnot(identical(g(x, tmp), f(x, tmp)), counts(g)["runs"] == 1,
@@ -220,6 +222,8 @@ local({
         v <- square(x) + 1
         list(v)
     }
+    stopifnot(identical(accelerate(f), f))
+    square <- accelerate(square)
     g <- accelerate(f)
     missing <- c(NA_real_, 2)
     stopifnot(identical(g(3), list(10)), counts(g)["runs"] == 1,
@@ -235,7 +239,7 @@ local({
 
 # A warning handler can rebind the function after its call has begun.
 local({
-    square <- function(x) x * x
+    square <- accelerate(function(x) x * x)
     g <- accelerate(function(x) square(x) + 1)
     stopifnot(identical(g(3), 10))
     value <- withCallingHandlers(g(matrix(1:3, 2, 2)), warning = function(w) {
@@ -249,11 +253,11 @@ local({
 # A local calculation can read an earlier promise before the final
 # expression reads its first operand. Keep this order through nested calls.
 local({
-    combine <- function(a, b) {
+    combine <- accelerate(function(a, b) {
         tmp <- a + 1
         b + tmp
-    }
-    outer <- function(x, y) combine(x, y)
+    })
+    outer <- accelerate(function(x, y) combine(x, y))
     g <- accelerate(function(x, y) outer(x, y) + 1)
     stopifnot(identical(g(2, 3), 7), counts(g)["runs"] == 1)
     result <- g({ c <- function(...) 100; 2 }, c(1, 2))
@@ -265,12 +269,12 @@ local({
 local({
     old <- options(accelerate.numeric.mode = "ordered")
     on.exit(options(old))
-    multiply <- function(x, y) x * y
-    offset <- function(x) x - 1
-    calculate <- function(x, y) {
+    multiply <- accelerate(function(x, y) x * y)
+    offset <- accelerate(function(x) x - 1)
+    calculate <- accelerate(function(x, y) {
         product <- x * y
         product - 1
-    }
+    })
     for (f in list(function(x, y) multiply(x, y) - 1,
                    function(x, y) offset(x * y),
                    function(x, y) calculate(x, y))) {

@@ -21,34 +21,19 @@ pub fn parse_scalar(
     dispatch: Robj,
     scope: Environment,
 ) -> Option<Program> {
-    let params = params
-        .values()
-        .map(|x| x.as_symbol())
-        .collect::<Option<Vec<_>>>()?;
-    parse_function(body, &params, registry, dispatch, scope, 0)
-}
-
-pub(super) fn parse_function(
-    body: &Robj,
-    params: &[Symbol],
-    registry: &Environment,
-    dispatch: Robj,
-    scope: Environment,
-    depth: usize,
-) -> Option<Program> {
     let mut parser = Parser::new(registry, false);
     parser.scope = Some(scope);
     let arity = params.len();
-    if arity == 0 || arity > 64 || depth > 64 {
+    if arity == 0 || arity > 64 {
         return None;
     }
-    for (i, sym) in params.iter().enumerate() {
-        if parser.var(sym.as_robj(), SCALAR)? != i {
+    for (i, sym) in params.values().enumerate() {
+        if parser.var(&sym, SCALAR)? != i {
             return None;
         }
     }
     parser.formals = arity;
-    let body = parser.tail(body, depth)?;
+    let body = parser.tail(body, 0)?;
     // Element-wise expressions share this scalar body. Explicit subscripts,
     // mutations of measured inputs and effects require the original context.
     if parser.rmath.as_ref().is_some_and(|math| math.draws)
@@ -75,7 +60,7 @@ pub(super) fn parse_function(
     }
     // Exclude the implicit output slot from user assignments.
     let has_assignments = parser.roles.iter().any(|role| role & WRITE != 0);
-    if has_assignments && dispatch.is_null() && depth == 0 {
+    if has_assignments && dispatch.is_null() {
         return None;
     }
     parser.roles.push(WRITE);

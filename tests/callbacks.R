@@ -317,13 +317,13 @@ local({
 # A loop counter can replace a function captured by a nested call. Only
 # the version that resolves the name outside the loop's frame stays valid.
 local({
-    d <- function(x) x + 100
-    outer <- function(x) d(x)
+    d <- accelerate(function(x) x + 100)
+    outer <- accelerate(function(x) d(x))
     h <- accelerate(function(x) outer(x))
     run <- function(x, use_local) {
-        d <- function(x) x * x
+        d <- accelerate(function(x) x * x)
         if (use_local) {
-            inner <- function(x) d(x)
+            inner <- accelerate(function(x) d(x))
             h <- accelerate(function(x) inner(x))
         }
         y <- numeric(length(x))
