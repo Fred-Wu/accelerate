@@ -34,35 +34,6 @@ impl Program {
     pub fn draws(&self) -> bool {
         self.rmath.as_ref().is_some_and(|math| math.draws)
     }
-
-    // A delayed argument can be inspected for a plain R retry if its first
-    // read precedes any operation that could run a calling handler. For
-    // a possibly empty traversal these reads remain conditional on entry.
-    pub fn loop_entry(&self) -> (Option<usize>, Vec<usize>) {
-        let mut inputs = Vec::new();
-        let simple = |x: &Expr| matches!(x, Expr::Literal(..) | Expr::Size(..));
-        let (counter, body) = match &self.body {
-            Stmt::For(id, seq, body) => {
-                match seq {
-                    Sequence::Elements(src) => inputs.push(*src),
-                    Sequence::Count(n) if simple(n) => {
-                        scalar::initial_reads(n, &mut inputs);
-                    }
-                    Sequence::Range(a, b) if simple(a) && simple(b) => {
-                        scalar::initial_reads(a, &mut inputs);
-                        scalar::initial_reads(b, &mut inputs);
-                    }
-                    _ => return (None, inputs),
-                }
-                ((!inputs.contains(id)).then_some(*id), body.as_ref())
-            }
-            _ => (None, &self.body),
-        };
-        if let Some(expr) = scalar::first_expression(body) {
-            scalar::initial_reads(expr, &mut inputs);
-        }
-        (counter, inputs)
-    }
 }
 
 struct Parser<'a> {

@@ -43,6 +43,7 @@ local({
         y
     })
     reject(store(1:3, table))
+    reject(store(1:3, identity(table)))
     stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
     # Subassignment failures retain the original indices and RHS.
     diagonal <- function(x, y) {
@@ -126,7 +127,6 @@ compare(function(x) {
 # A numerical retry and a rejected layout can both use the unmodified
 # loop. Check the actual choice without relying on wall-clock thresholds.
 local({
-    i <- data.frame(a = 1)
     select <- function(expr, x, z = 1) {
         y <- numeric(length(x))
         s <- 0
@@ -139,58 +139,19 @@ local({
     add <- quote(for (i in seq_along(x)) y[i] <- x[i] + z[i])
     sum <- quote(for (i in seq_along(x)) s <- s + x[i])
     roots <- quote(for (i in seq_along(x)) y[i] <- sqrt(x[i]))
+    conditional <- quote(for (i in seq_along(x)) if (x[i] != 0) s <- s + sqrt(x[i]))
+    # Common counter and temporary names can shadow existing R functions.
+    steps <- quote(for (t in seq_along(x)) {
+        diff <- x[t] - z[t]
+        s <- s + diff
+    })
     bad <- c(1, -1)
-    plain <- function(result) identical(result, character())
-    stopifnot(plain(select(roots, bad)), plain(select(add, x, z)),
-              plain(select(sum, x)), length(select(add, x, i)) > 0L,
-              length(select(add, x, stop("unused"))) > 0L)
-
-    # The right operand can change between the warning and its first read.
-    later <- 2
-    g <- accelerate(function(x, z) {
-        y <- numeric(length(x))
-        for (i in seq_along(x)) y[i] <- sqrt(x[i]) + z[i]
-        y
-    })
-    message <- tryCatch(withCallingHandlers(g(-1, later), warning = function(w) {
-        later <<- data.frame(a = 1)
-        invokeRestart("muffleWarning")
-    }), error = conditionMessage)
-    stopifnot(startsWith(message, "Unsupported numerical input: data.frame"))
-    later <- 2
-    message <- tryCatch(withCallingHandlers(
-        accelerate(for (j in 1:2) a <- sqrt(-1) + later),
-        warning = function(w) {
-            later <<- data.frame(a = 1)
-            invokeRestart("muffleWarning")
-        }), error = conditionMessage)
-    stopifnot(startsWith(message, "Unsupported numerical input: data.frame"))
-    later <- 2
-    withCallingHandlers(accelerate(for (j in 1:2) {
-        a <- sqrt(-1)
-        if (j < 0L) a <- a + later
-    }), warning = function(w) {
-        later <<- data.frame(a = 1)
-        invokeRestart("muffleWarning")
-    })
-    stopifnot(is.nan(a))
-})
-
-# An argument that needs R evaluation can become an ordinary operand
-# after the first assignment. Subsequent writes can update y in place.
-local({
-    inherited <- 1:4
-    copy <- function(x, y) {
-        keys <- list(quote(x), quote(y), quote(inherited))
-        stopifnot(!accelerate:::store_ready(keys, environment()))
-        for (i in seq_along(y)) y[i] <- x[i] + inherited[i]
-        stopifnot(accelerate:::store_ready(keys, environment()))
-        y
-    }
-    hits <- 0L
-    g <- accelerate(copy)
-    stopifnot(identical(g({ hits <- hits + 1L; 1:4 }, numeric(4)), 2 * inherited),
-              hits == 1L)
+    table <- data.frame(a = 1)
+    stopifnot(isTRUE(select(roots, bad)), isTRUE(select(conditional, bad)),
+              isTRUE(select(add, x, z)), isTRUE(select(sum, x)),
+              isTRUE(select(steps, x, z)),
+              is.character(select(add, x, table)),
+              is.character(select(add, x, stop("unused"))))
 })
 
 # A failed subscript guard must discard *all* earlier native writes.
@@ -371,58 +332,6 @@ local({
     expected <- inherited(2)
     calls <- 0L
     stopifnot(identical(accelerate(inherited)(2), expected), calls == 1L)
-})
-
-# A replacement installed by a promise sees the original indices and RHS.
-local({
-    write <- function(x, y) {
-        for (i in 1:2) {
-            a <- x + i
-            y[i] <- a
-        }
-        y
-    }
-    g <- accelerate(write)
-    inspect <- function(x, i, value) {
-        stopifnot(identical(substitute(i), quote(i)), identical(substitute(value), quote(a)))
-        10
-    }
-    stopifnot(identical(g({ `[<-` <- inspect; 1 }, 1), 10))
-    rm(`[<-`)
-    same_write <- accelerate(function(x, y) {
-        for (i in 1:2) y[i] <- x + 1
-        y
-    })
-    inspect <- function(x, i, value)
-        x + identical(substitute(value), quote(x + 1))
-    stopifnot(identical(same_write({ `[<-` <- inspect; 1 }, c(0, 0)), c(2, 2)))
-    rm(`[<-`)
-    stopifnot(startsWith(tryCatch(same_write(identity(data.frame(a = 1)), c(0, 0)),
-                                 error = conditionMessage), "Unsupported numerical input: data.frame"))
-})
-
-# A warning can install a replacement during evaluation of the very
-# assignment it will handle. Both promises must retain their syntax.
-local({
-    write <- function(x, y) {
-        for (i in 1:2) y[i] <- sqrt(x)
-        y
-    }
-    run <- function(fn) {
-        inspect <- function(x, i, value) {
-            stopifnot(identical(substitute(i), quote(i)),
-                      identical(substitute(value), quote(sqrt(x))), is.nan(value))
-            x + 1
-        }
-        withCallingHandlers(fn(-1, c(0, 0)), warning = function(w) {
-            assign("[<-", inspect, envir = environment(write))
-            invokeRestart("muffleWarning")
-        })
-    }
-    fast <- accelerate(write)
-    expected <- run(write)
-    rm(`[<-`)
-    stopifnot(identical(expected, c(2, 2)), identical(run(fast), expected))
 })
 
 # The second update must discard the first if a dynamic index or the

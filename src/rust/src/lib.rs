@@ -373,35 +373,6 @@ fn local_null(name: Symbol, frame: Environment) -> bool {
     runtime::registered(&name, &frame).is_some_and(|x| x.is_null())
 }
 
-// A checked store can use the ordinary replacement once its operands
-// are materialized. Keep ownership of the destination in the R frame.
-#[extendr]
-fn store_ready(inputs: List, frame: Environment) -> bool {
-    inputs.values().all(|x| {
-        x.as_symbol()
-            .is_some_and(|sym| runtime::ready(&sym, &frame))
-    })
-}
-
-#[extendr]
-fn changed_operand(ptr: Robj, frame: Environment) -> Robj {
-    if let Some(plan) = get_plan(&ptr) {
-        let program = &plan.program;
-        for (sym, role) in program.vars.iter().zip(&program.roles) {
-            if runtime::invalid(sym, &frame, role & WRITE != 0) {
-                return sym.clone().into();
-            }
-        }
-    } else if let Some(inputs) = ptr.as_list() {
-        for sym in inputs.values().filter_map(|x| x.as_symbol()) {
-            if runtime::invalid(&sym, &frame, false) {
-                return sym.into();
-            }
-        }
-    }
-    ().into()
-}
-
 #[extendr]
 fn plan_visible(ptr: Robj, frame: Environment) -> bool {
     // Check the original operator bindings before R evaluates any inputs.
@@ -527,8 +498,6 @@ extendr_module! {
     fn scalar_plan;
     fn base_visible;
     fn local_null;
-    fn store_ready;
-    fn changed_operand;
     fn plan_visible;
     fn scalar_result;
     fn stats;

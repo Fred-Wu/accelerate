@@ -172,8 +172,14 @@ local({
         for (i in seq_along(x)) s <- s + x[i]
         s
     }
-    print(rbind(sqrt_retry = compare(roots, bad, TRUE), named_add = compare(add, named),
-                named_sum = compare(total, named)))
+    conditional <- function(x) {
+        s <- 0
+        for (i in seq_along(x)) if (x[i] != 0) s <- s + sqrt(x[i])
+        s
+    }
+    print(rbind(sqrt_retry = compare(roots, bad, TRUE),
+                conditional_retry = compare(conditional, bad, TRUE),
+                named_add = compare(add, named), named_sum = compare(total, named)))
 })
 
 options(old_mode)

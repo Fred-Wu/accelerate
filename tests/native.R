@@ -140,6 +140,11 @@ local({
     Ops.table_input <- function(...) stop("unexpected Ops dispatch")
     custom <- structure(table, class = c("table_input", "data.frame"))
     copy <- cpp_copy
+    literal <- accelerate(function(x) copy(x) + NA_real_)
+    argument <- accelerate(function(x, y) copy(x) + y)
+    message <- tryCatch(literal(table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported numerical input: data.frame"),
+              identical(message, tryCatch(argument(table, NA_real_), error = conditionMessage)))
     # Constants the scalar IR cannot encode must still leave a numerical
     # boundary around the export, including inside a longer expression.
     for (f in list(function(x) copy(x) + NA_real_,

@@ -94,19 +94,15 @@ pub fn parse_scalar(
 // An argument expression such as matrix(...) may have to run in R before
 // we can inspect its dimensions. Only request reads preceding the first
 // computation or branch. Later arguments may never be evaluated.
-pub(super) fn first_expression(stmt: &Stmt) -> Option<&Expr> {
+fn first_expression(stmt: &Stmt) -> Option<&Expr> {
     match stmt {
         Stmt::Block(body) => first_expression(body.first()?),
-        Stmt::While(None, body) => first_expression(body),
-        Stmt::Set(_, _, expr)
-        | Stmt::Output(expr)
-        | Stmt::If(expr, ..)
-        | Stmt::While(Some(expr), _) => Some(expr),
+        Stmt::Set(_, _, expr) | Stmt::Output(expr) | Stmt::If(expr, ..) => Some(expr),
         _ => None,
     }
 }
 
-pub(super) fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
+fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
     match expr {
         Expr::Literal(..) => return true,
         Expr::Scalar(id) => {
@@ -114,12 +110,6 @@ pub(super) fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
             return true;
         }
         Expr::Size(_, id) => inputs.push(*id),
-        // Loop retries can also have indexed operands. Plain numerical
-        // reads with simple indices precede the enclosing arithmetic.
-        Expr::Element(id, at) => {
-            inputs.push(*id);
-            return at.iter().all(|index| initial_reads(index, inputs));
-        }
         Expr::Unary(_, x) => {
             initial_reads(x, inputs);
         }
