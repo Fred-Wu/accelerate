@@ -1,5 +1,10 @@
 library(accelerate)
 
+# R's JIT can compile a wrapper on its second call and catch the elapsed
+# time error during compilation. Compile the wrapper before warming the
+# native kernel so the timer measures interruption of the running kernel.
+interrupt_target <- function(f) compiler::cmpfun(accelerate(f))
+
 # R checks time limits at the same points as user interrupts. Use bounded
 # inputs so a missing check fails the test without hanging the R process.
 limited <- function(f, n) {
@@ -9,7 +14,7 @@ limited <- function(f, n) {
 }
 
 check <- function(f, n) {
-    g <- accelerate(f)
+    g <- interrupt_target(f)
     set.seed(42)
     expected <- f(10L)
     set.seed(42)
@@ -55,7 +60,7 @@ local({
     a <- matrix(1, 1025L, 7L)
     x <- seq_len(nrow(a)) / 7
     y <- seq_len(ncol(a)) / 3
-    g <- accelerate(update)
+    g <- interrupt_target(update)
     run <- function(n) {
         force(n)
         g(a, x, y, n)
@@ -108,7 +113,7 @@ local(for (cols in c(5L, 2L)) {
     a <- matrix(1, 1L, cols)
     x <- matrix(1, 1L, if (cols == 2L) 65535L else 65538L)
     y <- matrix(1, cols, ncol(x))
-    g <- accelerate(function(a, x, y, n) {
+    g <- interrupt_target(function(a, x, y, n) {
         for (batch in seq_len(n))
             for (k in seq_len(ncol(x)))
                 for (j in seq_len(ncol(a)))
@@ -148,7 +153,7 @@ local({
     }
     a <- diag(385L) + 0.00001
     b <- matrix(1, 385L, 5L)
-    g <- accelerate(sweep)
+    g <- interrupt_target(sweep)
     run <- function(n) {
         force(n)
         g(a, b, n)
@@ -188,7 +193,7 @@ local(for (f in list(
     }
 )) {
     x <- seq_len(4097L) / 7
-    g <- accelerate(f)
+    g <- interrupt_target(f)
     run <- function(n) {
         force(n)
         g(x, n)
@@ -221,7 +226,7 @@ local({
     }
     a <- matrix(1, 4097L, 9L)
     x <- seq_len(nrow(a)) / 7
-    g <- accelerate(f)
+    g <- interrupt_target(f)
     run <- function(n) {
         force(n)
         g(a, x, n)
@@ -246,7 +251,7 @@ local({
             for (i in seq_along(x)) x[i] <- x[i] * 0.99 + 1
         x
     }
-    g <- accelerate(f)
+    g <- interrupt_target(f)
     x <- numeric(1025L)
     run <- function(n) {
         force(n)
@@ -296,7 +301,7 @@ local({
     x0 <- matrix(2, small, small)
     y0 <- matrix(3, small, small)
     for (f in list(update, scaled)) {
-        g <- accelerate(f)
+        g <- interrupt_target(f)
         run <- function(m) g(a, x, y, m)
         expected <- g(a0, x0, y0, small)
         stopifnot(identical(g(a0, x0, y0, small), expected))
@@ -323,7 +328,7 @@ local({
             }
         a
     }
-    g <- accelerate(guarded)
+    g <- interrupt_target(guarded)
     run <- function(add, large = TRUE) {
         force(add)  # An unevaluated flag would keep the ordinary loop.
         if (large) g(a, x, y, add) else g(a0, x0, y0, add)
