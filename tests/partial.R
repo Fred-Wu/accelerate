@@ -115,25 +115,27 @@ for (f in list(
 copy <- unserialize(serialize(accelerate(residuals_sq), NULL))
 stopifnot(identical(copy(x, y), residuals_sq(x, y)))
 
-# Run numeric addition, let R handle dates, then reuse the numeric plan.
+# Validate each numerical operand, including an intermediate produced in R.
 local({
     f <- function(x, offset) {
         result <- x + offset
         list(result, offset)
     }
     g <- check(f, 1:4, 3, expected = 1)
-    day <- as.Date("2020-01-01")
-    stopifnot(identical(g(day, 3), f(day, 3)),
-              identical(tryCatch(g(day, day), error = conditionCall),
-                        tryCatch(f(day, day), error = conditionCall)),
-              identical(runs(g), 1),
+    table <- data.frame(a = 1:4)
+    reject <- function(expr) {
+        message <- tryCatch({ force(expr); "" }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: "))
+    }
+    reject(g(table, 3))
+    reject(g(3, table))
+    stopifnot(identical(runs(g), 1),
               identical(g(1:4, 3), f(1:4, 3)), identical(runs(g), 2),
               plans(g)[[1L]]["kernels"] == 1)
-})
-
-# The same indices can yield a different input to the cached arithmetic.
-# Preserve units on success and the original expression on error.
-local({
+    check(function(data) {
+        x <- data$a
+        x * 2
+    }, table, expected = 1)
     for (f in list(function(i) {
         value <- mean(x[i])
         (value + 1) * 2
@@ -144,11 +146,10 @@ local({
         x <- 1:10
         g <- check(f, 1:10, expected = 1)
         x <- as.difftime(1:10, units = "mins")
-        stopifnot(identical(g(1:10), f(1:10)))
+        reject(g(1:10))
         x <- as.Date("2020-01-01") + 1:10
-        stopifnot(identical(tryCatch(g(1:10), error = conditionCall),
-                            tryCatch(f(1:10), error = conditionCall)),
-                  identical(runs(g), 1))
+        reject(g(1:10))
+        stopifnot(identical(runs(g), 1))
     }
 })
 

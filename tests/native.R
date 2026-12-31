@@ -118,11 +118,29 @@ local({
               identical(probability(x), stats::pnorm(x) + 1), stats_of(probability)["runs"] == 1,
               identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
               copy_count() == n + 4L)
-    # Time-series arithmetic uses the original operands to label columns.
-    series <- stats::ts(matrix(1:4, 2))
-    add <- function(x) cpp_copy(x) / 2 + x
-    fast <- accelerate(add, native = list(cpp_copy = cpp_copy))
-    stopifnot(identical(fast(series), add(series)), stats_of(fast)["runs"] == 0)
+    # A mapped result must be numerical before any arithmetic, even when
+    # a second operand or an additional operation surrounds the call.
+    table <- data.frame(a = 1:2)
+    for (f in list(function(x) copy(x) + 1 + 1, function(x) copy(x) / 2 + x,
+                   function(x) .Call(symbol, x) * 2)) {
+        fast <- accelerate(f)
+        n <- copy_count()
+        message <- tryCatch(fast(table), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: data.frame"),
+                  copy_count() == n + 1L, stats_of(fast)["runs"] == 0)
+    }
+    Ops.table_input <- function(...) stop("unexpected Ops dispatch")
+    custom <- structure(table, class = c("table_input", "data.frame"))
+    mixed <- accelerate(function(x, y) copy(x) + y * 2)
+    stopifnot(startsWith(tryCatch(mixed(1, custom), error = conditionMessage),
+                         "Unsupported numerical input: table_input"))
+    # A numerical retry keeps the user's call and evaluates each export once.
+    n <- copy_count()
+    stopifnot(identical(tryCatch(retry(-1), warning = conditionCall), quote(sqrt(copy(x)))),
+              identical(tryCatch(combined(-2), warning = conditionCall), quote(sqrt(copy(x) + 1))),
+              identical(tryCatch(pair(matrix(1:4, 2), matrix(1:4, 4)), error = conditionCall),
+                        quote(copy(x) - copy(y))),
+              copy_count() == n + 4L)
     # R resolves pnorm before the argument to the export changes its binding.
     probability <- accelerate(function(x) pnorm(copy(x)))
     n <- copy_count()

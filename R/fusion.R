@@ -73,6 +73,8 @@ fused_passes <- function(block, state, once) {
 # Keep each pass eligible for its usual native execution in that case.
 dispatch_fused <- function(ptr, original) {
     result <- needs_r(ptr, parent.frame(), FALSE)
+    # The separate passes check their own inputs at the point of use.
+    if (is.character(result)) return(original)
     if (!is.logical(result)) signal_failure(result)
     if (result) original
 }

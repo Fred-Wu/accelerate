@@ -161,6 +161,7 @@ signal_failure <- function(condition) {
 resolved_prefix <- function(expr, input) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
+    if (is.function(head)) return(expr)
     if (is.call(head)) {
         expr[[1L]] <- getExportedValue(as.character(head[[2L]]), as.character(head[[3L]]))
     } else {
@@ -180,6 +181,58 @@ resolved_prefix <- function(expr, input) {
     expr
 }
 
+# Only numerical operands cross this boundary. Inspect storage and dimensions
+# directly so a class cannot opt in through an S3 method.
+numerical_input <- function(x) {
+    dims <- attr(x, "dim", exact = TRUE)
+    if (is.object(x) || isS4(x) || !typeof(x) %in% c("integer", "double", "logical") ||
+        (!is.null(dims) && length(dims) != 2L)) {
+        stop("Unsupported numerical input: ", class(x)[1L],
+             ". Expected an integer, double or logical scalar, vector or matrix.",
+             call. = FALSE)
+    }
+    x
+}
+
+# An input may be a promise, an active binding or a value on a skipped
+# branch. Check it where the numerical expression actually reads it.
+checked_expression <- function(expr, inputs) {
+    visit <- function(x) {
+        if (is.symbol(x) && as.character(x) %in% inputs)
+            return(as.call(list(numerical_input, x)))
+        if (!is.call(x)) return(x)
+        op <- x[[1L]]
+        start <- 2L
+        if (is.symbol(op) && as.character(op) %in% c("for", "<-", "=")) {
+            start <- 3L
+            lhs <- x[[2L]]
+            if (is.call(lhs)) {
+                for (i in 3L:length(lhs)) lhs[[i]] <- visit(lhs[[i]])
+                x[[2L]] <- lhs
+                target <- lhs[[2L]]
+                if (as.character(target) %in% inputs) {
+                    # R evaluates the RHS before reading a subassignment target.
+                    x[[2L]] <- target
+                    x[[3L]] <- as.call(c(list(checked_store, visit(x[[3L]])),
+                                          as.list(lhs)[-1L]))
+                    return(x)
+                }
+            }
+        }
+        if (length(x) >= start)
+            for (i in start:length(x)) x[[i]] <- visit(x[[i]])
+        x
+    }
+    visit(expr)
+}
+
+checked_store <- function(value, target, ...) {
+    force(value)
+    target <- numerical_input(target)
+    target[...] <- value
+    target
+}
+
 # The original expression remains a promise in the function's own frame.
 # NULL keeps the original R fallback. Returning the plan requests its
 # statement-level alternative in the same frame as the original body.
@@ -188,19 +241,21 @@ dispatch_scalar <- function(ptr, original, statements) {
     value <- scalar_result(ptr, frame)
     # A symbol requests the next argument that R must evaluate before the
     # first operation. Recheck bindings and shapes after each such read.
+    input <- NULL
     while (is.symbol(value)) {
         input <- value
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
-        if (is.null(value)) {
-            # Calls crossing a function boundary only materialise literal
-            # inputs. Their original lexical bindings are still valid.
-            if (isTRUE(attr(ptr, "function_calls"))) return(original)
-            retry <- resolved_prefix(substitute(original), input)
-            return(do.call(base::`{`, list(retry), envir = frame))
-        }
     }
-    if (is.null(value)) return(original)
+    if (is.null(value) || is.character(value)) {
+        # Calls crossing a function boundary only materialise literal inputs.
+        resolve <- !is.null(input) && !isTRUE(attr(ptr, "function_calls"))
+        if (is.null(value) && !resolve) return(original)
+        retry <- substitute(original)
+        if (is.character(value)) retry <- checked_expression(retry, value)
+        if (resolve) retry <- resolved_prefix(retry, input)
+        return(do.call(base::`{`, list(retry), envir = frame))
+    }
     if (!missing(statements) && identical(value, ptr)) return(statements)
     if (inherits(value, "condition")) signal_failure(value)
     value
@@ -211,29 +266,41 @@ dispatch_scalar <- function(ptr, original, statements) {
 loop_call <- function(ptr, expr, fallback = expr) {
     args <- list(dispatch_loop, ptr, fallback)
     if (!identical(expr, fallback)) args[[4L]] <- expr
+    # Keep the checked loop in the same compilation context as the original.
+    # Interpreted and byte-compiled subassignments can read active bindings
+    # differently. A dynamic callback plan is only known at invocation time.
+    if (!is.environment(ptr)) args$checked <- checked_expression(expr, all.vars(expr))
     as.call(args)
 }
 
 # Embedding this closure keeps dispatch independent of names in the caller.
-dispatch_loop <- function(ptr, original, plain) {
+dispatch_loop <- function(ptr, original, plain, checked) {
     frame <- parent.frame()
     if (is.environment(ptr)) {
         ptr <- argument_plan(ptr, frame)
         if (is.null(ptr)) return(original)
     }
+    input <- NULL
     result <- needs_r(ptr, frame, TRUE)
     if (is.symbol(result)) {
         input <- result
         eval(input, envir = frame)
         result <- needs_r(ptr, frame, FALSE)
-        if (isTRUE(result)) {
-            loop <- if (missing(plain)) substitute(original) else substitute(plain)
+    }
+    if (is.character(result) || (isTRUE(result) && !is.null(input))) {
+        loop <- if (missing(plain)) substitute(original) else substitute(plain)
+        if (!is.null(input)) {
             sequence <- loop[[3L]]
             ops <- setdiff(all.names(sequence), all.vars(sequence))
-            if (base_visible(c("for", ops), frame)) return(original)
-            retry <- resolved_prefix(loop, input)
-            return(do.call(base::`{`, list(retry), envir = frame))
+            if (base_visible(c("for", ops), frame)) input <- NULL
         }
+        if (is.null(input)) {
+            if (isTRUE(result)) return(original)
+            if (!missing(checked)) return(checked)
+        }
+        if (is.character(result)) loop <- checked_expression(loop, result)
+        if (!is.null(input)) loop <- resolved_prefix(loop, input)
+        return(do.call(base::`{`, list(loop), envir = frame))
     }
     if (!is.logical(result)) signal_failure(result)
     if (result) original

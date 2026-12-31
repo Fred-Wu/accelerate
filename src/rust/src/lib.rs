@@ -340,13 +340,15 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     {
         return true.into();
     }
-    let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
-        // Plain sequence arguments use the same peek and commit path as
-        // other inputs. Only re-enter R when an expression needs evaluation.
-        if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
-            return sym.into();
+    let mut call = match runtime::Invocation::prepare(program, &frame) {
+        Ok(call) => call,
+        Err(result) => {
+            // Only re-enter R when the sequence needs evaluation.
+            if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
+                return sym.into();
+            }
+            return result;
         }
-        return true.into();
     };
     match execute(plan, &mut call) {
         Ok(true) => {
@@ -387,8 +389,10 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
         // Return the plan to request the statement alternative in its R frame.
         Some(runtime::FunctionCall::Statements) => return ptr,
         None => {
-            return runtime::function_promise(program, &frame)
-                .map_or_else(|| ().into(), Into::into);
+            if let Some(sym) = runtime::function_promise(program, &frame) {
+                return sym.into();
+            }
+            return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
         }
     };
     match execute(plan, &mut call) {

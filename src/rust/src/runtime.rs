@@ -563,6 +563,42 @@ fn plain_kind(x: &Robj) -> Option<i32> {
     Some(k)
 }
 
+// On a preparation miss, distinguish unsupported data from ordinary R
+// numerical work (e.g. names, recycling or missing values). A pending
+// promise or a conditional read must be checked at the actual use site.
+pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> {
+    for (sym, role) in program.vars.iter().zip(&program.roles) {
+        if role & (CALLABLE | INDEX) != 0 {
+            continue;
+        }
+        let input = match binding(sym, frame) {
+            VALUE | FORCED => Some(value(sym, frame)),
+            DELAYED => peek(sym, frame),
+            UNBOUND if role & WRITE != 0 => continue,
+            _ => None,
+        };
+        if input.is_none_or(|x| {
+            plain_kind(&x).is_none()
+                || unsafe {
+                    let dim = ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol);
+                    dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2
+                }
+        }) {
+            // Evaluating one promise can change another's source binding.
+            // Check every read in this expression, including earlier peeks.
+            return Some(
+                program
+                    .vars
+                    .iter()
+                    .map(Symbol::as_str)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
+    }
+    None
+}
+
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {
     let k = plain_kind(x)?;
     if x.len() != 1 || unsafe { R_getAttribCount(x.get()) } != 0 {
@@ -757,7 +793,7 @@ pub struct Invocation {
 }
 
 impl Invocation {
-    pub fn prepare(program: &Program, frame: &Environment) -> Option<Self> {
+    pub fn prepare(program: &Program, frame: &Environment) -> Result<Self, Robj> {
         // Check the closure before allocating any private output buffers.
         let inlined = if let Some(site) = &program.helper {
             let mut delayed = 0u64;
@@ -767,7 +803,11 @@ impl Invocation {
                     delayed |= 1 << i;
                 }
             }
-            Some(site.prepare(program, frame, delayed)?)
+            // An ordinary callback must receive its original argument syntax.
+            Some(
+                site.prepare(program, frame, delayed)
+                    .ok_or_else(|| Robj::from(true))?,
+            )
         } else {
             None
         };
@@ -780,7 +820,10 @@ impl Invocation {
         for (sym, &role) in program.vars.iter().zip(&program.roles) {
             let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
             let (slot, root) =
-                prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)?;
+                prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)
+                    .ok_or_else(|| {
+                        unchecked_inputs(program, frame).unwrap_or_else(|| true.into())
+                    })?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)
@@ -791,7 +834,7 @@ impl Invocation {
             slots.push(slot);
             roots.push(root);
         }
-        Some(Self {
+        Ok(Self {
             slots,
             layout: None,
             roots,

@@ -23,10 +23,35 @@ arith <- function(x) {
 }
 for (x in list(c(2L, .Machine$integer.max, 0L), c(1, NA_real_, 3),
                c(1, NaN, 3), c(Inf, -Inf), c(1L, NA_integer_),
-               c(TRUE, FALSE, NA), factor(c("a", "b")), as.Date("2020-01-01"),
+               c(TRUE, FALSE, NA),
                structure(1:4, note = "custom"), numeric())) {
     compare(arith, x)
 }
+
+local({
+    table <- data.frame(a = 1:3)
+    reject <- function(expr) {
+        message <- tryCatch({ force(expr); "" }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: "))
+    }
+    g <- accelerate(arith)
+    for (bad in list(table, factor(c("a", "b")), as.Date("2020-01-01"), list(1)))
+        reject(g(bad))
+    reject(accelerate(for (v in table) total <- v + 1))
+    store <- accelerate(function(x, y) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        y
+    })
+    reject(store(1:3, table))
+    stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
+    sum_if <- accelerate(function(x, y) {
+        total <- 0
+        for (i in seq_along(x)) if (x[i] > 0) total <- total + y[i]
+        total
+    })
+    stopifnot(identical(sum_if(-1, table), 0), identical(sum_if(numeric(), table), 0))
+    reject(sum_if(1, table))
+})
 
 compare(function(x) {
     y <- numeric(length(x))

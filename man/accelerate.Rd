@@ -67,8 +67,14 @@ step. For example, \code{seq(1, n, by = 2)} visits alternate positions.
 Empty count and element sequences skip the body and set the loop variable
 to \code{NULL}. R handles direct iteration over a vector the loop modifies
 and cases where the compiler cannot reproduce the sequence type or rounding.
-Use local scalars and preallocated, plain double, integer or logical
-vectors and matrices. Subscripts must select one in-bounds element.
+Numerical expressions and loops accept plain integer, double and logical
+scalars, vectors and matrices. You can mix these storage types in a
+calculation. Other numerical operands, including data frames, data tables,
+factors and higher-dimensional arrays, raise an error. Extract a numeric
+column or convert the data to a numeric matrix before arithmetic. This
+rule also applies to results from native functions used in arithmetic.
+Preallocate output vectors and matrices for loops.
+Subscripts must select one in-bounds element.
 Supported expressions include arithmetic, powers (\code{^}), modulo
 (\code{\%\%}), integer division (\code{\%/\%}), comparisons and
 logical operators including \code{xor}. The compiler supports two-scalar
@@ -182,7 +188,7 @@ or side effects such as \code{cat(i)}. Eligible numerical inner loops
 can still run as machine code.
 
 Surrounding code runs in R. Unsupported syntax, masked operators,
-classed inputs, unsafe argument evaluation, changes in storage type,
+unsafe argument evaluation, changes in storage type,
 missing values and exceptional calculations can cause the original
 numerical work to run in R. When R retries an expression or loop,
 it recomputes the arithmetic inside it. A different rounding order can

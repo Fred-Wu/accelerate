@@ -70,6 +70,16 @@ partial_expression <- function(expr, bindings) {
 # In f(x) + 1, let R call the native export f once. Its return value
 # becomes an input to the same arithmetic compiler used for y + 1.
 result_expression <- function(expr, bindings) {
+    compile <- function(result, original) {
+        if (is.null(result$code)) return(original)
+        params <- lapply(names(result$slots), as.name)
+        ptr <- scalar_plan(result$code, params, .registry, NULL, baseenv())
+        if (is.null(ptr)) return(original)
+        attr(ptr, "slots") <- result$slots
+        attr(ptr, "code") <- result$code
+        attr(ptr, "operands") <- result$operands
+        as.call(c(list(dispatch_result, .plan = ptr, .original = original), result$inputs))
+    }
     build <- function(x, depth = 0L) {
         if (!is.call(x) || depth >= 64L) return(NULL)
         head <- x[[1L]]
@@ -91,10 +101,7 @@ result_expression <- function(expr, bindings) {
             if (!is.symbol(head)) return(NULL)
             operator <- get0(name, baseenv(), inherits = FALSE)
             if (typeof(operator) != "builtin") return(NULL)
-        } else {
-            if (!entry$primitive && length(args) != 1L) return(NULL)
-            operator <- getExportedValue(entry$package, sub("^.*::", "", name))
-        }
+        } else if (!entry$primitive && length(args) != 1L) return(NULL)
         if (any(names(args) %in% c(".plan", ".original")) ||
             any(vapply(args, identical, logical(1), quote(expr = )))) return(NULL)
         take <- which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
@@ -106,33 +113,25 @@ result_expression <- function(expr, bindings) {
             # operators on this path are resolved before the first input.
             child <- children[[1L]]
             code[[take + 1L]] <- child$code
-            inner <- args[[take]][[1L]]
-            key <- if (is.symbol(inner)) as.character(inner) else "::"
-            x[[1L]] <- operator
-            fallback <- c(child$fallback, list(list(call = x, key = key)))
-            inputs <- child$inputs
-            slots <- child$slots
-        } else {
-            # Let R evaluate separate operands in source order. Keep their
-            # original syntax for methods that inspect their arguments.
-            inputs <- args
-            slots <- take
-            names(slots) <- paste0(".input", seq_along(take))
-            for (i in seq_along(take)) {
-                code[[take[i] + 1L]] <- as.name(names(slots)[i])
-            }
-            fallback <- list(as.call(list(operator, quote(...))))
+            child$code <- code
+            return(child)
         }
-        list(code = code, inputs = inputs, slots = slots, fallback = fallback)
+        # Separate operands resolve their own operators in source order.
+        # Check each native result before any surrounding arithmetic.
+        inputs <- args
+        slots <- take
+        names(slots) <- paste0(".input", seq_along(take))
+        operands <- args[take]
+        names(operands) <- names(slots)
+        for (i in seq_along(take)) {
+            code[[take[i] + 1L]] <- as.name(names(slots)[i])
+            arg <- args[[take[i]]]
+            inputs[[take[i]]] <- if (is.null(children[[i]]) && is.call(arg))
+                partial_expression(arg, bindings) else compile(children[[i]], arg)
+        }
+        list(code = code, inputs = inputs, slots = slots, operands = operands)
     }
-    result <- build(expr)
-    if (is.null(result$code)) return(expr)
-    params <- lapply(names(result$slots), as.name)
-    ptr <- scalar_plan(result$code, params, .registry, NULL, baseenv())
-    if (is.null(ptr)) return(expr)
-    attr(ptr, "slots") <- result$slots
-    attr(ptr, "fallback") <- result$fallback
-    as.call(c(list(dispatch_result, .plan = ptr, .original = expr), result$inputs))
+    compile(build(expr), expr)
 }
 
 dispatch_result <- function(..., .plan, .original) {
@@ -142,20 +141,21 @@ dispatch_result <- function(..., .plan, .original) {
     inputs <- list(...)[slots]
     names(inputs) <- names(slots)
     value <- scalar_result(.plan, list2env(inputs, parent = caller))
-    if (is.null(value)) {
-        # Forward the forced promises and retain the caller's method lookup.
-        fallback <- attr(.plan, "fallback")
-        retry <- as.function(c(alist(... = ), fallback[1L]), envir = caller)
-        value <- retry(...)
-        # Each outer operation has one computed operand. Keep its syntax
-        # intact for R methods and supply its value in a private frame.
-        for (step in fallback[-1L]) {
-            frame <- new.env(parent = caller)
-            cached <- function(...) value
-            frame[[step$key]] <- if (step$key == "::") function(...) cached else cached
-            value <- eval(step$call, frame)
+    if (is.null(value) || is.character(value)) {
+        for (input in inputs) numerical_input(input)
+        # These base and stats operators were resolved before forcing the
+        # operands. Retry only their arithmetic, with each result held once.
+        restore_call <- function(cnd) {
+            call <- conditionCall(cnd)
+            if (is.null(call)) return()
+            cnd$call <- do.call(substitute, list(call, attr(.plan, "operands")))
+            if (inherits(cnd, "error")) stop(cnd)
+            warning(cnd)
+            invokeRestart("muffleWarning")
         }
-        return(value)
+        return(withCallingHandlers(
+            eval(attr(.plan, "code"), inputs, asNamespace("stats")),
+            warning = restore_call, error = restore_call))
     }
     if (inherits(value, "condition")) signal_failure(value)
     value

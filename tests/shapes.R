@@ -147,8 +147,6 @@ fallback(combine, matrix(1), x)
 fallback(function(a, b, c) (a + b) * c, 1:2, 1:3, 1:6)
 fallback(function(x) x + 1, setNames(x, letters[1:6]))
 fallback(function(x) x + 1, matrix(x, 2, dimnames = list(c("a", "b"), NULL)))
-fallback(function(x) x + 1, array(x, c(1, 2, 3)))
-fallback(function(x) x + 1, as.Date("2020-01-01") + 1:3)
 fallback(function(x) x + 1L, c(1L, .Machine$integer.max))
 native(function(x) x + 1, c(1, 2, NA, NaN))
 fallback(function(x) x + 1L, c(1L, NA_integer_))
@@ -161,6 +159,41 @@ fallback(function(x) min(x, 0), m)
 fallback(function(x) nrow(x), x)
 fallback(function(x, tail) pnorm(x, lower.tail = tail), x, c(TRUE, FALSE))
 fallback(function(x, y) if (y) x else 0, m, FALSE)
+
+# Reject unsupported numerical inputs before S3 dispatch. Keep ordinary
+# arguments lazy and reuse the compiled code after a rejected call.
+local({
+    Ops.table_input <- function(...) stop("unexpected Ops dispatch")
+    table <- data.frame(a = 1:3)
+    custom <- structure(table, class = c("table_input", "data.frame"))
+    square <- accelerate(function(x) x * x)
+    f <- accelerate(function(x, y) square(x) + y)
+    for (a in list(2L, 2.5, TRUE, 1:4, matrix(1:4, 2), matrix(1:4 / 3, 2))) {
+        for (b in list(2L, 0.5, TRUE)) {
+            before <- counts(f)["runs"]
+            stopifnot(identical(f(a, b), a * a + b), counts(f)["runs"] == before + 1)
+        }
+    }
+    before <- counts(f)
+    reject <- function(expr) {
+        message <- tryCatch({ force(expr); "" }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: "))
+    }
+    for (bad in list(table, custom, list(1), "a", factor("a"), as.Date("2020-01-01"),
+                     array(1:6, c(1, 2, 3)), 1i, raw(1), NULL)) {
+        reject(f(bad, 1))
+        reject(f(2, bad))
+    }
+    reject(f(data.frame(x = 1), 2))
+    add <- accelerate(function(x, y) x + y)
+    later <- 1
+    reject(add({ later <- custom; 2 }, later))
+    stopifnot(identical(counts(f), before), identical(f(1:4, 0.5), (1:4)^2 + 0.5),
+              counts(f)["kernels"] == before["kernels"])
+    choose <- accelerate(function(use, x) if (use) x + 1 else 0)
+    stopifnot(identical(choose(FALSE, table), 0), identical(choose(FALSE, stop("unused")), 0))
+    reject(choose(TRUE, table))
+})
 
 # Failing in a later element cannot publish any partially filled result.
 root <- accelerate(function(x) sqrt(x))
