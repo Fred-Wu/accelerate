@@ -75,7 +75,12 @@ local({
         i + 1
     }
     g <- accelerate(counter)
+    rows <- accelerate(function(x) nrow(x))
+    wrapped <- function(x) { n <- rows(x); y <- n + 1; list(y) }
+    grouped <- function(x) { n <- (nrow(x)); y <- n + 1; list(y) }
     stopifnot(identical(accelerate(measure)(1:3), measure(1:3)),
+              identical(accelerate(wrapped)(1:3), wrapped(1:3)),
+              identical(accelerate(grouped)(1:3), grouped(1:3)),
               identical(g(integer(), 3L, TRUE), counter(integer(), 3L, TRUE)),
               startsWith(tryCatch(g(integer(), NULL, FALSE), error = conditionMessage),
                          "Unsupported numerical input: NULL"))

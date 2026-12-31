@@ -96,6 +96,14 @@ local({
     argument <- accelerate(function(x, copy) copy(x) + 1, native = native)
     symbol <- body(cpp_copy)[[2L]]
     direct <- accelerate(function(x) .Call(symbol, x) + 1)
+    dimension <- accelerate(function(x, y) .Call(symbol, x) + nrow(y))
+    separate <- accelerate(function(x, y) {
+        n <- nrow(y)
+        .Call(symbol, x) + n
+    })
+    stopifnot(identical(dimension(0.5, 1:3), numeric()),
+              identical(separate(0.5, 1:3), numeric()),
+              identical(dimension(0.5, matrix(1:4, 2)), 2.5))
     for (g in list(assigned, nested, argument, direct)) {
         for (value in list(3, 1:9, matrix(1:12, 4))) {
             n <- copy_count()
@@ -183,6 +191,19 @@ local({
     stopifnot(fails(pair(stop("first"), 2)), copy_count() == n)
     `+` <- function(a, b) b
     stopifnot(identical(nested(2), 1), copy_count() == n, stats_of(nested)["runs"] == 3)
+})
+
+# Diagnostics from a direct .Call retain both the user's function call
+# and the source arguments when R reports an arity error.
+local({
+    link <- stats::make.link("logit")$linkfun
+    symbol <- get(as.character(body(link)[[2L]]), environment(link))
+    domain <- accelerate(function(x) .Call(symbol, x + 1) + 2)
+    plain <- accelerate(function(x) .Call(symbol, x) + 1)
+    arity <- accelerate(function(x) .Call(providers, x + 1) + 1)
+    stopifnot(identical(tryCatch(domain(1), error = conditionCall), quote(domain(1))),
+              identical(tryCatch(plain(2), error = conditionCall), quote(plain(2))),
+              identical(tryCatch(arity(1), error = conditionCall), quote(.Call(providers, x + 1))))
 })
 
 # Standalone mappings embed the native export as the call head. Its

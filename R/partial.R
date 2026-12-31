@@ -71,6 +71,22 @@ partial_expression <- function(expr, bindings) {
     result_expression(expr, bindings)
 }
 
+call_name <- function(expr) {
+    head <- expr[[1L]]
+    if (is.symbol(head)) {
+        as.character(head)
+    } else if (is.call(head) && identical(head[[1L]], quote(`::`)) && length(head) == 3L &&
+               is.symbol(head[[2L]]) && is.symbol(head[[3L]])) {
+        paste0(as.character(head[[2L]]), "::", as.character(head[[3L]]))
+    }
+}
+
+native_call <- function(expr, registry) {
+    name <- call_name(expr)
+    if (is.null(name)) return(FALSE)
+    name %in% c(".Call", "base::.Call") || !is.null(registry[[name]]$fun)
+}
+
 # In f(x) + 1, let R call the native export f once. Its return value
 # becomes an input to the same arithmetic compiler used for y + 1.
 result_expression <- function(expr, bindings) {
@@ -86,19 +102,13 @@ result_expression <- function(expr, bindings) {
         attr(ptr, "slots") <- result$slots
         attr(ptr, "code") <- result$code
         attr(ptr, "operands") <- result$operands
+        if (length(result$nullable)) attr(ptr, "nullable") <- result$nullable
         as.call(c(list(dispatch_result, .plan = ptr, .original = original), result$inputs))
     }
     build <- function(x, depth = 0L) {
         if (!is.call(x) || depth >= 64L) return(NULL)
-        head <- x[[1L]]
-        if (is.symbol(head)) {
-            name <- as.character(head)
-        } else if (is.call(head) && identical(head[[1L]], quote(`::`)) && length(head) == 3L &&
-                   is.symbol(head[[2L]]) && is.symbol(head[[3L]])) {
-            name <- paste0(as.character(head[[2L]]), "::", as.character(head[[3L]]))
-        } else {
-            return(NULL)
-        }
+        name <- call_name(x)
+        if (is.null(name)) return(NULL)
         entry <- bindings$registry[[name]]
         direct <- name %in% c(".Call", "base::.Call")
         if (direct || !is.null(entry$fun)) {
@@ -115,7 +125,7 @@ result_expression <- function(expr, bindings) {
         # Only eager numerical primitives may force several operands. A
         # registered math wrapper with one argument has no ordering choice.
         if (is.null(entry)) {
-            if (!is.symbol(head)) return(NULL)
+            if (!is.symbol(x[[1L]])) return(NULL)
             operator <- get0(name, baseenv(), inherits = FALSE)
             if (typeof(operator) != "builtin") return(NULL)
         } else if (!entry$primitive && length(args) != 1L) return(NULL)
@@ -140,13 +150,21 @@ result_expression <- function(expr, bindings) {
         names(slots) <- paste0(".input", seq_along(take))
         operands <- args[take]
         names(operands) <- names(slots)
+        nullable <- integer()
         for (i in seq_along(take)) {
             code[[take[i] + 1L]] <- as.name(names(slots)[i])
             arg <- args[[take[i]]]
-            inputs[[take[i]]] <- if (is.null(children[[i]]) && is.call(arg))
-                partial_expression(arg, bindings) else compile(children[[i]], arg)
+            if (is.null(children[[i]]) && is.call(arg)) {
+                # An R calculation such as nrow(vector) can yield NULL.
+                nullable <- c(nullable, i)
+                inputs[[take[i]]] <- partial_expression(arg, bindings)
+            } else {
+                if (is.symbol(arg) && as.character(arg) %in% bindings$nullable)
+                    nullable <- c(nullable, i)
+                inputs[[take[i]]] <- compile(children[[i]], arg)
+            }
         }
-        list(code = code, inputs = inputs, slots = slots, operands = operands)
+        list(code = code, inputs = inputs, slots = slots, operands = operands, nullable = nullable)
     }
     compile(build(expr), expr)
 }
@@ -171,18 +189,29 @@ dispatch_call <- function(expected, original, checked) {
         if (!base_visible("::", caller)) return(original)
         fun <- eval(head, caller)
     }
-    if (identical(fun, expected)) checked else original
+    if (is.null(expected)) {
+        definition <- if (is.function(fun)) body(fun)
+        if (!is.call(definition) || !identical(definition[[1L]], dispatch_scalar)) return(original)
+    } else if (!identical(fun, expected)) return(original)
+    retry_numerical(checked, invocation = sys.call(sys.parent()))
 }
 
 dispatch_result <- function(..., .plan, .original) {
     caller <- parent.frame()
     if (!plan_visible(.plan, caller)) return(.original)
     slots <- attr(.plan, "slots")
-    inputs <- list(...)[slots]
+    inputs <- retry_numerical(list(...), invocation = sys.call(sys.parent()))[slots]
     names(inputs) <- names(slots)
     value <- scalar_result(.plan, list2env(inputs, parent = caller))
     if (is.null(value) || is.character(value)) {
-        for (input in inputs) numerical_input(input)
+        nullable <- attr(.plan, "nullable")
+        for (i in seq_along(inputs)) {
+            if (is.null(inputs[[i]]) && i %in% nullable) {
+                operand <- attr(.plan, "operands")[[i]]
+                if (is.call(operand) || local_null(operand, caller)) next
+            }
+            numerical_input(inputs[[i]])
+        }
         # These base and stats operators were resolved before forcing the
         # operands. Retry only their arithmetic, with each result held once.
         return(retry_numerical(eval(attr(.plan, "code"), inputs, asNamespace("stats")),

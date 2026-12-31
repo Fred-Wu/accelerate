@@ -262,6 +262,18 @@ local({
     stopifnot(identical(root({ sqrt <- override; 1 }, 2), 101))
     rm(sqrt)
     stopifnot(identical(root({ sqrt <- function(v) v$a; 1 }, data.frame(a = 3)), 4))
+
+    branch <- accelerate(function(x, use, y) {
+        a <- x + 1
+        if (use && h(y) > 0) a else a + 1
+    })
+    loop <- accelerate(function(x, y) {
+        for (i in 1:2) a <- x + h(y)
+        a
+    })
+    stopifnot(identical(branch(1:2, { h <- override; TRUE }, 2), 1:2 + 1))
+    h <- saved
+    stopifnot(identical(loop({ h <- override; 1 }, 2), 101))
 })
 
 # A warning handler can rebind the function after its call has begun.
