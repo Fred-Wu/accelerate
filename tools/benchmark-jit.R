@@ -187,10 +187,23 @@ local({
         for (i in seq_along(x)) s <- s + x[i] * z[i]
         s
     }
+    fill <- function(x, y = numeric(length(x))) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        y
+    }
+    shift <- accelerate(function(x) x + 1)
+    apply_shift <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- shift(x[i])
+        y
+    }
+    missing <- x
+    missing[n %/% 2L] <- NA_real_
     print(rbind(sqrt_retry = compare(roots, bad, TRUE),
                 conditional_retry = compare(conditional, bad, TRUE),
                 named_add = compare(add, named), named_sum = compare(total, named),
-                scalar_default = compare(normalize, x),
+                scalar_default = compare(normalize, x), output_default = compare(fill, x),
+                helper_retry = compare(apply_shift, missing, TRUE),
                 calculated_vector = compare(weighted, x, run = function(fn) fn(x, x^2))))
 })
 

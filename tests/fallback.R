@@ -186,8 +186,51 @@ local({
         s <- 0
         accelerate:::needs_r(ptr, environment(), TRUE)
     }
-    stopifnot(isTRUE(attr(path(x, x^2), "delayed")),
-              isTRUE(attr(path(x, rep(1, length(x))), "delayed")))
+    stopifnot(identical(attr(path(x, x^2), "delayed"), "z"),
+              identical(attr(path(x, rep(1, length(x))), "delayed"), "z"))
+})
+
+# The initial output can itself be a calculated argument. Keep updates
+# local to this call and leave unused outputs untouched on an empty loop.
+local({
+    update <- function(x, y = numeric(length(x))) {
+        for (i in seq_along(x)) y[i] <- sqrt(x[i]) + y[i]
+        y
+    }
+    g <- accelerate(update)
+    x <- c(1, 4, 9)
+    stopifnot(identical(g(x), update(x)), identical(g(x, x^2), update(x, x^2)),
+              identical(tryCatch(g(-1), warning = conditionCall),
+                        tryCatch(update(-1), warning = conditionCall)))
+    fill <- function(x, y = numeric(length(x))) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        if (length(x)) y else numeric()
+    }
+    f <- accelerate(fill)
+    stopifnot(identical(f(x), fill(x)), identical(f(numeric(), stop("unused")), numeric()),
+              startsWith(tryCatch(f(x, data.frame(a = x)), error = conditionMessage),
+                         "Unsupported numerical input: data.frame"))
+    ptr <- accelerate:::plan(quote(for (i in seq_along(x)) y[i] <- x[i] + 1))
+    path <- function(x, y = numeric(length(x)))
+        accelerate:::needs_r(ptr, environment(), TRUE)
+    stopifnot(identical(attr(path(x), "delayed"), "y"))
+})
+
+# An indexed helper argument stays numerical when a missing element
+# sends the enclosing loop back to R.
+local({
+    shift <- accelerate(function(x) x + 1)
+    apply_shift <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- shift(x[i])
+        y
+    }
+    x <- c(1, NA_real_, 3)
+    g <- accelerate(apply_shift)
+    stopifnot(identical(g(x), x + 1), accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
+    probe <- function(x) accelerate:::scalar_result(body(shift)[[2L]], environment())
+    i <- 2L
+    stopifnot(is.null(probe(x[i])), is.null(probe(x[[i]])))
 })
 
 # A failed subscript guard must discard *all* earlier native writes.

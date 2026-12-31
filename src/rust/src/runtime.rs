@@ -573,11 +573,60 @@ fn numerical_operand(sym: &Symbol, frame: &Environment) -> bool {
         direct_value(sym, frame.clone(), None)
     };
     let Some(x) = x else { return false };
-    plain_kind(&x).is_some()
+    numerical(&x)
+}
+
+fn numerical(x: &Robj) -> bool {
+    plain_kind(x).is_some()
         && unsafe {
             let dim = ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol);
             dim == ffi::R_NilValue || ffi::Rf_xlength(dim) == 2
         }
+}
+
+// An R helper called as f(x[i]) during a loop retry receives a subscript
+// expression. Base indexing of a plain numerical vector or matrix with
+// numerical indices preserves the supported storage and rank.
+fn numerical_index(sym: &Symbol, frame: &Environment) -> bool {
+    if binding(sym, frame) != DELAYED {
+        return false;
+    }
+    let expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) };
+    let Some(call) = expr.as_language() else {
+        return false;
+    };
+    let mut parts = call.values();
+    let Some(op) = parts.next().and_then(|x| x.as_symbol()) else {
+        return false;
+    };
+    if !matches!(op.as_str(), "[" | "[[") || call.len() < 3 {
+        return false;
+    }
+    let Some(env) =
+        (unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(sym.get(), frame.get())) })
+            .as_environment()
+    else {
+        return false;
+    };
+    unmasked(&[op], &env)
+        && parts.all(|x| {
+            if let Some(name) = x.as_symbol() {
+                direct_value(&name, env.clone(), Some(frame)).is_some_and(|x| numerical(&x))
+            } else {
+                numerical(&x)
+            }
+        })
+}
+
+pub fn scalar_fallback(program: &Program, frame: &Environment) -> Robj {
+    let inputs = program.body.live_in(0);
+    if program.vars.iter().enumerate().all(|(i, sym)| {
+        inputs & (1 << i) == 0 || numerical_operand(sym, frame) || numerical_index(sym, frame)
+    }) {
+        ().into()
+    } else {
+        checked_inputs(program)
+    }
 }
 
 // Both a rejected layout and a failed kernel can retry the original loop.
@@ -585,7 +634,7 @@ fn numerical_operand(sym: &Symbol, frame: &Environment) -> bool {
 // which may belong to skipped branches or an empty loop.
 pub fn loop_fallback(program: &Program, frame: &Environment) -> Robj {
     let inputs = program.body.live_in(0);
-    let mut delayed = false;
+    let mut delayed = Vec::new();
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
         let state = binding(sym, frame);
         if inputs & (1 << i) == 0 {
@@ -593,11 +642,10 @@ pub fn loop_fallback(program: &Program, frame: &Environment) -> Robj {
                 return checked_inputs(program);
             }
         } else if role & CALLABLE != 0 {
-            return checked_inputs(program);
+            // The helper was resolved before the kernel was prepared.
+            continue;
         } else if !numerical_operand(sym, frame) {
-            // R evaluates a read-only argument once, on demand. Its
-            // validation can share the same lifetime as the argument.
-            if state != DELAYED || role & WRITE != 0 {
+            if state != DELAYED {
                 return checked_inputs(program);
             }
             // Leave statement blocks and assignments in their original
@@ -613,12 +661,12 @@ pub fn loop_fallback(program: &Program, frame: &Environment) -> Robj {
             {
                 return checked_inputs(program);
             }
-            delayed = true;
+            delayed.push(sym.as_str());
         }
     }
-    if delayed {
+    if !delayed.is_empty() {
         let mut result = checked_inputs(program);
-        let _ = result.set_attrib("delayed", true);
+        let _ = result.set_attrib("delayed", delayed);
         result
     } else {
         true.into()

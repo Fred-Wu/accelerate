@@ -316,13 +316,20 @@ checked_store <- function(value, target) {
 
 # Show the original call to condition handlers, including when R had to
 # evaluate a promise before its storage type could be checked.
-retry_numerical <- function(expr, operands = NULL, replacement = NULL, invocation = NULL) {
+retry_numerical <- function(expr, operands = NULL, replacement = NULL, invocation = NULL,
+                            guards = NULL) {
     # Native diagnostics can be attributed to the innermost R closure.
     # Give that frame a known call and restore the user's invocation.
     invoke <- function() expr
     evaluation <- substitute(expr)
     original <- function(x) {
         if (!is.call(x)) return(x)
+        if (length(guards) && identical(x[[1L]], quote(`{`))) {
+            if (length(x) == 3L && is.symbol(x[[2L]]) && as.character(x[[2L]]) %in% guards)
+                return(x[[3L]])
+            if (length(x) == 4L && identical(x[[4L]], quote(..accelerate_rhs)))
+                return(original(x[[2L]][[3L]]))
+        }
         if (identical(x[[1L]], numerical_input)) return(x[[2L]])
         if (identical(x[[1L]], checked_store)) return(original(x[[2L]]))
         if (identical(x[[1L]], dispatch_call) || identical(x[[1L]], dispatch_scalar) ||
@@ -395,47 +402,77 @@ loop_call <- function(ptr, expr, fallback = expr, state = NULL) {
     if (!is.environment(ptr))
         args$checked <- checked_expression(fallback, all.vars(expr), state$nullable,
                                            registry = state$registry)
-    # Compile a loop with one lazy, validated value per read-only operand.
-    # Only substitute data symbols, never function names.
-    keys <- attr(ptr, "read_only")
+    keys <- intersect(all.vars(expr), state$formals)
     if (length(keys) && identical(expr, fallback)) {
-        aliases <- paste0("..accelerate_input_", seq_along(keys))
-        names(aliases) <- keys
-        replace <- function(x) {
-            if (is.symbol(x) && as.character(x) %in% keys)
-                return(as.name(aliases[[as.character(x)]]))
-            if (is.call(x))
-                for (i in seq_along(x)[-1L]) x[i] <- list(replace(x[[i]]))
-            x
-        }
-        if (!any(aliases %in% all.names(expr))) {
-            args$delayed <- replace(expr)
-            args$aliases <- aliases
+        # A promise records whether the corresponding argument has already
+        # passed validation. The data itself stays in its original variable.
+        guards <- paste0("..accelerate_input_", seq_along(keys))
+        names(guards) <- keys
+        if (!any(c(guards, "..accelerate_rhs") %in% all.names(expr))) {
+            args$delayed <- guarded_loop(expr, guards)
+            args$guards <- guards
         }
     }
     as.call(args)
 }
 
-# R memoises each validated argument on its first read. Loop counters,
-# accumulators and array writes continue to use the original frame.
-retry_delayed <- function(expr, aliases, frame) {
+guarded_loop <- function(expr, guards) {
+    guard <- function(x) {
+        if (is.symbol(x) && as.character(x) %in% names(guards))
+            as.name(guards[[as.character(x)]])
+    }
+    visit <- function(x) {
+        if (!is.call(x)) {
+            check <- guard(x)
+            if (is.null(check)) return(x)
+            return(as.call(list(quote(`{`), check, x)))
+        }
+        op <- call_name(x)
+        if (is.null(op)) return(x)
+        start <- if (op %in% c("for", "<-", "=")) 3L else 2L
+        if (length(x) >= start)
+            for (i in start:length(x)) x[i] <- list(visit(x[[i]]))
+        if (op %in% c("<-", "=") && is.call(x[[2L]])) {
+            lhs <- x[[2L]]
+            for (i in 3L:length(lhs)) lhs[i] <- list(visit(lhs[[i]]))
+            x[[2L]] <- lhs
+            check <- guard(lhs[[2L]])
+            # R evaluates the RHS before reading the destination. Check the
+            # existing array at that point, without retaining a second copy.
+            if (!is.null(check)) x[[3L]] <- substitute({
+                ..accelerate_rhs <- rhs
+                check
+                ..accelerate_rhs
+            }, list(check = check, rhs = x[[3L]]))
+        }
+        x
+    }
+    visit(expr)
+}
+
+retry_delayed <- function(expr, guards, frame) {
     install <- function(key) {
         force(key)
-        delayedAssign(aliases[[key]], numerical_input(get(key, frame)), assign.env = frame)
+        delayedAssign(guards[[key]], {
+            numerical_input(get(key, frame))
+            NULL
+        }, assign.env = frame)
     }
     installed <- character()
-    on.exit(suspendInterrupts(rm(list = installed, envir = frame)))
-    suspendInterrupts(for (key in names(aliases)) {
+    on.exit(suspendInterrupts({
+        if (exists("..accelerate_rhs", frame, inherits = FALSE))
+            installed <- c(installed, "..accelerate_rhs")
+        rm(list = installed, envir = frame)
+    }))
+    suspendInterrupts(for (key in names(guards)) {
         install(key)
-        installed <- c(installed, aliases[[key]])
+        installed <- c(installed, guards[[key]])
     })
-    operands <- lapply(names(aliases), as.name)
-    names(operands) <- aliases
-    retry_numerical(expr, operands)
+    retry_numerical(expr, guards = guards)
 }
 
 # Embedding this closure keeps dispatch independent of names in the caller.
-dispatch_loop <- function(ptr, original, plain, checked, delayed, aliases) {
+dispatch_loop <- function(ptr, original, plain, checked, delayed, guards) {
     frame <- parent.frame()
     if (is.environment(ptr)) {
         ptr <- argument_plan(ptr, frame)
@@ -457,10 +494,12 @@ dispatch_loop <- function(ptr, original, plain, checked, delayed, aliases) {
         }
         if (is.null(input)) {
             if (isTRUE(result)) return(original)
-            if (isTRUE(attr(result, "delayed")) && !missing(delayed) &&
+            pending <- attr(result, "delayed")
+            if (length(pending) && !missing(delayed) && all(pending %in% names(guards)) &&
                 !environmentIsLocked(frame) &&
-                !any(vapply(aliases, exists, logical(1L), envir = frame, inherits = FALSE)))
-                return(retry_delayed(delayed, aliases, frame))
+                !any(vapply(c(guards, "..accelerate_rhs"), exists, logical(1L),
+                            envir = frame, inherits = FALSE)))
+                return(retry_delayed(delayed, guards, frame))
             if (!missing(checked)) return(retry_numerical(checked))
         }
         if (is.character(result)) {
