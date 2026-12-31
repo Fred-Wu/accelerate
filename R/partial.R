@@ -90,7 +90,7 @@ native_call <- function(expr, registry) {
 # In f(x) + 1, let R call the native export f once. Its return value
 # becomes an input to the same arithmetic compiler used for y + 1.
 result_expression <- function(expr, bindings) {
-    compile <- function(result, original) {
+    compile <- function(result, original, separate = FALSE) {
         if (!is.null(result$native)) {
             if (identical(result$native, original)) return(original)
             return(as.call(list(dispatch_call, result$expected, original, result$native)))
@@ -98,6 +98,11 @@ result_expression <- function(expr, bindings) {
         if (is.null(result$code)) return(original)
         params <- lapply(names(result$slots), as.name)
         ptr <- scalar_plan(result$code, params, .registry, NULL, baseenv())
+        # A constant or a fused subexpression can prevent lowering even
+        # when the operation itself is supported. In that case give each
+        # operation its own plan and validate every operand as a value.
+        if (is.null(ptr) && !separate)
+            return(compile(build(original, separate = TRUE), original, separate = TRUE))
         if (is.null(ptr)) return(original)
         attr(ptr, "slots") <- result$slots
         attr(ptr, "code") <- result$code
@@ -105,7 +110,7 @@ result_expression <- function(expr, bindings) {
         if (length(result$nullable)) attr(ptr, "nullable") <- result$nullable
         as.call(c(list(dispatch_result, .plan = ptr, .original = original), result$inputs))
     }
-    build <- function(x, depth = 0L) {
+    build <- function(x, depth = 0L, separate = FALSE) {
         if (!is.call(x) || depth >= 64L) return(NULL)
         name <- call_name(x)
         if (is.null(name)) return(NULL)
@@ -131,11 +136,12 @@ result_expression <- function(expr, bindings) {
         } else if (!entry$primitive && length(args) != 1L) return(NULL)
         if (any(names(args) %in% c(".plan", ".original")) ||
             any(vapply(args, identical, logical(1), quote(expr = )))) return(NULL)
-        take <- which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
-        children <- lapply(args[take], build, depth = depth + 1L)
+        take <- if (separate) seq_along(args) else
+            which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
+        children <- lapply(args[take], build, depth = depth + 1L, separate = separate)
         if (all(vapply(children, is.null, logical(1)))) return(NULL)
         code <- x
-        if (length(take) == 1L && !is.null(children[[1L]]$code)) {
+        if (!separate && length(take) == 1L && !is.null(children[[1L]]$code)) {
             # Fuse unary operations and arithmetic with constants. The
             # operators on this path are resolved before the first input.
             child <- children[[1L]]
@@ -161,7 +167,7 @@ result_expression <- function(expr, bindings) {
             } else {
                 if (is.symbol(arg) && as.character(arg) %in% bindings$nullable)
                     nullable <- c(nullable, i)
-                inputs[[take[i]]] <- compile(children[[i]], arg)
+                inputs[take[i]] <- list(compile(children[[i]], arg, separate))
             }
         }
         list(code = code, inputs = inputs, slots = slots, operands = operands, nullable = nullable)

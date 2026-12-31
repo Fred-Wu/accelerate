@@ -131,4 +131,49 @@ local({
                 matrix = compare(matrix(x, 1024), 5L)))
 })
 
+# Time the R path after a numerical retry and a rejected input layout.
+local({
+    n <- 10000L
+    x <- seq_len(n) / n
+    bad <- x
+    bad[n %/% 2L] <- -1
+    named <- setNames(x, as.character(seq_len(n)))
+    compare <- function(f, x, retry = FALSE) {
+        force(x)
+        g <- accelerate(f)
+        expected <- suppressWarnings(f(x))
+        time <- function(fn) {
+            stopifnot(identical(suppressWarnings(fn(x)), expected))
+            median(replicate(9L, {
+                start <- as.numeric(Sys.time())
+                value <- suppressWarnings(fn(x))
+                elapsed <- as.numeric(Sys.time()) - start
+                stopifnot(identical(value, expected))
+                1000 * elapsed
+            }))
+        }
+        result <- c(r_ms = time(f), fallback_ms = time(g))
+        stats <- accelerate:::loop_stats(g)[[1L]]
+        stopifnot(stats["runs"] == 0, stats["retries"] == 10L * retry)
+        result
+    }
+    roots <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- sqrt(x[i])
+        y
+    }
+    add <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        y
+    }
+    total <- function(x) {
+        s <- 0
+        for (i in seq_along(x)) s <- s + x[i]
+        s
+    }
+    print(rbind(sqrt_retry = compare(roots, bad, TRUE), named_add = compare(add, named),
+                named_sum = compare(total, named)))
+})
+
 options(old_mode)

@@ -196,12 +196,6 @@ pub fn registered(sym: &Symbol, registry: &Environment) -> Option<Robj> {
     (binding(sym, registry) == VALUE).then(|| value(sym, registry))
 }
 
-// A pending promise can run user code before R selects the replacement
-// function. Keep active bindings in the original compilation context.
-pub fn pending_read(sym: &Symbol, frame: &Environment) -> bool {
-    binding(sym, frame) == DELAYED && peek(sym, frame).is_none()
-}
-
 // Locate a proper ... binding without invoking active bindings on the way.
 fn dots_env(mut env: Environment) -> Option<Environment> {
     let dots = dots_symbol();
@@ -569,6 +563,88 @@ fn plain_kind(x: &Robj) -> Option<i32> {
     Some(k)
 }
 
+// R can use named values, other attributes and shapes that the kernel
+// cannot borrow. Only omit read guards for ordinary numerical bindings.
+// A promise for a later operand can see a different value after a warning.
+fn loop_operand(sym: &Symbol, role: u8, frame: &Environment, first: bool, counter: bool) -> bool {
+    let x = match binding(sym, frame) {
+        UNBOUND | VALUE | FORCED | DELAYED if counter => return true,
+        VALUE | FORCED => value(sym, frame),
+        DELAYED if first || role & SEQUENCE_INPUT != 0 => {
+            let Some(x) = peek(sym, frame) else {
+                return false;
+            };
+            x
+        }
+        DELAYED => unsafe { Robj::from_sexp(R_DelayedBindingExpression(sym.get(), frame.get())) },
+        UNBOUND => {
+            // A new local can also be read before its first assignment.
+            // Check an inherited value without invoking an active getter.
+            let mut env = frame.clone();
+            while let Some(parent) = env.parent() {
+                if unsafe { parent.get() == ffi::R_EmptyEnv } {
+                    break;
+                }
+                if binding(sym, &parent) != UNBOUND {
+                    return ready(sym, &parent);
+                }
+                env = parent;
+            }
+            return role & WRITE != 0;
+        }
+        _ => return false,
+    };
+    numerical(&x)
+}
+
+fn numerical(x: &Robj) -> bool {
+    plain_kind(x).is_some()
+        && unsafe {
+            let dim = ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol);
+            dim == ffi::R_NilValue || ffi::Rf_xlength(dim) == 2
+        }
+}
+
+pub fn ready(sym: &Symbol, frame: &Environment) -> bool {
+    direct_value(sym, frame.clone(), None).is_some_and(|x| numerical(&x))
+}
+
+// The handler may have written directly to the loop frame. Inspect only
+// materialized values, without forcing promises or invoking getters.
+pub fn invalid(sym: &Symbol, frame: &Environment, nullable: bool) -> bool {
+    direct_value(sym, frame.clone(), None)
+        .is_some_and(|x| !(numerical(&x) || (x.is_null() && nullable)))
+}
+
+pub fn loop_fallback(program: &Program, frame: &Environment) -> Robj {
+    // A warning can change a binding on a path which R will then skip.
+    // Only the selected branch may validate its operands.
+    if program
+        .ops
+        .iter()
+        .any(|op| matches!(op.as_str(), "if" | "&&" | "||"))
+    {
+        return checked_inputs(program);
+    }
+    let (counter, inputs) = program.loop_entry();
+    if program
+        .vars
+        .iter()
+        .zip(&program.roles)
+        .enumerate()
+        .all(|(i, (sym, &role))| {
+            role & CALLABLE == 0
+                && loop_operand(sym, role, frame, inputs.contains(&i), counter == Some(i))
+        })
+    {
+        // No per-read guards are needed. Distinguish this numerical retry
+        // from an ordinary R loop selected because a binding was masked.
+        Vec::<String>::new().into()
+    } else {
+        checked_inputs(program)
+    }
+}
+
 // The original R code can force a promise or signal a warning before
 // reading a later binding. Validate the current values at their use sites.
 pub fn checked_inputs(program: &Program) -> Robj {
@@ -802,7 +878,7 @@ impl Invocation {
             let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
             let (slot, root) =
                 prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)
-                    .ok_or_else(|| checked_inputs(program))?;
+                    .ok_or_else(|| loop_fallback(program, frame))?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)

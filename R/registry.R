@@ -57,9 +57,14 @@ provider_symbol <- function(f) {
     # wrapper as the mapping, even when a scalar address is available.
     package_args <- which(names(expr) == "PACKAGE")
     if (length(package_args) > 1L) return(NULL)
-    if (length(package_args) &&
-        !(is.character(expr$PACKAGE) && length(expr$PACKAGE) == 1L &&
-          !is.na(expr$PACKAGE))) return(NULL)
+    if (length(package_args)) {
+        # .Call checks PACKAGE even for a fixed address. Its 1024-byte
+        # buffer includes the terminator after native-encoding translation.
+        pkg <- expr$PACKAGE
+        if (!is.character(pkg) || is.object(pkg) || length(pkg) != 1L ||
+            is.na(pkg) || Encoding(pkg) == "bytes" ||
+            nchar(enc2native(pkg), type = "bytes") >= 1024L) return(NULL)
+    }
     # Only direct exports forward each formal unchanged, in native order.
     actual <- as.list(expr)[-(1:2)]
     actual$PACKAGE <- NULL

@@ -266,22 +266,19 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
             start <- 3L
             lhs <- x[[2L]]
             if (is.call(lhs)) {
+                if (as.character(lhs[[2L]]) %in% inputs) {
+                    keys <- intersect(all.vars(x), inputs)
+                    reads <- lapply(keys, function(key)
+                        as.call(list(quote(`function`), NULL, as.name(key))))
+                    return(as.call(list(dispatch_store, lapply(keys, as.name), intersect(keys, nullable), x,
+                                        as.call(c(list(base::list), reads)))))
+                }
                 for (i in 3L:length(lhs)) lhs[[i]] <- visit(lhs[[i]])
                 x[[2L]] <- lhs
             }
         }
         if (length(x) >= start)
             for (i in start:length(x)) x[[i]] <- visit(x[[i]])
-        if (start == 3L && is.call(lhs) && as.character(lhs[[2L]]) %in% inputs) {
-            # Keep ordinary writes in the caller so R can update in place.
-            # An active destination requires a replacement function to
-            # check the actual value without a second getter invocation.
-            active <- x
-            active[[2L]][[1L]] <- call(":::", as.name("accelerate"), as.name("numerical_element"))
-            x[[3L]] <- as.call(list(checked_store, x[[3L]], lhs[[2L]]))
-            reads <- lapply(all.vars(original[[3L]]), as.name)
-            return(as.call(list(dispatch_store, as.character(lhs[[2L]]), reads, original, active, x)))
-        }
         if (start == 3L && is.symbol(lhs)) {
             # The right hand side has checked its external operands. A
             # numerical calculation can itself yield a NULL intermediate.
@@ -296,54 +293,61 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
     visit(expr)
 }
 
-dispatch_store <- function(name, reads, original, active, ordinary) {
+dispatch_store <- function(inputs, nullable, original, reads) {
     frame <- parent.frame()
-    # A promise in an earlier statement can replace the setter. Preserve
-    # both its index expressions and its original value promise.
     if (!base_visible("[<-", frame)) return(original)
-    scope <- binding_scope(name, frame)
-    if (!identical(scope, emptyenv()) && bindingIsActive(name, scope)) return(active)
-    if (!pending_store(reads, frame)) return(ordinary)
-
-    # R selects the setter after evaluating the RHS. If that evaluation
-    # can run user code, keep the assignment intact and check the reads
-    # through temporary bindings. Forward the write to the original frame.
-    expr <- substitute(original)
+    if (store_ready(inputs, frame)) return(retry_plain(original, inputs, frame))
+    # R resolves the setter after evaluating the RHS. Even a primitive
+    # operation can run a warning handler. Guard the bindings so the setter
+    # sees the original index and value promises in either case.
     bindings <- new.env(parent = frame)
-    guard <- function(key) {
+    guard <- function(key, read) {
         force(key)
+        force(read)
         function(value) {
-            if (missing(value)) return(numerical_input(get(key, frame)))
+            if (missing(value)) {
+                x <- read()
+                if (is.null(x) && key %in% nullable && local_null(as.name(key), frame)) return(x)
+                return(numerical_input(x))
+            }
             assign(key, value, frame)
         }
     }
-    for (key in all.vars(expr)) makeActiveBinding(key, guard(key), bindings)
+    expr <- substitute(original)
+    target <- as.character(expr[[2L]][[2L]])
+    inherited <- !exists(target, frame, inherits = FALSE)
+    for (i in seq_along(inputs)) {
+        key <- as.character(inputs[[i]])
+        # R reads a local active destination as part of the replacement.
+        # For other operands retain the enclosing compilation context.
+        read <- if (key == target) function() get(target, frame) else reads[[i]]
+        makeActiveBinding(key, guard(key, read), bindings)
+    }
+    if (inherited) bindings <- new.env(parent = bindings)
     eval(expr, bindings)
+    if (inherited) assign(target, get(target, bindings, inherits = FALSE), frame)
 }
 
-checked_store <- function(value, target) {
-    force(value)
-    numerical_input(target)
-    value
-}
-
-`numerical_element<-` <- function(target, ..., value) {
-    target <- numerical_input(target)
-    retry_numerical(target[...] <- value,
-                    replacement = substitute(`[<-`(`*tmp*`, ..., value = value)))
-    target
+# A calling handler can update materialized operands before R resumes
+# the current expression. Recheck them only at that boundary.
+retry_plain <- function(expr, inputs, frame) {
+    withCallingHandlers(expr, warning = function(w) {
+        warning(w)
+        changed <- changed_operand(inputs, frame)
+        if (!is.null(changed)) numerical_input(eval(changed, frame))
+        invokeRestart("muffleWarning")
+    })
 }
 
 # Show the original call to condition handlers, including when R had to
 # evaluate a promise before its storage type could be checked.
-retry_numerical <- function(expr, operands = NULL, replacement = NULL, invocation = NULL) {
+retry_numerical <- function(expr, operands = NULL, invocation = NULL) {
     # Native diagnostics can be attributed to the innermost R closure.
     # Give that frame a known call and restore the user's invocation.
     invoke <- function() expr
     original <- function(x) {
         if (!is.call(x)) return(x)
         if (identical(x[[1L]], numerical_input)) return(x[[2L]])
-        if (identical(x[[1L]], checked_store)) return(original(x[[2L]]))
         if (identical(x[[1L]], dispatch_call) || identical(x[[1L]], dispatch_scalar) ||
             identical(x[[1L]], dispatch_result)) return(x[[3L]])
         for (i in seq_along(x)[-1L]) {
@@ -356,9 +360,6 @@ retry_numerical <- function(expr, operands = NULL, replacement = NULL, invocatio
         if (is.null(call)) return()
         if (identical(call, quote(invoke())) && !is.null(invocation)) {
             source <- invocation
-        } else if (!is.null(replacement) &&
-            identical(call, quote(`[<-`(`*tmp*`, ..., value = value)))) {
-            source <- original(replacement)
         } else if (!is.null(operands)) {
             source <- do.call(substitute, list(call, operands))
         } else {
@@ -430,6 +431,7 @@ dispatch_loop <- function(ptr, original, plain, checked) {
         eval(input, envir = frame)
         result <- needs_r(ptr, frame, FALSE)
     }
+    if (is.character(result) && !length(result)) return(retry_plain(original, ptr, frame))
     if (is.character(result) || (isTRUE(result) && !is.null(input))) {
         loop <- if (missing(plain)) substitute(original) else substitute(plain)
         if (!is.null(input)) {

@@ -25,7 +25,9 @@ base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
 
 local_null <- function(name, frame) .Call(wrap__local_null, name, frame)
 
-pending_store <- function(inputs, frame) .Call(wrap__pending_store, inputs, frame)
+store_ready <- function(inputs, frame) .Call(wrap__store_ready, inputs, frame)
+
+changed_operand <- function(ptr, frame) .Call(wrap__changed_operand, ptr, frame)
 
 plan_visible <- function(ptr, frame) .Call(wrap__plan_visible, ptr, frame)
 

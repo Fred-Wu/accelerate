@@ -139,10 +139,26 @@ local({
     }
     Ops.table_input <- function(...) stop("unexpected Ops dispatch")
     custom <- structure(table, class = c("table_input", "data.frame"))
+    copy <- cpp_copy
+    # Constants the scalar IR cannot encode must still leave a numerical
+    # boundary around the export, including inside a longer expression.
+    for (f in list(function(x) copy(x) + NA_real_,
+                   function(x) NA_integer_ - copy(x),
+                   function(x) sqrt(copy(x) + 1) * NaN,
+                   function(x) .Call(symbol, x) + NA)) {
+        fast <- accelerate(f)
+        n <- copy_count()
+        message <- tryCatch(fast(custom), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported numerical input: table_input"),
+                  copy_count() == n + 1L)
+        stopifnot(identical(fast(1:3), f(1:3)), copy_count() == n + 3L)
+    }
+    null <- accelerate(function(x) copy(x) + NULL)
+    stopifnot(startsWith(tryCatch(null(custom), error = conditionMessage),
+                         "Unsupported numerical input: table_input"))
     mixed <- accelerate(function(x, y) copy(x) + y * 2)
     stopifnot(startsWith(tryCatch(mixed(1, custom), error = conditionMessage),
                          "Unsupported numerical input: table_input"))
-    copy <- cpp_copy
     for (f in list(function(x) copy(copy(x) + 1) + 1, function(x) copy(copy(x) + 1),
                    function(x) .Call(symbol, .Call(symbol, x) + 1) + 1)) {
         fast <- accelerate(f)
@@ -220,6 +236,29 @@ local({
 })
 
 # A scalar address cannot replace a wrapper that must evaluate PACKAGE.
+local({
+    sym <- body(cpp_step)[[2L]]
+    check <- function(pkg) {
+        cpp_step <- function(x) .Call(sym, x, PACKAGE = pkg)
+        body(cpp_step)$PACKAGE <- pkg
+        native_register(step_provider)
+        on.exit(native_unregister("cpp_step"))
+        for (f in list(function(x) cpp_step(x) + 1, function(x) {
+            y <- numeric(length(x))
+            for (i in seq_along(x)) y[i] <- cpp_step(x[i]) + 1
+            y
+        })) {
+            g <- accelerate(f)
+            expected <- tryCatch(f(3), error = conditionMessage)
+            stopifnot(identical(tryCatch(g(3), error = conditionMessage), expected),
+                      stats_of(g)["runs"] == as.integer(is.numeric(expected)))
+        }
+    }
+    check(strrep("p", 1023L))
+    check(strrep("p", 1024L))
+    if (l10n_info()[["UTF-8"]]) check(strrep("\u00e9", 512L))
+})
+
 local({
     sym <- body(cpp_step)[[2L]]
     cpp_step <- function(x) .Call(sym, x, PACKAGE = pkg)
