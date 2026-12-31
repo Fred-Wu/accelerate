@@ -25,8 +25,12 @@ accelerate <- function(f, native = NULL) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
             # Preserve separate statements when the array chain cannot be fused.
-            if (isTRUE(attr(ptr, "has_assignments")))
-                rewritten[[4L]] <- partial_body(original, bindings)
+            if (isTRUE(attr(ptr, "has_assignments"))) {
+                statements <- partial_body(original, bindings)
+                # A simple test or a bare argument can remain outside the
+                # individual plans even though it belongs to this program.
+                rewritten[[4L]] <- checked_expression(statements, state$formals)
+            }
         }
     }
     if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings)
@@ -202,6 +206,8 @@ checked_expression <- function(expr, inputs) {
             return(as.call(list(numerical_input, x)))
         if (!is.call(x)) return(x)
         op <- x[[1L]]
+        # Embedded dispatchers check the inputs of their own expressions.
+        if (is.function(op)) return(x)
         start <- 2L
         if (is.symbol(op) && as.character(op) %in% c("for", "<-", "=")) {
             start <- 3L
@@ -229,13 +235,14 @@ checked_expression <- function(expr, inputs) {
 
 `numerical_element<-` <- function(target, ..., value) {
     target <- numerical_input(target)
-    target[...] <- value
+    retry_numerical(target[...] <- value,
+                    replacement = substitute(`[<-`(`*tmp*`, ..., value = value)))
     target
 }
 
 # Show the original call to condition handlers, including when R had to
 # evaluate a promise before its storage type could be checked.
-retry_numerical <- function(expr, operands = NULL) {
+retry_numerical <- function(expr, operands = NULL, replacement = NULL) {
     original <- function(x) {
         if (!is.call(x)) return(x)
         if (identical(x[[1L]], numerical_input)) return(x[[2L]])
@@ -247,8 +254,14 @@ retry_numerical <- function(expr, operands = NULL) {
     restore_call <- function(cnd) {
         call <- conditionCall(cnd)
         if (is.null(call)) return()
-        source <- if (is.null(operands)) original(call) else
-            do.call(substitute, list(call, operands))
+        if (!is.null(replacement) &&
+            identical(call, quote(`[<-`(`*tmp*`, ..., value = value)))) {
+            source <- original(replacement)
+        } else if (!is.null(operands)) {
+            source <- do.call(substitute, list(call, operands))
+        } else {
+            source <- original(call)
+        }
         if (identical(source, call)) return()
         cnd$call <- source
         if (inherits(cnd, "error")) stop(cnd)
@@ -281,7 +294,7 @@ dispatch_scalar <- function(ptr, original, statements) {
         if (resolve) retry <- resolved_prefix(retry, input)
         return(retry_numerical(do.call(base::`{`, list(retry), envir = frame)))
     }
-    if (!missing(statements) && identical(value, ptr)) return(statements)
+    if (!missing(statements) && identical(value, ptr)) return(retry_numerical(statements))
     if (inherits(value, "condition")) signal_failure(value)
     value
 }

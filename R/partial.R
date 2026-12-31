@@ -71,7 +71,10 @@ partial_expression <- function(expr, bindings) {
 # becomes an input to the same arithmetic compiler used for y + 1.
 result_expression <- function(expr, bindings) {
     compile <- function(result, original) {
-        if (!is.null(result$native)) return(result$native)
+        if (!is.null(result$native)) {
+            if (identical(result$native, original)) return(original)
+            return(as.call(list(dispatch_export, result$expected, original, result$native)))
+        }
         if (is.null(result$code)) return(original)
         params <- lapply(names(result$slots), as.name)
         ptr <- scalar_plan(result$code, params, .registry, NULL, baseenv())
@@ -102,7 +105,7 @@ result_expression <- function(expr, bindings) {
             for (i in positions) {
                 if (is.call(x[[i]])) x[[i]] <- partial_expression(x[[i]], bindings)
             }
-            return(list(native = x))
+            return(list(native = x, expected = if (direct) base::.Call else entry$fun))
         }
         args <- as.list(x)[-1L]
         # Only eager numerical primitives may force several operands. A
@@ -142,6 +145,19 @@ result_expression <- function(expr, bindings) {
         list(code = code, inputs = inputs, slots = slots, operands = operands)
     }
     compile(build(expr), expr)
+}
+
+# Resolve the call once, before any of its arguments. An override can
+# inspect the original promises, including with substitute().
+dispatch_export <- function(expected, original, checked) {
+    caller <- parent.frame()
+    expr <- substitute(original)
+    head <- expr[[1L]]
+    fun <- if (is.symbol(head)) get(as.character(head), caller, mode = "function") else
+        eval(head, caller)
+    if (identical(fun, expected)) expr <- substitute(checked)
+    expr[[1L]] <- fun
+    eval(expr, caller)
 }
 
 dispatch_result <- function(..., .plan, .original) {

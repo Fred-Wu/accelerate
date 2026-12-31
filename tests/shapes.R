@@ -194,6 +194,23 @@ local({
     stopifnot(identical(choose(FALSE, table), 0), identical(choose(FALSE, stop("unused")), 0))
     reject(choose(TRUE, table))
 
+    # Array assignments can run as separate statements. Their simple
+    # branch tests still consume numerical inputs from the whole program.
+    branch <- accelerate(function(x, y) {
+        a <- x + 1
+        if (y > 0) a else a + 1
+    })
+    for (x in list(2L, 1:3, matrix(1:4, 2L))) {
+        reject(branch(x, data.frame(a = 2)))
+        stopifnot(identical(branch(x, 0.5), x + 1))
+    }
+    skip <- accelerate(function(x, y, use) {
+        a <- x + 1
+        if (use && y > 0) a else a + 1
+    })
+    stopifnot(identical(skip(1:3, table, FALSE), 1:3 + 2))
+    reject(skip(1:3, data.frame(a = 2), TRUE))
+
     # Checking a late argument must preserve the call in R's warning.
     root <- accelerate(function(x) sqrt(x))
     combined <- accelerate(function(x, y) sqrt(square(x) + y))

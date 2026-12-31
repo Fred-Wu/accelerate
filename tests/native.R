@@ -144,6 +144,23 @@ local({
                   copy_count() == n + 1L,
                   identical(fast(2L), f(2L)), copy_count() == n + 5L)
     }
+    # R overrides receive the original promise, even when the default
+    # export can compile the arithmetic inside that argument.
+    local({
+        inspect <- function(z) {
+            stopifnot(identical(substitute(z), quote(x + 1)))
+            5
+        }
+        mapped <- accelerate(function(x, copy) copy(x + 1) + 1, native = native)
+        direct <- accelerate(function(x) .Call(symbol, x + 1) + 1)
+        stopifnot(identical(mapped(1), 3), identical(direct(1), 3),
+                  identical(mapped(stop("unused"), inspect), 6))
+        .Call <- function(sym, z) {
+            stopifnot(identical(substitute(z), quote(x + 1)))
+            5
+        }
+        stopifnot(identical(direct(stop("unused")), 6))
+    })
     # A numerical retry keeps the user's call and evaluates each export once.
     n <- copy_count()
     stopifnot(identical(tryCatch(retry(-1), warning = conditionCall), quote(sqrt(copy(x)))),

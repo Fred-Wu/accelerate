@@ -44,6 +44,16 @@ local({
     })
     reject(store(1:3, table))
     stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
+    # Subassignment failures retain the original indices and RHS.
+    diagonal <- function(x, y) {
+        for (i in 1:2) y[i, i] <- x[i]
+        y
+    }
+    failure <- function(f) {
+        tryCatch(f(identity(1:2), identity(matrix(1))), error = conditionCall)
+    }
+    stopifnot(identical(failure(accelerate(diagonal)),
+                        quote(`[<-`(`*tmp*`, i, i, value = x[i]))))
     sum_if <- accelerate(function(x, y) {
         total <- 0
         for (i in seq_along(x)) if (x[i] > 0) total <- total + y[i]
