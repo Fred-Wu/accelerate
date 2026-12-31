@@ -182,6 +182,10 @@ dispatch_call <- function(expected, original, checked) {
     head <- substitute(original)[[1L]]
     if (is.symbol(head)) {
         name <- as.character(head)
+        # Check base primitives without forcing a new binding. A masked
+        # operator must receive the original call in the caller's frame.
+        if (is.primitive(expected) && !identical(expected, base::.Call))
+            return(if (base_visible(name, caller)) checked else original)
         scope <- binding_scope(name, caller)
         if (identical(scope, emptyenv()) || bindingIsActive(name, scope)) return(original)
         fun <- get(name, scope, inherits = FALSE)

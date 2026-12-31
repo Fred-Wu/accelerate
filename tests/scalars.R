@@ -276,6 +276,24 @@ local({
     stopifnot(identical(loop({ h <- override; 1 }, 2), 101))
 })
 
+# A short circuit or earlier operand can also replace a base operator.
+local({
+    branch <- accelerate(function(x, use, y) {
+        a <- x + 1
+        if (use && y > 0) a else a + 1
+    })
+    loop <- accelerate(function(x, y) {
+        for (i in 1:2) z <- x + y * 2
+        z
+    })
+    qualified <- accelerate(function(x, y) x + base::sqrt(y))
+    inspect <- function(x, y) identical(substitute(x), quote(y))
+    x <- 1:3
+    stopifnot(identical(branch(x, { `>` <- inspect; TRUE }, 2), x + 1),
+              identical(loop({ `*` <- inspect; 3 }, 2), 4),
+              identical(qualified({ `::` <- function(pkg, name) inspect; 3 }, 2), 4))
+})
+
 # A warning handler can rebind the function after its call has begun.
 local({
     square <- accelerate(function(x) x * x)

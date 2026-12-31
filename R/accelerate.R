@@ -239,16 +239,17 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
             identical(op, dispatch_fused)) return(x)
         # An earlier argument can replace any later function, including
         # a base operator. The replacement sees the original promises.
-        named <- is.symbol(op) && !as.character(op) %in%
+        name <- call_name(x)
+        named <- !is.null(name) && !name %in%
             c("{", "if", "return", "<-", "=", "for", "while", "repeat")
-        if (named && is.null(frame)) {
+        if (named && is.call(op)) {
+            expected <- getExportedValue(as.character(op[[2L]]), as.character(op[[3L]]))
+        } else if (named && is.null(frame)) {
             # The invocation frame is unavailable when building a loop or
             # statement alternative. A helper is resolved when R calls it.
-            name <- as.character(op)
             entry <- registry[[name]]
             expected <- if (!is.null(entry$fun)) entry$fun else if (!is.null(entry$package))
                 getExportedValue(entry$package, name) else get0(name, baseenv(), inherits = FALSE)
-            named <- is.null(expected) || !is.null(entry)
         } else {
             named <- named && seen
         }
@@ -286,7 +287,7 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
             nullable <<- union(nullable, as.character(lhs))
         }
         if (named && !identical(original, x)) {
-            if (!is.null(frame)) expected <- get(as.character(op), frame, mode = "function")
+            if (!is.null(frame) && is.symbol(op)) expected <- get(name, frame, mode = "function")
             return(as.call(list(dispatch_call, expected, original, x)))
         }
         x
