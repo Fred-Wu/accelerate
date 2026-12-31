@@ -374,6 +374,14 @@ fn local_null(name: Symbol, frame: Environment) -> bool {
 }
 
 #[extendr]
+fn pending_store(inputs: List, frame: Environment) -> bool {
+    inputs.values().any(|x| {
+        x.as_symbol()
+            .is_some_and(|sym| runtime::pending_read(&sym, &frame))
+    })
+}
+
+#[extendr]
 fn plan_visible(ptr: Robj, frame: Environment) -> bool {
     // Check the original operator bindings before R evaluates any inputs.
     get_plan(&ptr).is_some_and(|plan| runtime::eligible(&plan.program, &frame, None))
@@ -498,6 +506,7 @@ extendr_module! {
     fn scalar_plan;
     fn base_visible;
     fn local_null;
+    fn pending_store;
     fn plan_visible;
     fn scalar_result;
     fn stats;

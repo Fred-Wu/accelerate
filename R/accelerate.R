@@ -253,7 +253,7 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
         } else {
             named <- named && seen
         }
-        if (named) original <- x
+        original <- x
         start <- 2L
         if (identical(op, quote(`for`))) {
             # The sequence can read the previous value of the counter.
@@ -279,7 +279,8 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
             active <- x
             active[[2L]][[1L]] <- call(":::", as.name("accelerate"), as.name("numerical_element"))
             x[[3L]] <- as.call(list(checked_store, x[[3L]], lhs[[2L]]))
-            return(as.call(list(dispatch_store, as.character(lhs[[2L]]), active, x)))
+            reads <- lapply(all.vars(original[[3L]]), as.name)
+            return(as.call(list(dispatch_store, as.character(lhs[[2L]]), reads, original, active, x)))
         }
         if (start == 3L && is.symbol(lhs)) {
             # The right hand side has checked its external operands. A
@@ -295,10 +296,29 @@ checked_expression <- function(expr, inputs, nullable = character(), frame = NUL
     visit(expr)
 }
 
-dispatch_store <- function(name, active, ordinary) {
-    scope <- binding_scope(name, parent.frame())
-    if (!identical(scope, emptyenv()) && bindingIsActive(name, scope))
-        active else ordinary
+dispatch_store <- function(name, reads, original, active, ordinary) {
+    frame <- parent.frame()
+    # A promise in an earlier statement can replace the setter. Preserve
+    # both its index expressions and its original value promise.
+    if (!base_visible("[<-", frame)) return(original)
+    scope <- binding_scope(name, frame)
+    if (!identical(scope, emptyenv()) && bindingIsActive(name, scope)) return(active)
+    if (!pending_store(reads, frame)) return(ordinary)
+
+    # R selects the setter after evaluating the RHS. If that evaluation
+    # can run user code, keep the assignment intact and check the reads
+    # through temporary bindings. Forward the write to the original frame.
+    expr <- substitute(original)
+    bindings <- new.env(parent = frame)
+    guard <- function(key) {
+        force(key)
+        function(value) {
+            if (missing(value)) return(numerical_input(get(key, frame)))
+            assign(key, value, frame)
+        }
+    }
+    for (key in all.vars(expr)) makeActiveBinding(key, guard(key), bindings)
+    eval(expr, bindings)
 }
 
 checked_store <- function(value, target) {

@@ -196,6 +196,12 @@ pub fn registered(sym: &Symbol, registry: &Environment) -> Option<Robj> {
     (binding(sym, registry) == VALUE).then(|| value(sym, registry))
 }
 
+// A pending promise can run user code before R selects the replacement
+// function. Keep active bindings in the original compilation context.
+pub fn pending_read(sym: &Symbol, frame: &Environment) -> bool {
+    binding(sym, frame) == DELAYED && peek(sym, frame).is_none()
+}
+
 // Locate a proper ... binding without invoking active bindings on the way.
 fn dots_env(mut env: Environment) -> Option<Environment> {
     let dots = dots_symbol();

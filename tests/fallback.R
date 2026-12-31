@@ -303,6 +303,34 @@ local({
     stopifnot(identical(accelerate(inherited)(2), expected), calls == 1L)
 })
 
+# A replacement installed by a promise sees the original indices and RHS.
+local({
+    write <- function(x, y) {
+        for (i in 1:2) {
+            a <- x + i
+            y[i] <- a
+        }
+        y
+    }
+    g <- accelerate(write)
+    inspect <- function(x, i, value) {
+        stopifnot(identical(substitute(i), quote(i)), identical(substitute(value), quote(a)))
+        10
+    }
+    stopifnot(identical(g({ `[<-` <- inspect; 1 }, 1), 10))
+    rm(`[<-`)
+    same_write <- accelerate(function(x, y) {
+        for (i in 1:2) y[i] <- x + 1
+        y
+    })
+    inspect <- function(x, i, value)
+        x + identical(substitute(value), quote(x + 1))
+    stopifnot(identical(same_write({ `[<-` <- inspect; 1 }, c(0, 0)), c(2, 2)))
+    rm(`[<-`)
+    stopifnot(startsWith(tryCatch(same_write(identity(data.frame(a = 1)), c(0, 0)),
+                                 error = conditionMessage), "Unsupported numerical input: data.frame"))
+})
+
 # The second update must discard the first if a dynamic index or the
 # resulting sum is invalid. Compare R's values and overflow warnings.
 local({
