@@ -106,6 +106,7 @@ result_expression <- function(expr, bindings) {
         if (is.null(ptr)) return(original)
         attr(ptr, "slots") <- result$slots
         attr(ptr, "code") <- result$code
+        if (!is.null(result$invocation)) attr(ptr, "invocation") <- result$invocation
         attr(ptr, "operands") <- result$operands
         if (length(result$nullable)) attr(ptr, "nullable") <- result$nullable
         as.call(c(list(dispatch_result, .plan = ptr, .original = original), result$inputs))
@@ -140,6 +141,9 @@ result_expression <- function(expr, bindings) {
             which(vapply(args, function(a) is.call(a) || is.symbol(a), logical(1)))
         children <- lapply(args[take], build, depth = depth + 1L, separate = separate)
         if (all(vapply(children, is.null, logical(1)))) return(NULL)
+        # A condition raised while forcing the export can refer to the
+        # innermost R closure whose argument is being evaluated.
+        invocation <- if (isFALSE(entry$primitive)) x
         code <- x
         if (!separate && length(take) == 1L && !is.null(children[[1L]]$code)) {
             # Fuse unary operations and arithmetic with constants. The
@@ -147,6 +151,7 @@ result_expression <- function(expr, bindings) {
             child <- children[[1L]]
             code[[take + 1L]] <- child$code
             child$code <- code
+            if (is.null(child$invocation)) child$invocation <- invocation
             return(child)
         }
         # Separate operands resolve their own operators in source order.
@@ -170,7 +175,8 @@ result_expression <- function(expr, bindings) {
                 inputs[take[i]] <- list(compile(children[[i]], arg, separate))
             }
         }
-        list(code = code, inputs = inputs, slots = slots, operands = operands, nullable = nullable)
+        list(code = code, inputs = inputs, slots = slots, operands = operands, nullable = nullable,
+             invocation = invocation)
     }
     compile(build(expr), expr)
 }
@@ -212,7 +218,9 @@ dispatch_result <- function(..., .plan, .original) {
     caller <- parent.frame()
     if (!plan_visible(.plan, caller)) return(.original)
     slots <- attr(.plan, "slots")
-    inputs <- retry_numerical(list(...), invocation = sys.call(sys.parent()))[slots]
+    invocation <- attr(.plan, "invocation")
+    if (is.null(invocation)) invocation <- sys.call(sys.parent())
+    inputs <- retry_numerical(list(...), invocation = invocation)[slots]
     names(inputs) <- names(slots)
     value <- scalar_result(.plan, list2env(inputs, parent = caller))
     if (is.null(value) || is.character(value)) {
@@ -227,7 +235,7 @@ dispatch_result <- function(..., .plan, .original) {
         # These base and stats operators were resolved before forcing the
         # operands. Retry only their arithmetic, with each result held once.
         return(retry_numerical(eval(attr(.plan, "code"), inputs, asNamespace("stats")),
-                               attr(.plan, "operands")))
+                               attr(.plan, "operands"), invocation = sys.call(sys.parent())))
     }
     if (inherits(value, "condition")) signal_failure(value)
     value

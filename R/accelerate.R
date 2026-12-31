@@ -345,6 +345,7 @@ retry_numerical <- function(expr, operands = NULL, invocation = NULL) {
     # Native diagnostics can be attributed to the innermost R closure.
     # Give that frame a known call and restore the user's invocation.
     invoke <- function() expr
+    evaluation <- substitute(expr)
     original <- function(x) {
         if (!is.call(x)) return(x)
         if (identical(x[[1L]], numerical_input)) return(x[[2L]])
@@ -358,7 +359,8 @@ retry_numerical <- function(expr, operands = NULL, invocation = NULL) {
     restore_call <- function(cnd) {
         call <- conditionCall(cnd)
         if (is.null(call)) return()
-        if (identical(call, quote(invoke())) && !is.null(invocation)) {
+        if (!is.null(invocation) && (identical(call, quote(invoke())) ||
+            (!is.null(operands) && identical(call, evaluation)))) {
             source <- invocation
         } else if (!is.null(operands)) {
             source <- do.call(substitute, list(call, operands))

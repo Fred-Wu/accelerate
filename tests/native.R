@@ -220,6 +220,22 @@ local({
     stopifnot(identical(tryCatch(domain(1), error = conditionCall), quote(domain(1))),
               identical(tryCatch(plain(2), error = conditionCall), quote(plain(2))),
               identical(tryCatch(arity(1), error = conditionCall), quote(.Call(providers, x + 1))))
+
+    # A native error can belong to an enclosing R wrapper, while a
+    # primitive warning can belong to the caller that evaluated it.
+    diagnostic <- function(fn, value) {
+        observe <- function(cnd) list(class(cnd), conditionMessage(cnd), conditionCall(cnd))
+        tryCatch(fn(value), error = observe, warning = observe)
+    }
+    for (f in list(function(x) pnorm(.Call(symbol, x)),
+                   function(x) stats::pnorm(sqrt(.Call(symbol, x))) + 1,
+                   function(x) sqrt(pnorm(.Call(symbol, x))),
+                   function(x) log(.Call(symbol, x), base = 2),
+                   function(x) sqrt(log(.Call(symbol, x), base = 2) + 1))) {
+        g <- accelerate(f)
+        for (value in c(2, 0.25))
+            stopifnot(identical(diagnostic(g, value), diagnostic(f, value)))
+    }
 })
 
 # Standalone mappings embed the native export as the call head. Its
