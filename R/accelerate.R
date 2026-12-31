@@ -14,6 +14,7 @@ accelerate <- function(f, native = NULL) {
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
     bindings$scope <- environment(f)
+    bindings$arguments <- intersect(names(bindings$functions), names(formals(f)))
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
@@ -249,6 +250,7 @@ loop_stats <- function(f) {
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
         if (identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
+            identical(x[[1L]], dispatch_result) ||
             identical(x[[1L]], dispatch_scalar)) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {

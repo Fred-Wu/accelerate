@@ -30,9 +30,10 @@ missing <- c(NA_real_, NaN)
 stopifnot(identical(fast(missing), by_name(missing)))
 
 # Replacing the binding must preserve promises and the caller's frame.
+observed <- environment()
 seen <- integer()
 twice <- function(z) {
-    seen <<- c(seen, parent.frame()$i)
+    observed$seen <- c(seen, parent.frame()$i)
     stopifnot(identical(substitute(z), quote(x[i])))
     z - 1
 }
@@ -138,7 +139,7 @@ stopifnot(counts["kernels"] == 1, counts["runs"] == 3, counts["retries"] == 0)
 
 # A numeric guard can fail after an R effect. Only that inner loop can retry.
 hits <- 0L
-before <- function() hits <<- hits + 1L
+before <- function() observed$hits <- hits + 1L
 retry <- accelerate(function(x) {
     y <- numeric(ncol(x))
     for (j in seq_len(ncol(x))) {
@@ -166,7 +167,7 @@ x[c(500L, 1600L, 2900L)] <- c(5, 16, 29)
 events <- integer()
 change <- function(z) {
     frame <- parent.frame()
-    events <<- c(events, frame$i)
+    observed$events <- c(events, frame$i)
     if (frame$i == 500L) {
         frame$x[1600L] <- 0
         frame$x[1900L] <- 19
@@ -193,15 +194,17 @@ local({
     fast <- accelerate(report)
     actual <- capture.output(result <- fast(x))
     expected <- capture.output(reference <- report(x))
-    stopifnot(identical(result, reference), identical(actual, expected),
-              identical(vapply(accelerate:::loop_stats(fast), function(s)
-                  unname(s["runs"]), numeric(1)), c(1, 1)))
+    runs <- vapply(accelerate:::loop_stats(fast), function(s) unname(s["runs"]), numeric(1))
+    stopifnot(identical(result, reference), identical(actual, expected), identical(runs, c(1, 1)))
 })
 
 # A later bad condition must not run an earlier callback a second time.
 x[1500L] <- NA_real_
 events <- integer()
-failure <- tryCatch({ select_fast(x, change); FALSE }, error = function(e) TRUE)
+failure <- tryCatch({
+    select_fast(x, change)
+    FALSE
+}, error = function(e) TRUE)
 stopifnot(failure, identical(events, 500L))
 x[1500L] <- 0
 

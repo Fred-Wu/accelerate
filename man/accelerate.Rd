@@ -130,7 +130,9 @@ To call a native function directly from a compiled expression or loop,
 register its address through \code{native} or \code{\link{native_register}}.
 Each argument and the result must be a single double. R evaluates
 unregistered Rcpp or extendr exports and functions that take or return
-vectors or matrices.
+vectors or matrices. If a mapped export \code{f} returns a vector or
+matrix, \code{f(x) + 1} calls \code{f} once through R. The compiler
+can add one to the result just as it can after \code{y <- f(x)}.
 
 A function without loops can use scalar, vector or matrix arguments,
 local assignments, supported deterministic math and distribution calls,

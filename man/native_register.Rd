@@ -34,6 +34,8 @@ double arguments and a single double result. Functions with vector
 or matrix inputs or outputs need no scalar registration.
 The provider must supply the corresponding native address for each R export.
 Compile the provider and functions together in the same library.
+If a wrapper computes the \code{PACKAGE} argument of \code{.Call()},
+R runs the wrapper so that the argument is evaluated on each call.
 
 Only register deterministic functions without side effects. The native
 function must not use the R API, signal conditions, throw exceptions or panic.

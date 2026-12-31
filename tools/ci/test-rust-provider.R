@@ -17,6 +17,10 @@ wrap__rust_functions <- getNativeSymbolInfo("wrap__rust_functions", dll)
 rust_step <- function(x, offset = TRUE) .Call(wrap__rust_step, x, offset)
 rust_functions <- function() .Call(wrap__rust_functions)
 
+# An ordinary extendr export can supply the input to compiled arithmetic.
+mapped <- accelerate(function(x, fun) fun(x, 3) + 1, native = list(fun = rust_step))
+stopifnot(identical(mapped(2), 8), accelerate:::loop_stats(mapped)[[1L]]["runs"] == 1)
+
 native_register(rust_functions)
 expr <- accelerate(function(x) rust_step(x, 3) + 1)
 stopifnot(identical(expr(2), 8), accelerate:::loop_stats(expr)[[1L]]["runs"] == 1)

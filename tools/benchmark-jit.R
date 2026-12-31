@@ -10,7 +10,10 @@ measure <- function(label, expr, n) {
     y <- numeric(n)
     total <- 0
     f <- function(x, y, total) NULL
-    body(f) <- substitute({ LOOP; list(y, total) }, list(LOOP = expr))
+    body(f) <- substitute({
+        LOOP
+        list(y, total)
+    }, list(LOOP = expr))
     expected <- f(x, y, total)
     clock <- function() as.numeric(Sys.time())
     trial <- function(x) {

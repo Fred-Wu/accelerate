@@ -229,8 +229,9 @@ local({
     stopifnot(identical(g(3), list(10)), counts(g)["runs"] == 1,
               identical(g(missing), list(c(NA_real_, 5))),
               counts(g)["retries"] == 1)
+    state <- environment()
     square <- function(x) {
-        calls <<- calls + 1L
+        state$calls <- calls + 1L
         x + 1
     }
     calls <- 0L
@@ -260,7 +261,10 @@ local({
     outer <- accelerate(function(x, y) combine(x, y))
     g <- accelerate(function(x, y) outer(x, y) + 1)
     stopifnot(identical(g(2, 3), 7), counts(g)["runs"] == 1)
-    result <- g({ c <- function(...) 100; 2 }, c(1, 2))
+    result <- g({
+        c <- function(...) 100
+        2
+    }, c(1, 2))
     stopifnot(identical(result, 104), counts(g)["runs"] == 1)
 })
 

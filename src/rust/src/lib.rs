@@ -365,6 +365,12 @@ fn base_visible(names: Vec<String>, frame: Environment) -> bool {
 }
 
 #[extendr]
+fn plan_visible(ptr: Robj, frame: Environment) -> bool {
+    // Check the original operator bindings before R evaluates any inputs.
+    get_plan(&ptr).is_some_and(|plan| runtime::eligible(&plan.program, &frame, None))
+}
+
+#[extendr]
 fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let Some(plan) = get_plan(&ptr) else {
         return ().into();
@@ -475,6 +481,7 @@ extendr_module! {
     fn inline_plan;
     fn scalar_plan;
     fn base_visible;
+    fn plan_visible;
     fn scalar_result;
     fn stats;
 }

@@ -106,6 +106,8 @@ Registered functions and explicitly accelerated R functions share the same argum
 
 The provider must associate the right address with each R function. The scalar and provider must belong to the same library. Registered code must be deterministic, free of side effects and safe to replay. It must avoid R API calls, exceptions and panics. Compiled expressions and loops supply only scalar values. Shape inference checks each argument to a registered function separately. Passing a vector or a matrix, including a one-cell matrix, retains the R wrapper's behaviour. The runtime verifies the R closure and checks that both the provider and export symbols are live before entering cached code. Replacing a registered function or unloading its library selects R evaluation. After rebuilding a library, register it and accelerate the original function again.
 
+A dynamic `PACKAGE` argument to `.Call()` keeps the wrapper on the R path. In a loop-free expression such as `f(x) + 1`, `R/partial.R` passes the value returned by the mapped export to the same arithmetic plan used for `y + 1`. The dispatcher checks the surrounding operators before evaluating the operands in R. It keeps the results private to that invocation and reuses them if the arithmetic needs R fallback. Separate call sites retain their evaluation order.
+
 ## Scalar, vector and matrix functions
 
 `syntax/scalar.rs` records the parameters, assignments, branches and result of a loop-free numerical function. Scalar calls and functions inlined into explicit loops use the full scalar program. A final conditional requires values from both branches. Free variables, random draws and observable effects keep R evaluation.

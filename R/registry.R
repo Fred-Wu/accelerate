@@ -53,6 +53,13 @@ provider_symbol <- function(f) {
     }
     if (!is.call(expr) || !identical(expr[[1L]], quote(.Call)))
         stop("Expected an Rcpp or extendr export", call. = FALSE)
+    # R must evaluate a dynamic PACKAGE argument on each call. Keep the
+    # wrapper as the mapping, even when a scalar address is available.
+    package_args <- which(names(expr) == "PACKAGE")
+    if (length(package_args) > 1L) return(NULL)
+    if (length(package_args) &&
+        !(is.character(expr$PACKAGE) && length(expr$PACKAGE) == 1L &&
+          !is.na(expr$PACKAGE))) return(NULL)
     # Only direct exports forward each formal unchanged, in native order.
     actual <- as.list(expr)[-(1:2)]
     actual$PACKAGE <- NULL
@@ -102,8 +109,10 @@ provider_records <- function(provider, envir, use_provider = TRUE) {
         target <- user_target(entries[[name]], length(formals(f)))
         if (is.null(target))
             stop("Invalid scalar pointer or arity for ", name, call. = FALSE)
+        symbol <- provider_symbol(f)
+        if (is.null(symbol) || is.null(owner)) target <- NULL
         list(target = target, params = formals(f), package = NULL, fun = f,
-             owner = owner, symbol = provider_symbol(f))
+             owner = owner, symbol = symbol)
     })
     names(records) <- keys
     records
