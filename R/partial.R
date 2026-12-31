@@ -73,7 +73,7 @@ result_expression <- function(expr, bindings) {
     compile <- function(result, original) {
         if (!is.null(result$native)) {
             if (identical(result$native, original)) return(original)
-            return(as.call(list(dispatch_export, result$expected, original, result$native)))
+            return(as.call(list(dispatch_call, result$expected, original, result$native)))
         }
         if (is.null(result$code)) return(original)
         params <- lapply(names(result$slots), as.name)
@@ -147,17 +147,23 @@ result_expression <- function(expr, bindings) {
     compile(build(expr), expr)
 }
 
-# Resolve the call once, before any of its arguments. An override can
-# inspect the original promises, including with substitute().
-dispatch_export <- function(expected, original, checked) {
+# The original call retains its symbolic head and argument promises for
+# match.call() and substitute(). Leave active lookups entirely to R.
+dispatch_call <- function(expected, original, checked) {
     caller <- parent.frame()
-    expr <- substitute(original)
-    head <- expr[[1L]]
-    fun <- if (is.symbol(head)) get(as.character(head), caller, mode = "function") else
-        eval(head, caller)
-    if (identical(fun, expected)) expr <- substitute(checked)
-    expr[[1L]] <- fun
-    eval(expr, caller)
+    head <- substitute(original)[[1L]]
+    if (is.symbol(head)) {
+        name <- as.character(head)
+        scope <- caller
+        while (!identical(scope, emptyenv()) && !exists(name, scope, inherits = FALSE))
+            scope <- parent.env(scope)
+        if (identical(scope, emptyenv()) || bindingIsActive(name, scope)) return(original)
+        fun <- get(name, scope, inherits = FALSE)
+    } else {
+        if (!base_visible("::", caller)) return(original)
+        fun <- eval(head, caller)
+    }
+    if (identical(fun, expected)) checked else original
 }
 
 dispatch_result <- function(..., .plan, .original) {

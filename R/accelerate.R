@@ -187,7 +187,9 @@ resolved_prefix <- function(expr, input) {
 
 # Only numerical operands cross this boundary. Inspect storage and dimensions
 # directly so a class cannot opt in through an S3 method.
-numerical_input <- function(x) {
+numerical_input <- function(x, nullable = FALSE) {
+    # R can produce NULL for an empty loop's counter or nrow/ncol of a vector.
+    if (nullable && is.null(x)) return(x)
     dims <- attr(x, "dim", exact = TRUE)
     if (is.object(x) || isS4(x) || !typeof(x) %in% c("integer", "double", "logical") ||
         (!is.null(dims) && length(dims) != 2L)) {
@@ -200,37 +202,70 @@ numerical_input <- function(x) {
 
 # An input may be a promise, an active binding or a value on a skipped
 # branch. Check it where the numerical expression actually reads it.
-checked_expression <- function(expr, inputs) {
+checked_expression <- function(expr, inputs, calls = NULL, frame = NULL) {
+    nullable <- character()
     visit <- function(x) {
         if (is.symbol(x) && as.character(x) %in% inputs)
-            return(as.call(list(numerical_input, x)))
+            return(as.call(list(numerical_input, x, as.character(x) %in% nullable)))
         if (!is.call(x)) return(x)
         op <- x[[1L]]
         # Embedded dispatchers check the inputs of their own expressions.
-        if (is.function(op)) return(x)
+        if (identical(op, dispatch_scalar) || identical(op, dispatch_result) ||
+            identical(op, dispatch_call) || identical(op, dispatch_loop) ||
+            identical(op, dispatch_fused)) return(x)
+        named <- is.symbol(op) && as.character(op) %in% calls
+        if (named) original <- x
         start <- 2L
-        if (is.symbol(op) && as.character(op) %in% c("for", "<-", "=")) {
+        if (identical(op, quote(`for`))) {
+            # The sequence can read the previous value of the counter.
+            x[[3L]] <- visit(x[[3L]])
+            nullable <<- union(nullable, as.character(x[[2L]]))
+            x[[4L]] <- visit(x[[4L]])
+            return(x)
+        }
+        if (is.symbol(op) && as.character(op) %in% c("<-", "=")) {
             start <- 3L
             lhs <- x[[2L]]
-            # R can leave its own induction variable NULL after an empty loop.
-            if (identical(op, quote(`for`))) inputs <<- setdiff(inputs, as.character(lhs))
             if (is.call(lhs)) {
                 for (i in 3L:length(lhs)) lhs[[i]] <- visit(lhs[[i]])
-                # Use R's replacement syntax to preserve the order and number
-                # of reads and writes, including for an active destination.
-                if (as.character(lhs[[2L]]) %in% inputs) {
-                    # The generated assignment runs in the user's frame.
-                    # R derives the replacement function name from this call.
-                    lhs[[1L]] <- call(":::", as.name("accelerate"), as.name("numerical_element"))
-                }
                 x[[2L]] <- lhs
             }
         }
         if (length(x) >= start)
             for (i in start:length(x)) x[[i]] <- visit(x[[i]])
+        if (start == 3L && is.call(lhs) && as.character(lhs[[2L]]) %in% inputs) {
+            # Keep ordinary writes in the caller so R can update in place.
+            # An active destination requires a replacement function to
+            # check the actual value without a second getter invocation.
+            active <- x
+            active[[2L]][[1L]] <- call(":::", as.name("accelerate"), as.name("numerical_element"))
+            x[[3L]] <- as.call(list(checked_store, x[[3L]], lhs[[2L]]))
+            return(as.call(list(dispatch_store, as.character(lhs[[2L]]), active, x)))
+        }
+        if (start == 3L && is.symbol(lhs)) {
+            # The right hand side has checked its external operands. A
+            # numerical calculation can itself yield a NULL intermediate.
+            nullable <<- union(nullable, as.character(lhs))
+        }
+        if (named && !identical(original, x)) {
+            expected <- get(as.character(op), frame, mode = "function")
+            return(as.call(list(dispatch_call, expected, original, x)))
+        }
         x
     }
     visit(expr)
+}
+
+dispatch_store <- function(name, active, ordinary) {
+    frame <- parent.frame()
+    if (exists(name, frame, inherits = FALSE) && bindingIsActive(name, frame))
+        active else ordinary
+}
+
+checked_store <- function(value, target) {
+    force(value)
+    numerical_input(target)
+    value
 }
 
 `numerical_element<-` <- function(target, ..., value) {
@@ -246,6 +281,8 @@ retry_numerical <- function(expr, operands = NULL, replacement = NULL) {
     original <- function(x) {
         if (!is.call(x)) return(x)
         if (identical(x[[1L]], numerical_input)) return(x[[2L]])
+        if (identical(x[[1L]], checked_store)) return(original(x[[2L]]))
+        if (identical(x[[1L]], dispatch_call)) return(x[[3L]])
         for (i in seq_along(x)[-1L]) {
             if (is.call(x[[i]])) x[[i]] <- original(x[[i]])
         }
@@ -287,10 +324,11 @@ dispatch_scalar <- function(ptr, original, statements) {
     }
     if (is.null(value) || is.character(value)) {
         # Calls crossing a function boundary only materialise literal inputs.
-        resolve <- !is.null(input) && !isTRUE(attr(ptr, "function_calls"))
+        calls <- attr(ptr, "function_calls")
+        resolve <- !is.null(input) && is.null(calls)
         if (is.null(value) && !resolve) return(original)
         retry <- substitute(original)
-        if (is.character(value)) retry <- checked_expression(retry, value)
+        if (is.character(value)) retry <- checked_expression(retry, value, calls, frame)
         if (resolve) retry <- resolved_prefix(retry, input)
         return(retry_numerical(do.call(base::`{`, list(retry), envir = frame)))
     }
@@ -307,7 +345,7 @@ loop_call <- function(ptr, expr, fallback = expr) {
     # Keep the checked loop in the same compilation context as the original.
     # Interpreted and byte-compiled subassignments can read active bindings
     # differently. A dynamic callback plan is only known at invocation time.
-    if (!is.environment(ptr)) args$checked <- checked_expression(expr, all.vars(expr))
+    if (!is.environment(ptr)) args$checked <- checked_expression(fallback, all.vars(expr))
     as.call(args)
 }
 

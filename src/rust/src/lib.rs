@@ -283,9 +283,14 @@ fn scalar_plan(
     scope: Environment,
 ) -> Robj {
     let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch, scope);
-    let calls = parsed.as_ref().is_some_and(|p| {
-        !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
-    });
+    // During an R retry, an earlier argument can rebind a later call.
+    let mut calls = Vec::new();
+    if let Some(p) = &parsed {
+        calls.extend(p.users.iter().map(|u| u.name.as_str().to_owned()));
+        if let Some(scalar) = &p.scalar {
+            calls.extend(scalar.calls.iter().map(|c| c.name.as_str().to_owned()));
+        }
+    }
     let assignments = parsed
         .as_ref()
         .and_then(|p| p.scalar.as_ref())
@@ -294,7 +299,7 @@ fn scalar_plan(
     if assignments && ptr.set_attrib("has_assignments", true).is_err() {
         return ().into();
     }
-    if calls && ptr.set_attrib("function_calls", true).is_err() {
+    if !calls.is_empty() && ptr.set_attrib("function_calls", calls).is_err() {
         return ().into();
     }
     ptr
@@ -355,7 +360,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
             call.commit(program, &frame);
             false.into()
         }
-        Ok(false) => runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| true.into()),
+        Ok(false) => runtime::checked_inputs(program),
         Err(condition) => condition,
     }
 }
@@ -387,12 +392,17 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let mut call = match runtime::Invocation::prepare_function(program, &frame) {
         Some(runtime::FunctionCall::Compiled(call)) => call,
         // Return the plan to request the statement alternative in its R frame.
+        // nrow/ncol on a vector can produce NULL. Preserve that intermediate
+        // in the original body if the complete expression cannot be fused.
+        Some(runtime::FunctionCall::Statements) if program.dimension_reads != 0 => {
+            return runtime::checked_inputs(program);
+        }
         Some(runtime::FunctionCall::Statements) => return ptr,
         None => {
             if let Some(sym) = runtime::function_promise(program, &frame) {
                 return sym.into();
             }
-            return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
+            return runtime::checked_inputs(program);
         }
     };
     match execute(plan, &mut call) {
@@ -404,7 +414,7 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
             }
             call.result()
         }
-        Ok(false) => runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into()),
+        Ok(false) => runtime::checked_inputs(program),
         Err(condition) => condition,
     }
 }

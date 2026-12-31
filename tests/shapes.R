@@ -157,6 +157,12 @@ fallback(function(x) x > 1 && x < 5, x)
 fallback(function(x) max(x, 0), m)
 fallback(function(x) min(x, 0), m)
 fallback(function(x) nrow(x), x)
+for (measure in list(function(x) { y <- nrow(x); y + 1 },
+                     function(x) { y <- ncol(x); y + 1 })) {
+    f <- accelerate(measure)
+    for (value in list(1L, 1:3, setNames(1:2, c("a", "b")), m))
+        stopifnot(identical(f(value), measure(value)))
+}
 fallback(function(x, tail) pnorm(x, lower.tail = tail), x, c(TRUE, FALSE))
 fallback(function(x, y) if (y) x else 0, m, FALSE)
 
@@ -188,6 +194,15 @@ local({
     add <- accelerate(function(x, y) x + y)
     later <- 1
     reject(add({ later <- custom; 2 }, later))
+    # A numerical retry can run a warning handler before a later read.
+    later <- 2
+    warned <- accelerate(function(x, y) sqrt(x) + y)
+    stopifnot(identical(warned(4, 2), 4))
+    reject(withCallingHandlers(warned(-1, later), warning = function(w) {
+        later <<- custom
+        invokeRestart("muffleWarning")
+    }))
+    stopifnot(counts(warned)["retries"] == 1)
     stopifnot(identical(counts(f), before), identical(f(1:4, 0.5), (1:4)^2 + 0.5),
               counts(f)["kernels"] == before["kernels"])
     choose <- accelerate(function(use, x) if (use) x + 1 else 0)

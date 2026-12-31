@@ -52,8 +52,9 @@ local({
     failure <- function(f) {
         tryCatch(f(identity(1:2), identity(matrix(1))), error = conditionCall)
     }
-    stopifnot(identical(failure(accelerate(diagonal)),
-                        quote(`[<-`(`*tmp*`, i, i, value = x[i]))))
+    # Interpreted R can retain a promise for the already evaluated RHS.
+    stopifnot(identical(deparse(failure(accelerate(diagonal))),
+                        deparse(failure(diagonal))))
     sum_if <- accelerate(function(x, y) {
         total <- 0
         for (i in seq_along(x)) if (x[i] > 0) total <- total + y[i]
@@ -86,6 +87,25 @@ local({
         y
     })
     stopifnot(identical(empty(numeric()), numeric()))
+
+    # A sequence can read the incoming counter. A skipped inner loop
+    # leaves its earlier value available to the following expression.
+    self <- accelerate(function(i) {
+        v <- 0L
+        for (i in seq_len(i + 1L)) v <- i
+        v
+    })
+    conditional <- accelerate(function(i, run) {
+        for (j in 1:2) {
+            if (run) for (i in 1:2) z <- i
+            v <- i + 1L
+        }
+        v
+    })
+    reject(self(table))
+    reject(conditional(table, FALSE))
+    stopifnot(identical(self(2L), 3L), identical(conditional(table, TRUE), 3L),
+              identical(conditional(2.5, FALSE), 3.5))
 })
 
 compare(function(x) {

@@ -563,51 +563,15 @@ fn plain_kind(x: &Robj) -> Option<i32> {
     Some(k)
 }
 
-// On a preparation miss, distinguish unsupported data from ordinary R
-// numerical work (e.g. names, recycling or missing values). A pending
-// promise or a conditional read must be checked at the actual use site.
-pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> {
-    for (sym, role) in program.vars.iter().zip(&program.roles) {
-        if role & (CALLABLE | INDEX) != 0 {
-            continue;
-        }
-        let input = match binding(sym, frame) {
-            VALUE | FORCED => Some(value(sym, frame)),
-            DELAYED => peek(sym, frame),
-            // A local assignment can read its old value from a parent
-            // environment before it creates the local binding.
-            UNBOUND if role & WRITE != 0 => {
-                let mut scope = frame.parent()?;
-                while unsafe { scope.get() != ffi::R_EmptyEnv } && binding(sym, &scope) == UNBOUND {
-                    scope = scope.parent()?;
-                }
-                if unsafe { scope.get() == ffi::R_EmptyEnv } {
-                    continue;
-                }
-                None
-            }
-            _ => None,
-        };
-        if input.is_none_or(|x| {
-            plain_kind(&x).is_none()
-                || unsafe {
-                    let dim = ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol);
-                    dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2
-                }
-        }) {
-            // Evaluating one promise can change another's source binding.
-            // Check every read in this expression, including earlier peeks.
-            return Some(
-                program
-                    .vars
-                    .iter()
-                    .map(Symbol::as_str)
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
-        }
-    }
-    None
+// The original R code can force a promise or signal a warning before
+// reading a later binding. Validate the current values at their use sites.
+pub fn checked_inputs(program: &Program) -> Robj {
+    program
+        .vars
+        .iter()
+        .map(Symbol::as_str)
+        .collect::<Vec<_>>()
+        .into()
 }
 
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {
@@ -832,9 +796,7 @@ impl Invocation {
             let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
             let (slot, root) =
                 prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)
-                    .ok_or_else(|| {
-                        unchecked_inputs(program, frame).unwrap_or_else(|| true.into())
-                    })?;
+                    .ok_or_else(|| checked_inputs(program))?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)

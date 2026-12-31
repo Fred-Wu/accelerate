@@ -238,6 +238,23 @@ local({
     stopifnot(identical(g(3), list(5)), calls == 1L, counts(g)["runs"] == 1)
 })
 
+# A promise can rebind a later call to an R function that inspects syntax.
+local({
+    h <- saved <- accelerate(function(z) z * z)
+    direct <- accelerate(function(x, y) x + h(y))
+    nested <- accelerate(function(x, y) x + h(y + 1))
+    inspect <- function(z) {
+        stopifnot(identical(match.call()[[1L]], quote(h)))
+        if (identical(substitute(z), quote(y))) 10 else 20
+    }
+    stopifnot(identical(direct({ h <- inspect; 1 }, 2), 11))
+    h <- saved
+    stopifnot(identical(nested({ h <- inspect; 1 }, 2), 21))
+    h <- saved
+    message <- tryCatch(nested(identity(1), data.frame(a = 2)), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported numerical input: data.frame"))
+})
+
 # A warning handler can rebind the function after its call has begun.
 local({
     square <- accelerate(function(x) x * x)

@@ -148,7 +148,8 @@ local({
     # export can compile the arithmetic inside that argument.
     local({
         inspect <- function(z) {
-            stopifnot(identical(substitute(z), quote(x + 1)))
+            stopifnot(identical(match.call()[[1L]], quote(copy)),
+                      identical(substitute(z), quote(x + 1)))
             5
         }
         mapped <- accelerate(function(x, copy) copy(x + 1) + 1, native = native)
@@ -156,7 +157,8 @@ local({
         stopifnot(identical(mapped(1), 3), identical(direct(1), 3),
                   identical(mapped(stop("unused"), inspect), 6))
         .Call <- function(sym, z) {
-            stopifnot(identical(substitute(z), quote(x + 1)))
+            stopifnot(identical(match.call()[[1L]], quote(.Call)),
+                      identical(substitute(z), quote(x + 1)))
             5
         }
         stopifnot(identical(direct(stop("unused")), 6))
@@ -181,6 +183,19 @@ local({
     stopifnot(fails(pair(stop("first"), 2)), copy_count() == n)
     `+` <- function(a, b) b
     stopifnot(identical(nested(2), 1), copy_count() == n, stats_of(nested)["runs"] == 3)
+})
+
+# Standalone mappings embed the native export as the call head. Its
+# numerical arguments have the same guards as those in a function.
+local({
+    x <- data.frame(a = 1)
+    message <- tryCatch(accelerate(for (i in 1:2) v <- step(x + 1L),
+                                  native = list(step = step_provider)),
+                        error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported numerical input: data.frame"))
+    x <- 2L
+    accelerate(for (i in 1:2) v <- step(x + 1L), native = list(step = step_provider))
+    stopifnot(identical(v, cpp_step(x + 1L)))
 })
 
 # A scalar address cannot replace a wrapper that must evaluate PACKAGE.
