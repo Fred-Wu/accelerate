@@ -23,6 +23,8 @@ scalar_plan <- function(expr, params, registry, dispatch, scope) .Call(wrap__sca
 
 base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
 
+local_null <- function(name, frame) .Call(wrap__local_null, name, frame)
+
 plan_visible <- function(ptr, frame) .Call(wrap__plan_visible, ptr, frame)
 
 scalar_result <- function(ptr, frame) .Call(wrap__scalar_result, ptr, frame)

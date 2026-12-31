@@ -283,14 +283,9 @@ fn scalar_plan(
     scope: Environment,
 ) -> Robj {
     let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch, scope);
-    // During an R retry, an earlier argument can rebind a later call.
-    let mut calls = Vec::new();
-    if let Some(p) = &parsed {
-        calls.extend(p.users.iter().map(|u| u.name.as_str().to_owned()));
-        if let Some(scalar) = &p.scalar {
-            calls.extend(scalar.calls.iter().map(|c| c.name.as_str().to_owned()));
-        }
-    }
+    let calls = parsed.as_ref().is_some_and(|p| {
+        !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
+    });
     let assignments = parsed
         .as_ref()
         .and_then(|p| p.scalar.as_ref())
@@ -299,7 +294,7 @@ fn scalar_plan(
     if assignments && ptr.set_attrib("has_assignments", true).is_err() {
         return ().into();
     }
-    if !calls.is_empty() && ptr.set_attrib("function_calls", calls).is_err() {
+    if calls && ptr.set_attrib("function_calls", true).is_err() {
         return ().into();
     }
     ptr
@@ -369,6 +364,13 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
 fn base_visible(names: Vec<String>, frame: Environment) -> bool {
     let ops: Vec<_> = names.into_iter().map(Symbol::from_string).collect();
     runtime::unmasked(&ops, &frame)
+}
+
+// A local assignment or empty for loop stores a value in this frame.
+// A supplied argument, even after forcing, retains its promise binding.
+#[extendr]
+fn local_null(name: Symbol, frame: Environment) -> bool {
+    runtime::registered(&name, &frame).is_some_and(|x| x.is_null())
 }
 
 #[extendr]
@@ -495,6 +497,7 @@ extendr_module! {
     fn inline_plan;
     fn scalar_plan;
     fn base_visible;
+    fn local_null;
     fn plan_visible;
     fn scalar_result;
     fn stats;

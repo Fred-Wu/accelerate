@@ -253,6 +253,15 @@ local({
     h <- saved
     message <- tryCatch(nested(identity(1), data.frame(a = 2)), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported numerical input: data.frame"))
+
+    root <- accelerate(function(x, y) x + sqrt(y))
+    override <- function(v) {
+        stopifnot(identical(substitute(v), quote(y)))
+        100
+    }
+    stopifnot(identical(root({ sqrt <- override; 1 }, 2), 101))
+    rm(sqrt)
+    stopifnot(identical(root({ sqrt <- function(v) v$a; 1 }, data.frame(a = 3)), 4))
 })
 
 # A warning handler can rebind the function after its call has begun.

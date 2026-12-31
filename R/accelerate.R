@@ -15,7 +15,8 @@ accelerate <- function(f, native = NULL) {
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
     bindings$scope <- environment(f)
     bindings$arguments <- intersect(names(bindings$functions), names(formals(f)))
-    state <- rewrite_state(bindings$registry, names(formals(f)))
+    state <- rewrite_state(bindings$registry, names(formals(f)), original)
+    bindings$nullable <- state$nullable
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (identical(original, rewritten) && length(state$formals)) {
@@ -72,7 +73,7 @@ prepare_loop <- function(expr, native, caller) {
             if (is.null(f)) head else f
         })
     }
-    state <- rewrite_state(bindings$registry, NULL)
+    state <- rewrite_state(bindings$registry, NULL, expr)
     rewrite_statement(expr, state, once = TRUE)
 }
 
@@ -98,8 +99,27 @@ map_calls <- function(expr, resolve) {
     expr
 }
 
-rewrite_state <- function(registry, params) {
-    list(registry = registry, formals = params)
+rewrite_state <- function(registry, params, expr) {
+    # A counter or dimension measured in one statement may feed a
+    # different numerical plan. Record these possible sources of NULL.
+    nullable <- character()
+    collect <- function(x) {
+        if (!is.call(x) || !is.symbol(x[[1L]])) return()
+        op <- as.character(x[[1L]])
+        if (op == "for" && length(x) == 4L && is.symbol(x[[2L]]))
+            nullable <<- union(nullable, as.character(x[[2L]]))
+        if (op %in% c("<-", "=") && length(x) == 3L && is.symbol(x[[2L]])) {
+            rhs <- x[[3L]]
+            if ((is.call(rhs) && is.symbol(rhs[[1L]]) &&
+                 as.character(rhs[[1L]]) %in% c("nrow", "ncol")) ||
+                (is.symbol(rhs) && as.character(rhs) %in% nullable))
+                nullable <<- union(nullable, as.character(x[[2L]]))
+        }
+        if (op %in% c("{", "if", "for", "while", "repeat"))
+            for (i in seq_along(x)[-1L]) if (is.call(x[[i]])) collect(x[[i]])
+    }
+    collect(expr)
+    list(registry = registry, formals = params, nullable = nullable)
 }
 
 # Only visit statement positions. Calls such as quote(), substitute() and
@@ -112,17 +132,17 @@ rewrite_statement <- function(expr, state, once = FALSE) {
         if (!is.null(cache)) {
             # Unmatched arguments can still permit inlining or nested plans.
             fallback <- rewrite_r_loop(expr, op, state)
-            return(loop_call(cache, expr, fallback))
+            return(loop_call(cache, expr, fallback, state$nullable))
         }
         ptr <- plan(expr, state$registry, once)
         if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
         # The same counter can change storage between loops. When the
         # actual types disagree, compile each child with its own binding.
         if (isTRUE(attr(ptr, "typed_reuse")))
-            return(loop_call(ptr, expr, rewrite_r_loop(expr, op, state)))
+            return(loop_call(ptr, expr, rewrite_r_loop(expr, op, state), state$nullable))
 
         # R can byte-compile the original loop with the enclosing function.
-        return(loop_call(ptr, expr))
+        return(loop_call(ptr, expr, nullable = state$nullable))
     }
     if (op == "{" && length(expr) > 2L) expr <- fused_passes(expr, state, once)
     if (op %in% c("{", "if")) {
@@ -144,7 +164,7 @@ rewrite_r_loop <- function(expr, op, state) {
         child <- rewrite_statement(expr[[body_pos]], state)
         if (identical(child, expr[[body_pos]])) {
             ptr <- inline_plan(expr, state$registry)
-            if (!is.null(ptr)) return(loop_call(ptr, expr))
+            if (!is.null(ptr)) return(loop_call(ptr, expr, nullable = state$nullable))
         }
         expr[[body_pos]] <- child
     }
@@ -189,7 +209,7 @@ resolved_prefix <- function(expr, input) {
 # directly so a class cannot opt in through an S3 method.
 numerical_input <- function(x, nullable = FALSE) {
     # R can produce NULL for an empty loop's counter or nrow/ncol of a vector.
-    if (nullable && is.null(x)) return(x)
+    if (nullable && is.null(x) && local_null(substitute(x), parent.frame())) return(x)
     dims <- attr(x, "dim", exact = TRUE)
     if (is.object(x) || isS4(x) || !typeof(x) %in% c("integer", "double", "logical") ||
         (!is.null(dims) && length(dims) != 2L)) {
@@ -202,18 +222,24 @@ numerical_input <- function(x, nullable = FALSE) {
 
 # An input may be a promise, an active binding or a value on a skipped
 # branch. Check it where the numerical expression actually reads it.
-checked_expression <- function(expr, inputs, calls = NULL, frame = NULL) {
-    nullable <- character()
+checked_expression <- function(expr, inputs, nullable = character(), frame = NULL) {
+    seen <- FALSE
     visit <- function(x) {
-        if (is.symbol(x) && as.character(x) %in% inputs)
-            return(as.call(list(numerical_input, x, as.character(x) %in% nullable)))
-        if (!is.call(x)) return(x)
+        if (!is.call(x)) {
+            seen <<- TRUE
+            if (is.symbol(x) && as.character(x) %in% inputs)
+                return(as.call(list(numerical_input, x, as.character(x) %in% nullable)))
+            return(x)
+        }
         op <- x[[1L]]
         # Embedded dispatchers check the inputs of their own expressions.
         if (identical(op, dispatch_scalar) || identical(op, dispatch_result) ||
             identical(op, dispatch_call) || identical(op, dispatch_loop) ||
             identical(op, dispatch_fused)) return(x)
-        named <- is.symbol(op) && as.character(op) %in% calls
+        # An earlier argument can replace any later function, including
+        # a base operator. The replacement sees the original promises.
+        named <- seen && !is.null(frame) && is.symbol(op) &&
+            !as.character(op) %in% c("{", "if", "return", "<-", "=")
         if (named) original <- x
         start <- 2L
         if (identical(op, quote(`for`))) {
@@ -257,8 +283,8 @@ checked_expression <- function(expr, inputs, calls = NULL, frame = NULL) {
 }
 
 dispatch_store <- function(name, active, ordinary) {
-    frame <- parent.frame()
-    if (exists(name, frame, inherits = FALSE) && bindingIsActive(name, frame))
+    scope <- binding_scope(name, parent.frame())
+    if (!identical(scope, emptyenv()) && bindingIsActive(name, scope))
         active else ordinary
 }
 
@@ -324,11 +350,10 @@ dispatch_scalar <- function(ptr, original, statements) {
     }
     if (is.null(value) || is.character(value)) {
         # Calls crossing a function boundary only materialise literal inputs.
-        calls <- attr(ptr, "function_calls")
-        resolve <- !is.null(input) && is.null(calls)
+        resolve <- !is.null(input) && !isTRUE(attr(ptr, "function_calls"))
         if (is.null(value) && !resolve) return(original)
         retry <- substitute(original)
-        if (is.character(value)) retry <- checked_expression(retry, value, calls, frame)
+        if (is.character(value)) retry <- checked_expression(retry, value, attr(ptr, "nullable"), frame)
         if (resolve) retry <- resolved_prefix(retry, input)
         return(retry_numerical(do.call(base::`{`, list(retry), envir = frame)))
     }
@@ -339,13 +364,13 @@ dispatch_scalar <- function(ptr, original, statements) {
 
 # A nested fallback can have its own dispatcher. Keep the plain loop
 # available if forcing the sequence input changes an operator binding.
-loop_call <- function(ptr, expr, fallback = expr) {
+loop_call <- function(ptr, expr, fallback = expr, nullable = NULL) {
     args <- list(dispatch_loop, ptr, fallback)
     if (!identical(expr, fallback)) args[[4L]] <- expr
     # Keep the checked loop in the same compilation context as the original.
     # Interpreted and byte-compiled subassignments can read active bindings
     # differently. A dynamic callback plan is only known at invocation time.
-    if (!is.environment(ptr)) args$checked <- checked_expression(fallback, all.vars(expr))
+    if (!is.environment(ptr)) args$checked <- checked_expression(fallback, all.vars(expr), nullable)
     as.call(args)
 }
 

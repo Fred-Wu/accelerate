@@ -60,7 +60,11 @@ partial_expression <- function(expr, bindings) {
     if (length(variables) && !any(symbols %in% bindings$arguments)) {
         ptr <- scalar_plan(expr, lapply(variables, as.name),
                            bindings$registry, NULL, bindings$scope)
-        if (!is.null(ptr)) return(as.call(list(dispatch_scalar, ptr, expr)))
+        if (!is.null(ptr)) {
+            nullable <- intersect(variables, bindings$nullable)
+            if (length(nullable)) attr(ptr, "nullable") <- nullable
+            return(as.call(list(dispatch_scalar, ptr, expr)))
+        }
     }
     if (!any(symbols %in% c(".Call", names(bindings$functions), names(.session$entries))))
         return(expr)
@@ -147,6 +151,12 @@ result_expression <- function(expr, bindings) {
     compile(build(expr), expr)
 }
 
+binding_scope <- function(name, scope) {
+    while (!identical(scope, emptyenv()) && !exists(name, scope, inherits = FALSE))
+        scope <- parent.env(scope)
+    scope
+}
+
 # The original call retains its symbolic head and argument promises for
 # match.call() and substitute(). Leave active lookups entirely to R.
 dispatch_call <- function(expected, original, checked) {
@@ -154,9 +164,7 @@ dispatch_call <- function(expected, original, checked) {
     head <- substitute(original)[[1L]]
     if (is.symbol(head)) {
         name <- as.character(head)
-        scope <- caller
-        while (!identical(scope, emptyenv()) && !exists(name, scope, inherits = FALSE))
-            scope <- parent.env(scope)
+        scope <- binding_scope(name, caller)
         if (identical(scope, emptyenv()) || bindingIsActive(name, scope)) return(original)
         fun <- get(name, scope, inherits = FALSE)
     } else {

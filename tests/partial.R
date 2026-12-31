@@ -62,6 +62,25 @@ check(function(x) {
     2 * first
 }, x, expected = 1)
 
+# A dimension query or empty loop can leave NULL for a later plan.
+# A skipped assignment still leaves its incoming argument unsupported.
+local({
+    measure <- function(x) {
+        n <- nrow(x)
+        y <- n + 1
+        list(y)
+    }
+    counter <- function(x, i, run) {
+        if (run) for (i in seq_along(x)) y <- 1
+        i + 1
+    }
+    g <- accelerate(counter)
+    stopifnot(identical(accelerate(measure)(1:3), measure(1:3)),
+              identical(g(integer(), 3L, TRUE), counter(integer(), 3L, TRUE)),
+              startsWith(tryCatch(g(integer(), NULL, FALSE), error = conditionMessage),
+                         "Unsupported numerical input: NULL"))
+})
+
 # Local assignments and method dispatch stay in R. An R operation between
 # compiled statements can inspect or change its calling frame.
 local({

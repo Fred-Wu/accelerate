@@ -104,6 +104,7 @@ local({
     })
     reject(self(table))
     reject(conditional(table, FALSE))
+    reject(conditional(NULL, FALSE))
     stopifnot(identical(self(2L), 3L), identical(conditional(table, TRUE), 3L),
               identical(conditional(2.5, FALSE), 3.5))
 })
@@ -285,6 +286,21 @@ local({
         c(reads, writes)
     }
     stopifnot(identical(accelerate(write)(3), write(3)))
+
+    # R copies an inherited destination into the local frame on the
+    # first write. Its active getter supplies the initial value once.
+    calls <- 0L
+    makeActiveBinding("y", function() {
+        calls <<- calls + 1L
+        calls + c(0, 10)
+    }, environment())
+    inherited <- function(x) {
+        for (i in seq_along(x)) y[i] <- x[i]
+        y
+    }
+    expected <- inherited(2)
+    calls <- 0L
+    stopifnot(identical(accelerate(inherited)(2), expected), calls == 1L)
 })
 
 # The second update must discard the first if a dynamic index or the
