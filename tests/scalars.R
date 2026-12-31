@@ -276,6 +276,20 @@ local({
     stopifnot(identical(loop({ h <- override; 1 }, 2), 101))
 })
 
+local({
+    # The helper's name also exists in base. Validate the original matrix
+    # before an indexed argument could dispatch a table's subset method.
+    scale <- accelerate(function(x) x * 2)
+    g <- accelerate(function(x) {
+        for (i in 1:2) a <- scale(x[i, 1])
+        a
+    })
+    x <- matrix(1:2, 2)
+    stopifnot(identical(g(x), 4), counts(g)["runs"] == 1,
+              startsWith(tryCatch(g(data.frame(a = 1:2)), error = conditionMessage),
+                         "Unsupported numerical input: data.frame"))
+})
+
 # A short circuit or earlier operand can also replace a base operator.
 local({
     branch <- accelerate(function(x, use, y) {

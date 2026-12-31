@@ -271,6 +271,7 @@ argument_dispatch <- function(expr, state) {
     cache$entries <- entries
     cache$registry <- list2env(as.list(state$registry, all.names = TRUE), parent = emptyenv())
     cache$expr <- expr
+    cache$nullable <- state$nullable
     cache$plans <- new.env(parent = emptyenv())
     cache
 }
@@ -282,7 +283,13 @@ argument_plan <- function(cache, frame) {
     if (!exists(key, cache$plans, inherits = FALSE)) {
         for (i in seq_along(ids))
             cache$registry[[cache$keys[[i]]]] <- cache$entries[[ids[[i]]]]
-        cache$plans[[key]] <- plan(cache$expr, cache$registry)
+        ptr <- plan(cache$expr, cache$registry)
+        # Keep each retry with the functions selected for this plan.
+        # A later invocation can select other exports for the same names.
+        if (!is.null(ptr))
+            attr(ptr, "checked") <- checked_expression(cache$expr, all.vars(cache$expr),
+                                                        cache$nullable, registry = cache$registry)
+        cache$plans[[key]] <- ptr
     }
     cache$plans[[key]]
 }

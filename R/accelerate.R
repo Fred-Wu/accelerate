@@ -421,7 +421,10 @@ dispatch_loop <- function(ptr, original, plain, checked) {
             if (isTRUE(result)) return(original)
             if (!missing(checked)) return(retry_numerical(checked))
         }
-        if (is.character(result)) loop <- checked_expression(loop, result)
+        if (is.character(result)) {
+            cached <- attr(ptr, "checked")
+            loop <- if (is.null(cached)) checked_expression(loop, result) else cached
+        }
         if (!is.null(input)) loop <- resolved_prefix(loop, input)
         return(retry_numerical(do.call(base::`{`, list(loop), envir = frame)))
     }

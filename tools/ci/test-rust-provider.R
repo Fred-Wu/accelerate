@@ -22,6 +22,15 @@ mapped <- accelerate(function(x, fun) fun(x, 3) + 1, native = list(fun = rust_st
 stopifnot(identical(mapped(2), 8), accelerate:::loop_stats(mapped)[[1L]]["runs"] == 1)
 
 native_register(rust_functions)
+indexed <- accelerate(function(x, fun) {
+    for (i in 1:2) a <- fun(x[i, 1], 3)
+    a
+})
+values <- matrix(1:2, 2)
+stopifnot(identical(indexed(values, rust_step), 7),
+          accelerate:::loop_stats(indexed)[[1L]]["runs"] == 1,
+          startsWith(tryCatch(indexed(data.frame(x = 1:2), rust_step), error = conditionMessage),
+                     "Unsupported numerical input: data.frame"))
 expr <- accelerate(function(x) rust_step(x, 3) + 1)
 stopifnot(identical(expr(2), 8), accelerate:::loop_stats(expr)[[1L]]["runs"] == 1)
 # The library can remain loaded after the wrapper's symbol changes.

@@ -184,8 +184,8 @@ dispatch_call <- function(expected, original, checked) {
         name <- as.character(head)
         # Check base primitives without forcing a new binding. A masked
         # operator must receive the original call in the caller's frame.
-        if (is.primitive(expected) && !identical(expected, base::.Call))
-            return(if (base_visible(name, caller)) checked else original)
+        if (is.primitive(expected) && !identical(expected, base::.Call) &&
+            base_visible(name, caller)) return(checked)
         scope <- binding_scope(name, caller)
         if (identical(scope, emptyenv()) || bindingIsActive(name, scope)) return(original)
         fun <- get(name, scope, inherits = FALSE)
@@ -193,10 +193,12 @@ dispatch_call <- function(expected, original, checked) {
         if (!base_visible("::", caller)) return(original)
         fun <- eval(head, caller)
     }
-    if (is.null(expected)) {
+    # A numerical helper can share a name with a base function. Resolve
+    # its actual dispatcher before evaluating any of its arguments.
+    if (!identical(fun, expected)) {
         definition <- if (is.function(fun)) body(fun)
         if (!is.call(definition) || !identical(definition[[1L]], dispatch_scalar)) return(original)
-    } else if (!identical(fun, expected)) return(original)
+    }
     retry_numerical(checked, invocation = sys.call(sys.parent()))
 }
 
