@@ -71,6 +71,7 @@ partial_expression <- function(expr, bindings) {
 # becomes an input to the same arithmetic compiler used for y + 1.
 result_expression <- function(expr, bindings) {
     compile <- function(result, original) {
+        if (!is.null(result$native)) return(result$native)
         if (is.null(result$code)) return(original)
         params <- lapply(names(result$slots), as.name)
         ptr <- scalar_plan(result$code, params, .registry, NULL, baseenv())
@@ -92,8 +93,17 @@ result_expression <- function(expr, bindings) {
             return(NULL)
         }
         entry <- bindings$registry[[name]]
-        if (name %in% c(".Call", "base::.Call") || !is.null(entry$fun))
-            return(list(native = TRUE))
+        direct <- name %in% c(".Call", "base::.Call")
+        if (direct || !is.null(entry$fun)) {
+            # Arithmetic in an export's arguments has its own input checks.
+            # Keep .Call's routine selector and PACKAGE in their R context.
+            positions <- seq_along(x)[-1L]
+            if (direct) positions <- setdiff(positions, c(2L, which(names(x) == "PACKAGE")))
+            for (i in positions) {
+                if (is.call(x[[i]])) x[[i]] <- partial_expression(x[[i]], bindings)
+            }
+            return(list(native = x))
+        }
         args <- as.list(x)[-1L]
         # Only eager numerical primitives may force several operands. A
         # registered math wrapper with one argument has no ordering choice.
@@ -145,17 +155,8 @@ dispatch_result <- function(..., .plan, .original) {
         for (input in inputs) numerical_input(input)
         # These base and stats operators were resolved before forcing the
         # operands. Retry only their arithmetic, with each result held once.
-        restore_call <- function(cnd) {
-            call <- conditionCall(cnd)
-            if (is.null(call)) return()
-            cnd$call <- do.call(substitute, list(call, attr(.plan, "operands")))
-            if (inherits(cnd, "error")) stop(cnd)
-            warning(cnd)
-            invokeRestart("muffleWarning")
-        }
-        return(withCallingHandlers(
-            eval(attr(.plan, "code"), inputs, asNamespace("stats")),
-            warning = restore_call, error = restore_call))
+        return(retry_numerical(eval(attr(.plan, "code"), inputs, asNamespace("stats")),
+                               attr(.plan, "operands")))
     }
     if (inherits(value, "condition")) signal_failure(value)
     value

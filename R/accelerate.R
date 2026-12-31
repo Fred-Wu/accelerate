@@ -206,17 +206,18 @@ checked_expression <- function(expr, inputs) {
         if (is.symbol(op) && as.character(op) %in% c("for", "<-", "=")) {
             start <- 3L
             lhs <- x[[2L]]
+            # R can leave its own induction variable NULL after an empty loop.
+            if (identical(op, quote(`for`))) inputs <<- setdiff(inputs, as.character(lhs))
             if (is.call(lhs)) {
                 for (i in 3L:length(lhs)) lhs[[i]] <- visit(lhs[[i]])
-                x[[2L]] <- lhs
-                target <- lhs[[2L]]
-                if (as.character(target) %in% inputs) {
-                    # R evaluates the RHS before reading a subassignment target.
-                    x[[2L]] <- target
-                    x[[3L]] <- as.call(c(list(checked_store, visit(x[[3L]])),
-                                          as.list(lhs)[-1L]))
-                    return(x)
+                # Use R's replacement syntax to preserve the order and number
+                # of reads and writes, including for an active destination.
+                if (as.character(lhs[[2L]]) %in% inputs) {
+                    # The generated assignment runs in the user's frame.
+                    # R derives the replacement function name from this call.
+                    lhs[[1L]] <- call(":::", as.name("accelerate"), as.name("numerical_element"))
                 }
+                x[[2L]] <- lhs
             }
         }
         if (length(x) >= start)
@@ -226,11 +227,35 @@ checked_expression <- function(expr, inputs) {
     visit(expr)
 }
 
-checked_store <- function(value, target, ...) {
-    force(value)
+`numerical_element<-` <- function(target, ..., value) {
     target <- numerical_input(target)
     target[...] <- value
     target
+}
+
+# Show the original call to condition handlers, including when R had to
+# evaluate a promise before its storage type could be checked.
+retry_numerical <- function(expr, operands = NULL) {
+    original <- function(x) {
+        if (!is.call(x)) return(x)
+        if (identical(x[[1L]], numerical_input)) return(x[[2L]])
+        for (i in seq_along(x)[-1L]) {
+            if (is.call(x[[i]])) x[[i]] <- original(x[[i]])
+        }
+        x
+    }
+    restore_call <- function(cnd) {
+        call <- conditionCall(cnd)
+        if (is.null(call)) return()
+        source <- if (is.null(operands)) original(call) else
+            do.call(substitute, list(call, operands))
+        if (identical(source, call)) return()
+        cnd$call <- source
+        if (inherits(cnd, "error")) stop(cnd)
+        warning(cnd)
+        invokeRestart("muffleWarning")
+    }
+    withCallingHandlers(expr, warning = restore_call, error = restore_call)
 }
 
 # The original expression remains a promise in the function's own frame.
@@ -254,7 +279,7 @@ dispatch_scalar <- function(ptr, original, statements) {
         retry <- substitute(original)
         if (is.character(value)) retry <- checked_expression(retry, value)
         if (resolve) retry <- resolved_prefix(retry, input)
-        return(do.call(base::`{`, list(retry), envir = frame))
+        return(retry_numerical(do.call(base::`{`, list(retry), envir = frame)))
     }
     if (!missing(statements) && identical(value, ptr)) return(statements)
     if (inherits(value, "condition")) signal_failure(value)
@@ -296,11 +321,11 @@ dispatch_loop <- function(ptr, original, plain, checked) {
         }
         if (is.null(input)) {
             if (isTRUE(result)) return(original)
-            if (!missing(checked)) return(checked)
+            if (!missing(checked)) return(retry_numerical(checked))
         }
         if (is.character(result)) loop <- checked_expression(loop, result)
         if (!is.null(input)) loop <- resolved_prefix(loop, input)
-        return(do.call(base::`{`, list(loop), envir = frame))
+        return(retry_numerical(do.call(base::`{`, list(loop), envir = frame)))
     }
     if (!is.logical(result)) signal_failure(result)
     if (result) original

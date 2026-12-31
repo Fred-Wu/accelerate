@@ -355,7 +355,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
             call.commit(program, &frame);
             false.into()
         }
-        Ok(false) => true.into(),
+        Ok(false) => runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| true.into()),
         Err(condition) => condition,
     }
 }
@@ -404,7 +404,7 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
             }
             call.result()
         }
-        Ok(false) => ().into(),
+        Ok(false) => runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into()),
         Err(condition) => condition,
     }
 }

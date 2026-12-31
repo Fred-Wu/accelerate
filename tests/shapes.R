@@ -193,6 +193,13 @@ local({
     choose <- accelerate(function(use, x) if (use) x + 1 else 0)
     stopifnot(identical(choose(FALSE, table), 0), identical(choose(FALSE, stop("unused")), 0))
     reject(choose(TRUE, table))
+
+    # Checking a late argument must preserve the call in R's warning.
+    root <- accelerate(function(x) sqrt(x))
+    combined <- accelerate(function(x, y) sqrt(square(x) + y))
+    stopifnot(identical(tryCatch(root(identity(-1)), warning = conditionCall), quote(sqrt(x))),
+              identical(tryCatch(combined(1, identity(-3)), warning = conditionCall),
+                        quote(sqrt(square(x) + y))))
 })
 
 # Failing in a later element cannot publish any partially filled result.

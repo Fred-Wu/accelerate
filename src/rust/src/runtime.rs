@@ -574,7 +574,18 @@ pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> 
         let input = match binding(sym, frame) {
             VALUE | FORCED => Some(value(sym, frame)),
             DELAYED => peek(sym, frame),
-            UNBOUND if role & WRITE != 0 => continue,
+            // A local assignment can read its old value from a parent
+            // environment before it creates the local binding.
+            UNBOUND if role & WRITE != 0 => {
+                let mut scope = frame.parent()?;
+                while unsafe { scope.get() != ffi::R_EmptyEnv } && binding(sym, &scope) == UNBOUND {
+                    scope = scope.parent()?;
+                }
+                if unsafe { scope.get() == ffi::R_EmptyEnv } {
+                    continue;
+                }
+                None
+            }
             _ => None,
         };
         if input.is_none_or(|x| {

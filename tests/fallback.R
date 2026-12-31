@@ -51,6 +51,31 @@ local({
     })
     stopifnot(identical(sum_if(-1, table), 0), identical(sum_if(numeric(), table), 0))
     reject(sum_if(1, table))
+
+    # A local write can depend on an inherited value of the same name.
+    y <- table
+    inherited <- accelerate(function(v) {
+        y <- y + v
+        y
+    })
+    loop <- accelerate(function(v) {
+        for (i in 1:2) y <- y + v
+        y
+    })
+    reject(inherited(2))
+    reject(loop(2))
+    y <- 1L
+    stopifnot(identical(inherited(2), 3), identical(loop(2), 5))
+
+    # A zero-trip inner loop creates its own NULL counter in R.
+    empty <- accelerate(function(x) {
+        for (i in 1:2) {
+            for (j in seq_along(x)) a <- j
+            y <- j + 1
+        }
+        y
+    })
+    stopifnot(identical(empty(numeric()), numeric()))
 })
 
 compare(function(x) {
@@ -214,6 +239,23 @@ expected <- active(1:4)
 expected_calls <- calls
 calls <- 0L
 stopifnot(identical(active_fast(1:4), expected), calls == expected_calls)
+
+# The destination of a subassignment can also be an active binding.
+local({
+    write <- function(x) {
+        reads <- writes <- 0L
+        makeActiveBinding("y", function(v) {
+            if (missing(v)) {
+                reads <<- reads + 1L
+                return(0)
+            }
+            writes <<- writes + 1L
+        }, environment())
+        for (i in seq_along(x)) y[i] <- x[i]
+        c(reads, writes)
+    }
+    stopifnot(identical(accelerate(write)(3), write(3)))
+})
 
 # The second update must discard the first if a dynamic index or the
 # resulting sum is invalid. Compare R's values and overflow warnings.

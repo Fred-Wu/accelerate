@@ -134,6 +134,16 @@ local({
     mixed <- accelerate(function(x, y) copy(x) + y * 2)
     stopifnot(startsWith(tryCatch(mixed(1, custom), error = conditionMessage),
                          "Unsupported numerical input: table_input"))
+    copy <- cpp_copy
+    for (f in list(function(x) copy(copy(x) + 1) + 1, function(x) copy(copy(x) + 1),
+                   function(x) .Call(symbol, .Call(symbol, x) + 1) + 1)) {
+        fast <- accelerate(f)
+        n <- copy_count()
+        stopifnot(startsWith(tryCatch(fast(custom), error = conditionMessage),
+                             "Unsupported numerical input: table_input"),
+                  copy_count() == n + 1L,
+                  identical(fast(2L), f(2L)), copy_count() == n + 5L)
+    }
     # A numerical retry keeps the user's call and evaluates each export once.
     n <- copy_count()
     stopifnot(identical(tryCatch(retry(-1), warning = conditionCall), quote(sqrt(copy(x)))),
