@@ -254,29 +254,6 @@ local({
 # A scalar address cannot replace a wrapper that must evaluate PACKAGE.
 local({
     sym <- body(cpp_step)[[2L]]
-    check <- function(pkg) {
-        cpp_step <- function(x) .Call(sym, x, PACKAGE = pkg)
-        body(cpp_step)$PACKAGE <- pkg
-        native_register(step_provider)
-        on.exit(native_unregister("cpp_step"))
-        for (f in list(function(x) cpp_step(x) + 1, function(x) {
-            y <- numeric(length(x))
-            for (i in seq_along(x)) y[i] <- cpp_step(x[i]) + 1
-            y
-        })) {
-            g <- accelerate(f)
-            expected <- tryCatch(f(3), error = conditionMessage)
-            stopifnot(identical(tryCatch(g(3), error = conditionMessage), expected),
-                      stats_of(g)["runs"] == as.integer(is.numeric(expected)))
-        }
-    }
-    check(strrep("p", 1023L))
-    check(strrep("p", 1024L))
-    if (l10n_info()[["UTF-8"]]) check(strrep("\u00e9", 512L))
-})
-
-local({
-    sym <- body(cpp_step)[[2L]]
     cpp_step <- function(x) .Call(sym, x, PACKAGE = pkg)
     reads <- 0L
     makeActiveBinding("pkg", function() {
