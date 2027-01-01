@@ -329,11 +329,25 @@ fn get_plan(ptr: &Robj) -> Option<&Plan> {
 // argument bindings, preparing an invocation or consulting the kernel cache.
 #[extendr]
 fn plan_kind(ptr: Robj) -> &'static str {
-    match get_plan(&ptr) {
-        None => "unavailable",
-        Some(plan) if plan.program.missing_constant => "missing_constant",
-        Some(plan) if plan.program.helper.is_some() => "helper",
-        Some(_) => "native",
+    let Some(plan) = get_plan(&ptr) else {
+        return "unavailable";
+    };
+    // Arithmetic on export results also receives literals through input
+    // slots. A missing scalar there always fails the native input check.
+    let missing_input = ptr
+        .get_attrib("inputs")
+        .and_then(|x| x.as_list())
+        .is_some_and(|inputs| {
+            inputs
+                .values()
+                .any(|x| runtime::numeric_constant(&x).is_some_and(|(v, _)| v.is_nan()))
+        });
+    if plan.program.missing_constant || missing_input {
+        "missing_constant"
+    } else if plan.program.helper.is_some() {
+        "helper"
+    } else {
+        "native"
     }
 }
 

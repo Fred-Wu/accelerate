@@ -168,6 +168,18 @@ local({
         z <- copy(x)
         z + NA_real_
     }
+    # Literal inputs to arithmetic on exports are checked before the kernel.
+    # A separate calculation earlier in the expression keeps its own plan.
+    n <- copy_count()
+    for (f in list(function(x) copy(x) + NA_real_, function(x) copy(x) + NaN,
+                   function(x) copy(x) + NA_integer_, function(x) copy(x) + NA)) {
+        stopifnot(summary(accelerate(f))$coverage == "fallback")
+    }
+    staged <- accelerate(function(x) x * 2 + copy(x) + NA_real_)
+    info <- summary(staged)
+    stopifnot(identical(info$coverage, "partial"), copy_count() == n,
+              identical(info$parts$code[info$parts$plan == "Native"], "x * 2"),
+              identical(staged(x), x * 2 + x + NA_real_), copy_count() == n + 1L)
     for (f in list(assigned_missing, function(x) copy(x) + NA_real_,
                    function(x, y = NA_real_) copy(x) + y,
                    function(x) sqrt(copy(x) + NA_integer_),

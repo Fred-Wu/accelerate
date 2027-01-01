@@ -128,11 +128,11 @@ dispatch_parts <- function(expr, head, depth) {
     native <- kind %in% c("native", "helper")
     plan <- if (native) "Native" else "R"
     code <- plan_code(original)
-    if (native && identical(head, dispatch_result)) {
-        # R evaluates the export calls. Earlier arithmetic can have its own plan.
+    if (kind != "unavailable" && identical(head, dispatch_result)) {
+        # Earlier arithmetic can run natively even if the final operation uses R.
         inputs <- Filter(is.call, as.list(expr)[-(1:3)])
         source <- lapply(inputs, plan_parts, depth = depth + 1L)
-        note <- "Only the arithmetic is native. Its inputs are shown below."
+        if (native) note <- "Only the arithmetic is native. Its inputs are shown below."
         return(rbind(data.frame(plan, code, note, depth), do.call(rbind, source)))
     }
     data.frame(plan, code, note, depth)
