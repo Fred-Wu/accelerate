@@ -626,21 +626,21 @@ pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
         if live & (1 << i) == 0 || role & CALLABLE != 0 {
             continue;
         }
-        // A branch can replace a local before its first read. Check its
-        // old value only if R reads it. An indexed store needs the buffer.
+        // A whole-variable assignment can initialize a local or argument
+        // before its first read. An indexed store needs the existing buffer.
         let state = binding(sym, frame);
-        let local = role & (WRITE | VECTOR) == WRITE && matches!(state, UNBOUND | VALUE);
-        let invalid = if local && state == UNBOUND {
+        let replaceable = role & (WRITE | VECTOR) == WRITE;
+        let invalid = if replaceable && state == UNBOUND {
             None
         } else {
             invalid_input(sym, frame)
         };
-        if invalid == Some(true) && !local {
+        if invalid == Some(true) && !replaceable {
             let mut name: Robj = sym.as_str().into();
             let _ = name.set_attrib("invalid", true);
             return Inputs::Invalid(name);
         }
-        if local || invalid.is_some() || state == DELAYED {
+        if replaceable || invalid.is_some() || state == DELAYED {
             checked |= 1 << i;
             unknown |= invalid != Some(false);
         }

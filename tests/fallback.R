@@ -119,6 +119,27 @@ local({
     }
     fast <- accelerate(optional)
     stopifnot(identical(fast(x), 4), is.null(fast(numeric())))
+    # Start a new batch or continue from a previous maximum.
+    running <- accelerate(function(x, best = NULL, restart = TRUE) {
+        for (i in seq_along(x)) {
+            if ((restart && i == 1L) || x[i] > best) best <- x[i]
+        }
+        best
+    })
+    empty <- NULL
+    stopifnot(identical(running(x, empty), 4), identical(running(x, NULL), 4),
+              is.null(running(numeric(), empty)), identical(running(x, 7, FALSE), 7))
+    message <- tryCatch(running(x, empty, FALSE), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+    # Setup may have already inspected the initial value.
+    resume <- accelerate(function(x, best = NULL) {
+        restart <- is.null(best)
+        for (i in seq_along(x)) {
+            if ((restart && i == 1L) || x[i] > best) best <- x[i]
+        }
+        best
+    })
+    stopifnot(identical(resume(x, empty), 4), identical(resume(x, 7), 7))
     # If the loop reads the inherited value, its type is still checked.
     offset <- data.frame(a = 1)
     total <- accelerate(function(x, reset) {
