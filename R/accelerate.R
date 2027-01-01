@@ -158,11 +158,13 @@ signal_failure <- function(condition) {
 # A promise can install a new binding for an operator that R has already
 # resolved. Retain just the calls leading to that read. Later operands and
 # loop bodies still look up their functions in the original environment.
-resolved_prefix <- function(expr, input) {
+resolved_prefix <- function(expr, input, frame = NULL) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     if (is.call(head)) {
         expr[[1L]] <- getExportedValue(as.character(head[[2L]]), as.character(head[[3L]]))
+    } else if (!is.null(frame)) {
+        expr[[1L]] <- get(as.character(head), envir = frame, mode = "function")
     } else {
         name <- as.character(head)
         op <- get0(name, baseenv(), inherits = FALSE)
@@ -173,7 +175,7 @@ resolved_prefix <- function(expr, input) {
         3L else seq_along(expr)[-1L]
     for (i in positions) {
         if (as.character(input) %in% all.vars(expr[[i]])) {
-            expr[[i]] <- resolved_prefix(expr[[i]], input)
+            expr[[i]] <- resolved_prefix(expr[[i]], input, frame)
             break
         }
     }
@@ -193,28 +195,34 @@ numerical_input <- function(x) {
     x
 }
 
-# R chooses the order of input reads, including in nested functions and
-# conditional loops. A function argument caches its value on the first read.
-# Restore any unused arguments before R continues past this calculation.
-checked_fallback <- function(inputs, frame, original) {
-    pending <- list()
-    on.exit({
-        for (name in names(pending)) {
-            if (!is.null(pending_input(as.name(name), frame)))
-                do.call(delayedAssign, c(list(name), pending[[name]], list(frame)))
-        }
-    })
-    for (name in inputs) {
-        arg <- pending_input(as.name(name), frame)
-        if (is.null(arg)) {
-            numerical_input(get(name, frame))
-        } else {
-            pending[[name]] <- arg
-            check <- as.call(list(numerical_input, arg[[1L]]))
-            do.call(delayedAssign, list(name, check, arg[[2L]], frame))
-        }
+# Read each argument through its original binding so missing() and
+# substitute() continue to see the caller's argument after the calculation.
+checked_fallback <- function(inputs, frame, expr, loop = NULL) {
+    checks <- new.env(hash = FALSE, parent = frame)
+    publish <- function() {
+        writes <- loop_assignments(loop, checks)
+        if (length(writes)) list2env(mget(writes, checks), frame)
     }
-    original
+    read <- function(x) {
+        # A default can depend on earlier iterations of the same loop.
+        if (!is.null(loop)) publish()
+        numerical_input(x)
+    }
+    for (name in inputs) {
+        sym <- as.name(name)
+        if (invalid_input(sym, frame)) numerical_input(get(name, frame))
+        check <- as.call(list(read, sym))
+        do.call(delayedAssign, list(name, check, frame, checks))
+    }
+    if (is.null(loop)) return(eval(expr, checks))
+    # Cache R's bytecode for the original loop across invocations.
+    code <- attr(loop, "fallback")
+    if (is.null(code)) {
+        code <- compiler::compile(expr, frame)
+        attr(loop, "fallback") <- code
+    }
+    on.exit(publish())
+    eval(code, checks)
 }
 
 # The original expression remains a promise in the function's own frame.
@@ -226,15 +234,18 @@ dispatch_scalar <- function(ptr, original, statements) {
     # A symbol requests the next argument that R must evaluate before the
     # first operation. Recheck bindings and shapes after each such read.
     input <- NULL
+    retry <- NULL
+    if (is.symbol(value) && isTRUE(attr(ptr, "function_calls")))
+        retry <- resolved_prefix(substitute(original), value, frame)
     while (is.symbol(value)) {
         input <- value
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
     }
-    if (is.character(value)) return(checked_fallback(value, frame, original))
+    if (is.character(value)) return(checked_fallback(value, frame, substitute(original)))
     if (is.null(value)) {
-        if (is.null(input) || isTRUE(attr(ptr, "function_calls"))) return(original)
-        retry <- resolved_prefix(substitute(original), input)
+        if (is.null(input)) return(original)
+        if (is.null(retry)) retry <- resolved_prefix(substitute(original), input)
         return(do.call(base::`{`, list(retry), envir = frame))
     }
     if (!missing(statements) && identical(value, ptr)) return(statements)
@@ -271,7 +282,8 @@ dispatch_loop <- function(ptr, original, plain) {
             return(do.call(base::`{`, list(retry), envir = frame))
         }
     }
-    if (is.character(result)) return(checked_fallback(result, frame, original))
+    if (is.character(result))
+        return(checked_fallback(result, frame, substitute(original), ptr))
     if (!is.logical(result)) signal_failure(result)
     if (result) original
 }

@@ -371,8 +371,15 @@ fn base_visible(names: Vec<String>, frame: Environment) -> bool {
 }
 
 #[extendr]
-fn pending_input(name: Symbol, frame: Environment) -> Robj {
-    runtime::pending_input(&name, &frame)
+fn invalid_input(name: Symbol, frame: Environment) -> bool {
+    runtime::invalid_input(&name, &frame) == Some(true)
+}
+
+#[extendr]
+fn loop_assignments(ptr: Robj, frame: Environment) -> Vec<String> {
+    get_plan(&ptr)
+        .map(|plan| runtime::loop_assignments(&plan.program, &frame))
+        .unwrap_or_default()
 }
 
 #[extendr]
@@ -416,6 +423,11 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
                 && let Some(sym) = runtime::function_promise(program, &frame)
             {
                 return sym.into();
+            }
+            // A default may depend on a local created by an earlier
+            // statement. Evaluate those statements in the function frame.
+            if scalar.has_assignments && matches!(inputs, runtime::Inputs::Unknown(_)) {
+                return ptr;
             }
             return inputs.fallback(|| ().into());
         }
@@ -510,7 +522,8 @@ extendr_module! {
     fn inline_plan;
     fn scalar_plan;
     fn base_visible;
-    fn pending_input;
+    fn invalid_input;
+    fn loop_assignments;
     fn plan_visible;
     fn scalar_result;
     fn stats;

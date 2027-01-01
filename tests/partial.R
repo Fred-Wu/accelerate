@@ -132,6 +132,15 @@ local({
     }
     reject(g(table, 3))
     reject(g(3, table))
+    # The first calculation can change the data read by the next one.
+    state <- environment()
+    values <- 1:4
+    update <- function(x) {
+        state$values <- x
+        1
+    }
+    add <- accelerate(function(x, y) x + y)
+    reject(add(update(table), values))
     stopifnot(identical(runs(g), 1),
               identical(g(1:4, 3), f(1:4, 3)), identical(runs(g), 2),
               plans(g)[[1L]]["kernels"] == 1)
@@ -154,6 +163,33 @@ local({
         reject(g(1:10))
         stopifnot(identical(runs(g), 1))
     }
+})
+
+# Estimating the mean costs one degree of freedom. A supplied mean,
+# even if numerically identical, keeps the full sample size.
+local({
+    variance <- function(x, mu = mean(x)) {
+        residual <- x - mu
+        n <- length(x)
+        if (missing(mu)) n <- n - 1L
+        sum(residual^2) / n
+    }
+    fast <- accelerate(variance)
+    x <- 1:3
+    stopifnot(identical(fast(x), 1), identical(fast(x, 2), 2 / 3),
+              identical(fast(x, mean(x)), variance(x, mean(x))))
+    centered <- function(x) {
+        z <- x - 1
+        list(label = substitute(x), values = z)
+    }
+    stopifnot(identical(accelerate(centered)(log(x)), centered(log(x))))
+    recenter <- function(x, mu = mean(x)) {
+        x <- x + 1
+        x - mu
+    }
+    fast <- accelerate(recenter)
+    for (value in list(3, c(a = 3), 1:3))
+        stopifnot(identical(fast(value), recenter(value)))
 })
 
 # A named result can stay in R while a later expression on plain

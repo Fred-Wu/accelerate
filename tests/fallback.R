@@ -98,6 +98,28 @@ local({
     stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
 })
 
+# A default stays omitted after a loop, including when the loop is empty.
+local({
+    centered <- function(x, mu = mean(x)) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- x[i] - mu
+        list(out, missing(mu), i)
+    }
+    fast <- accelerate(centered)
+    for (x in list(1:3, numeric())) {
+        stopifnot(identical(fast(x), centered(x)),
+                  identical(fast(x, mean(x)), centered(x, mean(x))))
+    }
+    # The default reads the first cell after the loop has updated it.
+    adjust <- function(x, offset = x[1L]) {
+        for (i in seq_along(x)) {
+            if (i == 1L) x[i] <- x[i] * 2 else x[i] <- x[i] - offset
+        }
+        x
+    }
+    stopifnot(identical(accelerate(adjust)(1:4), adjust(1:4)))
+})
+
 # Random draws follow the calculation's order, including on R fallback.
 local({
     f <- function(x, y) exp(1) * y + x

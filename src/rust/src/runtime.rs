@@ -600,51 +600,63 @@ fn supplied_value(sym: &Symbol, frame: &Environment) -> Option<Robj> {
     None
 }
 
+// Inspect a supplied value without committing the argument read. In
+// particular, an earlier calculation can still change a later argument.
+pub fn invalid_input(sym: &Symbol, frame: &Environment) -> Option<bool> {
+    let x = match binding(sym, frame) {
+        VALUE | FORCED => value(sym, frame),
+        DELAYED => supplied_value(sym, frame)?,
+        UNBOUND => direct_value(sym, frame.clone(), None)?,
+        _ => return None,
+    };
+    let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
+    Some(
+        kind(&x).is_none()
+            || x.is_object()
+            || x.is_s4()
+            || unsafe { dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2 },
+    )
+}
+
 pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
     let live = program.body.live_in(0);
-    let mut names = Vec::new();
+    let mut checked = 0u64;
+    let mut unknown = false;
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
         if live & (1 << i) == 0 || role & CALLABLE != 0 {
             continue;
         }
-        let state = binding(sym, frame);
-        let input = match state {
-            VALUE | FORCED => Some(value(sym, frame)),
-            DELAYED => supplied_value(sym, frame),
-            UNBOUND => direct_value(sym, frame.clone(), None),
-            _ => continue,
-        };
-        if let Some(x) = input {
-            let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
-            if kind(&x).is_none()
-                || x.is_object()
-                || x.is_s4()
-                || unsafe { dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2 }
-            {
-                return Inputs::Invalid(vec![sym.as_str()].into());
-            }
-        } else if state == DELAYED {
-            names.push(sym.as_str());
+        let invalid = invalid_input(sym, frame);
+        if invalid == Some(true) {
+            return Inputs::Invalid(vec![sym.as_str()].into());
+        }
+        if invalid.is_some() || binding(sym, frame) == DELAYED {
+            checked |= 1 << i;
+            unknown |= invalid.is_none();
         }
     }
-    if names.is_empty() {
-        Inputs::Valid
-    } else {
-        Inputs::Unknown(names.into())
+    if !unknown {
+        return Inputs::Valid;
     }
+    let names: Vec<_> = program
+        .vars
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| checked & (1 << i) != 0)
+        .map(|(_, sym)| sym.as_str())
+        .collect();
+    Inputs::Unknown(names.into())
 }
 
-// Reject an existing value immediately. R evaluates an argument whose
-// value is still unknown in its original environment, on its first read.
-pub fn pending_input(name: &Symbol, frame: &Environment) -> Robj {
-    if binding(name, frame) != DELAYED || supplied_value(name, frame).is_some() {
-        return ().into();
-    }
-    unsafe {
-        let expr = Robj::from_sexp(R_DelayedBindingExpression(name.get(), frame.get()));
-        let scope = Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), frame.get()));
-        list!(expr, scope).into()
-    }
+// Checked inputs are promises even after a read. Only an assignment in
+// the original loop creates a value binding in the private environment.
+pub fn loop_assignments(program: &Program, frame: &Environment) -> Vec<String> {
+    program
+        .vars
+        .iter()
+        .filter(|sym| binding(sym, frame) == VALUE)
+        .map(|sym| sym.as_str().to_owned())
+        .collect()
 }
 
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {

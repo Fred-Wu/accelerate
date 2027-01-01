@@ -138,6 +138,14 @@ local({
     message <- tryCatch(shifted(x, table), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
               copy_count() == n, identical(shifted(x, 2), x + 2))
+    # The first calculation supplies the offset for the second argument.
+    state <- environment()
+    offset <- 0
+    measure <- function(value) {
+        state$offset <- mean(value)
+        value
+    }
+    stopifnot(identical(shifted(measure(x), offset), x + mean(x)))
     n <- copy_count()
     message <- tryCatch(pair(table, x), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),

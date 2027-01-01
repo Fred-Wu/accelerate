@@ -23,7 +23,9 @@ scalar_plan <- function(expr, params, registry, dispatch, scope) .Call(wrap__sca
 
 base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
 
-pending_input <- function(name, frame) .Call(wrap__pending_input, name, frame)
+invalid_input <- function(name, frame) .Call(wrap__invalid_input, name, frame)
+
+loop_assignments <- function(ptr, frame) .Call(wrap__loop_assignments, ptr, frame)
 
 plan_visible <- function(ptr, frame) .Call(wrap__plan_visible, ptr, frame)
 

@@ -132,16 +132,15 @@ result_expression <- function(expr, bindings) {
 dispatch_result <- function(ptr, original, ...) {
     caller <- parent.frame()
     if (!plan_visible(ptr, caller)) return(original)
-    # Check supplied variables before calling any export. Evaluate remaining
-    # inputs in source order and check each returned value once.
+    # Reject invalid supplied data without forcing later arguments. Read
+    # and check the actual values in the calculation's evaluation order.
     source <- attr(ptr, "inputs")
     inputs <- vector("list", length(source))
     for (i in attr(ptr, "variables")) {
-        if (is.null(pending_input(source[[i]], caller)))
-            inputs[[i]] <- numerical_input(...elt(i))
+        if (invalid_input(source[[i]], caller)) numerical_input(...elt(i))
     }
     for (i in seq_along(inputs)) {
-        if (is.null(inputs[[i]])) inputs[[i]] <- numerical_input(...elt(i))
+        inputs[[i]] <- numerical_input(...elt(i))
     }
     names(inputs) <- names(source)
     value <- scalar_result(ptr, list2env(inputs, parent = caller))
@@ -156,7 +155,10 @@ dispatch_result <- function(ptr, original, ...) {
             warning(cnd)
             invokeRestart("muffleWarning")
         }
-        return(withCallingHandlers(eval(attr(ptr, "code"), inputs, asNamespace("stats")),
+        code <- attr(ptr, "code")
+        if (!plan_visible(ptr, caller))
+            code <- resolved_prefix(code, as.name(names(source)[1L]))
+        return(withCallingHandlers(eval(code, inputs, caller),
                                    warning = restore, error = restore))
     }
     if (inherits(value, "condition")) signal_failure(value)
