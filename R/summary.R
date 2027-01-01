@@ -34,7 +34,9 @@ compact_closures <- function(expr) {
         if (inherits(expr, "accelerate")) return(quote(`<accelerated function>`))
         return(quote(`<function>`))
     }
-    if (!is.object(expr) && typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
+    if (typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
+        # Work on a plain copy so indexing embedded objects cannot call user methods.
+        if (is.object(expr)) expr <- unclass(expr)
         for (i in seq_along(expr)) {
             if (is.recursive(expr[[i]])) expr[[i]] <- compact_closures(expr[[i]])
         }
@@ -63,6 +65,7 @@ plan_dispatcher <- function(head) {
 plan_parts <- function(expr, depth = 0L) {
     part <- function(code) data.frame(plan = "R", code, note = "", depth)
     if (!is.call(expr)) return(part(plan_code(expr)))
+    if (is.object(expr)) expr <- unclass(expr)
     head <- expr[[1L]]
     if (typeof(head) == "closure") {
         fun <- plan_dispatcher(head)

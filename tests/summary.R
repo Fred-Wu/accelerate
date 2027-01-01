@@ -48,9 +48,20 @@ stopifnot(identical(report(captured, "fallback")$code, "quote(x + 1)"))
 # Generated code can embed a callable object directly, including as an argument.
 direct <- accelerate(eval(bquote(function(x) .(square)(x))))
 mapped <- accelerate(eval(bquote(function(x) lapply(x, .(square)))))
+functions <- I(list(square))
+embedded <- accelerate(eval(bquote(function(x) lapply(.(functions), function(f) f(x)))))
 stopifnot(grepl("<accelerated function>", report(direct, "fallback")$code),
           grepl("<accelerated function>", report(mapped, "fallback")$code),
+          grepl("<accelerated function>", report(embedded, "fallback")$code),
+          identical(embedded(3), list(9)), identical(functions, I(list(square))),
           identical(direct(3), 9), identical(mapped(1:2), list(1L, 4L)))
+generated <- function(x) NULL
+body(generated) <- structure(quote(sum(x)), class = "custom_call")
+wrapped <- accelerate(generated)
+`[[.custom_call` <- function(...) stop("inspection called a user method")
+stopifnot(identical(summary(wrapped)$parts$code, "sum(x)"),
+          identical(body(wrapped), body(generated)))
+rm(`[[.custom_call`)
 saved <- unserialize(serialize(square, NULL))
 stopifnot(identical(report(saved, "fallback")$code, "x * x"), identical(saved(3), 9))
 
