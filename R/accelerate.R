@@ -13,21 +13,23 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
+    bindings$scope <- environment(f)
+    bindings$arguments <- intersect(names(bindings$functions), names(formals(f)))
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
-                           bindings$registry, dispatch_scalar)
+                           bindings$registry, dispatch_scalar, bindings$scope)
         if (!is.null(ptr)) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
             # Preserve separate statements when the array chain cannot be fused.
             if (isTRUE(attr(ptr, "has_assignments")))
-                rewritten[[4L]] <- partial_body(original, bindings$registry)
+                rewritten[[4L]] <- partial_body(original, bindings)
         }
     }
-    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
+    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings)
     if (!identical(original, rewritten)) {
         attrs <- attributes(f)
         body(f) <- rewritten
@@ -178,6 +180,23 @@ resolved_prefix <- function(expr, input) {
     expr
 }
 
+# A plan that cannot use the native layout can still accept named vectors,
+# missing values and other numerical data that R handles directly.
+numerical_input <- function(x) {
+    dims <- attr(x, "dim", exact = TRUE)
+    if (is.object(x) || isS4(x) || !typeof(x) %in% c("integer", "double", "logical") ||
+        (!is.null(dims) && length(dims) != 2L)) {
+        stop("Unsupported data type for numerical computation: ", class(x)[1L],
+             ". Expected an integer, double or logical scalar, vector or matrix.",
+             call. = FALSE)
+    }
+    x
+}
+
+check_inputs <- function(names, frame) {
+    for (name in names) numerical_input(get(name, frame))
+}
+
 # The original expression remains a promise in the function's own frame.
 # NULL keeps the original R fallback. Returning the plan requests its
 # statement-level alternative in the same frame as the original body.
@@ -186,16 +205,21 @@ dispatch_scalar <- function(ptr, original, statements) {
     value <- scalar_result(ptr, frame)
     # A symbol requests the next argument that R must evaluate before the
     # first operation. Recheck bindings and shapes after each such read.
+    input <- NULL
     while (is.symbol(value)) {
         input <- value
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
-        if (is.null(value)) {
-            retry <- resolved_prefix(substitute(original), input)
-            return(do.call(base::`{`, list(retry), envir = frame))
-        }
     }
-    if (is.null(value)) return(original)
+    if (is.null(value) || is.character(value)) {
+        if (is.character(value)) {
+            check_inputs(value, frame)
+            if (is.null(input) && !plan_visible(ptr, frame)) input <- as.name(value[[1L]])
+        }
+        if (is.null(input) || isTRUE(attr(ptr, "function_calls"))) return(original)
+        retry <- resolved_prefix(substitute(original), input)
+        return(do.call(base::`{`, list(retry), envir = frame))
+    }
     if (!missing(statements) && identical(value, ptr)) return(statements)
     if (inherits(value, "condition")) signal_failure(value)
     value
@@ -230,6 +254,10 @@ dispatch_loop <- function(ptr, original, plain) {
             return(do.call(base::`{`, list(retry), envir = frame))
         }
     }
+    if (is.character(result)) {
+        check_inputs(result, frame)
+        return(original)
+    }
     if (!is.logical(result)) signal_failure(result)
     if (result) original
 }
@@ -245,6 +273,7 @@ loop_stats <- function(f) {
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
         if (identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
+            identical(x[[1L]], dispatch_result) ||
             identical(x[[1L]], dispatch_scalar)) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {

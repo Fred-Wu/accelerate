@@ -1,4 +1,4 @@
-use super::{Expr, Stmt};
+use super::{Expr, Sequence, Stmt};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Effects {
@@ -96,6 +96,43 @@ impl Effects {
             Expr::Binary(_, a, b) => self.stable(a, check) && self.stable(b, check),
             Expr::Unary(_, arg) => self.stable(arg, check),
             _ => false,
+        }
+    }
+}
+
+impl Stmt {
+    // Which values can be read before a local assignment replaces them?
+    // Work backwards through a block. A loop body may never run, whereas
+    // a for loop always assigns its counter after evaluating the sequence.
+    pub(crate) fn live_in(&self, after: u64) -> u64 {
+        match self {
+            Self::Block(stmts) => stmts.iter().rev().fold(after, |live, s| s.live_in(live)),
+            Self::Set(id, at, rhs) if at.is_empty() => (after & !(1 << id)) | rhs.bindings(),
+            Self::Set(id, at, rhs) => {
+                let live = after | (1 << id) | rhs.bindings();
+                at.iter().fold(live, |bits, x| bits | x.bindings())
+            }
+            Self::If(test, yes, no) => {
+                test.bindings()
+                    | yes.live_in(after)
+                    | no.as_ref().map_or(after, |s| s.live_in(after))
+            }
+            Self::For(id, seq, body) => {
+                let bounds = match seq {
+                    Sequence::Elements(src) => 1 << src,
+                    Sequence::Count(n) => n.bindings(),
+                    Sequence::Range(a, b) => a.bindings() | b.bindings(),
+                    Sequence::Seq { from, to, by, .. } => {
+                        from.bindings() | to.bindings() | by.as_ref().map_or(0, Expr::bindings)
+                    }
+                };
+                bounds | ((after | body.live_in(0)) & !(1 << id))
+            }
+            Self::While(test, body) => {
+                after | test.as_ref().map_or(0, Expr::bindings) | body.live_in(0)
+            }
+            Self::Output(x) => after | x.bindings(),
+            Self::Break | Self::Next => after,
         }
     }
 }

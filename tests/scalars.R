@@ -25,7 +25,7 @@ absolute <- accelerate(function(x) if (x < 0) return(-x) else x)
 stopifnot(identical(absolute(-3), 3), identical(absolute(2), 2),
           counts(absolute)["runs"] == 2)
 
-# The loop compiles the helper body with private scalar locals. Neither
+# The loop compiles the function body with private scalar locals. Neither
 # the R closure nor the standalone scalar dispatcher runs per iteration.
 inventory <- function(x, fun) {
     s <- 60
@@ -51,7 +51,7 @@ stopifnot(identical(fast(x, step_fast), inventory(x, step)),
           identical(fast(numeric(), stop("unused")), numeric()))
 
 local({
-    # A helper with overlapping argument and local names cannot change
+    # A function with overlapping argument and local names cannot change
     # the loop's own bindings. Reassignment must change the selected code.
     update <- accelerate(function(x, i) {
         y <- x + i
@@ -116,7 +116,7 @@ local({
 copy <- unserialize(serialize(step_fast, NULL))
 stopifnot(identical(copy(12, 3), 59), identical(fast(x, copy), inventory(x, step)))
 
-# The same accelerated helper is eligible in the numerical loop forms.
+# The same accelerated function is eligible in the numerical loop forms.
 local({
     step <- accelerate(function(s, x) s + x)
     each <- function(x) {
@@ -167,4 +167,98 @@ local({
     }), 6))
     # The next call sees the masked selector and must skip the cached loop.
     stopifnot(identical(positive(c(2, -3, 4)), 2), counts(positive)["runs"] == 1)
+})
+
+# Accelerating both functions lets the compiler combine their arithmetic.
+local({
+    square <- function(x) x * x
+    d <- square
+    f <- function(x) d(x) + 1
+    stopifnot(identical(accelerate(f), f))
+    d <- accelerate(d)
+    g <- accelerate(f)
+    for (x in list(3, TRUE, 1:9, matrix(seq(-1, 1, length.out = 12), 3), numeric())) {
+        before <- counts(g)["runs"]
+        stopifnot(identical(d(x), square(x)), counts(d)["runs"] == before + 1,
+                  identical(g(x), square(x) + 1), counts(g)["runs"] == before + 1,
+                  counts(d)["runs"] == before + 1)
+    }
+    # Restoring the ordinary function must also stop a cached native call.
+    saved <- d
+    d <- square
+    stopifnot(identical(g(3), 10), counts(g)["runs"] == 5)
+    d <- saved
+    n <- counts(g)["kernels"]
+    stopifnot(identical(g(3), 10), counts(g)["runs"] == 6,
+              counts(g)["kernels"] == n)
+})
+
+# Nested calls bind arguments by position or exact name. Local assignments
+# belong to the called function even when the caller uses the same names.
+local({
+    scale <- accelerate(function(x, factor = 2) {
+        tmp <- x * factor
+        tmp + 1
+    })
+    transform <- accelerate(function(z) sqrt(scale(z)))
+    f <- function(x, tmp) transform(x) + scale(factor = tmp, x = x)
+    g <- accelerate(f)
+    x <- matrix(1:12, 4)
+    tmp <- c(2, 3)
+    default_call <- accelerate(function(x) scale(x, factor = ) + 1)
+    stopifnot(identical(default_call(5), 12), counts(default_call)["runs"] == 1)
+    digits <- accelerate(function(a = 1, b = 2) a + b * 10)
+    mixed <- accelerate(function(x) digits(a = , x) + digits(x, a = ))
+    stopifnot(identical(mixed(3), 46), counts(mixed)["runs"] == 1)
+    stopifnot(identical(g(x, tmp), f(x, tmp)), counts(g)["runs"] == 1,
+              identical(g(3, 2), f(3, 2)), counts(g)["runs"] == 2)
+    scale <- function(x, factor = 2) x - factor
+    stopifnot(identical(g(3, 2), f(3, 2)), counts(g)["runs"] == 2)
+})
+
+# Statement-level compilation preserves the original call on a retry.
+local({
+    square <- function(x) (x * x)
+    f <- function(x) {
+        v <- square(x) + 1
+        list(v)
+    }
+    stopifnot(identical(accelerate(f), f))
+    square <- accelerate(square)
+    g <- accelerate(f)
+    missing <- c(NA_real_, 2)
+    stopifnot(identical(g(3), list(10)), counts(g)["runs"] == 1,
+              identical(g(missing), list(c(NA_real_, 5))),
+              counts(g)["retries"] == 1)
+    state <- environment()
+    square <- function(x) {
+        state$calls <- calls + 1L
+        x + 1
+    }
+    calls <- 0L
+    stopifnot(identical(g(3), list(5)), calls == 1L, counts(g)["runs"] == 1)
+})
+
+# A product used across a call, assignment or return rounds before the
+# next operation, including on machines with fused multiply-add.
+local({
+    old <- options(accelerate.numeric.mode = "ordered")
+    on.exit(options(old))
+    multiply <- accelerate(function(x, y) x * y)
+    offset <- accelerate(function(x) x - 1)
+    calculate <- accelerate(function(x, y) {
+        product <- x * y
+        product - 1
+    })
+    for (f in list(function(x, y) multiply(x, y) - 1,
+                   function(x, y) offset(x * y),
+                   function(x, y) calculate(x, y))) {
+        g <- accelerate(f)
+        for (n in c(1L, 17L)) {
+            x <- rep(1 + 2^-27, n)
+            y <- rep(1 - 2^-27, n)
+            stopifnot(identical(g(x, y), numeric(n)))
+        }
+        stopifnot(counts(g)["runs"] == 2)
+    }
 })

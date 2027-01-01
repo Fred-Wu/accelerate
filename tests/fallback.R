@@ -23,10 +23,32 @@ arith <- function(x) {
 }
 for (x in list(c(2L, .Machine$integer.max, 0L), c(1, NA_real_, 3),
                c(1, NaN, 3), c(Inf, -Inf), c(1L, NA_integer_),
-               c(TRUE, FALSE, NA), factor(c("a", "b")), as.Date("2020-01-01"),
+               c(TRUE, FALSE, NA),
                structure(1:4, note = "custom"), numeric())) {
     compare(arith, x)
 }
+
+local({
+    table <- data.frame(a = 1:3)
+    reject <- function(expr) {
+        message <- tryCatch({
+            force(expr)
+            ""
+        }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: "))
+    }
+    g <- accelerate(arith)
+    for (bad in list(table, factor(c("a", "b")), as.Date("2020-01-01"), list(1)))
+        reject(g(bad))
+    reject(accelerate(for (v in table) total <- v + 1))
+    store <- accelerate(function(x, y) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        y
+    })
+    reject(store(1:3, table))
+    reject(store(1:3, identity(table)))
+    stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
+})
 
 compare(function(x) {
     y <- numeric(length(x))
@@ -41,6 +63,21 @@ compare(function(x) {
     for (i in seq_along(x)) y[i] <- sqrt(x[i])
     y
 }, c(1, -1))
+
+# The dispatcher passes the original loop to R for both a failed
+# numerical calculation and an input with names.
+local({
+    roots <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- sqrt(x[i])
+        y
+    }
+    g <- accelerate(roots)
+    stopifnot(identical(body(g)[[3L]][[3L]], body(roots)[[3L]]))
+    for (x in list(c(1, -1), setNames(c(1, 4), c("a", "b"))))
+        stopifnot(identical(observe(g, x), observe(roots, x)))
+    stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
+})
 
 # A failed subscript guard must discard *all* earlier native writes.
 grow <- function(x) {

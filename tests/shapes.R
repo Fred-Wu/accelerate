@@ -147,8 +147,18 @@ fallback(combine, matrix(1), x)
 fallback(function(a, b, c) (a + b) * c, 1:2, 1:3, 1:6)
 fallback(function(x) x + 1, setNames(x, letters[1:6]))
 fallback(function(x) x + 1, matrix(x, 2, dimnames = list(c("a", "b"), NULL)))
-fallback(function(x) x + 1, array(x, c(1, 2, 3)))
-fallback(function(x) x + 1, as.Date("2020-01-01") + 1:3)
+local({
+    square <- accelerate(function(x) x * x)
+    g <- accelerate(function(x, y) square(x) + y)
+    for (bad in list(data.frame(a = x), list(1), "a", factor("a"), as.Date("2020-01-01"),
+                     array(x, c(1, 2, 3)), 1i, raw(1), NULL)) {
+        for (args in list(list(bad, 1), list(2, bad))) {
+            message <- tryCatch(do.call(g, args), error = conditionMessage)
+            stopifnot(startsWith(message, "Unsupported data type for numerical computation: "))
+        }
+    }
+    stopifnot(identical(g(x, 0.5), x * x + 0.5), counts(g)["runs"] == 1)
+})
 fallback(function(x) x + 1L, c(1L, .Machine$integer.max))
 native(function(x) x + 1, c(1, 2, NA, NaN))
 fallback(function(x) x + 1L, c(1L, NA_integer_))

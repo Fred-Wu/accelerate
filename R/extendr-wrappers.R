@@ -19,9 +19,11 @@ needs_r <- function(ptr, frame, first) .Call(wrap__needs_r, ptr, frame, first)
 
 inline_plan <- function(expr, registry) .Call(wrap__inline_plan, expr, registry)
 
-scalar_plan <- function(expr, params, registry, dispatch) .Call(wrap__scalar_plan, expr, params, registry, dispatch)
+scalar_plan <- function(expr, params, registry, dispatch, scope) .Call(wrap__scalar_plan, expr, params, registry, dispatch, scope)
 
 base_visible <- function(names, frame) .Call(wrap__base_visible, names, frame)
+
+plan_visible <- function(ptr, frame) .Call(wrap__plan_visible, ptr, frame)
 
 scalar_result <- function(ptr, frame) .Call(wrap__scalar_result, ptr, frame)
 

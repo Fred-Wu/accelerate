@@ -67,8 +67,14 @@ step. For example, \code{seq(1, n, by = 2)} visits alternate positions.
 Empty count and element sequences skip the body and set the loop variable
 to \code{NULL}. R handles direct iteration over a vector the loop modifies
 and cases where the compiler cannot reproduce the sequence type or rounding.
-Use local scalars and preallocated, plain double, integer or logical
-vectors and matrices. Subscripts must select one in-bounds element.
+Numerical expressions and loops accept plain integer, double and logical
+scalars, vectors and matrices. You can mix these storage types in a
+calculation. Using data frames, data tables, factors or
+higher-dimensional arrays directly in arithmetic raises an error. Extract a numeric
+column or convert the data to a numeric matrix before arithmetic. This
+rule also applies to results from native functions used in arithmetic.
+Preallocate output vectors and matrices for loops.
+Subscripts must select one in-bounds element.
 Supported expressions include arithmetic, powers (\code{^}), modulo
 (\code{\%\%}), integer division (\code{\%/\%}), comparisons and
 logical operators including \code{xor}. The compiler supports two-scalar
@@ -113,7 +119,7 @@ generator and advance the seed on successful completion. Multiple
 variates per call, Box-Muller normals and user-defined generators use
 ordinary R execution.
 
-R evaluates calls without a registered scalar target, including
+R evaluates unsupported calls, including
 \code{pbirthday}, \code{qbirthday}, \code{nextn}, \code{psmirnov}
 and \code{qsmirnov}.
 
@@ -126,10 +132,13 @@ For \code{f(x, fun)}, \code{native = list(fun = cpp_fun)} supplies
 \code{g(x, another_fun)} takes precedence. Each combination of registered
 functions can reuse its own compiled loop.
 
-Rcpp and extendr exports use their generated R interface unless a scalar
-provider supplies a direct address. A provider can be supplied locally
-in \code{native} or registered for the session. See
-\code{\link{native_register}} for both forms.
+To call a native function directly from a compiled expression or loop,
+register its address through \code{native} or \code{\link{native_register}}.
+Each argument and the result must be a single double. R evaluates
+unregistered Rcpp or extendr exports and functions that take or return
+vectors or matrices. If a mapped export \code{f} returns a vector or
+matrix, \code{f(x) + 1} calls \code{f} once through R. The compiler
+can add one to the result just as it can after \code{y <- f(x)}.
 
 A function without loops can use scalar, vector or matrix arguments,
 local assignments, supported deterministic math and distribution calls,
@@ -137,6 +146,16 @@ and a final expression or tail \code{return()}. For example,
 \code{function(x, a) sqrt(x * x + a)} can run in one pass over \code{x}.
 The result has logical, integer or double storage according to the
 expression. Matrices retain their dimensions.
+
+Use \code{accelerate()} to compile a numerical function with or without
+an explicit loop. For example, \code{d <- accelerate(function(x) x * x)}
+works directly on scalars, vectors and matrices. With
+\code{g <- accelerate(function(x) d(x) + 1)}, the compiler can combine
+the arithmetic in both functions into one pass. If \code{d} is an ordinary R function,
+R evaluates the whole expression. R also handles unsupported operations,
+side effects and changed bindings. Use the original function to debug calls
+or inspect the call stack. Compiled calls skip the R debugger, and
+fallback can add a frame to the stack.
 
 For vectors and matrices, each assignment stores its result before the
 next statement runs. For example, \code{p <- pnorm(x)} followed by
@@ -160,17 +179,17 @@ and squaring in one pass. An expression containing an unsupported
 operation stays intact in R. R's JIT settings govern automatic byte
 compilation of the surrounding function.
 
-To compile a loop that calls your own scalar helper, explicitly accelerate
-the helper, for example \code{twice <- accelerate(function(z) z * 2)}.
-The compiler can inline one eligible call site with positional arguments,
+For an explicit loop that calls an R function, first accelerate the
+called function, for example \code{twice <- accelerate(function(z) z * 2)}.
+The compiler can combine one positional call with the loop,
 such as \code{y[i] <- twice(x[i])}. The loop can refer to the accelerated
-helper by name or receive it as an argument. Each invocation checks the
+function by name or receive it as an argument. Each invocation checks the
 current function binding. R executes loops requiring ordinary R functions
 or side effects such as \code{cat(i)}. Eligible numerical inner loops
 can still run as machine code.
 
 Surrounding code runs in R. Unsupported syntax, masked operators,
-classed inputs, unsafe argument evaluation, changes in storage type,
+unsafe argument evaluation, changes in storage type,
 missing values and exceptional calculations can cause the original
 numerical work to run in R. When R retries an expression or loop,
 it recomputes the arithmetic inside it. A different rounding order can
@@ -214,6 +233,10 @@ Compare results and timings on representative inputs before relying on
 acceleration.
 }
 \examples{
+d <- accelerate(function(x) x * x)
+g <- accelerate(function(x) d(x) + 1)
+stopifnot(identical(d(3), 9), identical(g(3), 10))
+
 transform_values <- accelerate(function(x, a) sqrt(x * x + a))
 x <- matrix(1:6, nrow = 2)
 a <- c(1, 2)

@@ -1,9 +1,11 @@
 //! A scalar function has its own argument slots, locals and one private
 //! output slot. Both standalone calls and inlined calls use this same IR.
-use super::{CALLABLE, Expr, INDEX, Parser, Program, SCALAR, Stmt, VECTOR, WRITE};
+use super::{CALLABLE, Expr, INDEX, Parser, Program, SCALAR, Stmt, VECTOR, WRITE, inline};
 use extendr_api::prelude::*;
 
 pub struct Scalar {
+    pub calls: Vec<inline::Call>,
+    pub(super) nodes: usize,
     pub arity: usize,
     pub has_assignments: bool,
     // Whole functions retain their dispatcher for inlining. An expression
@@ -17,10 +19,12 @@ pub fn parse_scalar(
     params: &List,
     registry: &Environment,
     dispatch: Robj,
+    scope: Environment,
 ) -> Option<Program> {
     let mut parser = Parser::new(registry, false);
+    parser.scope = Some(scope);
     let arity = params.len();
-    if arity == 0 {
+    if arity == 0 || arity > 64 {
         return None;
     }
     for (i, sym) in params.values().enumerate() {
@@ -32,8 +36,7 @@ pub fn parse_scalar(
     let body = parser.tail(body, 0)?;
     // Element-wise expressions share this scalar body. Explicit subscripts,
     // mutations of measured inputs and effects require the original context.
-    if !parser.users.is_empty()
-        || parser.rmath.as_ref().is_some_and(|math| math.draws)
+    if parser.rmath.as_ref().is_some_and(|math| math.draws)
         || parser
             .ops
             .iter()
@@ -43,10 +46,15 @@ pub fn parse_scalar(
                 || (i >= arity && role & WRITE == 0)
                 || (parser.measured & (1 << i) != 0 && role & WRITE != 0)
         })
-        || parser
-            .vars
-            .iter()
-            .any(|v| parser.ops.contains(v) || parser.stats.iter().any(|(s, _)| s == v))
+        || parser.vars.iter().any(|v| {
+            parser.ops.contains(v)
+                || parser.stats.iter().any(|(s, _)| s == v)
+                || parser.calls.iter().any(|call| call.name == *v)
+                || parser
+                    .users
+                    .iter()
+                    .any(|user| user.namespace.is_none() && user.name == *v)
+        })
     {
         return None;
     }
@@ -57,16 +65,24 @@ pub fn parse_scalar(
     }
     parser.roles.push(WRITE);
     let mut initial_inputs = Vec::new();
-    if let Some(expr) = first_expression(&body) {
+    // Substitution of a private local can change the apparent order of
+    // first reads. Let R force any pending constructors in that case.
+    if !parser.calls.iter().any(inline::Call::has_locals)
+        && let Some(expr) = first_expression(&body)
+    {
         initial_reads(expr, &mut initial_inputs);
     }
     // Reading a local before assignment can look outside the function.
     if initial_inputs.iter().any(|&id| id >= arity) {
         initial_inputs.clear();
     }
+    let calls = std::mem::take(&mut parser.calls);
+    let nodes = parser.nodes;
     Some(parser.finish(
         body,
         Some(Scalar {
+            calls,
+            nodes,
             arity,
             has_assignments,
             dispatch,
