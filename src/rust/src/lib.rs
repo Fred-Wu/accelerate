@@ -341,16 +341,17 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
         return true.into();
     }
     if program.missing_constant {
-        return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| true.into());
+        return runtime::check_inputs(program, &frame).fallback(|| true.into());
     }
     let mut call = match runtime::Invocation::prepare(program, &frame) {
         Ok(call) => call,
-        Err(result) => {
+        Err(runtime::Inputs::Invalid(name)) => return name,
+        Err(inputs) => {
             // Only re-enter R when the sequence needs evaluation.
             if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
                 return sym.into();
             }
-            return result;
+            return inputs.fallback(|| true.into());
         }
     };
     match execute(plan, &mut call) {
@@ -392,21 +393,31 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     if !runtime::eligible(program, &frame, None) {
         return ().into();
     }
-    if program.missing_constant {
-        if scalar.has_assignments {
-            return ptr;
-        }
-        return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
-    }
-    let mut call = match runtime::Invocation::prepare_function(program, &frame) {
+    let prepared = if program.missing_constant {
+        scalar
+            .has_assignments
+            .then_some(runtime::FunctionCall::Statements)
+    } else {
+        runtime::Invocation::prepare_function(program, &frame)
+    };
+    let mut call = match prepared {
         Some(runtime::FunctionCall::Compiled(call)) => call,
-        // Return the plan to request the statement alternative in its R frame.
-        Some(runtime::FunctionCall::Statements) => return ptr,
-        None => {
-            if let Some(sym) = runtime::function_promise(program, &frame) {
+        other => {
+            // Reject supplied data before evaluating a constructor or
+            // running the first statement in a multi-statement function.
+            let inputs = runtime::check_inputs(program, &frame);
+            if let runtime::Inputs::Invalid(name) = inputs {
+                return name;
+            }
+            if other.is_some() {
+                return ptr;
+            }
+            if !program.missing_constant
+                && let Some(sym) = runtime::function_promise(program, &frame)
+            {
                 return sym.into();
             }
-            return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
+            return inputs.fallback(|| ().into());
         }
     };
     match execute(plan, &mut call) {

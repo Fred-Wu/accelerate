@@ -120,6 +120,10 @@ local({
               identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
               copy_count() == n + 4L)
     table <- data.frame(x = 1:3)
+    n <- copy_count()
+    message <- tryCatch(pair(table, x), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+              copy_count() == n + 1L)
     assigned_missing <- function(x) {
         z <- copy(x)
         z + NA_real_

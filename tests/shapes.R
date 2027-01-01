@@ -164,8 +164,18 @@ local({
     stopifnot(identical(choose(2, FALSE), 0), identical(missing(x), x + NA_real_))
     # Reject a supplied data frame before doing any arithmetic.
     first <- accelerate(function(x, y) sqrt(y) + x)
-    message <- tryCatch(first(table, -1), warning = conditionMessage, error = conditionMessage)
-    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    statements <- accelerate(function(y, x) {
+        z <- sqrt(y)
+        z + x
+    })
+    reject_first <- function(expr) {
+        message <- tryCatch(expr, warning = conditionMessage, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    }
+    negative <- c(-1, 1)
+    reject_first(first(table, -1))
+    reject_first(first(table, matrix(1:3, 2)))
+    reject_first(statements(negative, table))
     message <- tryCatch(choose(data.frame(a = 1:3), TRUE), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
     combined <- accelerate(function(x, y) square(x) + y + NA_real_)

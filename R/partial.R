@@ -123,12 +123,13 @@ result_expression <- function(expr, bindings) {
 
 dispatch_result <- function(ptr, original, ...) {
     if (!plan_visible(ptr, parent.frame())) return(original)
-    inputs <- list(...)
+    # Reject a wrong data type before evaluating the next export.
+    inputs <- vector("list", ...length())
+    for (i in seq_along(inputs)) inputs[[i]] <- numerical_input(...elt(i))
     source <- attr(ptr, "inputs")
     names(inputs) <- names(source)
     value <- scalar_result(ptr, list2env(inputs, parent = parent.frame()))
     if (is.null(value) || is.character(value)) {
-        for (x in inputs) numerical_input(x)
         # Only retry the arithmetic. Preserve the user's call in diagnostics.
         restore <- function(cnd) {
             call <- conditionCall(cnd)

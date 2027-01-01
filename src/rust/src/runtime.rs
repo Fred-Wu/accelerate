@@ -565,7 +565,22 @@ fn plain_kind(x: &Robj) -> Option<i32> {
 
 // A failed layout check can still leave ordinary numerical data for R.
 // Request a type check only for inputs whose type is unsupported or unknown.
-pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> {
+pub enum Inputs {
+    Valid,
+    Unknown(Robj),
+    Invalid(Robj),
+}
+
+impl Inputs {
+    pub fn fallback(self, original: impl FnOnce() -> Robj) -> Robj {
+        match self {
+            Self::Valid => original(),
+            Self::Unknown(names) | Self::Invalid(names) => names,
+        }
+    }
+}
+
+pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
     let live = program.body.live_in(0);
     let mut names = Vec::new();
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
@@ -585,17 +600,22 @@ pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> 
                 continue;
             }
             let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
-            if plain_kind(&x).is_some()
-                && unsafe { dim == ffi::R_NilValue || ffi::Rf_xlength(dim) == 2 }
+            if kind(&x).is_none()
+                || x.is_object()
+                || x.is_s4()
+                || unsafe { dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2 }
             {
-                continue;
+                return Inputs::Invalid(vec![sym.as_str()].into());
             }
-        } else if state != DELAYED {
-            continue;
+        } else if state == DELAYED {
+            names.push(sym.as_str());
         }
-        names.push(sym.as_str());
     }
-    (!names.is_empty()).then(|| names.into())
+    if names.is_empty() {
+        Inputs::Valid
+    } else {
+        Inputs::Unknown(names.into())
+    }
 }
 
 // Reject an existing value immediately. R evaluates an argument whose
@@ -811,7 +831,7 @@ pub struct Invocation {
 }
 
 impl Invocation {
-    pub fn prepare(program: &Program, frame: &Environment) -> Result<Self, Robj> {
+    pub fn prepare(program: &Program, frame: &Environment) -> Result<Self, Inputs> {
         // Check the closure before allocating any private output buffers.
         let inlined = if let Some(site) = &program.helper {
             let mut delayed = 0u64;
@@ -822,10 +842,7 @@ impl Invocation {
                 }
             }
             // An ordinary callback must receive its original argument syntax.
-            Some(
-                site.prepare(program, frame, delayed)
-                    .ok_or_else(|| Robj::from(true))?,
-            )
+            Some(site.prepare(program, frame, delayed).ok_or(Inputs::Valid)?)
         } else {
             None
         };
@@ -839,9 +856,7 @@ impl Invocation {
             let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
             let (slot, root) =
                 prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)
-                    .ok_or_else(|| {
-                        unchecked_inputs(program, frame).unwrap_or_else(|| true.into())
-                    })?;
+                    .ok_or_else(|| check_inputs(program, frame))?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)
