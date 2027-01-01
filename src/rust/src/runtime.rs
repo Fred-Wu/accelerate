@@ -626,13 +626,23 @@ pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
         if live & (1 << i) == 0 || role & CALLABLE != 0 {
             continue;
         }
-        let invalid = invalid_input(sym, frame);
-        if invalid == Some(true) {
-            return Inputs::Invalid(vec![sym.as_str()].into());
+        // A branch can replace a local before its first read. Check its
+        // old value only if R reads it. An indexed store needs the buffer.
+        let state = binding(sym, frame);
+        let local = role & (WRITE | VECTOR) == WRITE && matches!(state, UNBOUND | VALUE);
+        let invalid = if local && state == UNBOUND {
+            None
+        } else {
+            invalid_input(sym, frame)
+        };
+        if invalid == Some(true) && !local {
+            let mut name: Robj = sym.as_str().into();
+            let _ = name.set_attrib("invalid", true);
+            return Inputs::Invalid(name);
         }
-        if invalid.is_some() || binding(sym, frame) == DELAYED {
+        if local || invalid.is_some() || state == DELAYED {
             checked |= 1 << i;
-            unknown |= invalid.is_none();
+            unknown |= invalid != Some(false);
         }
     }
     if !unknown {

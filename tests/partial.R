@@ -165,6 +165,16 @@ local({
     }
 })
 
+# A conditional assignment can create a local with the name of an R function.
+local({
+    f <- function(x, update = TRUE) {
+        if (update) max <- x
+        if (update) max + 1 else 2
+    }
+    fast <- accelerate(f)
+    stopifnot(identical(fast(c(1, 2, 3)), f(c(1, 2, 3))), identical(fast(1:3, FALSE), 2))
+})
+
 # Estimating the mean costs one degree of freedom. A supplied mean,
 # even if numerically identical, keeps the full sample size.
 local({

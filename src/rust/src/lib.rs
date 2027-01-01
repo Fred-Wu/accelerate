@@ -359,7 +359,8 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
             call.commit(program, &frame);
             false.into()
         }
-        Ok(false) => true.into(),
+        // An uninitialized local may require an inherited value on retry.
+        Ok(false) => runtime::check_inputs(program, &frame).fallback(|| true.into()),
         Err(condition) => condition,
     }
 }

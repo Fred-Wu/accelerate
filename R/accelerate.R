@@ -198,6 +198,7 @@ numerical_input <- function(x) {
 # Read each argument through its original binding so missing() and
 # substitute() continue to see the caller's argument after the calculation.
 checked_fallback <- function(inputs, frame, expr, loop = NULL) {
+    if (isTRUE(attr(inputs, "invalid"))) numerical_input(get(inputs[[1L]], frame))
     checks <- new.env(hash = FALSE, parent = frame)
     publish <- function() {
         writes <- loop_assignments(loop, checks)
@@ -209,9 +210,7 @@ checked_fallback <- function(inputs, frame, expr, loop = NULL) {
         numerical_input(x)
     }
     for (name in inputs) {
-        sym <- as.name(name)
-        if (invalid_input(sym, frame)) numerical_input(get(name, frame))
-        check <- as.call(list(read, sym))
+        check <- as.call(list(read, as.name(name)))
         do.call(delayedAssign, list(name, check, frame, checks))
     }
     if (is.null(loop)) return(eval(expr, checks))

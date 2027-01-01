@@ -98,6 +98,41 @@ local({
     stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
 })
 
+# A running maximum can be initialized by the first iteration. Neither
+# an enclosing function nor an unused initial value is numerical input.
+local({
+    maximum <- function(x) {
+        for (i in seq_along(x)) {
+            if (i == 1L) max <- x[i] else if (x[i] > max) max <- x[i]
+        }
+        max
+    }
+    fast <- accelerate(maximum)
+    x <- c(3, 2, 4, 1)
+    named <- setNames(x, letters[1:4])
+    stopifnot(identical(fast(x), maximum(x)), identical(fast(c(3, 2, 4, 1)), 4),
+              identical(fast(named), maximum(named)))
+    optional <- function(x) {
+        best <- NULL
+        for (i in seq_along(x)) if (i == 1L || x[i] > best) best <- x[i]
+        best
+    }
+    fast <- accelerate(optional)
+    stopifnot(identical(fast(x), 4), is.null(fast(numeric())))
+    # If the loop reads the inherited value, its type is still checked.
+    offset <- data.frame(a = 1)
+    total <- accelerate(function(x, reset) {
+        for (i in seq_along(x)) {
+            if (reset) offset <- 0
+            offset <- offset + x[i]
+        }
+        offset
+    })
+    message <- tryCatch(total(x, FALSE), error = conditionMessage)
+    stopifnot(identical(total(x, TRUE), 1),
+              startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+})
+
 # A default stays omitted after a loop, including when the loop is empty.
 local({
     centered <- function(x, mu = mean(x)) {
