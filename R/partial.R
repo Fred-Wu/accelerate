@@ -83,6 +83,7 @@ call_name <- function(expr) {
 result_expression <- function(expr, bindings) {
     state <- environment()
     inputs <- list()
+    stages <- integer()
     input <- function(x) {
         key <- paste0(".input", length(inputs) + 1L)
         state$inputs[key] <- list(x)
@@ -100,14 +101,19 @@ result_expression <- function(expr, bindings) {
             return(NULL)
         args <- as.list(x)[-1L]
         if (any(vapply(args, identical, logical(1), quote(expr = )))) return(NULL)
-        if (isFALSE(entry$primitive)) {
-            dynamic <- vapply(args, function(a) is.symbol(a) || is.call(a), logical(1))
-            if (sum(dynamic) != 1L) return(NULL)
-        }
+        dynamic <- which(vapply(args, function(a) is.symbol(a) || is.call(a), logical(1)))
+        if (isFALSE(entry$primitive) && length(dynamic) != 1L) return(NULL)
         for (i in seq_along(args)) {
-            item <- build(args[[i]], depth + 1L)
-            if (is.null(item)) return(NULL)
-            x[[i + 1L]] <- item
+            # Finish an earlier calculation before evaluating a later
+            # argument. A shape error can stop evaluation at this point.
+            if (is.call(args[[i]]) && any(dynamic > i)) {
+                x[[i + 1L]] <- input(args[[i]])
+                state$stages <- c(stages, length(inputs))
+            } else {
+                item <- build(args[[i]], depth + 1L)
+                if (is.null(item)) return(NULL)
+                x[[i + 1L]] <- item
+            }
         }
         x
     }
@@ -119,6 +125,7 @@ result_expression <- function(expr, bindings) {
     attr(ptr, "code") <- code
     attr(ptr, "inputs") <- inputs
     attr(ptr, "variables") <- which(vapply(inputs, is.symbol, logical(1)))
+    for (i in stages) inputs[[i]] <- partial_expression(inputs[[i]], bindings)
     as.call(c(list(dispatch_result, ptr, expr), unname(inputs)))
 }
 

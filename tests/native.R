@@ -119,6 +119,15 @@ local({
               identical(probability(x), stats::pnorm(x) + 1), stats_of(probability)["runs"] == 1,
               identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
               copy_count() == n + 4L)
+    # A matrix shape error stops the calculation before the next export.
+    add <- function(a, b, c) copy(a) + b + copy(c)
+    g <- accelerate(add)
+    a <- matrix(1:4, 2)
+    b <- matrix(1:4, 1)
+    expected <- tryCatch(add(a, b, a), error = conditionMessage)
+    n <- copy_count()
+    stopifnot(identical(tryCatch(g(a, b, a), error = conditionMessage), expected),
+              copy_count() == n + 1L, identical(g(a, a, a), add(a, a, a)))
     table <- data.frame(x = 1:3)
     for (fn in list(assigned, nested)) {
         message <- tryCatch(fn(NULL), error = conditionMessage)
