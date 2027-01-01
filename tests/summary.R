@@ -62,6 +62,14 @@ wrapped <- accelerate(generated)
 stopifnot(identical(summary(wrapped)$parts$code, "sum(x)"),
           identical(body(wrapped), body(generated)))
 rm(`[[.custom_call`)
+tagged <- function(x) {
+    y <- x * 2
+    sum(y)
+}
+names(body(tagged)) <- c("", "stringsAsFactors", "make.row.names")
+parts <- report(accelerate(tagged), "partial")
+stopifnot(identical(parts$plan, c("R", "Native", "R")),
+          identical(parts$code, c("y <-", "x * 2", "sum(y)")))
 saved <- unserialize(serialize(square, NULL))
 stopifnot(identical(report(saved, "fallback")$code, "x * x"), identical(saved(3), 9))
 

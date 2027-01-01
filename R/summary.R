@@ -75,7 +75,9 @@ plan_parts <- function(expr, depth = 0L) {
     }
     if (identical(head, base::`{`) || identical(head, quote(`{`))) {
         if (length(expr) == 1L) return(part("{}"))
-        return(do.call(rbind, lapply(as.list(expr)[-1L], plan_parts, depth = depth)))
+        # Tags on generated statements must never become arguments to rbind().
+        statements <- unname(as.list(expr)[-1L])
+        return(do.call(rbind, lapply(statements, plan_parts, depth = depth)))
     }
     if (!is.symbol(head)) return(part(plan_code(expr)))
     op <- as.character(head)
