@@ -27,6 +27,23 @@ print.summary.accelerate <- function(x, ...) {
     invisible(x)
 }
 
+# R's deparser treats calls to some names as syntax even when they have
+# different arguments. Use ordinary call notation when that loses operands.
+syntax_shape <- function(expr) {
+    n <- length(expr)
+    switch(as.character(expr[[1L]]),
+        "function" = n %in% 3:4 && is.pairlist(expr[[2L]]) &&
+            (n == 3L || is.null(expr[[4L]]) || inherits(expr[[4L]], "srcref")),
+        "if" = n %in% 3:4,
+        "for" = n == 4L,
+        "while" = , "<-" = , "=" = , "<<-" = n == 3L,
+        "repeat" = , "(" = , "!" = n == 2L,
+        "break" = , "next" = n == 1L,
+        "[" = , "[[" = n >= 3L,
+        TRUE
+    )
+}
+
 # Generated calls can embed closures and S4 objects anywhere in the syntax.
 # Keep their implementations and slots out of the enclosing function's code.
 compact_objects <- function(expr) {
@@ -38,16 +55,8 @@ compact_objects <- function(expr) {
     if (typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
         # Work on a plain copy so indexing embedded objects cannot call user methods.
         if (is.object(expr)) expr <- unclass(expr)
-        # For masked syntax with a different arity, force ordinary call
-        # notation. R's syntax printer can drop or invent operands otherwise.
-        if (is.call(expr) && is.symbol(expr[[1L]])) {
-            size <- switch(as.character(expr[[1L]]),
-                "if" = 3:4, "for" = 4L, "while" = 3L, "repeat" = 2L,
-                "<-" = , "=" = , "<<-" = 3L, "(" = 2L, "break" = , "next" = 1L
-            )
-            if (!is.null(size) && !length(expr) %in% size)
-                expr[[1L]] <- as.call(list(quote(`(`), expr[[1L]]))
-        }
+        if (is.call(expr) && is.symbol(expr[[1L]]) && !syntax_shape(expr))
+            expr[[1L]] <- as.call(list(quote(`(`), expr[[1L]]))
         for (i in seq_along(expr)) {
             if (is.recursive(expr[[i]]) || isS4(expr[[i]]))
                 expr[[i]] <- compact_objects(expr[[i]])
