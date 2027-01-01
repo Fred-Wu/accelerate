@@ -106,7 +106,8 @@ local({
         total
     }
     f <- accelerate(change)
-    stopifnot(identical(f, change), identical(total, 0))
+    stopifnot(identical(asS3(f), change), summary(f)$coverage == "fallback",
+              identical(total, 0))
     adjust <- accelerate(function(s, x) s + x)
     stopifnot(identical(fast(x, adjust), inventory(x, increase)))
     `+` <- function(a, b) a - b
@@ -174,7 +175,7 @@ local({
     square <- function(x) x * x
     d <- square
     f <- function(x) d(x) + 1
-    stopifnot(identical(accelerate(f), f))
+    stopifnot(identical(asS3(accelerate(f)), f))
     d <- accelerate(d)
     g <- accelerate(f)
     for (x in list(3, TRUE, 1:9, matrix(seq(-1, 1, length.out = 12), 3), numeric())) {
@@ -223,7 +224,7 @@ local({
         v <- square(x) + 1
         list(v)
     }
-    stopifnot(identical(accelerate(f), f))
+    stopifnot(identical(asS3(accelerate(f)), f))
     square <- accelerate(square)
     g <- accelerate(f)
     missing <- c(NA_real_, 2)

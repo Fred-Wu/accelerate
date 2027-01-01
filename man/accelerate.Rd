@@ -29,13 +29,16 @@ For a function input, the result is a function with the same argument
 names. Mapped function arguments get
 new defaults. Other mappings are held in a private environment with the
 original enclosing environment as its parent. The input function is unchanged.
-An ordinary function with a rewritten body becomes an
-\code{accelerate} object, a subclass of \code{function}.
+An ordinary R closure becomes an \code{accelerate} object, a subclass of
+\code{function}, even when the entire body stays in R. Use
+\code{\link[=summary.accelerate]{summary}()} on the result to inspect
+planned coverage before making a call.
 By default it displays its signature and a compact
 \code{.accelerate} call with the function's address in the current R
 process and its argument names. The address identifies the R function,
 which can use several compiled kernels. The call is for display only.
-Functions with existing application classes retain their own dispatch.
+Primitives and functions with existing application classes retain their
+own dispatch.
 The print method returns the function invisibly.
 }
 \description{

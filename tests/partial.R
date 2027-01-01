@@ -110,7 +110,7 @@ for (f in list(
     function(x) sum(return(x * 2)) + 1,
     function(x) sqrt(x = rev(x) * 2),
     function(x) (sqrt(rev(x)) + 2) * 3
-)) stopifnot(identical(accelerate(f), f))
+)) stopifnot(identical(asS3(accelerate(f)), f))
 
 copy <- unserialize(serialize(accelerate(residuals_sq), NULL))
 stopifnot(identical(copy(x, y), residuals_sq(x, y)))

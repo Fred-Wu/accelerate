@@ -419,7 +419,7 @@ dependent_range <- function(x) {
     for (i in x:length(x)) s <- s + i
     s
 }
-stopifnot(identical(accelerate(dependent_range), dependent_range))
+stopifnot(identical(asS3(accelerate(dependent_range)), dependent_range))
 
 nested <- accelerate(function(x, y) {
     s <- 0

@@ -15,6 +15,8 @@ native_matches <- function(frame, parameters, functions) .Call(wrap__native_matc
 
 plan <- function(expr, registry = .session$registry, single_use = FALSE) .Call(wrap__plan, expr, registry, single_use)
 
+plan_kind <- function(ptr) .Call(wrap__plan_kind, ptr)
+
 needs_r <- function(ptr, frame, first) .Call(wrap__needs_r, ptr, frame, first)
 
 inline_plan <- function(expr, registry) .Call(wrap__inline_plan, expr, registry)

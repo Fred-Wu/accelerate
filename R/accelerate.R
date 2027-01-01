@@ -15,7 +15,7 @@ accelerate <- function(f, native = NULL) {
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
     bindings$scope <- environment(f)
     bindings$arguments <- intersect(names(bindings$functions), names(formals(f)))
-    state <- rewrite_state(bindings$registry, names(formals(f)))
+    state <- rewrite_state(bindings$registry, names(formals(f)), bindings$arguments)
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (identical(original, rewritten) && length(state$formals)) {
@@ -37,10 +37,10 @@ accelerate <- function(f, native = NULL) {
         body(f) <- rewritten
         attrs$srcref <- NULL
         attributes(f) <- attrs
-        # Keep dispatch for functions that already have an application class.
-        if (!is.object(f)) f <- new_accelerate(f)
     }
-    f
+    # Give summary() the same dispatch even when the entire body stays in R.
+    # Preserve existing application classes and their methods.
+    if (is.object(f)) f else new_accelerate(f)
 }
 
 # Inspect syntax before forcing f. A function literal or a function-producing
@@ -96,8 +96,8 @@ map_calls <- function(expr, resolve) {
     expr
 }
 
-rewrite_state <- function(registry, params) {
-    list(registry = registry, formals = params)
+rewrite_state <- function(registry, params, mapped = NULL) {
+    list(registry = registry, formals = params, mapped = mapped)
 }
 
 # Only visit statement positions. Calls such as quote(), substitute() and

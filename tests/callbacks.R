@@ -116,7 +116,7 @@ cutoff <- function(x, threshold, fun) {
     NULL
 }
 for (f in list(map, qualified, capture, scan, repeat_loop, skip, collect, cutoff))
-    stopifnot(identical(accelerate(f), f))
+    stopifnot(identical(asS3(accelerate(f)), f))
 
 # R can call different functions in each iteration. The numeric loop in
 # the same body should compile once and pick up new data on each entry.
