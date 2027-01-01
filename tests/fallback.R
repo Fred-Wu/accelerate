@@ -41,6 +41,17 @@ local({
     for (bad in list(table, factor(c("a", "b")), as.Date("2020-01-01"), list(1)))
         reject(g(bad))
     reject(accelerate(for (v in table) total <- v + 1))
+    for (f in list(function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + NA_real_
+        x
+    }, function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + NA_integer_
+        x
+    })) {
+        g <- accelerate(f)
+        reject(g(table))
+        stopifnot(identical(g(1:3), f(1:3)))
+    }
     store <- accelerate(function(x, y) {
         for (i in seq_along(x)) y[i] <- x[i] + 1
         y
@@ -50,7 +61,7 @@ local({
         for (i in seq_len(n)) if (i > 1L) s <- s + x
         list(s, x)
     })
-    stopifnot(identical(filtered(1L, table), list(0, table)))
+    stopifnot(identical(filtered(1L, 3), list(0, 3)))
     reject(filtered(2L, table))
     reject(filtered(2L, data.frame(a = 1:3)))
     reject(store(1:3, table))

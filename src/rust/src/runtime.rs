@@ -598,10 +598,10 @@ pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> 
     (!names.is_empty()).then(|| names.into())
 }
 
-// Keep the original R expression and its own environment together. Only R
-// evaluates the argument, at its first read in the calculation.
+// Reject an existing value immediately. R evaluates an argument whose
+// value is still unknown in its original environment, on its first read.
 pub fn pending_input(name: &Symbol, frame: &Environment) -> Robj {
-    if binding(name, frame) != DELAYED {
+    if binding(name, frame) != DELAYED || peek(name, frame).is_some() {
         return ().into();
     }
     unsafe {
@@ -612,16 +612,22 @@ pub fn pending_input(name: &Symbol, frame: &Environment) -> Robj {
 }
 
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {
+    numeric_constant(x).filter(|(value, _)| !value.is_nan())
+}
+
+// Missing constants are valid numerical syntax. Retain their storage type
+// for planning, and let R evaluate the original expression with its exact NA.
+pub fn numeric_constant(x: &Robj) -> Option<(f64, i32)> {
     let k = plain_kind(x)?;
     if x.len() != 1 || unsafe { R_getAttribCount(x.get()) } != 0 {
         return None;
     }
     let v = match k {
-        DOUBLE => x.as_real()?,
-        INTEGER => f64::from(x.as_integer()?),
-        _ => f64::from(x.as_bool()?),
+        DOUBLE => x.as_real(),
+        INTEGER => x.as_integer().map(f64::from),
+        _ => x.as_bool().map(f64::from),
     };
-    (!v.is_nan()).then_some((v, k))
+    Some((v.unwrap_or(f64::NAN), k))
 }
 
 fn prepare_slot(

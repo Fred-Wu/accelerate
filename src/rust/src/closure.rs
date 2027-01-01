@@ -35,7 +35,8 @@ impl Site {
         let fun = runtime::helper_function(&caller.vars[self.id], frame, caller)?;
         let (formals, body) = definition(&fun)?;
         let program = accelerated(&formals, &body)?;
-        if formals.len() != self.inputs.len()
+        if program.missing_constant
+            || formals.len() != self.inputs.len()
             || !runtime::eligible(&program, &fun.environment()?, Some((caller, frame)))
         {
             return None;

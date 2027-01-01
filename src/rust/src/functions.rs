@@ -352,7 +352,7 @@ pub fn lookup(call: &Robj, registry: &Environment) -> Option<Function> {
     let params = record.elt(1).ok()?.as_pairlist()?;
     let params = params
         .iter()
-        .map(|(key, value)| (key.to_owned(), runtime::literal(&value)))
+        .map(|(key, value)| (key.to_owned(), runtime::numeric_constant(&value)))
         .collect();
     let package = record.elt(2).ok()?;
     let mut alternative = None;

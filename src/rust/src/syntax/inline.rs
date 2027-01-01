@@ -82,10 +82,7 @@ impl Parser<'_> {
         for (arg, (_, default)) in matched.into_iter().zip(formals.iter()) {
             let value = match arg.filter(|(_, value)| !value.is_missing_arg()) {
                 Some((_, value)) => self.expr(&value, depth + 1)?,
-                None => {
-                    let (value, kind) = runtime::literal(&default)?;
-                    Expr::Literal(value, kind)
-                }
+                None => self.constant(runtime::numeric_constant(&default)?),
             };
             args.push(rounded(value));
         }
@@ -118,6 +115,7 @@ impl Parser<'_> {
         if let Some(math) = &program.rmath {
             runtime::Rmath::include(&mut self.rmath, math);
         }
+        self.missing_constant |= program.missing_constant;
         self.calls.push(Call {
             name,
             formals,

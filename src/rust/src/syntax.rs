@@ -21,6 +21,7 @@ pub struct Program {
     pub roles: Vec<u8>,
     pub dimension_reads: u64,
     pub typed_reuse: bool,
+    pub missing_constant: bool,
 }
 
 impl Program {
@@ -52,6 +53,7 @@ struct Parser<'a> {
     formals: usize,
     measured: u64,
     dimension_reads: u64,
+    missing_constant: bool,
     active_indices: u64,
     reused_indices: u64,
     typed_indices: u64,
@@ -68,6 +70,7 @@ impl<'a> Parser<'a> {
             formals: 0,
             measured: 0,
             dimension_reads: 0,
+            missing_constant: false,
             active_indices: 0,
             reused_indices: 0,
             typed_indices: 0,
@@ -93,6 +96,7 @@ impl<'a> Parser<'a> {
             vars: self.vars,
             roles: self.roles,
             dimension_reads: self.dimension_reads,
+            missing_constant: self.missing_constant,
             typed_reuse: self.reused_indices & self.typed_indices != 0,
             ops: self.ops,
             stats: self.stats,
@@ -221,13 +225,17 @@ impl<'a> Parser<'a> {
         Some((id, indices))
     }
 
+    fn constant(&mut self, (value, kind): (f64, i32)) -> Expr {
+        self.missing_constant |= value.is_nan();
+        Expr::Literal(value, kind)
+    }
+
     fn expr(&mut self, x: &Robj, depth: usize) -> Option<Expr> {
         if x.is_symbol() {
             return Some(Expr::Scalar(self.var(x, SCALAR)?));
         }
         if !x.is_language() {
-            let (value, kind) = runtime::literal(x)?;
-            return Some(Expr::Literal(value, kind));
+            return Some(self.constant(runtime::numeric_constant(x)?));
         }
         if let Some(mut function) = functions::lookup(x, self.registry) {
             let args = function.arguments(x)?;
@@ -266,7 +274,7 @@ impl<'a> Parser<'a> {
                 .into_iter()
                 .map(|arg| match arg {
                     functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
-                    functions::Argument::Default((value, kind)) => Some(Expr::Literal(value, kind)),
+                    functions::Argument::Default(value) => Some(self.constant(value)),
                 })
                 .collect::<Option<_>>()?;
             // Keep the usual operator and argument checks. Only the base

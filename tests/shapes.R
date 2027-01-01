@@ -161,9 +161,31 @@ local({
     table <- data.frame(a = 1:3)
     choose <- accelerate(function(x, enabled) if (enabled) x + 1 else 0)
     missing <- accelerate(function(x) x + NA_real_)
-    stopifnot(identical(choose(table, FALSE), 0), identical(missing(x), x + NA_real_))
+    stopifnot(identical(choose(2, FALSE), 0), identical(missing(x), x + NA_real_))
+    # Reject a supplied data frame before doing any arithmetic.
+    first <- accelerate(function(x, y) sqrt(y) + x)
+    message <- tryCatch(first(table, -1), warning = conditionMessage, error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
     message <- tryCatch(choose(data.frame(a = 1:3), TRUE), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    combined <- accelerate(function(x, y) square(x) + y + NA_real_)
+    add <- accelerate(function(x, offset = NA_real_) x + offset)
+    with_default <- accelerate(function(x, y) add(x) + y)
+    for (fn in list(combined, with_default)) {
+        message <- tryCatch(fn(3, table), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    }
+    separate <- accelerate(function(x) {
+        y <- x * x
+        y + NA_real_
+    })
+    stopifnot(identical(separate(x), x * x + NA_real_),
+              sum(vapply(accelerate:::loop_stats(separate), function(s) s[["runs"]], 0)) == 1)
+    for (f in list(function(x) x + NA_integer_, function(x) x + NA,
+                   function(x) x + NaN, function(x) x + NA_real_)) {
+        g <- accelerate(f)
+        stopifnot(identical(g(1:3), f(1:3)), identical(g(m), f(m)))
+    }
     message <- tryCatch(missing(table), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
 })

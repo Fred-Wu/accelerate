@@ -340,6 +340,9 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     {
         return true.into();
     }
+    if program.missing_constant {
+        return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| true.into());
+    }
     let mut call = match runtime::Invocation::prepare(program, &frame) {
         Ok(call) => call,
         Err(result) => {
@@ -388,6 +391,12 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     };
     if !runtime::eligible(program, &frame, None) {
         return ().into();
+    }
+    if program.missing_constant {
+        if scalar.has_assignments {
+            return ptr;
+        }
+        return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
     }
     let mut call = match runtime::Invocation::prepare_function(program, &frame) {
         Some(runtime::FunctionCall::Compiled(call)) => call,

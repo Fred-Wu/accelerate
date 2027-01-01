@@ -62,6 +62,8 @@ partial_expression <- function(expr, bindings) {
                            bindings$registry, NULL, bindings$scope)
         if (!is.null(ptr)) return(as.call(list(dispatch_scalar, ptr, expr)))
     }
+    if (!any(symbols %in% c(".Call", names(bindings$functions), names(.session$entries))))
+        return(expr)
     result_expression(expr, bindings)
 }
 
@@ -75,8 +77,9 @@ call_name <- function(expr) {
     }
 }
 
-# An export result or a literal that cannot be embedded in machine code
-# can still be passed to the same arithmetic plan as an ordinary variable.
+# Evaluate each export once and pass the result to the arithmetic plan
+# as an ordinary input. A retry can reuse the value without calling Rcpp
+# or extendr a second time.
 result_expression <- function(expr, bindings) {
     state <- environment()
     inputs <- list()
