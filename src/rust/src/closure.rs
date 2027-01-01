@@ -88,7 +88,7 @@ pub(crate) fn accelerated(formals: &Pairlist, body: &Robj) -> Option<Rc<Program>
     let program = &crate::get_plan(&ptr)?.program;
     let scalar = program.scalar.as_ref()?;
     if unsafe { scalar.dispatch.get() != head.get() }
-        || call.len() != 3 + usize::from(program.statement_fallback())
+        || call.len() != 3 + usize::from(scalar.has_assignments)
         || scalar.arity != formals.len()
         || !formals
             .names()

@@ -45,6 +45,14 @@ local({
         for (i in seq_along(x)) y[i] <- x[i] + 1
         y
     })
+    filtered <- accelerate(function(n, x) {
+        s <- 0
+        for (i in seq_len(n)) if (i > 1L) s <- s + x
+        list(s, x)
+    })
+    stopifnot(identical(filtered(1L, table), list(0, table)))
+    reject(filtered(2L, table))
+    reject(filtered(2L, data.frame(a = 1:3)))
     reject(store(1:3, table))
     reject(store(1:3, identity(table)))
     stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
@@ -82,18 +90,31 @@ local({
 # Random draws follow the calculation's order, including on R fallback.
 local({
     f <- function(x, y) exp(1) * y + x
-    g <- accelerate(f)
-    set.seed(1)
-    expected <- f(rnorm(1), rnorm(1))
-    set.seed(1)
-    stopifnot(identical(g(rnorm(1), rnorm(1)), expected))
+    combine <- accelerate(function(x, y) {
+        z <- y * 2
+        z + x
+    })
+    nested <- function(x, y) combine(x, y) + 1
+    for (fn in list(f, nested)) {
+        g <- accelerate(fn)
+        set.seed(1)
+        expected <- fn(rnorm(1), rnorm(1))
+        set.seed(1)
+        stopifnot(identical(g(rnorm(1), rnorm(1)), expected))
+    }
     total <- accelerate(function(n, m, x) {
         s <- 0
         for (i in seq_len(n)) for (j in seq_len(m)) s <- s + x[i, j]
         s
     })
+    changes <- accelerate(function(n, x) {
+        s <- 0
+        for (i in seq_len(n - 1L)) s <- s + x[i + 1L] - x[i]
+        s
+    })
     before <- .Random.seed
-    stopifnot(identical(total(2, 0, matrix(rnorm(2), 2)), 0), identical(.Random.seed, before))
+    stopifnot(identical(total(2, 0, matrix(rnorm(2), 2)), 0),
+              identical(changes(1L, rnorm(1)), 0), identical(.Random.seed, before))
 })
 
 # A failed subscript guard must discard *all* earlier native writes.

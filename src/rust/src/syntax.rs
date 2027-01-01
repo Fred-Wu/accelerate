@@ -24,12 +24,6 @@ pub struct Program {
 }
 
 impl Program {
-    // R chooses which branch to evaluate if a complete function cannot run.
-    pub fn statement_fallback(&self) -> bool {
-        self.scalar.as_ref().is_some_and(|s| s.has_assignments)
-            || self.ops.iter().any(|op| op.as_str() == "if")
-    }
-
     pub fn writes(&self, name: &Symbol) -> bool {
         self.vars
             .iter()

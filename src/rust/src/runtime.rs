@@ -563,23 +563,11 @@ fn plain_kind(x: &Robj) -> Option<i32> {
     Some(k)
 }
 
-// Only a failed preparation needs a data type check in R. The normal
-// execution path already inspected every input, even when a kernel retries.
-// Do not force arguments on paths that R might skip.
+// A failed layout check can still leave ordinary numerical data for R.
+// Request a type check only for inputs whose type is unsupported or unknown.
 pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> {
     let live = program.body.live_in(0);
-    use crate::ir::{Effects, Stmt, statements};
-    let nested = matches!(&program.body, Stmt::For(_, _, body)
-        if Effects::inspect(statements(body)).nested);
-    let conditional = nested
-        || program.ops.iter().any(|op| {
-            matches!(
-                op.as_str(),
-                "if" | "&&" | "||" | "while" | "break" | "next" | "seq" | "seq.int"
-            )
-        });
     let mut names = Vec::new();
-    let mut check = false;
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
         if live & (1 << i) == 0 || role & CALLABLE != 0 {
             continue;
@@ -588,7 +576,7 @@ pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> 
         let input = match state {
             VALUE | FORCED => Some(value(sym, frame)),
             DELAYED => peek(sym, frame),
-            UNBOUND => Some(direct_value(sym, frame.clone(), None)?),
+            UNBOUND => direct_value(sym, frame.clone(), None),
             _ => continue,
         };
         if let Some(x) = input {
@@ -597,23 +585,30 @@ pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> 
                 continue;
             }
             let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
-            check |= plain_kind(&x).is_none()
-                || unsafe { dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2 };
-            if role & SEQUENCE_INPUT != 0
-                && !check
-                && (x.is_empty()
-                    || (role & VECTOR == 0 && literal(&x).is_some_and(|(n, _)| n == 0.)))
+            if plain_kind(&x).is_some()
+                && unsafe { dim == ffi::R_NilValue || ffi::Rf_xlength(dim) == 2 }
             {
-                return None;
+                continue;
             }
-        } else if state == DELAYED && !conditional {
-            check = true;
-        } else {
+        } else if state != DELAYED {
             continue;
         }
         names.push(sym.as_str());
     }
-    check.then(|| names.into())
+    (!names.is_empty()).then(|| names.into())
+}
+
+// Keep the original R expression and its own environment together. Only R
+// evaluates the argument, at its first read in the calculation.
+pub fn pending_input(name: &Symbol, frame: &Environment) -> Robj {
+    if binding(name, frame) != DELAYED {
+        return ().into();
+    }
+    unsafe {
+        let expr = Robj::from_sexp(R_DelayedBindingExpression(name.get(), frame.get()));
+        let scope = Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), frame.get()));
+        list!(expr, scope).into()
+    }
 }
 
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {

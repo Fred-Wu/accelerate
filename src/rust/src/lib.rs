@@ -286,11 +286,12 @@ fn scalar_plan(
     let calls = parsed.as_ref().is_some_and(|p| {
         !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
     });
-    let statements = parsed
+    let assignments = parsed
         .as_ref()
-        .is_some_and(syntax::Program::statement_fallback);
+        .and_then(|p| p.scalar.as_ref())
+        .is_some_and(|s| s.has_assignments);
     let mut ptr = make_plan(parsed, false);
-    if statements && ptr.set_attrib("statements", true).is_err() {
+    if assignments && ptr.set_attrib("has_assignments", true).is_err() {
         return ().into();
     }
     if calls && ptr.set_attrib("function_calls", true).is_err() {
@@ -366,6 +367,11 @@ fn base_visible(names: Vec<String>, frame: Environment) -> bool {
 }
 
 #[extendr]
+fn pending_input(name: Symbol, frame: Environment) -> Robj {
+    runtime::pending_input(&name, &frame)
+}
+
+#[extendr]
 fn plan_visible(ptr: Robj, frame: Environment) -> bool {
     // Check the original operator bindings before R evaluates any inputs.
     get_plan(&ptr).is_some_and(|plan| runtime::eligible(&plan.program, &frame, None))
@@ -390,9 +396,6 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
         None => {
             if let Some(sym) = runtime::function_promise(program, &frame) {
                 return sym.into();
-            }
-            if program.statement_fallback() {
-                return ptr;
             }
             return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
         }
@@ -487,6 +490,7 @@ extendr_module! {
     fn inline_plan;
     fn scalar_plan;
     fn base_visible;
+    fn pending_input;
     fn plan_visible;
     fn scalar_result;
     fn stats;

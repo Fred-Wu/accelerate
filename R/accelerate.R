@@ -25,7 +25,7 @@ accelerate <- function(f, native = NULL) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
             # R evaluates separate statements and selects branches on fallback.
-            if (isTRUE(attr(ptr, "statements")))
+            if (isTRUE(attr(ptr, "has_assignments")))
                 rewritten[[4L]] <- partial_body(original, bindings)
         }
     }
@@ -193,8 +193,28 @@ numerical_input <- function(x) {
     x
 }
 
-check_inputs <- function(names, frame) {
-    for (name in names) numerical_input(get(name, frame))
+# R chooses the order of input reads, including in nested functions and
+# conditional loops. A function argument caches its value on the first read.
+# Restore any unused arguments before R continues past this calculation.
+checked_fallback <- function(inputs, frame, original) {
+    pending <- list()
+    on.exit({
+        for (name in names(pending)) {
+            if (!is.null(pending_input(as.name(name), frame)))
+                do.call(delayedAssign, c(list(name), pending[[name]], list(frame)))
+        }
+    })
+    for (name in inputs) {
+        arg <- pending_input(as.name(name), frame)
+        if (is.null(arg)) {
+            numerical_input(get(name, frame))
+        } else {
+            pending[[name]] <- arg
+            check <- as.call(list(numerical_input, arg[[1L]]))
+            do.call(delayedAssign, list(name, check, arg[[2L]], frame))
+        }
+    }
+    original
 }
 
 # The original expression remains a promise in the function's own frame.
@@ -211,14 +231,8 @@ dispatch_scalar <- function(ptr, original, statements) {
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
     }
-    if (is.null(value) || is.character(value)) {
-        if (is.character(value)) {
-            # The expression can read its arguments in a different order
-            # than the function declares them, e.g. y * 2 + x.
-            if (length(value) > 1L) value <- intersect(all.vars(substitute(original)), value)
-            check_inputs(value, frame)
-            if (is.null(input) && !plan_visible(ptr, frame)) input <- as.name(value[[1L]])
-        }
+    if (is.character(value)) return(checked_fallback(value, frame, original))
+    if (is.null(value)) {
         if (is.null(input) || isTRUE(attr(ptr, "function_calls"))) return(original)
         retry <- resolved_prefix(substitute(original), input)
         return(do.call(base::`{`, list(retry), envir = frame))
@@ -257,10 +271,7 @@ dispatch_loop <- function(ptr, original, plain) {
             return(do.call(base::`{`, list(retry), envir = frame))
         }
     }
-    if (is.character(result)) {
-        check_inputs(result, frame)
-        return(original)
-    }
+    if (is.character(result)) return(checked_fallback(result, frame, original))
     if (!is.logical(result)) signal_failure(result)
     if (result) original
 }
