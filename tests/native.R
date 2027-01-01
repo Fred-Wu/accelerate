@@ -125,6 +125,11 @@ local({
         stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
     }
     n <- copy_count()
+    shifted <- accelerate(function(x, y) copy(x) + y)
+    message <- tryCatch(shifted(x, table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+              copy_count() == n, identical(shifted(x, 2), x + 2))
+    n <- copy_count()
     message <- tryCatch(pair(table, x), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
               copy_count() == n + 1L)

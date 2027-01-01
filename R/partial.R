@@ -118,17 +118,26 @@ result_expression <- function(expr, bindings) {
     if (is.null(ptr)) return(expr)
     attr(ptr, "code") <- code
     attr(ptr, "inputs") <- inputs
+    attr(ptr, "variables") <- which(vapply(inputs, is.symbol, logical(1)))
     as.call(c(list(dispatch_result, ptr, expr), unname(inputs)))
 }
 
 dispatch_result <- function(ptr, original, ...) {
-    if (!plan_visible(ptr, parent.frame())) return(original)
-    # Reject a wrong data type before evaluating the next export.
-    inputs <- vector("list", ...length())
-    for (i in seq_along(inputs)) inputs[[i]] <- numerical_input(...elt(i))
+    caller <- parent.frame()
+    if (!plan_visible(ptr, caller)) return(original)
+    # Check supplied variables before calling any export. Evaluate remaining
+    # inputs in source order and check each returned value once.
     source <- attr(ptr, "inputs")
+    inputs <- vector("list", length(source))
+    for (i in attr(ptr, "variables")) {
+        if (is.null(pending_input(source[[i]], caller)))
+            inputs[[i]] <- numerical_input(...elt(i))
+    }
+    for (i in seq_along(inputs)) {
+        if (is.null(inputs[[i]])) inputs[[i]] <- numerical_input(...elt(i))
+    }
     names(inputs) <- names(source)
-    value <- scalar_result(ptr, list2env(inputs, parent = parent.frame()))
+    value <- scalar_result(ptr, list2env(inputs, parent = caller))
     if (is.null(value) || is.character(value)) {
         # Only retry the arithmetic. Preserve the user's call in diagnostics.
         restore <- function(cnd) {
