@@ -173,7 +173,9 @@ local({
         stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
     }
     negative <- c(-1, 1)
+    forward <- function(x) first(x, -1)
     reject_first(first(table, -1))
+    reject_first(forward(table))
     reject_first(first(table, matrix(1:3, 2)))
     reject_first(statements(negative, table))
     message <- tryCatch(choose(data.frame(a = 1:3), TRUE), error = conditionMessage)

@@ -120,6 +120,10 @@ local({
               identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
               copy_count() == n + 4L)
     table <- data.frame(x = 1:3)
+    for (fn in list(assigned, nested)) {
+        message <- tryCatch(fn(NULL), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+    }
     n <- copy_count()
     message <- tryCatch(pair(table, x), error = conditionMessage)
     stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),

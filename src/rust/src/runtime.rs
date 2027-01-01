@@ -580,6 +580,26 @@ impl Inputs {
     }
 }
 
+// An ordinary R function can forward the same input through several
+// calls. Follow names to an available value without evaluating R code.
+fn supplied_value(sym: &Symbol, frame: &Environment) -> Option<Robj> {
+    let mut name = sym.clone();
+    let mut scope = frame.clone();
+    for _ in 0..64 {
+        if let Some(x) = peek(&name, &scope) {
+            return Some(x);
+        }
+        let expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(name.get(), scope.get())) };
+        let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), scope.get())) };
+        name = expr.as_symbol()?;
+        scope = env.as_environment()?;
+        if binding(&name, &scope) != DELAYED {
+            break;
+        }
+    }
+    None
+}
+
 pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
     let live = program.body.live_in(0);
     let mut names = Vec::new();
@@ -590,15 +610,11 @@ pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
         let state = binding(sym, frame);
         let input = match state {
             VALUE | FORCED => Some(value(sym, frame)),
-            DELAYED => peek(sym, frame),
+            DELAYED => supplied_value(sym, frame),
             UNBOUND => direct_value(sym, frame.clone(), None),
             _ => continue,
         };
         if let Some(x) = input {
-            // An empty loop counter or a dimension query can leave a local NULL.
-            if state == VALUE && x.is_null() {
-                continue;
-            }
             let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
             if kind(&x).is_none()
                 || x.is_object()
@@ -621,7 +637,7 @@ pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
 // Reject an existing value immediately. R evaluates an argument whose
 // value is still unknown in its original environment, on its first read.
 pub fn pending_input(name: &Symbol, frame: &Environment) -> Robj {
-    if binding(name, frame) != DELAYED || peek(name, frame).is_some() {
+    if binding(name, frame) != DELAYED || supplied_value(name, frame).is_some() {
         return ().into();
     }
     unsafe {
