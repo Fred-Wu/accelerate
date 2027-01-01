@@ -45,6 +45,12 @@ stopifnot(is.function(total), identical(asS3(total), plain), !is.object(plain),
           identical(total(1:3), 6L), length(capture.output(print(total))) == 2L)
 captured <- accelerate(function(x) quote(x + 1))
 stopifnot(identical(report(captured, "fallback")$code, "quote(x + 1)"))
+# Generated code can embed a callable object directly, including as an argument.
+direct <- accelerate(eval(bquote(function(x) .(square)(x))))
+mapped <- accelerate(eval(bquote(function(x) lapply(x, .(square)))))
+stopifnot(grepl("<accelerated function>", report(direct, "fallback")$code),
+          grepl("<accelerated function>", report(mapped, "fallback")$code),
+          identical(direct(3), 9), identical(mapped(1:2), list(1L, 4L)))
 saved <- unserialize(serialize(square, NULL))
 stopifnot(identical(report(saved, "fallback")$code, "x * x"), identical(saved(3), 9))
 

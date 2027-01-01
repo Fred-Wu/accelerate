@@ -27,8 +27,23 @@ print.summary.accelerate <- function(x, ...) {
     invisible(x)
 }
 
+# Generated calls can embed a closure in the call head, in an argument or
+# in a nested default. Its implementation belongs to a separate function.
+compact_closures <- function(expr) {
+    if (typeof(expr) == "closure") {
+        if (inherits(expr, "accelerate")) return(quote(`<accelerated function>`))
+        return(quote(`<function>`))
+    }
+    if (!is.object(expr) && typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
+        for (i in seq_along(expr)) {
+            if (is.recursive(expr[[i]])) expr[[i]] <- compact_closures(expr[[i]])
+        }
+    }
+    expr
+}
+
 plan_code <- function(expr) {
-    deparse1(expr, collapse = "\n", width.cutoff = 72L, backtick = TRUE,
+    deparse1(compact_closures(expr), collapse = "\n", width.cutoff = 72L, backtick = TRUE,
              control = c("keepInteger", "keepNA", "niceNames"))
 }
 
