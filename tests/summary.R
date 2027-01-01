@@ -173,7 +173,8 @@ conditional <- accelerate(function(x) {
     sum(x)
 })
 parts <- report(conditional, "partial")
-stopifnot(identical(parts$code[parts$plan == "Native"], c("x + 1 > 0", "x * 2")))
+stopifnot(identical(parts$code[parts$plan == "Native"], c("x + 1 > 0", "x * 2")),
+          identical(parts$depth, c(0L, 0L, 1L, 1L, 0L)))
 for (f in list(function(x) x + NA_real_, function(x) x + NaN,
                function(x) for (i in seq_along(x)) x[i] <- NA_real_)) {
     parts <- report(accelerate(f), "fallback")

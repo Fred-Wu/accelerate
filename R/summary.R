@@ -108,10 +108,10 @@ plan_parts <- function(expr, depth = 0L) {
     if (!is.symbol(head)) return(part(plan_code(expr)))
     op <- as.character(head)
     if (op == "if" && length(expr) %in% 3:4) {
-        test <- plan_parts(expr[[2L]], depth + 1L)
+        # Align the complete condition with its header. Only the branches nest.
+        test <- plan_parts(expr[[2L]], depth)
         header <- if (nrow(test) == 1L && test$plan == "R") {
             test$code <- paste0("if (", test$code, ")")
-            test$depth <- depth
             test
         } else {
             rbind(part("if"), test)
