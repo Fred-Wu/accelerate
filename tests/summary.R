@@ -193,6 +193,12 @@ nested <- accelerate(function(x) .Call(unbound_symbol, x) + 1)
 parts <- report(nested, "partial")
 stopifnot(identical(parts$plan, c("Native", "R")),
           identical(parts$code[2L], ".Call(unbound_symbol, x)"))
+guard <- accelerate(function(x) {
+    if (.Call(unbound_symbol, x) > 0) x * 2 else x * 3
+})
+parts <- report(guard, "partial")
+stopifnot(identical(parts$plan, c("R", "Native", "R", "Native", "R", "Native")),
+          identical(parts$depth, c(0L, 0L, 0L, 1L, 0L, 1L)))
 callback <- accelerate(function(x, fun = stop("unused")) {
     for (i in seq_along(x)) x[i] <- fun(x[i])
 })

@@ -101,7 +101,7 @@ plan_parts <- function(expr, depth = 0L) {
         if (length(expr) == 1L) return(part("{}"))
         # Tags on generated statements must never become arguments to rbind().
         statements <- unname(as.list(expr)[-1L])
-        parts <- do.call(rbind, lapply(statements, plan_parts, depth = depth + as.integer(extra)))
+        parts <- do.call(rbind, lapply(statements, plan_parts, depth = depth))
         if (extra) return(rbind(part("(`if`)("), parts, part(")")))
         return(parts)
     }
@@ -178,7 +178,7 @@ dispatch_parts <- function(expr, head, depth) {
     if (kind != "unavailable" && identical(head, dispatch_result)) {
         # Earlier arithmetic can run natively even if the final operation uses R.
         inputs <- Filter(is.call, as.list(expr)[-(1:3)])
-        source <- lapply(inputs, plan_parts, depth = depth + 1L)
+        source <- lapply(inputs, plan_parts, depth = depth)
         if (native) note <- "Only the arithmetic is native. Its inputs are shown below."
         return(rbind(data.frame(plan, code, note, depth), do.call(rbind, source)))
     }
