@@ -19,7 +19,7 @@ print.summary.accelerate <- function(x, ...) {
         prefix <- strrep("  ", parts$depth[i])
         code <- strsplit(parts$code[i], "\n", fixed = TRUE)[[1L]]
         line <- paste0(prefix, code, collapse = "\n        ")
-        cat(sprintf("%-8s%s\n", parts$plan[i], line))
+        cat(sprintf("%6s  %s\n", parts$plan[i], line))
         if (nzchar(parts$note[i])) cat("        ", prefix, "# ", parts$note[i], "\n", sep = "")
     }
     if (x$coverage != "fallback")
@@ -131,11 +131,11 @@ plan_parts <- function(expr, depth = 0L) {
     }
     if ((op %in% c("<-", "=") && length(expr) == 3L && is.symbol(expr[[2L]])) ||
         (op == "return" && length(expr) == 2L)) {
-        value <- plan_parts(expr[[length(expr)]], depth + 1L)
+        # The value belongs to the same statement, even when its plan differs.
+        value <- plan_parts(expr[[length(expr)]], depth)
         if (nrow(value) == 1L && value$plan == "R") {
             value$code <- if (op == "return") paste0("return(", value$code, ")") else
                 paste(plan_code(expr[[2L]]), op, value$code)
-            value$depth <- depth
             return(value)
         }
         label <- if (op == "return") "return" else paste(plan_code(expr[[2L]]), op)

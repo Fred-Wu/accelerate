@@ -37,6 +37,29 @@ stopifnot(identical(parts$plan, c("R", "Native")),
           identical(parts$code, c("y <- rev(x)", "y * 2")),
           identical(mixed(1:3), c(6, 4, 2)))
 
+# Right-align the labels. A change of evaluator within a statement keeps
+# the same code column, including inside a branch.
+shown <- accelerate(function(x) {
+    z <- x^2
+    print(z)
+})
+lines <- capture.output(print(summary(shown)))
+stopifnot(identical(lines[3:5], c("     R  z <-", "Native  x^2", "     R  print(z)")))
+branch <- accelerate(function(x) {
+    if (length(x)) {
+        z <- x^2
+        print(z)
+        return(x * 2)
+    }
+})
+lines <- capture.output(print(summary(branch)))
+stopifnot(identical(lines[3:8], c("     R  if (length(x))",
+                                 "     R    z <-",
+                                 "Native    x^2",
+                                 "     R    print(z)",
+                                 "     R    return",
+                                 "Native    x * 2")))
+
 plain <- function(x = stop("unused")) sum(x)
 attr(plain, "label") <- "total"
 total <- accelerate(plain)
@@ -134,6 +157,7 @@ stopifnot(identical(.Random.seed, seed),
           identical(parts$plan[grepl("rnorm", parts$code)], "R"),
           identical(parts$plan[grepl("message", parts$code)], "R"),
           sum(parts$plan == "Native") == 1L,
+          identical(parts$depth[parts$plan == "Native"], 1L),
           startsWith(parts$code[parts$plan == "Native"], "for (j in seq_along(x))"),
           accelerate:::loop_stats(progress)[[1L]]["kernels"] == 0)
 
