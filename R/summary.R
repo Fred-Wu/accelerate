@@ -27,25 +27,27 @@ print.summary.accelerate <- function(x, ...) {
     invisible(x)
 }
 
-# Generated calls can embed a closure in the call head, in an argument or
-# in a nested default. Its implementation belongs to a separate function.
-compact_closures <- function(expr) {
+# Generated calls can embed closures and S4 objects anywhere in the syntax.
+# Keep their implementations and slots out of the enclosing function's code.
+compact_objects <- function(expr) {
     if (typeof(expr) == "closure") {
         if (inherits(expr, "accelerate")) return(quote(`<accelerated function>`))
         return(quote(`<function>`))
     }
+    if (isS4(expr)) return(quote(`<S4 object>`))
     if (typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
         # Work on a plain copy so indexing embedded objects cannot call user methods.
         if (is.object(expr)) expr <- unclass(expr)
         for (i in seq_along(expr)) {
-            if (is.recursive(expr[[i]])) expr[[i]] <- compact_closures(expr[[i]])
+            if (is.recursive(expr[[i]]) || isS4(expr[[i]]))
+                expr[[i]] <- compact_objects(expr[[i]])
         }
     }
     expr
 }
 
 plan_code <- function(expr) {
-    deparse1(compact_closures(expr), collapse = "\n", width.cutoff = 72L, backtick = TRUE,
+    deparse1(compact_objects(expr), collapse = "\n", width.cutoff = 72L, backtick = TRUE,
              control = c("keepInteger", "keepNA", "niceNames"))
 }
 
@@ -94,13 +96,20 @@ plan_parts <- function(expr, depth = 0L) {
         if (length(expr) == 3L) return(rbind(header, yes))
         return(rbind(header, yes, part("else"), plan_parts(expr[[4L]], depth + 1L)))
     }
-    if (op %in% c("for", "while", "repeat") && length(expr) >= 2L) {
+    body_pos <- switch(op, "for" = 4L, "while" = 3L, "repeat" = 2L)
+    if (!is.null(body_pos)) {
+        # A function with a loop's name can accept other arguments. Parentheses
+        # keep deparse() from inventing or dropping arguments as loop syntax.
+        if (length(expr) != body_pos) {
+            expr[[1L]] <- as.call(list(quote(`(`), head))
+            return(part(plan_code(expr)))
+        }
         header <- switch(op,
             "for" = paste0("for (", plan_code(expr[[2L]]), " in ", plan_code(expr[[3L]]), ")"),
             "while" = paste0("while (", plan_code(expr[[2L]]), ")"),
             "repeat" = "repeat"
         )
-        return(rbind(part(header), plan_parts(expr[[length(expr)]], depth + 1L)))
+        return(rbind(part(header), plan_parts(expr[[body_pos]], depth + 1L)))
     }
     if ((op %in% c("<-", "=") && length(expr) == 3L && is.symbol(expr[[2L]])) ||
         (op == "return" && length(expr) == 2L)) {

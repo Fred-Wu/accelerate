@@ -55,6 +55,11 @@ stopifnot(grepl("<accelerated function>", report(direct, "fallback")$code),
           grepl("<accelerated function>", report(embedded, "fallback")$code),
           identical(embedded(3), list(9)), identical(functions, I(list(square))),
           identical(direct(3), 9), identical(mapped(1:2), list(1L, 4L)))
+operation <- methods::setClass("SummaryOperation", slots = c(f = "function"))
+op <- operation(f = square)
+slotted <- accelerate(eval(bquote(function(x) lapply(x, .(op)@f))))
+stopifnot(grepl("<S4 object>", report(slotted, "fallback")$code),
+          identical(slotted(3), list(9)))
 generated <- function(x) NULL
 body(generated) <- structure(quote(sum(x)), class = "custom_call")
 wrapped <- accelerate(generated)
@@ -70,6 +75,17 @@ names(body(tagged)) <- c("", "stringsAsFactors", "make.row.names")
 parts <- report(accelerate(tagged), "partial")
 stopifnot(identical(parts$plan, c("R", "Native", "R")),
           identical(parts$code, c("y <-", "x * 2", "sum(y)")))
+local({
+    `for` <- `while` <- identity
+    `repeat` <- sum
+    first <- accelerate(function(x) `for`(x))
+    second <- accelerate(function(x) `while`(x))
+    last <- accelerate(function(x) `repeat`(x, 2))
+    stopifnot(identical(report(first, "fallback")$code, "(`for`)(x)"),
+              identical(report(second, "fallback")$code, "(`while`)(x)"),
+              identical(report(last, "fallback")$code, "(`repeat`)(x, 2)"),
+              identical(first(5), 5), identical(second(5), 5), identical(last(5), 7))
+})
 saved <- unserialize(serialize(square, NULL))
 stopifnot(identical(report(saved, "fallback")$code, "x * x"), identical(saved(3), 9))
 
