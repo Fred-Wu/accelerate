@@ -115,25 +115,39 @@ for (f in list(
 copy <- unserialize(serialize(accelerate(residuals_sq), NULL))
 stopifnot(identical(copy(x, y), residuals_sq(x, y)))
 
-# Run numeric addition, let R handle dates, then reuse the numeric plan.
+# Check data types for function arguments and results produced in R.
 local({
     f <- function(x, offset) {
         result <- x + offset
         list(result, offset)
     }
     g <- check(f, 1:4, 3, expected = 1)
-    day <- as.Date("2020-01-01")
-    stopifnot(identical(g(day, 3), f(day, 3)),
-              identical(tryCatch(g(day, day), error = conditionCall),
-                        tryCatch(f(day, day), error = conditionCall)),
-              identical(runs(g), 1),
+    table <- data.frame(a = 1:4)
+    reject <- function(expr) {
+        message <- tryCatch({
+            force(expr)
+            ""
+        }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: "))
+    }
+    reject(g(table, 3))
+    reject(g(3, table))
+    # The first calculation can change the data read by the next one.
+    state <- environment()
+    values <- 1:4
+    update <- function(x) {
+        state$values <- x
+        1
+    }
+    add <- accelerate(function(x, y) x + y)
+    reject(add(update(table), values))
+    stopifnot(identical(runs(g), 1),
               identical(g(1:4, 3), f(1:4, 3)), identical(runs(g), 2),
               plans(g)[[1L]]["kernels"] == 1)
-})
-
-# The same indices can yield a different input to the cached arithmetic.
-# Preserve units on success and the original expression on error.
-local({
+    check(function(data) {
+        x <- data$a
+        x * 2
+    }, table, expected = 1)
     for (f in list(function(i) {
         value <- mean(x[i])
         (value + 1) * 2
@@ -144,12 +158,48 @@ local({
         x <- 1:10
         g <- check(f, 1:10, expected = 1)
         x <- as.difftime(1:10, units = "mins")
-        stopifnot(identical(g(1:10), f(1:10)))
+        reject(g(1:10))
         x <- as.Date("2020-01-01") + 1:10
-        stopifnot(identical(tryCatch(g(1:10), error = conditionCall),
-                            tryCatch(f(1:10), error = conditionCall)),
-                  identical(runs(g), 1))
+        reject(g(1:10))
+        stopifnot(identical(runs(g), 1))
     }
+})
+
+# A conditional assignment can create a local with the name of an R function.
+local({
+    f <- function(x, update = TRUE) {
+        if (update) max <- x
+        if (update) max + 1 else 2
+    }
+    fast <- accelerate(f)
+    stopifnot(identical(fast(c(1, 2, 3)), f(c(1, 2, 3))), identical(fast(1:3, FALSE), 2))
+})
+
+# Estimating the mean costs one degree of freedom. A supplied mean,
+# even if numerically identical, keeps the full sample size.
+local({
+    variance <- function(x, mu = mean(x)) {
+        residual <- x - mu
+        n <- length(x)
+        if (missing(mu)) n <- n - 1L
+        sum(residual^2) / n
+    }
+    fast <- accelerate(variance)
+    x <- 1:3
+    stopifnot(identical(fast(x), 1), identical(fast(x, 2), 2 / 3),
+              identical(fast(x, mean(x)), variance(x, mean(x))))
+    centered <- function(x) {
+        z <- x - 1
+        list(label = substitute(x), values = z)
+    }
+    stopifnot(identical(accelerate(centered)(log(x)), centered(log(x))))
+    recenter <- function(x, mu = mean(x)) {
+        x <- x + 1
+        x - mu
+    }
+    fast <- accelerate(recenter)
+    for (value in list(3, c(a = 3), 1:3))
+        stopifnot(identical(fast(value), recenter(value)))
 })
 
 # A named result can stay in R while a later expression on plain

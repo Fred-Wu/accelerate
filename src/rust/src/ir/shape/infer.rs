@@ -90,6 +90,7 @@ impl Inference {
     fn expr(&mut self, expr: &Expr) -> Option<Shape> {
         let shape = match expr {
             Expr::Literal(..) => return Some(Shape::Scalar),
+            Expr::Temporary(_, x) => return self.expr(x),
             Expr::Scalar(id) => {
                 self.used |= 1 << id;
                 return self.inputs.get(*id).copied();
@@ -141,7 +142,10 @@ impl Inference {
             if shape == Shape::Scalar {
                 continue;
             }
-            if matches!(kind, Kind::Int)
+            // A registered scalar address says nothing about the R
+            // wrapper's behaviour for a vector or matrix argument.
+            if target.scalar_only
+                || matches!(kind, Kind::Int)
                 || (i == 2 && matches!(target.adjustment, Some(Adjustment::BesselScale)))
                 || (i != 0 && shape.len() <= 1)
                 || (result != Shape::Scalar && shape != result)

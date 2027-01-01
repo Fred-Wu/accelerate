@@ -530,6 +530,7 @@ impl Emitter<'_, '_> {
         let original = std::mem::replace(&mut self.locals, packed);
         self.packed_reads.extend(plan.reads.iter().rev());
         for &(id, rhs) in &plan.statements {
+            self.temporaries.clear();
             let masked = plan
                 .predicate
                 .as_ref()

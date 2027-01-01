@@ -1,4 +1,4 @@
-//! Match R arguments once, while planning the loop.
+//! Match R arguments once, while planning an expression or loop.
 use crate::{native_registry::Native, runtime};
 use extendr_api::prelude::*;
 
@@ -23,6 +23,7 @@ pub enum VectorMath {
 #[derive(Clone)]
 pub struct Target {
     pub reorderable: bool,
+    pub scalar_only: bool,
     pub native: Native,
     pub source_order: Vec<usize>,
     pub draw_kind: Option<i32>,
@@ -40,6 +41,8 @@ pub struct UserBinding {
     pub function: Robj,
     pub owner: Robj,
     pub export: Robj,
+    pub export_binding: Option<(Symbol, Robj)>,
+    pub export_ops: Vec<Symbol>,
 }
 
 pub enum Binding {
@@ -54,13 +57,19 @@ pub struct Function {
     pub qualified: bool,
     pub binding: Binding,
     primitive: bool,
-    params: Vec<(String, Option<f64>)>,
+    params: Vec<(String, Option<(f64, i32)>)>,
     alternative: Option<Native>,
 }
 
 pub enum Argument {
     Supplied(Robj),
-    Default(f64),
+    Default((f64, i32)),
+}
+
+pub enum Matching {
+    Closure,
+    Primitive,
+    Positional,
 }
 
 // Keep each expression's source position when matching exact names before
@@ -68,15 +77,15 @@ pub enum Argument {
 pub fn match_arguments(
     call: &Robj,
     params: &[&str],
-    ignore_names: bool,
+    matching: Matching,
 ) -> Option<Vec<Option<(usize, Robj)>>> {
     let mut values = vec![None; params.len()];
     let mut positional = Vec::new();
     for (i, (tag, arg)) in call.as_language()?.iter().skip(1).enumerate() {
-        if i >= values.len() {
-            return None;
-        }
-        if tag.is_empty() || ignore_names {
+        if tag.is_empty() || matches!(matching, Matching::Positional) {
+            if positional.len() == values.len() {
+                return None;
+            }
             positional.push((i, arg));
         } else {
             let j = params.iter().position(|&name| name == tag)?;
@@ -87,11 +96,16 @@ pub fn match_arguments(
     }
     let mut positional = positional.into_iter();
     for arg in &mut values {
-        if arg.is_none() {
+        // In a closure call, a named but blank argument is still available
+        // for positional matching. A positional blank consumes its slot.
+        if arg.is_none()
+            || (matches!(matching, Matching::Closure)
+                && arg.as_ref().is_some_and(|(_, x)| x.is_missing_arg()))
+        {
             *arg = positional.next();
         }
     }
-    Some(values)
+    positional.next().is_none().then_some(values)
 }
 
 pub fn source_order(values: &[Option<(usize, Robj)>]) -> Vec<usize> {
@@ -183,7 +197,14 @@ impl Function {
     // duplicate names, missing required arguments and dots stay with R.
     pub fn arguments(&mut self, call: &Robj) -> Option<Vec<Argument>> {
         let params: Vec<_> = self.params.iter().map(|(name, _)| name.as_str()).collect();
-        let values = match_arguments(call, &params, self.target.arithmetic)?;
+        let matching = if self.target.arithmetic {
+            Matching::Positional
+        } else if self.primitive {
+            Matching::Primitive
+        } else {
+            Matching::Closure
+        };
+        let values = match_arguments(call, &params, matching)?;
         // Eager primitives evaluate supplied expressions in source order.
         // Closures (including stats wrappers) force promises in their bodies.
         if self.primitive && !values.iter().flatten().map(|v| v.0).is_sorted() {
@@ -331,7 +352,7 @@ pub fn lookup(call: &Robj, registry: &Environment) -> Option<Function> {
     let params = record.elt(1).ok()?.as_pairlist()?;
     let params = params
         .iter()
-        .map(|(key, value)| (key.to_owned(), runtime::literal(&value).map(|(x, _)| x)))
+        .map(|(key, value)| (key.to_owned(), runtime::numeric_constant(&value)))
         .collect();
     let package = record.elt(2).ok()?;
     let mut alternative = None;
@@ -348,13 +369,29 @@ pub fn lookup(call: &Robj, registry: &Environment) -> Option<Function> {
             Binding::Base
         }
     } else {
+        let export = record.elt(5).ok()?.as_list()?;
+        let export_ops = export
+            .elt(3)
+            .ok()?
+            .as_list()?
+            .values()
+            .map(|op| op.as_symbol())
+            .collect::<Option<Vec<_>>>()?;
+        let name_binding = export.elt(1).ok()?;
+        let export_binding = if name_binding.is_null() {
+            None
+        } else {
+            Some((name_binding.as_symbol()?, export.elt(2).ok()?))
+        };
         Binding::User(UserBinding {
             embedded,
             name: name.clone(),
             namespace,
             function: record.elt(3).ok()?,
             owner: record.elt(4).ok()?,
-            export: record.elt(5).ok()?,
+            export: export.elt(0).ok()?,
+            export_binding,
+            export_ops,
         })
     };
     let draw_kind = if matches!(binding, Binding::Stats) && name.as_str().starts_with('r') {
@@ -372,6 +409,7 @@ pub fn lookup(call: &Robj, registry: &Environment) -> Option<Function> {
         target: Target {
             native,
             reorderable: !matches!(binding, Binding::User(_)) && draw_kind.is_none(),
+            scalar_only: matches!(binding, Binding::User(_)),
             source_order: Vec::new(),
             draw_kind,
             adjustment: None,

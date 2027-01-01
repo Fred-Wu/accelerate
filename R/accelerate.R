@@ -13,21 +13,25 @@ accelerate <- function(f, native = NULL) {
     original <- body(f)
     bindings <- native_bindings(original, native, caller, formals(f))
     if (length(bindings$functions)) f <- bind_function(f, bindings$functions)
+    bindings$scope <- environment(f)
+    bindings$arguments <- intersect(names(bindings$functions), names(formals(f)))
     state <- rewrite_state(bindings$registry, names(formals(f)))
     rewritten <- rewrite_statement(original, state)
     ptr <- NULL
     if (identical(original, rewritten) && length(state$formals)) {
         ptr <- scalar_plan(original, lapply(state$formals, as.name),
-                           bindings$registry, dispatch_scalar)
+                           bindings$registry, dispatch_scalar, bindings$scope)
         if (!is.null(ptr)) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
-            # Preserve separate statements when the array chain cannot be fused.
-            if (isTRUE(attr(ptr, "has_assignments")))
-                rewritten[[4L]] <- partial_body(original, bindings$registry)
+            # R evaluates separate statements and selects branches on fallback.
+            if (isTRUE(attr(ptr, "has_assignments"))) {
+                bindings$numerical <- TRUE
+                rewritten[[4L]] <- partial_body(original, bindings)
+            }
         }
     }
-    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings$registry)
+    if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings)
     if (!identical(original, rewritten)) {
         attrs <- attributes(f)
         body(f) <- rewritten
@@ -156,11 +160,13 @@ signal_failure <- function(condition) {
 # A promise can install a new binding for an operator that R has already
 # resolved. Retain just the calls leading to that read. Later operands and
 # loop bodies still look up their functions in the original environment.
-resolved_prefix <- function(expr, input) {
+resolved_prefix <- function(expr, input, frame = NULL) {
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
     if (is.call(head)) {
         expr[[1L]] <- getExportedValue(as.character(head[[2L]]), as.character(head[[3L]]))
+    } else if (!is.null(frame)) {
+        expr[[1L]] <- get(as.character(head), envir = frame, mode = "function")
     } else {
         name <- as.character(head)
         op <- get0(name, baseenv(), inherits = FALSE)
@@ -171,11 +177,53 @@ resolved_prefix <- function(expr, input) {
         3L else seq_along(expr)[-1L]
     for (i in positions) {
         if (as.character(input) %in% all.vars(expr[[i]])) {
-            expr[[i]] <- resolved_prefix(expr[[i]], input)
+            expr[[i]] <- resolved_prefix(expr[[i]], input, frame)
             break
         }
     }
     expr
+}
+
+# A plan that cannot use the native layout can still accept named vectors,
+# missing values and other numerical data that R handles directly.
+numerical_input <- function(x) {
+    dims <- attr(x, "dim", exact = TRUE)
+    if (is.object(x) || isS4(x) || !typeof(x) %in% c("integer", "double", "logical") ||
+        (!is.null(dims) && length(dims) != 2L)) {
+        stop("Unsupported data type for numerical computation: ", class(x)[1L],
+             ". Expected an integer, double or logical scalar, vector or matrix.",
+             call. = FALSE)
+    }
+    x
+}
+
+# Read each argument through its original binding so missing() and
+# substitute() continue to see the caller's argument after the calculation.
+checked_fallback <- function(inputs, frame, expr, loop = NULL) {
+    if (isTRUE(attr(inputs, "invalid"))) numerical_input(get(inputs[[1L]], frame))
+    checks <- new.env(hash = FALSE, parent = frame)
+    publish <- function() {
+        writes <- loop_assignments(loop, checks)
+        if (length(writes)) list2env(mget(writes, checks), frame)
+    }
+    read <- function(x) {
+        # A default can depend on earlier iterations of the same loop.
+        if (!is.null(loop)) publish()
+        numerical_input(x)
+    }
+    for (name in inputs) {
+        check <- as.call(list(read, as.name(name)))
+        do.call(delayedAssign, list(name, check, frame, checks))
+    }
+    if (is.null(loop)) return(eval(expr, checks))
+    # Cache R's bytecode for the original loop across invocations.
+    code <- attr(loop, "fallback")
+    if (is.null(code)) {
+        code <- compiler::compile(expr, frame)
+        attr(loop, "fallback") <- code
+    }
+    on.exit(publish())
+    eval(code, checks)
 }
 
 # The original expression remains a promise in the function's own frame.
@@ -186,16 +234,21 @@ dispatch_scalar <- function(ptr, original, statements) {
     value <- scalar_result(ptr, frame)
     # A symbol requests the next argument that R must evaluate before the
     # first operation. Recheck bindings and shapes after each such read.
+    input <- NULL
+    retry <- NULL
+    if (is.symbol(value) && isTRUE(attr(ptr, "function_calls")))
+        retry <- resolved_prefix(substitute(original), value, frame)
     while (is.symbol(value)) {
         input <- value
         eval(input, envir = frame)
         value <- scalar_result(ptr, frame)
-        if (is.null(value)) {
-            retry <- resolved_prefix(substitute(original), input)
-            return(do.call(base::`{`, list(retry), envir = frame))
-        }
     }
-    if (is.null(value)) return(original)
+    if (is.character(value)) return(checked_fallback(value, frame, substitute(original)))
+    if (is.null(value)) {
+        if (is.null(input)) return(original)
+        if (is.null(retry)) retry <- resolved_prefix(substitute(original), input)
+        return(do.call(base::`{`, list(retry), envir = frame))
+    }
     if (!missing(statements) && identical(value, ptr)) return(statements)
     if (inherits(value, "condition")) signal_failure(value)
     value
@@ -230,6 +283,8 @@ dispatch_loop <- function(ptr, original, plain) {
             return(do.call(base::`{`, list(retry), envir = frame))
         }
     }
+    if (is.character(result))
+        return(checked_fallback(result, frame, substitute(original), ptr))
     if (!is.logical(result)) signal_failure(result)
     if (result) original
 }
@@ -245,6 +300,7 @@ loop_stats <- function(f) {
     visit <- function(x) {
         if (!is.call(x)) return(NULL)
         if (identical(x[[1L]], dispatch_loop) || identical(x[[1L]], dispatch_fused) ||
+            identical(x[[1L]], dispatch_result) ||
             identical(x[[1L]], dispatch_scalar)) {
             ptr <- x[[2L]]
             if (is.environment(ptr)) {

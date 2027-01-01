@@ -11,7 +11,7 @@ impl Emitter<'_, '_> {
     fn array_operand(&self, arg: &Expr) -> bool {
         match arg {
             Expr::Scalar(id) => self.locals[*id].buffer.is_some(),
-            Expr::Unary(_, x) => self.array_operand(x),
+            Expr::Unary(_, x) | Expr::Temporary(_, x) => self.array_operand(x),
             Expr::Binary(_, a, b) => self.array_operand(a) || self.array_operand(b),
             Expr::Call(_, args) => args.iter().any(|x| self.array_operand(x)),
             _ => false,
@@ -126,6 +126,11 @@ impl Emitter<'_, '_> {
                 Some(value) => (*value)?,
                 None => self.expr(arg)?,
             };
+            // Native wrappers differ on converting logical values to
+            // doubles. Let the wrapper decide, including for comparisons.
+            if target.scalar_only && arg_kind == super::LOGICAL {
+                return None;
+            }
             let value = match target.adjustment {
                 Some(Adjustment::ScaleFromRate(index)) if i + offset == index => {
                     let one = self.b.ins().f64const(1.);
@@ -172,8 +177,27 @@ impl Emitter<'_, '_> {
             self.rng_state(true);
         }
         let address = self.b.ins().iconst(I64, native.address as i64);
-        let call = self.b.ins().call_indirect(sig, address, &params);
-        let value = self.b.inst_results(call)[0];
+        // R broadcasts a scalar result across an array. Keep the call on
+        // the selected path so empty outputs and skipped branches do no work.
+        // Native calls use a serial map, whose scalar traversal starts at 0.
+        let value = if let Some(index) = self.map_index
+            && !args.iter().any(|x| self.array_operand(x))
+        {
+            let first = self.b.create_block();
+            let ready = self.b.create_block();
+            let saved = self.b.declare_var(F64);
+            let start = self.b.ins().icmp_imm_s(super::I::Equal, index, 0);
+            self.b.ins().brif(start, first, &[], ready, &[]);
+            self.b.switch_to_block(first);
+            let call = self.b.ins().call_indirect(sig, address, &params);
+            self.b.def_var(saved, self.b.inst_results(call)[0]);
+            self.b.ins().jump(ready, &[]);
+            self.b.switch_to_block(ready);
+            self.b.use_var(saved)
+        } else {
+            let call = self.b.ins().call_indirect(sig, address, &params);
+            self.b.inst_results(call)[0]
+        };
         // A namespace-qualified call invokes the R primitive even on a
         // scalar. Only unqualified scalar calls use R's math bytecodes.
         let value = if let Some(Adjustment::VectorMath { rule, qualified }) = target.adjustment

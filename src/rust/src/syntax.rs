@@ -3,6 +3,7 @@ use super::{
     runtime,
 };
 use extendr_api::prelude::*;
+mod inline;
 mod scalar;
 pub use scalar::{Scalar, parse_scalar};
 
@@ -10,6 +11,8 @@ use crate::ir::{Dimension, Expr, Op, Sequence, Stmt};
 
 pub struct Program {
     pub body: Stmt,
+    pub possible_inputs: u64,
+    pub required_inputs: u64,
     pub vars: Vec<Symbol>,
     pub ops: Vec<Symbol>,
     pub stats: Vec<(Symbol, bool)>,
@@ -20,6 +23,7 @@ pub struct Program {
     pub roles: Vec<u8>,
     pub dimension_reads: u64,
     pub typed_reuse: bool,
+    pub missing_constant: bool,
 }
 
 impl Program {
@@ -37,6 +41,8 @@ impl Program {
 
 struct Parser<'a> {
     registry: &'a Environment,
+    scope: Option<Environment>,
+    calls: Vec<inline::Call>,
     users: Vec<functions::UserBinding>,
     vars: Vec<Symbol>,
     ops: Vec<Symbol>,
@@ -46,9 +52,11 @@ struct Parser<'a> {
     helper: Option<closure::Site>,
     roles: Vec<u8>,
     nodes: usize,
+    temporaries: usize,
     formals: usize,
     measured: u64,
     dimension_reads: u64,
+    missing_constant: bool,
     active_indices: u64,
     reused_indices: u64,
     typed_indices: u64,
@@ -60,9 +68,13 @@ impl<'a> Parser<'a> {
     fn new(registry: &'a Environment, allow_helper: bool) -> Self {
         Self {
             nodes: 1,
+            temporaries: 0,
+            scope: None,
+            calls: Vec::new(),
             formals: 0,
             measured: 0,
             dimension_reads: 0,
+            missing_constant: false,
             active_indices: 0,
             reused_indices: 0,
             typed_indices: 0,
@@ -84,10 +96,13 @@ impl<'a> Parser<'a> {
         }
         Program {
             scalar,
+            possible_inputs: body.live_in(0, false),
+            required_inputs: body.live_in(0, true),
             body,
             vars: self.vars,
             roles: self.roles,
             dimension_reads: self.dimension_reads,
+            missing_constant: self.missing_constant,
             typed_reuse: self.reused_indices & self.typed_indices != 0,
             ops: self.ops,
             stats: self.stats,
@@ -132,7 +147,11 @@ impl<'a> Parser<'a> {
         if matches!(head.as_str(), "seq" | "seq.int") {
             let seq_int = head.as_str() == "seq.int";
             self.operator(head);
-            let args = functions::match_arguments(x, &["from", "to", "by"], false)?;
+            let args = functions::match_arguments(
+                x,
+                &["from", "to", "by"],
+                functions::Matching::Primitive,
+            )?;
             self.nodes += args.iter().flatten().count();
             if depth > 64 || self.nodes > crate::ir::MAX_NODES {
                 return None;
@@ -212,13 +231,17 @@ impl<'a> Parser<'a> {
         Some((id, indices))
     }
 
+    fn constant(&mut self, (value, kind): (f64, i32)) -> Expr {
+        self.missing_constant |= value.is_nan();
+        Expr::Literal(value, kind)
+    }
+
     fn expr(&mut self, x: &Robj, depth: usize) -> Option<Expr> {
         if x.is_symbol() {
             return Some(Expr::Scalar(self.var(x, SCALAR)?));
         }
         if !x.is_language() {
-            let (value, kind) = runtime::literal(x)?;
-            return Some(Expr::Literal(value, kind));
+            return Some(self.constant(runtime::numeric_constant(x)?));
         }
         if let Some(mut function) = functions::lookup(x, self.registry) {
             let args = function.arguments(x)?;
@@ -242,7 +265,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 functions::Binding::User(binding) => {
-                    if !function.qualified && !binding.embedded {
+                    // Loop-free calls check their lexical binding before running.
+                    // Only a loop can consume a delayed function argument.
+                    if self.scope.is_none() && !function.qualified && !binding.embedded {
                         function.target.callable =
                             Some(self.var(binding.name.as_robj(), CALLABLE)?);
                     }
@@ -255,9 +280,7 @@ impl<'a> Parser<'a> {
                 .into_iter()
                 .map(|arg| match arg {
                     functions::Argument::Supplied(value) => self.expr(&value, depth + 1),
-                    functions::Argument::Default(value) => {
-                        Some(Expr::Literal(value, super::DOUBLE))
-                    }
+                    functions::Argument::Default(value) => Some(self.constant(value)),
                 })
                 .collect::<Option<_>>()?;
             // Keep the usual operator and argument checks. Only the base
@@ -284,6 +307,13 @@ impl<'a> Parser<'a> {
             } else {
                 Expr::Unary(op, a)
             });
+        }
+        if self.scope.is_some()
+            && let Some(name) = x.as_language()?.values().next()?.as_symbol()
+            && !matches!(name.as_str(), "(" | "[" | "length" | "nrow" | "ncol")
+            && Op::parse(name.as_str()).is_none()
+        {
+            return self.inline_call(x, name, depth);
         }
         let op_count = self.ops.len();
         let (op, args) = self.call(x, depth)?;

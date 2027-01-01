@@ -275,14 +275,26 @@ fn inline_plan(expr: Robj, registry: Environment) -> Robj {
 }
 
 #[extendr]
-fn scalar_plan(expr: Robj, params: List, registry: Environment, dispatch: Robj) -> Robj {
-    let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch);
+fn scalar_plan(
+    expr: Robj,
+    params: List,
+    registry: Environment,
+    dispatch: Robj,
+    scope: Environment,
+) -> Robj {
+    let parsed = syntax::parse_scalar(&expr, &params, &registry, dispatch, scope);
+    let calls = parsed.as_ref().is_some_and(|p| {
+        !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
+    });
     let assignments = parsed
         .as_ref()
         .and_then(|p| p.scalar.as_ref())
         .is_some_and(|s| s.has_assignments);
     let mut ptr = make_plan(parsed, false);
     if assignments && ptr.set_attrib("has_assignments", true).is_err() {
+        return ().into();
+    }
+    if calls && ptr.set_attrib("function_calls", true).is_err() {
         return ().into();
     }
     ptr
@@ -319,7 +331,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
         return true.into();
     };
     let program = &plan.program;
-    if program.scalar.is_some() || !runtime::eligible(program, &frame) {
+    if program.scalar.is_some() || !runtime::eligible(program, &frame, None) {
         return true.into();
     }
     if !first
@@ -328,20 +340,27 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     {
         return true.into();
     }
-    let Some(mut call) = runtime::Invocation::prepare(program, &frame) else {
-        // Plain sequence arguments use the same peek and commit path as
-        // other inputs. Only re-enter R when an expression needs evaluation.
-        if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
-            return sym.into();
+    if program.missing_constant {
+        return runtime::check_inputs(program, &frame).fallback(|| true.into());
+    }
+    let mut call = match runtime::Invocation::prepare(program, &frame) {
+        Ok(call) => call,
+        Err(runtime::Inputs::Invalid(name)) => return name,
+        Err(inputs) => {
+            // Only re-enter R when the sequence needs evaluation.
+            if first && let Some(sym) = runtime::sequence_promise(program, &frame) {
+                return sym.into();
+            }
+            return inputs.fallback(|| true.into());
         }
-        return true.into();
     };
     match execute(plan, &mut call) {
         Ok(true) => {
             call.commit(program, &frame);
             false.into()
         }
-        Ok(false) => true.into(),
+        // An uninitialized local may require an inherited value on retry.
+        Ok(false) => runtime::check_inputs(program, &frame).fallback(|| true.into()),
         Err(condition) => condition,
     }
 }
@@ -353,6 +372,24 @@ fn base_visible(names: Vec<String>, frame: Environment) -> bool {
 }
 
 #[extendr]
+fn invalid_input(name: Symbol, frame: Environment) -> bool {
+    runtime::invalid_input(&name, &frame) == Some(true)
+}
+
+#[extendr]
+fn loop_assignments(ptr: Robj, frame: Environment) -> Vec<String> {
+    get_plan(&ptr)
+        .map(|plan| runtime::loop_assignments(&plan.program, &frame))
+        .unwrap_or_default()
+}
+
+#[extendr]
+fn plan_visible(ptr: Robj, frame: Environment) -> bool {
+    // Check the original operator bindings before R evaluates any inputs.
+    get_plan(&ptr).is_some_and(|plan| runtime::eligible(&plan.program, &frame, None))
+}
+
+#[extendr]
 fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let Some(plan) = get_plan(&ptr) else {
         return ().into();
@@ -361,16 +398,39 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     let Some(scalar) = &program.scalar else {
         return ().into();
     };
-    if !runtime::eligible(program, &frame) {
+    if !runtime::eligible(program, &frame, None) {
         return ().into();
     }
-    let mut call = match runtime::Invocation::prepare_function(program, &frame) {
+    let prepared = if program.missing_constant {
+        scalar
+            .has_assignments
+            .then_some(runtime::FunctionCall::Statements)
+    } else {
+        runtime::Invocation::prepare_function(program, &frame)
+    };
+    let mut call = match prepared {
         Some(runtime::FunctionCall::Compiled(call)) => call,
-        // Return the plan to request the statement alternative in its R frame.
-        Some(runtime::FunctionCall::Statements) => return ptr,
-        None => {
-            return runtime::function_promise(program, &frame)
-                .map_or_else(|| ().into(), Into::into);
+        other => {
+            // Reject supplied data before evaluating a constructor or
+            // running the first statement in a multi-statement function.
+            let inputs = runtime::check_inputs(program, &frame);
+            if let runtime::Inputs::Invalid(name) = inputs {
+                return name;
+            }
+            if other.is_some() {
+                return ptr;
+            }
+            if !program.missing_constant
+                && let Some(sym) = runtime::function_promise(program, &frame)
+            {
+                return sym.into();
+            }
+            // A default may depend on a local created by an earlier
+            // statement. Evaluate those statements in the function frame.
+            if scalar.has_assignments && matches!(inputs, runtime::Inputs::Unknown(_)) {
+                return ptr;
+            }
+            return inputs.fallback(|| ().into());
         }
     };
     match execute(plan, &mut call) {
@@ -463,6 +523,9 @@ extendr_module! {
     fn inline_plan;
     fn scalar_plan;
     fn base_visible;
+    fn invalid_input;
+    fn loop_assignments;
+    fn plan_visible;
     fn scalar_result;
     fn stats;
 }

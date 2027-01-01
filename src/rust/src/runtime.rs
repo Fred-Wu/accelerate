@@ -85,6 +85,12 @@ pub struct Rmath {
 }
 
 impl Rmath {
+    pub fn include(slot: &mut Option<Self>, other: &Self) {
+        let math = Self::protect(slot);
+        math.wilcox |= other.wilcox;
+        math.signrank |= other.signrank;
+    }
+
     pub fn protect(slot: &mut Option<Self>) -> &mut Self {
         slot.get_or_insert_with(|| Self {
             classes: r!(["warning", "error", "interrupt"]),
@@ -259,11 +265,31 @@ fn user_binding(
     user: &crate::functions::UserBinding,
     frame: &Environment,
     program: &Program,
+    enclosing_loop: Option<(&Program, &Environment)>,
 ) -> bool {
     if [&user.owner, &user.export].iter().any(|ptr| {
         !ptr.is_external_pointer() || unsafe { ffi::R_ExternalPtrAddr(ptr.get()) }.is_null()
     }) {
         return false;
+    }
+    let Some(scope) = user
+        .function
+        .as_function()
+        .and_then(|fun| fun.environment())
+    else {
+        return false;
+    };
+    if !base_operators(&user.export_ops, &scope) {
+        return false;
+    }
+    if let Some((name, expected)) = &user.export_binding {
+        let (caller, env) = enclosing_loop.unwrap_or((program, frame));
+        let stop = caller.writes(name).then_some(env);
+        if !direct_value(name, scope, stop)
+            .is_some_and(|value| unsafe { value.get() == expected.get() })
+        {
+            return false;
+        }
     }
     if user.embedded {
         return true;
@@ -280,7 +306,7 @@ fn user_binding(
         while !env.is_null() && env != ffi::R_NilValue && env != ffi::R_EmptyEnv {
             match R_GetBindingType(user.name.get(), env) {
                 UNBOUND if user.namespace.is_none() => env = ffi::get_parent_env(env),
-                DELAYED if env == frame.get() => {
+                DELAYED if env == frame.get() && program.scalar.is_none() => {
                     return function_argument(&user.name, frame, Some(program))
                         .is_some_and(|f| f.get() == user.function.get());
                 }
@@ -294,18 +320,33 @@ fn user_binding(
     false
 }
 
-pub fn eligible(program: &Program, frame: &Environment) -> bool {
+pub fn eligible(
+    program: &Program,
+    frame: &Environment,
+    enclosing_loop: Option<(&Program, &Environment)>,
+) -> bool {
+    // An inlined call can close over the loop's own frame. A write there
+    // can replace a function anywhere in the nested lexical lookup chain.
+    let stable = |name: &Symbol| {
+        enclosing_loop.is_none_or(|(caller, scope)| {
+            !caller.writes(name) || direct_value(name, frame.clone(), Some(scope)).is_some()
+        })
+    };
     unmasked(&program.ops, frame)
+        && program.scalar.as_ref().is_none_or(|s| {
+            s.calls
+                .iter()
+                .all(|call| stable(&call.name) && call.valid(frame, enclosing_loop))
+        })
         && (!program.draws()
             || (rollback_safe_seed() && program.vars.iter().all(|s| s.as_str() != ".Random.seed")))
-        && program
-            .users
-            .iter()
-            .all(|user| user_binding(user, frame, program))
-        && program
-            .stats
-            .iter()
-            .all(|(sym, qualified)| stats_binding(sym, *qualified, frame))
+        && program.users.iter().all(|user| {
+            (user.embedded || user.namespace.is_some() || stable(&user.name))
+                && user_binding(user, frame, program, enclosing_loop)
+        })
+        && program.stats.iter().all(|(sym, qualified)| {
+            (*qualified || stable(sym)) && stats_binding(sym, *qualified, frame)
+        })
 }
 
 // A bare stats name must still resolve to the package export on every
@@ -359,13 +400,16 @@ pub fn stats_binding(sym: &Symbol, qualified: bool, frame: &Environment) -> bool
 }
 
 pub fn unmasked(ops: &[Symbol], frame: &Environment) -> bool {
+    unsafe { R_EnvironmentIsLocked(frame.get()) != Rboolean::TRUE && base_operators(ops, frame) }
+}
+
+// Native exports can live in a locked package namespace. Checking the
+// operators there only requires inspecting the chain of bindings.
+fn base_operators(ops: &[Symbol], frame: &Environment) -> bool {
     // The frame roots its entire parent chain. Inspect bindings without
     // allocating an extendr handle for every environment on the search path.
     unsafe {
         let mut env = frame.get();
-        if R_EnvironmentIsLocked(env) == Rboolean::TRUE {
-            return false;
-        }
         while env != ffi::R_BaseEnv && env != ffi::R_BaseNamespace {
             if env == ffi::R_EmptyEnv
                 || ops
@@ -488,7 +532,11 @@ fn peek(sym: &Symbol, frame: &Environment) -> Option<Robj> {
 
 // Match lexical lookup without crossing an active or unforced binding.
 // Stop before a frame in which the loop could change the binding.
-fn direct_value(name: &Symbol, mut scope: Environment, stop: Option<&Environment>) -> Option<Robj> {
+pub(crate) fn direct_value(
+    name: &Symbol,
+    mut scope: Environment,
+    stop: Option<&Environment>,
+) -> Option<Robj> {
     // R resolves ..1 and similar references through the caller's dots.
     if name.as_str().starts_with("..") {
         return None;
@@ -515,17 +563,133 @@ fn plain_kind(x: &Robj) -> Option<i32> {
     Some(k)
 }
 
+// A failed layout check can still leave ordinary numerical data for R.
+// Request a type check only for inputs whose type is unsupported or unknown.
+pub enum Inputs {
+    Valid,
+    Unknown(Robj),
+    Invalid(Robj),
+}
+
+impl Inputs {
+    pub fn fallback(self, original: impl FnOnce() -> Robj) -> Robj {
+        match self {
+            Self::Valid => original(),
+            Self::Unknown(names) | Self::Invalid(names) => names,
+        }
+    }
+}
+
+// An ordinary R function can forward the same input through several
+// calls. Follow names to an available value without evaluating R code.
+fn supplied_value(sym: &Symbol, frame: &Environment) -> Option<Robj> {
+    let mut name = sym.clone();
+    let mut scope = frame.clone();
+    for _ in 0..64 {
+        if let Some(x) = peek(&name, &scope) {
+            return Some(x);
+        }
+        let expr = unsafe { Robj::from_sexp(R_DelayedBindingExpression(name.get(), scope.get())) };
+        let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), scope.get())) };
+        name = expr.as_symbol()?;
+        scope = env.as_environment()?;
+        // A default referring to another formal reads the function's
+        // current value, including any assignment before the first use.
+        if unsafe { scope.get() == frame.get() } {
+            break;
+        }
+        if binding(&name, &scope) != DELAYED {
+            break;
+        }
+    }
+    None
+}
+
+// Inspect a supplied value without committing the argument read. In
+// particular, an earlier calculation can still change a later argument.
+pub fn invalid_input(sym: &Symbol, frame: &Environment) -> Option<bool> {
+    let x = match binding(sym, frame) {
+        VALUE | FORCED => value(sym, frame),
+        DELAYED => supplied_value(sym, frame)?,
+        UNBOUND => direct_value(sym, frame.clone(), None)?,
+        _ => return None,
+    };
+    let dim = unsafe { ffi::Rf_getAttrib(x.get(), ffi::R_DimSymbol) };
+    Some(
+        kind(&x).is_none()
+            || x.is_object()
+            || x.is_s4()
+            || unsafe { dim != ffi::R_NilValue && ffi::Rf_xlength(dim) != 2 },
+    )
+}
+
+pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
+    let mut checked = 0u64;
+    let mut unknown = false;
+    for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
+        if program.possible_inputs & (1 << i) == 0 || role & CALLABLE != 0 {
+            continue;
+        }
+        // A whole-variable assignment can initialize a local or argument
+        // before its first read. An indexed store needs the existing buffer.
+        let state = binding(sym, frame);
+        let replaceable = role & (WRITE | VECTOR) == WRITE;
+        let invalid = if replaceable && state == UNBOUND {
+            None
+        } else {
+            invalid_input(sym, frame)
+        };
+        if invalid == Some(true) && program.required_inputs & (1 << i) != 0 {
+            let mut name: Robj = sym.as_str().into();
+            let _ = name.set_attrib("invalid", true);
+            return Inputs::Invalid(name);
+        }
+        if replaceable || invalid.is_some() || state == DELAYED {
+            checked |= 1 << i;
+            unknown |= invalid != Some(false);
+        }
+    }
+    if !unknown {
+        return Inputs::Valid;
+    }
+    let names: Vec<_> = program
+        .vars
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| checked & (1 << i) != 0)
+        .map(|(_, sym)| sym.as_str())
+        .collect();
+    Inputs::Unknown(names.into())
+}
+
+// Checked inputs are promises even after a read. Only an assignment in
+// the original loop creates a value binding in the private environment.
+pub fn loop_assignments(program: &Program, frame: &Environment) -> Vec<String> {
+    program
+        .vars
+        .iter()
+        .filter(|sym| binding(sym, frame) == VALUE)
+        .map(|sym| sym.as_str().to_owned())
+        .collect()
+}
+
 pub fn literal(x: &Robj) -> Option<(f64, i32)> {
+    numeric_constant(x).filter(|(value, _)| !value.is_nan())
+}
+
+// Missing constants are valid numerical syntax. Retain their storage type
+// for planning, and let R evaluate the original expression with its exact NA.
+pub fn numeric_constant(x: &Robj) -> Option<(f64, i32)> {
     let k = plain_kind(x)?;
     if x.len() != 1 || unsafe { R_getAttribCount(x.get()) } != 0 {
         return None;
     }
     let v = match k {
-        DOUBLE => x.as_real()?,
-        INTEGER => f64::from(x.as_integer()?),
-        _ => f64::from(x.as_bool()?),
+        DOUBLE => x.as_real(),
+        INTEGER => x.as_integer().map(f64::from),
+        _ => x.as_bool().map(f64::from),
     };
-    (!v.is_nan()).then_some((v, k))
+    Some((v.unwrap_or(f64::NAN), k))
 }
 
 fn prepare_slot(
@@ -709,7 +873,7 @@ pub struct Invocation {
 }
 
 impl Invocation {
-    pub fn prepare(program: &Program, frame: &Environment) -> Option<Self> {
+    pub fn prepare(program: &Program, frame: &Environment) -> Result<Self, Inputs> {
         // Check the closure before allocating any private output buffers.
         let inlined = if let Some(site) = &program.helper {
             let mut delayed = 0u64;
@@ -719,7 +883,8 @@ impl Invocation {
                     delayed |= 1 << i;
                 }
             }
-            Some(site.prepare(program, frame, delayed)?)
+            // An ordinary callback must receive its original argument syntax.
+            Some(site.prepare(program, frame, delayed).ok_or(Inputs::Valid)?)
         } else {
             None
         };
@@ -732,7 +897,8 @@ impl Invocation {
         for (sym, &role) in program.vars.iter().zip(&program.roles) {
             let reads_dimension = program.dimension_reads & (1 << slots.len()) != 0;
             let (slot, root) =
-                prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)?;
+                prepare_slot(frame, sym, role, sequence_len, allow_reuse, reads_dimension)
+                    .ok_or_else(|| check_inputs(program, frame))?;
             if role & SEQUENCE_INPUT != 0 {
                 sequence_len = Some(if role & VECTOR != 0 {
                     f64::from(slot.len)
@@ -743,7 +909,7 @@ impl Invocation {
             slots.push(slot);
             roots.push(root);
         }
-        Some(Self {
+        Ok(Self {
             slots,
             layout: None,
             roots,

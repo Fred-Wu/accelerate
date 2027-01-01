@@ -24,8 +24,33 @@ double cpp_step(double x) { return 2.0 * x; }
 // [[Rcpp::export]]
 double cpp_shift(double x, double offset = 1.0) { return x + offset; }
 
+// Instrument a scalar calculation to count evaluations in compiled code.
+static int evaluations = 0;
+
+// [[Rcpp::export]]
+double measured(double x) { ++evaluations; return x + 1.0; }
+
+// [[Rcpp::export]]
+int evaluation_count() { return evaluations; }
+
+// [[Rcpp::export]]
+Rcpp::List measure_provider() {
+    return Rcpp::List::create(Rcpp::_["measured"] = accelerate::scalar(&measured));
+}
+
 // [[Rcpp::export]]
 Rcpp::NumericVector cpp_exp(Rcpp::NumericVector x) { return Rcpp::exp(x); }
+
+static int copies = 0;
+
+// [[Rcpp::export]]
+SEXP cpp_copy(SEXP x) {
+    ++copies;
+    return Rcpp::clone(x);
+}
+
+// [[Rcpp::export]]
+int copy_count() { return copies; }
 
 // [[Rcpp::export]]
 Rcpp::List cpp_functions() {
@@ -73,6 +98,108 @@ apply_fun <- function(x, fun) {
 }
 stats_of <- function(g) accelerate:::loop_stats(g)[[1L]]
 
+# A nested export and an explicit assignment both run the export once and
+# compile the arithmetic on its result. A retry reuses the saved value.
+local({
+    copy <- cpp_copy
+    native <- list(copy = cpp_copy)
+    assigned <- accelerate(function(x) {
+        y <- copy(x)
+        y + 1
+    }, native = native)
+    nested <- accelerate(function(x) copy(x) + 1, native = native)
+    argument <- accelerate(function(x, copy) copy(x) + 1, native = native)
+    symbol <- body(cpp_copy)[[2L]]
+    direct <- accelerate(function(x) .Call(symbol, x) + 1)
+    for (g in list(assigned, nested, argument, direct)) {
+        for (value in list(3, 1:9, matrix(1:12, 4))) {
+            n <- copy_count()
+            runs <- stats_of(g)["runs"]
+            stopifnot(identical(g(value), value + 1), copy_count() == n + 1L,
+                      stats_of(g)["runs"] == runs + 1)
+        }
+    }
+    retry <- accelerate(function(x) sqrt(copy(x)), native = native)
+    n <- copy_count()
+    stopifnot(is.nan(suppressWarnings(retry(-1))), copy_count() == n + 1L,
+              stats_of(retry)["retries"] == 1)
+    native_register(copy = cpp_copy)
+    on.exit(native_unregister("copy"))
+    combined <- accelerate(function(x) sqrt(copy(x) + 1) * 2)
+    probability <- accelerate(function(x) stats::pnorm(copy(x)) + 1)
+    pair <- accelerate(function(x, y) copy(x) - copy(y))
+    n <- copy_count()
+    stopifnot(identical(combined(3), 4), stats_of(combined)["runs"] == 1,
+              identical(probability(x), stats::pnorm(x) + 1), stats_of(probability)["runs"] == 1,
+              identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
+              copy_count() == n + 4L)
+    # A matrix shape error stops the calculation before the next export.
+    add <- function(a, b, c) copy(a) + b + copy(c)
+    g <- accelerate(add)
+    a <- matrix(1:4, 2)
+    b <- matrix(1:4, 1)
+    expected <- tryCatch(add(a, b, a), error = conditionMessage)
+    n <- copy_count()
+    stopifnot(identical(tryCatch(g(a, b, a), error = conditionMessage), expected),
+              copy_count() == n + 1L, identical(g(a, a, a), add(a, a, a)))
+    table <- data.frame(x = 1:3)
+    for (fn in list(assigned, nested)) {
+        message <- tryCatch(fn(NULL), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+    }
+    n <- copy_count()
+    shifted <- accelerate(function(x, y) copy(x) + y)
+    message <- tryCatch(shifted(x, table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+              copy_count() == n, identical(shifted(x, 2), x + 2))
+    # The first calculation supplies the offset for the second argument.
+    state <- environment()
+    offset <- 0
+    measure <- function(value) {
+        state$offset <- mean(value)
+        value
+    }
+    stopifnot(identical(shifted(measure(x), offset), x + mean(x)))
+    n <- copy_count()
+    message <- tryCatch(pair(table, x), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+              copy_count() == n + 1L)
+    assigned_missing <- function(x) {
+        z <- copy(x)
+        z + NA_real_
+    }
+    for (f in list(assigned_missing, function(x) copy(x) + NA_real_,
+                   function(x, y = NA_real_) copy(x) + y,
+                   function(x) sqrt(copy(x) + NA_integer_),
+                   function(x) stats::dnorm(copy(x), log = TRUE),
+                   function(x) copy(x) / 2 + 1)) {
+        g <- accelerate(f)
+        n <- copy_count()
+        message <- tryCatch(g(table), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+                  copy_count() == n + 1L)
+        stopifnot(identical(g(x), f(x)), copy_count() == n + 3L)
+    }
+    stopifnot(identical(accelerate(function(x) copy(x))(table), table))
+    n <- copy_count()
+    stopifnot(fails(pair(stop("first"), 2)), copy_count() == n)
+    `+` <- function(a, b) b
+    stopifnot(identical(nested(2), 1), copy_count() == n, stats_of(nested)["runs"] == 3)
+})
+
+# A scalar address cannot replace a wrapper that must evaluate PACKAGE.
+local({
+    sym <- body(cpp_step)[[2L]]
+    cpp_step <- function(x) .Call(sym, x, PACKAGE = pkg)
+    pkg <- "example"
+    native_register(step_provider)
+    on.exit(native_unregister("cpp_step"))
+    g <- accelerate(function(x) cpp_step(x) + 1)
+    stopifnot(identical(g(3), 7), stats_of(g)["runs"] == 1)
+    rm(pkg)
+    stopifnot(fails(g(3)), stats_of(g)["runs"] == 1)
+})
+
 # An external scalar provider retains R's call order across columns.
 local({
     f <- function(a, x) {
@@ -115,7 +242,7 @@ local({
 })
 
 # Evaluate arithmetic in the selected mode before passing the result to
-# a provider, a built-in routine or an inlined helper. Ordinary helpers
+# a provider, a built-in routine or an accelerated function. Ordinary functions
 # keep the enclosing loop and its argument arithmetic in R.
 local({
     saved <- options("accelerate.numeric.mode")
@@ -243,6 +370,59 @@ stopifnot(identical(session_map(x, cpp_step), x * 2),
           stats_of(session_map)["runs"] == 1,
           !"iterations" %in% names(stats_of(session_map)))
 native_register(cpp_functions)
+
+# Loop-free expressions use the registered address only for scalar arguments.
+scalar_call <- accelerate(function(x) cpp_shift(cpp_step(x)) + 1)
+local_call <- accelerate(function(x) step(x) + 1, native = list(step = step_provider))
+cell <- matrix(3, 1, 1)
+stopifnot(identical(scalar_call(3), 8), stats_of(scalar_call)["runs"] == 1,
+          identical(local_call(3), 7), stats_of(local_call)["runs"] == 1,
+          identical(local_call(cell), cpp_step(cell) + 1),
+          stats_of(local_call)["runs"] == 1,
+          identical(local_call(4), 9), stats_of(local_call)["kernels"] == 1,
+          stats_of(local_call)["runs"] == 2)
+
+# Each argument and local calculation has one value per call. Distinct
+# invocations, including successive loop iterations, evaluate independently.
+local({
+    native_register(measure_provider)
+    on.exit(native_unregister("measured"))
+    square <- accelerate(function(x) x * x)
+    reused <- accelerate(function(x) {
+        z <- measured(x)
+        z * z
+    })
+    check <- function(f, x, expected, calls) {
+        force(x)
+        fast <- accelerate(f)
+        before <- evaluation_count()
+        stopifnot(identical(fast(x), expected), evaluation_count() - before == calls,
+                  stats_of(fast)["runs"] == 1)
+    }
+    check(function(x) reused(x) + 1, 2, 10, 1)
+    check(function(x) square(measured(x)) + 1, 2, 10, 1)
+    check(function(x) square(square(measured(x))) + 1, 2, 82, 1)
+    nested <- accelerate(function(x) square(measured(x)))
+    check(function(x) nested(x) + nested(x + 1), 2, 25, 2)
+    check(function(x) if (x > 0) nested(x) else 0, -1, 0, 0)
+    check(function(x) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- nested(x[i])
+        out
+    }, 1:4, c(4, 9, 16, 25), 4)
+
+    # R uses one scalar result for the whole vector or matrix.
+    broadcast <- accelerate(function(x, y) square(measured(x)) + y)
+    conditional <- accelerate(function(x, y, enabled) if (enabled) reused(x) + y else y + 0)
+    before <- evaluation_count()
+    for (y in list(1:100, matrix(as.double(1:15), 5))) {
+        stopifnot(identical(broadcast(2, y), 9 + y), evaluation_count() == before + 1L,
+                  identical(conditional(3, y, FALSE), y + 0), evaluation_count() == before + 1L,
+                  identical(conditional(3, y, TRUE), 16 + y), evaluation_count() == before + 2L)
+        before <- evaluation_count()
+    }
+    stopifnot(stats_of(broadcast)["runs"] == 2, stats_of(conditional)["runs"] == 4)
+})
 
 # A symbolic default and a forwarded function select the same registered
 # scalar addresses as explicit arguments, including after a change of target.
@@ -400,12 +580,14 @@ stopifnot(is.null(accelerate:::plan(quote(for (v in x) s <- s + cpp_step(v)))),
           identical(accelerate(mapped, native = list(test_fun = cpp_step))(x), 2 * x))
 native_register(cpp_functions)
 
-# After unloading, both functions reach R's own invalid-symbol error.
+# After unloading, the original calls reach R's invalid-symbol error.
 dlls <- setdiff(names(getLoadedDLLs()), before)
 dll <- grep("^sourceCpp_", dlls, value = TRUE)
 stopifnot(length(dll) == 1L)
 dyn.unload(getLoadedDLLs()[[dll]][["path"]])
-stopifnot(fails(f(x)), fails(g(x)), counts()["runs"] == 4,
+stopifnot(fails(scalar_call(3)), fails(local_call(3)),
+          stats_of(scalar_call)["runs"] == 1, stats_of(local_call)["runs"] == 2,
+          fails(f(x)), fails(g(x)), counts()["runs"] == 4,
           fails(override(x)), fails(dynamic(x, cpp_step)),
           stats_of(dynamic)["runs"] == 3)
 

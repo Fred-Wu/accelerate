@@ -374,6 +374,7 @@ struct Emitter<'a, 'b> {
     stores: Vec<(cranelift_module::FuncId, cranelift_codegen::Context)>,
     map_weight: usize,
     map_start: Option<Value>,
+    map_index: Option<Value>,
     split_range: bool,
     arithmetic: Arithmetic,
     b: &'a mut FunctionBuilder<'b>,
@@ -383,6 +384,7 @@ struct Emitter<'a, 'b> {
     base: Value,
     bail: Block,
     locals: Vec<Local>,
+    temporaries: Vec<Option<Number>>,
     prechecked: Vec<bounds::Access>,
     checked_path: bool,
     panel: jam::Panel,
@@ -485,12 +487,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
             stores: Vec::new(),
             map_weight: 0,
             map_start: None,
+            map_index: None,
             split_range: false,
             arithmetic: Arithmetic::default(),
             initial_slots: slots,
             base,
             bail,
             locals,
+            temporaries: Vec::new(),
             prechecked: Vec::new(),
             checked_path: false,
             panel: jam::Panel::default(),
@@ -904,6 +908,19 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn expr_value(&mut self, expr: &Expr, allow_missing: bool) -> Option<Number> {
         Some(match expr {
+            // Emit at the first use, inside the selected control-flow path.
+            // Each later reference uses the same typed Cranelift value.
+            Expr::Temporary(id, x) => {
+                if let Some(Some(value)) = self.temporaries.get(*id) {
+                    return Some(*value);
+                }
+                let value = self.expr_value(x, allow_missing)?;
+                if self.temporaries.len() <= *id {
+                    self.temporaries.resize(id + 1, None);
+                }
+                self.temporaries[*id] = Some(value);
+                value
+            }
             Expr::Literal(x, kind) => {
                 let value = self.b.ins().f64const(*x);
                 Number(self.broadcast(value), *kind)
@@ -1205,6 +1222,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     // Return whether execution can fall through to the next statement.
     fn statement(&mut self, stmt: &Stmt, targets: Option<(Block, Block)>) -> Option<bool> {
+        self.temporaries.clear();
         let parent = self.single_span;
         if !self.visits.is_empty() && matches!(stmt, Stmt::For(..) | Stmt::While(..)) {
             // A generated copy inherits the cost assigned by its caller.

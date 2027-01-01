@@ -147,8 +147,60 @@ fallback(combine, matrix(1), x)
 fallback(function(a, b, c) (a + b) * c, 1:2, 1:3, 1:6)
 fallback(function(x) x + 1, setNames(x, letters[1:6]))
 fallback(function(x) x + 1, matrix(x, 2, dimnames = list(c("a", "b"), NULL)))
-fallback(function(x) x + 1, array(x, c(1, 2, 3)))
-fallback(function(x) x + 1, as.Date("2020-01-01") + 1:3)
+local({
+    square <- accelerate(function(x) x * x)
+    g <- accelerate(function(x, y) square(x) + y)
+    for (bad in list(data.frame(a = x), list(1), "a", factor("a"), as.Date("2020-01-01"),
+                     array(x, c(1, 2, 3)), 1i, raw(1), NULL)) {
+        for (args in list(list(bad, 1), list(2, bad))) {
+            message <- tryCatch(do.call(g, args), error = conditionMessage)
+            stopifnot(startsWith(message, "Unsupported data type for numerical computation: "))
+        }
+    }
+    stopifnot(identical(g(x, 0.5), x * x + 0.5), counts(g)["runs"] == 1)
+    table <- data.frame(a = 1:3)
+    choose <- accelerate(function(x, enabled) if (enabled) x + 1 else 0)
+    missing <- accelerate(function(x) x + NA_real_)
+    stopifnot(identical(choose(2, FALSE), 0), identical(missing(x), x + NA_real_))
+    # Reject a supplied data frame before doing any arithmetic.
+    first <- accelerate(function(x, y) sqrt(y) + x)
+    statements <- accelerate(function(y, x) {
+        z <- sqrt(y)
+        z + x
+    })
+    reject_first <- function(expr) {
+        message <- tryCatch(expr, warning = conditionMessage, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    }
+    negative <- c(-1, 1)
+    forward <- function(x) first(x, -1)
+    reject_first(first(table, -1))
+    reject_first(forward(table))
+    reject_first(first(table, matrix(1:3, 2)))
+    reject_first(statements(negative, table))
+    message <- tryCatch(choose(data.frame(a = 1:3), TRUE), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    combined <- accelerate(function(x, y) square(x) + y + NA_real_)
+    add <- accelerate(function(x, offset = NA_real_) x + offset)
+    with_default <- accelerate(function(x, y) add(x) + y)
+    for (fn in list(combined, with_default)) {
+        message <- tryCatch(fn(3, table), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    }
+    separate <- accelerate(function(x) {
+        y <- x * x
+        y + NA_real_
+    })
+    stopifnot(identical(separate(x), x * x + NA_real_),
+              sum(vapply(accelerate:::loop_stats(separate), function(s) s[["runs"]], 0)) == 1)
+    for (f in list(function(x) x + NA_integer_, function(x) x + NA,
+                   function(x) x + NaN, function(x) x + NA_real_)) {
+        g <- accelerate(f)
+        stopifnot(identical(g(1:3), f(1:3)), identical(g(m), f(m)))
+    }
+    message <- tryCatch(missing(table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+})
 fallback(function(x) x + 1L, c(1L, .Machine$integer.max))
 native(function(x) x + 1, c(1, 2, NA, NaN))
 fallback(function(x) x + 1L, c(1L, NA_integer_))

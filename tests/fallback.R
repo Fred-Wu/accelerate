@@ -23,10 +23,51 @@ arith <- function(x) {
 }
 for (x in list(c(2L, .Machine$integer.max, 0L), c(1, NA_real_, 3),
                c(1, NaN, 3), c(Inf, -Inf), c(1L, NA_integer_),
-               c(TRUE, FALSE, NA), factor(c("a", "b")), as.Date("2020-01-01"),
+               c(TRUE, FALSE, NA),
                structure(1:4, note = "custom"), numeric())) {
     compare(arith, x)
 }
+
+local({
+    table <- data.frame(a = 1:3)
+    reject <- function(expr) {
+        message <- tryCatch({
+            force(expr)
+            ""
+        }, error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: "))
+    }
+    g <- accelerate(arith)
+    for (bad in list(table, factor(c("a", "b")), as.Date("2020-01-01"), list(1)))
+        reject(g(bad))
+    reject(accelerate(for (v in table) total <- v + 1))
+    for (f in list(function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + NA_real_
+        x
+    }, function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + NA_integer_
+        x
+    })) {
+        g <- accelerate(f)
+        reject(g(table))
+        stopifnot(identical(g(1:3), f(1:3)))
+    }
+    store <- accelerate(function(x, y) {
+        for (i in seq_along(x)) y[i] <- x[i] + 1
+        y
+    })
+    filtered <- accelerate(function(n, x) {
+        s <- 0
+        for (i in seq_len(n)) if (i > 1L) s <- s + x
+        list(s, x)
+    })
+    stopifnot(identical(filtered(1L, 3), list(0, 3)))
+    reject(filtered(2L, table))
+    reject(filtered(2L, data.frame(a = 1:3)))
+    reject(store(1:3, table))
+    reject(store(1:3, identity(table)))
+    stopifnot(identical(store(1:3, numeric(3)), 1:3 + 1))
+})
 
 compare(function(x) {
     y <- numeric(length(x))
@@ -41,6 +82,198 @@ compare(function(x) {
     for (i in seq_along(x)) y[i] <- sqrt(x[i])
     y
 }, c(1, -1))
+
+# The dispatcher passes the original loop to R for both a failed
+# numerical calculation and an input with names.
+local({
+    roots <- function(x) {
+        y <- numeric(length(x))
+        for (i in seq_along(x)) y[i] <- sqrt(x[i])
+        y
+    }
+    g <- accelerate(roots)
+    stopifnot(identical(body(g)[[3L]][[3L]], body(roots)[[3L]]))
+    for (x in list(c(1, -1), setNames(c(1, 4), c("a", "b"))))
+        stopifnot(identical(observe(g, x), observe(roots, x)))
+    stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
+})
+
+# Optional inputs belong to the branch that uses them.
+local({
+    average <- function(x, w = NULL) {
+        weighted <- !is.null(w)
+        total <- 0
+        for (i in seq_along(x)) {
+            if (weighted) total <- total + x[i] * w[i]
+            else total <- total + x[i]
+        }
+        if (weighted) total / sum(w) else total / length(x)
+    }
+    fast <- accelerate(average)
+    x <- 1:4
+    empty <- NULL
+    stopifnot(identical(fast(1:4), 2.5), identical(fast(x, empty), 2.5),
+              identical(fast(x, x), 3), identical(fast(x), average(x)),
+              accelerate:::loop_stats(fast)[[1L]]["runs"] > 0)
+    table <- data.frame(a = x)
+    message <- tryCatch(fast(x, table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+
+    adjust <- accelerate(function(x, offset, enabled) if (enabled) x + offset else x)
+    positive <- accelerate(function(enabled, x) enabled && x > 0)
+    stopifnot(identical(adjust(x, table, FALSE), x), !positive(FALSE, empty),
+              identical(adjust(x, stop("unused"), FALSE), x))
+    message <- tryCatch(positive(TRUE, empty), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+
+    # The same checks apply when R selects the branch between assignments.
+    adjust <- accelerate(function(x, enabled = TRUE) {
+        y <- 1
+        if (enabled && x + 1 > 0) y <- y + 1
+        y
+    })
+    magnitude <- accelerate(function(x) {
+        y <- 1
+        if (abs(x) > 0) y + 1 else y
+    })
+    bad <- data.frame(a = 1)
+    stopifnot(identical(adjust(bad, FALSE), 1), identical(adjust(stop("unused"), FALSE), 1),
+              identical(adjust(1), 2), identical(magnitude(-2), 2))
+    for (f in list(adjust, magnitude)) {
+        message <- tryCatch(f(bad), error = conditionMessage)
+        computed <- tryCatch(f(identity(bad)), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+                  identical(computed, message))
+    }
+
+    accumulate <- accelerate(function(n, increment) {
+        total <- 0
+        while (n > 0) {
+            total <- total + increment
+            n <- n - 1
+        }
+        total
+    })
+    stopifnot(identical(accumulate(0, empty), 0), identical(accumulate(3, 2), 6))
+
+    # A default can read an input initialized by the function body.
+    span <- function(x, restart = TRUE, lo = NULL, hi = lo) {
+        if (restart) lo <- x
+        if (x > hi) hi <- x
+        if (x < lo) lo <- x
+        hi - lo
+    }
+    fast <- accelerate(span)
+    stopifnot(identical(fast(3, lo = empty), 0), identical(fast(3, FALSE, 1, 5), 4))
+})
+
+# A running maximum can be initialized by the first iteration. Neither
+# an enclosing function nor an unused initial value is numerical input.
+local({
+    maximum <- function(x) {
+        for (i in seq_along(x)) {
+            if (i == 1L) max <- x[i] else if (x[i] > max) max <- x[i]
+        }
+        max
+    }
+    fast <- accelerate(maximum)
+    x <- c(3, 2, 4, 1)
+    named <- setNames(x, letters[1:4])
+    stopifnot(identical(fast(x), maximum(x)), identical(fast(c(3, 2, 4, 1)), 4),
+              identical(fast(named), maximum(named)))
+    optional <- function(x) {
+        best <- NULL
+        for (i in seq_along(x)) if (i == 1L || x[i] > best) best <- x[i]
+        best
+    }
+    fast <- accelerate(optional)
+    stopifnot(identical(fast(x), 4), is.null(fast(numeric())))
+    # Start a new batch or continue from a previous maximum.
+    running <- accelerate(function(x, best = NULL, restart = TRUE) {
+        for (i in seq_along(x)) {
+            if ((restart && i == 1L) || x[i] > best) best <- x[i]
+        }
+        best
+    })
+    empty <- NULL
+    stopifnot(identical(running(x, empty), 4), identical(running(x, NULL), 4),
+              is.null(running(numeric(), empty)), identical(running(x, 7, FALSE), 7))
+    message <- tryCatch(running(x, empty, FALSE), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+    # Setup may have already inspected the initial value.
+    resume <- accelerate(function(x, best = NULL) {
+        restart <- is.null(best)
+        for (i in seq_along(x)) {
+            if ((restart && i == 1L) || x[i] > best) best <- x[i]
+        }
+        best
+    })
+    stopifnot(identical(resume(x, empty), 4), identical(resume(x, 7), 7))
+    # If the loop reads the inherited value, its type is still checked.
+    offset <- data.frame(a = 1)
+    total <- accelerate(function(x, reset) {
+        for (i in seq_along(x)) {
+            if (reset) offset <- 0
+            offset <- offset + x[i]
+        }
+        offset
+    })
+    message <- tryCatch(total(x, FALSE), error = conditionMessage)
+    stopifnot(identical(total(x, TRUE), 1),
+              startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+})
+
+# A default stays omitted after a loop, including when the loop is empty.
+local({
+    centered <- function(x, mu = mean(x)) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- x[i] - mu
+        list(out, missing(mu), i)
+    }
+    fast <- accelerate(centered)
+    for (x in list(1:3, numeric())) {
+        stopifnot(identical(fast(x), centered(x)),
+                  identical(fast(x, mean(x)), centered(x, mean(x))))
+    }
+    # The default reads the first cell after the loop has updated it.
+    adjust <- function(x, offset = x[1L]) {
+        for (i in seq_along(x)) {
+            if (i == 1L) x[i] <- x[i] * 2 else x[i] <- x[i] - offset
+        }
+        x
+    }
+    stopifnot(identical(accelerate(adjust)(1:4), adjust(1:4)))
+})
+
+# Random draws follow the calculation's order, including on R fallback.
+local({
+    f <- function(x, y) exp(1) * y + x
+    combine <- accelerate(function(x, y) {
+        z <- y * 2
+        z + x
+    })
+    nested <- function(x, y) combine(x, y) + 1
+    for (fn in list(f, nested)) {
+        g <- accelerate(fn)
+        set.seed(1)
+        expected <- fn(rnorm(1), rnorm(1))
+        set.seed(1)
+        stopifnot(identical(g(rnorm(1), rnorm(1)), expected))
+    }
+    total <- accelerate(function(n, m, x) {
+        s <- 0
+        for (i in seq_len(n)) for (j in seq_len(m)) s <- s + x[i, j]
+        s
+    })
+    changes <- accelerate(function(n, x) {
+        s <- 0
+        for (i in seq_len(n - 1L)) s <- s + x[i + 1L] - x[i]
+        s
+    })
+    before <- .Random.seed
+    stopifnot(identical(total(2, 0, matrix(rnorm(2), 2)), 0),
+              identical(changes(1L, rnorm(1)), 0), identical(.Random.seed, before))
+})
 
 # A failed subscript guard must discard *all* earlier native writes.
 grow <- function(x) {
