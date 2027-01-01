@@ -63,6 +63,17 @@ impl Call {
 }
 
 impl Parser<'_> {
+    fn bind_value(&mut self, value: Expr) -> Expr {
+        match value {
+            Expr::Unary(..) | Expr::Binary(..) | Expr::Call(..) => {
+                let id = self.temporaries;
+                self.temporaries += 1;
+                Expr::Temporary(id, Box::new(rounded(value)))
+            }
+            _ => value,
+        }
+    }
+
     pub(super) fn inline_call(&mut self, x: &Robj, name: Symbol, depth: usize) -> Option<Expr> {
         if depth >= 64 || self.vars.contains(&name) {
             return None;
@@ -84,13 +95,17 @@ impl Parser<'_> {
                 Some((_, value)) => self.expr(&value, depth + 1)?,
                 None => self.constant(runtime::numeric_constant(&default)?),
             };
-            args.push(rounded(value));
+            args.push(self.bind_value(value));
         }
 
-        self.nodes += program.scalar.as_ref()?.nodes;
+        let scalar = program.scalar.as_ref()?;
+        self.nodes += scalar.nodes;
         if self.nodes > ir::MAX_NODES {
             return None;
         }
+        // Two calls to the same function have independent temporaries.
+        let base = self.temporaries;
+        self.temporaries += scalar.temporaries;
         let statements = ir::statements(&program.body);
         let (Stmt::Output(result), locals) = statements.split_last()? else {
             return None;
@@ -106,12 +121,13 @@ impl Parser<'_> {
                 return None;
             }
             read |= rhs.bindings();
-            args.push(rounded(self.expand(rhs, Some(&args), depth + 1)?));
+            let value = self.expand(rhs, Some((&args, base)), depth + 1)?;
+            args.push(self.bind_value(value));
         }
         if read.count_ones() as usize != args.len() {
             return None;
         }
-        let expanded = self.expand(result, Some(&args), depth + 1)?;
+        let expanded = self.expand(result, Some((&args, base)), depth + 1)?;
         if let Some(math) = &program.rmath {
             runtime::Rmath::include(&mut self.rmath, math);
         }
@@ -127,7 +143,12 @@ impl Parser<'_> {
 
     // Bind the callee's slots to the caller's expressions once. Charge
     // repeated arguments against the same limits as handwritten arithmetic.
-    fn expand(&mut self, expr: &Expr, args: Option<&[Expr]>, depth: usize) -> Option<Expr> {
+    fn expand(
+        &mut self,
+        expr: &Expr,
+        args: Option<(&[Expr], usize)>,
+        depth: usize,
+    ) -> Option<Expr> {
         self.nodes += 1;
         if depth > 64 || self.nodes > ir::MAX_NODES {
             return None;
@@ -135,13 +156,17 @@ impl Parser<'_> {
         let next = depth + 1;
         Some(match expr {
             Expr::Scalar(i) => match args {
-                Some(args) => self.expand(args.get(*i)?, None, next)?,
+                Some((args, _)) => self.expand(args.get(*i)?, None, next)?,
                 None => expr.clone(),
             },
+            Expr::Temporary(id, value) => Expr::Temporary(
+                id + args.map_or(0, |(_, base)| base),
+                Box::new(self.expand(value, args, next)?),
+            ),
             Expr::Literal(..) => expr.clone(),
             Expr::Size(dim, i) => {
                 let id = match args {
-                    Some(args) => {
+                    Some((args, _)) => {
                         let Expr::Scalar(id) = args.get(*i)? else {
                             return None;
                         };

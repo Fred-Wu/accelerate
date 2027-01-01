@@ -239,6 +239,23 @@ local({
     stopifnot(identical(g(3), list(5)), calls == 1L, counts(g)["runs"] == 1)
 })
 
+# Reuse is local to one computation, including each SIMD pair and the
+# last element of an odd-sized vector or matrix.
+local({
+    square <- accelerate(function(x) x * x)
+    probability <- accelerate(function(x) square(square(pnorm(x))) + 1)
+    contrast <- accelerate(function(x, y) square(x + y) - square(x - y))
+    inputs <- list(2.5, -3:3, as.double(-3:3), matrix(-4:4, 3), c(TRUE, FALSE, TRUE))
+    for (x in inputs) {
+        p <- pnorm(x)
+        p2 <- p * p
+        stopifnot(identical(probability(x), p2 * p2 + 1, num.eq = FALSE),
+                  identical(contrast(x, 2), (x + 2) * (x + 2) - (x - 2) * (x - 2)))
+    }
+    stopifnot(counts(probability)["runs"] == length(inputs),
+              counts(contrast)["runs"] == length(inputs), counts(square)["runs"] == 0)
+})
+
 # A product used across a call, assignment or return rounds before the
 # next operation, including on machines with fused multiply-add.
 local({

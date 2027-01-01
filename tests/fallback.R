@@ -98,6 +98,75 @@ local({
     stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
 })
 
+# Optional inputs belong to the branch that uses them.
+local({
+    average <- function(x, w = NULL) {
+        weighted <- !is.null(w)
+        total <- 0
+        for (i in seq_along(x)) {
+            if (weighted) total <- total + x[i] * w[i]
+            else total <- total + x[i]
+        }
+        if (weighted) total / sum(w) else total / length(x)
+    }
+    fast <- accelerate(average)
+    x <- 1:4
+    empty <- NULL
+    stopifnot(identical(fast(1:4), 2.5), identical(fast(x, empty), 2.5),
+              identical(fast(x, x), 3), identical(fast(x), average(x)),
+              accelerate:::loop_stats(fast)[[1L]]["runs"] > 0)
+    table <- data.frame(a = x)
+    message <- tryCatch(fast(x, table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+
+    adjust <- accelerate(function(x, offset, enabled) if (enabled) x + offset else x)
+    positive <- accelerate(function(enabled, x) enabled && x > 0)
+    stopifnot(identical(adjust(x, table, FALSE), x), !positive(FALSE, empty),
+              identical(adjust(x, stop("unused"), FALSE), x))
+    message <- tryCatch(positive(TRUE, empty), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: NULL"))
+
+    # The same checks apply when R selects the branch between assignments.
+    adjust <- accelerate(function(x, enabled = TRUE) {
+        y <- 1
+        if (enabled && x + 1 > 0) y <- y + 1
+        y
+    })
+    magnitude <- accelerate(function(x) {
+        y <- 1
+        if (abs(x) > 0) y + 1 else y
+    })
+    bad <- data.frame(a = 1)
+    stopifnot(identical(adjust(bad, FALSE), 1), identical(adjust(stop("unused"), FALSE), 1),
+              identical(adjust(1), 2), identical(magnitude(-2), 2))
+    for (f in list(adjust, magnitude)) {
+        message <- tryCatch(f(bad), error = conditionMessage)
+        computed <- tryCatch(f(identity(bad)), error = conditionMessage)
+        stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"),
+                  identical(computed, message))
+    }
+
+    accumulate <- accelerate(function(n, increment) {
+        total <- 0
+        while (n > 0) {
+            total <- total + increment
+            n <- n - 1
+        }
+        total
+    })
+    stopifnot(identical(accumulate(0, empty), 0), identical(accumulate(3, 2), 6))
+
+    # A default can read an input initialized by the function body.
+    span <- function(x, restart = TRUE, lo = NULL, hi = lo) {
+        if (restart) lo <- x
+        if (x > hi) hi <- x
+        if (x < lo) lo <- x
+        hi - lo
+    }
+    fast <- accelerate(span)
+    stopifnot(identical(fast(3, lo = empty), 0), identical(fast(3, FALSE, 1, 5), 4))
+})
+
 # A running maximum can be initialized by the first iteration. Neither
 # an enclosing function nor an unused initial value is numerical input.
 local({

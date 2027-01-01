@@ -11,6 +11,8 @@ use crate::ir::{Dimension, Expr, Op, Sequence, Stmt};
 
 pub struct Program {
     pub body: Stmt,
+    pub possible_inputs: u64,
+    pub required_inputs: u64,
     pub vars: Vec<Symbol>,
     pub ops: Vec<Symbol>,
     pub stats: Vec<(Symbol, bool)>,
@@ -50,6 +52,7 @@ struct Parser<'a> {
     helper: Option<closure::Site>,
     roles: Vec<u8>,
     nodes: usize,
+    temporaries: usize,
     formals: usize,
     measured: u64,
     dimension_reads: u64,
@@ -65,6 +68,7 @@ impl<'a> Parser<'a> {
     fn new(registry: &'a Environment, allow_helper: bool) -> Self {
         Self {
             nodes: 1,
+            temporaries: 0,
             scope: None,
             calls: Vec::new(),
             formals: 0,
@@ -92,6 +96,8 @@ impl<'a> Parser<'a> {
         }
         Program {
             scalar,
+            possible_inputs: body.live_in(0, false),
+            required_inputs: body.live_in(0, true),
             body,
             vars: self.vars,
             roles: self.roles,

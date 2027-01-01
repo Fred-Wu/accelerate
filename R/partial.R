@@ -1,33 +1,51 @@
 # Keep statements, assignments and control flow in the original function.
 # Each numerical expression gets its own plan with only the inputs it reads.
 partial_body <- function(expr, bindings) {
+    if (is.symbol(expr) && isTRUE(bindings$numerical))
+        return(as.call(list(numerical_input, expr)))
     if (!is.call(expr)) return(expr)
     head <- expr[[1L]]
-    if (!is.symbol(head)) return(partial_expression(expr, bindings))
+    if (!is.symbol(head)) return(statement_expression(expr, bindings))
     name <- as.character(head)
     if (name == "{") {
         for (i in seq_along(expr)[-1L]) {
-            if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], bindings)
+            if (!is.null(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], bindings)
         }
     } else if (name == "if") {
         if (length(expr) >= 3L) {
             test <- expr[[2L]]
-            if (is.call(test) && !simple_test(test))
+            if (isTRUE(bindings$numerical))
+                expr[[2L]] <- partial_body(test, bindings)
+            else if (is.call(test) && !simple_test(test))
                 expr[[2L]] <- partial_expression(test, bindings)
             for (i in 3L:length(expr)) {
-                if (is.call(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], bindings)
+                if (!is.null(expr[[i]])) expr[[i]] <- partial_body(expr[[i]], bindings)
             }
         }
     } else if (name %in% c("<-", "=")) {
-        if (length(expr) == 3L && is.symbol(expr[[2L]]) && is.call(expr[[3L]]))
+        if (length(expr) == 3L && is.symbol(expr[[2L]]) && !is.null(expr[[3L]]))
             expr[[3L]] <- partial_body(expr[[3L]], bindings)
     } else if (name == "return") {
-        if (length(expr) == 2L && is.call(expr[[2L]]))
+        if (length(expr) == 2L && !is.null(expr[[2L]]))
             expr[[2L]] <- partial_body(expr[[2L]], bindings)
     } else if (!name %in% c("for", "while", "repeat", "<<-")) {
-        return(partial_expression(expr, bindings))
+        return(statement_expression(expr, bindings))
     }
     expr
+}
+
+# A complete numerical plan can fall back to individual statements.
+# Keep the same type checks on expressions that R evaluates directly.
+statement_expression <- function(expr, bindings) {
+    code <- partial_expression(expr, bindings)
+    if (!isTRUE(bindings$numerical) || !identical(code, expr)) return(code)
+    inputs <- all.vars(expr)
+    if (!length(inputs)) return(expr)
+    as.call(list(checked_expression, inputs, expr))
+}
+
+checked_expression <- function(inputs, expr) {
+    checked_fallback(inputs, parent.frame(), substitute(expr))
 }
 
 # R consumes one value at a branch. Dispatching a separate native plan

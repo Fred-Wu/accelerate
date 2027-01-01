@@ -106,7 +106,7 @@ fn reads(stmt: &Stmt, id: usize) -> bool {
     fn eager(x: &Expr, id: usize) -> bool {
         match x {
             Expr::Scalar(i) | Expr::Size(_, i) => *i == id,
-            Expr::Unary(_, x) => eager(x, id),
+            Expr::Unary(_, x) | Expr::Temporary(_, x) => eager(x, id),
             Expr::Binary(op, a, b) => eager(a, id) || (!op.lazy() && eager(b, id)),
             Expr::Call(_, args) => args.iter().any(|x| eager(x, id)),
             _ => false,

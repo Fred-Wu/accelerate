@@ -90,6 +90,7 @@ impl Inference {
     fn expr(&mut self, expr: &Expr) -> Option<Shape> {
         let shape = match expr {
             Expr::Literal(..) => return Some(Shape::Scalar),
+            Expr::Temporary(_, x) => return self.expr(x),
             Expr::Scalar(id) => {
                 self.used |= 1 << id;
                 return self.inputs.get(*id).copied();

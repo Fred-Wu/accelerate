@@ -24,6 +24,20 @@ double cpp_step(double x) { return 2.0 * x; }
 // [[Rcpp::export]]
 double cpp_shift(double x, double offset = 1.0) { return x + offset; }
 
+// Instrument a scalar calculation to count evaluations in compiled code.
+static int evaluations = 0;
+
+// [[Rcpp::export]]
+double measured(double x) { ++evaluations; return x + 1.0; }
+
+// [[Rcpp::export]]
+int evaluation_count() { return evaluations; }
+
+// [[Rcpp::export]]
+Rcpp::List measure_provider() {
+    return Rcpp::List::create(Rcpp::_["measured"] = accelerate::scalar(&measured));
+}
+
 // [[Rcpp::export]]
 Rcpp::NumericVector cpp_exp(Rcpp::NumericVector x) { return Rcpp::exp(x); }
 
@@ -367,6 +381,48 @@ stopifnot(identical(scalar_call(3), 8), stats_of(scalar_call)["runs"] == 1,
           stats_of(local_call)["runs"] == 1,
           identical(local_call(4), 9), stats_of(local_call)["kernels"] == 1,
           stats_of(local_call)["runs"] == 2)
+
+# Each argument and local calculation has one value per call. Distinct
+# invocations, including successive loop iterations, evaluate independently.
+local({
+    native_register(measure_provider)
+    on.exit(native_unregister("measured"))
+    square <- accelerate(function(x) x * x)
+    reused <- accelerate(function(x) {
+        z <- measured(x)
+        z * z
+    })
+    check <- function(f, x, expected, calls) {
+        force(x)
+        fast <- accelerate(f)
+        before <- evaluation_count()
+        stopifnot(identical(fast(x), expected), evaluation_count() - before == calls,
+                  stats_of(fast)["runs"] == 1)
+    }
+    check(function(x) reused(x) + 1, 2, 10, 1)
+    check(function(x) square(measured(x)) + 1, 2, 10, 1)
+    check(function(x) square(square(measured(x))) + 1, 2, 82, 1)
+    nested <- accelerate(function(x) square(measured(x)))
+    check(function(x) nested(x) + nested(x + 1), 2, 25, 2)
+    check(function(x) if (x > 0) nested(x) else 0, -1, 0, 0)
+    check(function(x) {
+        out <- numeric(length(x))
+        for (i in seq_along(x)) out[i] <- nested(x[i])
+        out
+    }, 1:4, c(4, 9, 16, 25), 4)
+
+    # R uses one scalar result for the whole vector or matrix.
+    broadcast <- accelerate(function(x, y) square(measured(x)) + y)
+    conditional <- accelerate(function(x, y, enabled) if (enabled) reused(x) + y else y + 0)
+    before <- evaluation_count()
+    for (y in list(1:100, matrix(as.double(1:15), 5))) {
+        stopifnot(identical(broadcast(2, y), 9 + y), evaluation_count() == before + 1L,
+                  identical(conditional(3, y, FALSE), y + 0), evaluation_count() == before + 1L,
+                  identical(conditional(3, y, TRUE), 16 + y), evaluation_count() == before + 2L)
+        before <- evaluation_count()
+    }
+    stopifnot(stats_of(broadcast)["runs"] == 2, stats_of(conditional)["runs"] == 4)
+})
 
 # A symbolic default and a forwarded function select the same registered
 # scalar addresses as explicit arguments, including after a change of target.

@@ -593,6 +593,11 @@ fn supplied_value(sym: &Symbol, frame: &Environment) -> Option<Robj> {
         let env = unsafe { Robj::from_sexp(R_DelayedBindingEnvironment(name.get(), scope.get())) };
         name = expr.as_symbol()?;
         scope = env.as_environment()?;
+        // A default referring to another formal reads the function's
+        // current value, including any assignment before the first use.
+        if unsafe { scope.get() == frame.get() } {
+            break;
+        }
         if binding(&name, &scope) != DELAYED {
             break;
         }
@@ -619,11 +624,10 @@ pub fn invalid_input(sym: &Symbol, frame: &Environment) -> Option<bool> {
 }
 
 pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
-    let live = program.body.live_in(0);
     let mut checked = 0u64;
     let mut unknown = false;
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {
-        if live & (1 << i) == 0 || role & CALLABLE != 0 {
+        if program.possible_inputs & (1 << i) == 0 || role & CALLABLE != 0 {
             continue;
         }
         // A whole-variable assignment can initialize a local or argument
@@ -635,7 +639,7 @@ pub fn check_inputs(program: &Program, frame: &Environment) -> Inputs {
         } else {
             invalid_input(sym, frame)
         };
-        if invalid == Some(true) && !replaceable {
+        if invalid == Some(true) && program.required_inputs & (1 << i) != 0 {
             let mut name: Robj = sym.as_str().into();
             let _ = name.set_attrib("invalid", true);
             return Inputs::Invalid(name);

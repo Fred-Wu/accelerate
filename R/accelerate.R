@@ -25,8 +25,10 @@ accelerate <- function(f, native = NULL) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
             # R evaluates separate statements and selects branches on fallback.
-            if (isTRUE(attr(ptr, "has_assignments")))
+            if (isTRUE(attr(ptr, "has_assignments"))) {
+                bindings$numerical <- TRUE
                 rewritten[[4L]] <- partial_body(original, bindings)
+            }
         }
     }
     if (is.null(ptr)) rewritten <- partial_body(rewritten, bindings)

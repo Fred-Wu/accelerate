@@ -260,7 +260,7 @@ impl Scan<'_> {
     fn expression(&mut self, expr: &Expr) {
         match expr {
             Expr::Element(id, indices) => self.subscripts(*id, indices),
-            Expr::Unary(_, arg) => self.expression(arg),
+            Expr::Unary(_, arg) | Expr::Temporary(_, arg) => self.expression(arg),
             Expr::Binary(op, a, b) => {
                 if op.lazy() {
                     self.optional = true;

@@ -32,6 +32,9 @@ pub(crate) enum Dimension {
 pub enum Expr {
     Literal(f64, i32),
     Scalar(usize),
+    // A function argument or private local. References retain the
+    // defining expression for type and shape analysis and share one SSA value.
+    Temporary(usize, Box<Expr>),
     Element(usize, Vec<Expr>),
     Size(Dimension, usize),
     Call(Box<functions::Target>, Vec<Expr>),
@@ -107,6 +110,7 @@ pub(crate) fn arithmetic(
     access: &mut impl FnMut(usize, &[Expr]) -> bool,
 ) -> Option<usize> {
     match expr {
+        Expr::Temporary(_, x) => arithmetic(x, sizes, access),
         Expr::Literal(_, kind) if sizes.is_some() || *kind == DOUBLE => Some(0),
         Expr::Size(_, id) => {
             *sizes? |= 1 << id;
@@ -188,6 +192,7 @@ impl Expr {
             Self::Literal(_, kind) => *kind,
             Self::Scalar(id) | Self::Element(id, _) => types[*id],
             Self::Size(..) => INTEGER,
+            Self::Temporary(_, x) => x.storage(types)?,
             Self::Unary(op, x) => {
                 let a = x.storage(types)?;
                 op.result(a, a)
@@ -217,6 +222,7 @@ pub(crate) fn worker_expr(x: &Expr, indexed: bool) -> bool {
     let allowed = |x| worker_expr(x, indexed);
     match x {
         Expr::Scalar(_) | Expr::Literal(..) | Expr::Size(..) => true,
+        Expr::Temporary(_, x) => allowed(x),
         Expr::Unary(op, x) => {
             matches!(
                 *op,

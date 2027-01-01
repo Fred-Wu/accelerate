@@ -86,6 +86,7 @@ impl Emitter<'_, '_> {
             zero
         };
         self.for_range(start, len, 1, |this, i| {
+            this.map_index = Some(i);
             let i = this.b.ins().iadd(i, offset);
             let mut locals = Vec::with_capacity(this.locals.len());
             let clean = this.b.ins().iconst(I32, 0);
@@ -124,6 +125,7 @@ impl Emitter<'_, '_> {
                     if !at.is_empty() || !(access.len()..output).contains(id) {
                         return None;
                     }
+                    this.temporaries.clear();
                     let value = this.expr(expr)?;
                     this.locals[*id] = Local::new(this.b, this.locals[*id].role, value, clean);
                 }

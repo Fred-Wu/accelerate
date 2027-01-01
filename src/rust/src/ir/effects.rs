@@ -94,44 +94,58 @@ impl Effects {
                 self.invariant(a) && self.invariant(b)
             }
             Expr::Binary(_, a, b) => self.stable(a, check) && self.stable(b, check),
-            Expr::Unary(_, arg) => self.stable(arg, check),
+            Expr::Unary(_, arg) | Expr::Temporary(_, arg) => self.stable(arg, check),
             _ => false,
         }
     }
 }
 
 impl Stmt {
-    // Which values can be read before a local assignment replaces them?
-    // Work backwards through a block. A loop body may never run, whereas
-    // a for loop always assigns its counter after evaluating the sequence.
-    pub(crate) fn live_in(&self, after: u64) -> u64 {
+    // Work backwards to find values read before their first assignment.
+    // Possible reads take the union of branches. Required reads must
+    // occur on every path, including when a loop has no iterations.
+    pub(crate) fn live_in(&self, after: u64, required: bool) -> u64 {
+        let reads = |x: &Expr| x.reads(required);
         match self {
-            Self::Block(stmts) => stmts.iter().rev().fold(after, |live, s| s.live_in(live)),
-            Self::Set(id, at, rhs) if at.is_empty() => (after & !(1 << id)) | rhs.bindings(),
+            Self::Block(stmts) => stmts
+                .iter()
+                .rev()
+                .fold(after, |live, s| s.live_in(live, required)),
+            Self::Set(id, at, rhs) if at.is_empty() => (after & !(1 << id)) | reads(rhs),
             Self::Set(id, at, rhs) => {
-                let live = after | (1 << id) | rhs.bindings();
-                at.iter().fold(live, |bits, x| bits | x.bindings())
+                let live = after | (1 << id) | reads(rhs);
+                at.iter().fold(live, |bits, x| bits | reads(x))
             }
             Self::If(test, yes, no) => {
-                test.bindings()
-                    | yes.live_in(after)
-                    | no.as_ref().map_or(after, |s| s.live_in(after))
+                let yes = yes.live_in(after, required);
+                let no = no.as_ref().map_or(after, |s| s.live_in(after, required));
+                reads(test) | if required { yes & no } else { yes | no }
             }
             Self::For(id, seq, body) => {
                 let bounds = match seq {
                     Sequence::Elements(src) => 1 << src,
-                    Sequence::Count(n) => n.bindings(),
-                    Sequence::Range(a, b) => a.bindings() | b.bindings(),
+                    Sequence::Count(n) => reads(n),
+                    Sequence::Range(a, b) => reads(a) | reads(b),
                     Sequence::Seq { from, to, by, .. } => {
-                        from.bindings() | to.bindings() | by.as_ref().map_or(0, Expr::bindings)
+                        reads(from) | reads(to) | by.as_ref().map_or(0, reads)
                     }
                 };
-                bounds | ((after | body.live_in(0)) & !(1 << id))
+                if required {
+                    bounds
+                } else {
+                    bounds | ((after | body.live_in(0, false)) & !(1 << id))
+                }
             }
             Self::While(test, body) => {
-                after | test.as_ref().map_or(0, Expr::bindings) | body.live_in(0)
+                let test = test.as_ref().map_or(0, reads);
+                if required {
+                    test
+                } else {
+                    after | test | body.live_in(0, false)
+                }
             }
-            Self::Output(x) => after | x.bindings(),
+            Self::Output(x) => after | reads(x),
+            Self::Break | Self::Next if required => 0,
             Self::Break | Self::Next => after,
         }
     }
@@ -139,14 +153,20 @@ impl Stmt {
 
 impl Expr {
     pub(crate) fn bindings(&self) -> u64 {
-        let operands = |args: &[Expr]| args.iter().fold(0, |bits, x| bits | x.bindings());
+        self.reads(false)
+    }
+
+    fn reads(&self, required: bool) -> u64 {
+        let operands = |args: &[Expr]| args.iter().fold(0, |bits, x| bits | x.reads(required));
         match self {
             Self::Literal(..) => 0,
             Self::Size(_, id) | Self::Scalar(id) => 1 << id,
             Self::Element(id, at) => (1 << id) | operands(at),
-            Self::Unary(_, x) => x.bindings(),
-            Self::Binary(_, x, y) => x.bindings() | y.bindings(),
+            Self::Unary(_, x) | Self::Temporary(_, x) => x.reads(required),
+            Self::Binary(op, x, _) if required && op.lazy() => x.reads(true),
+            Self::Binary(_, x, y) => x.reads(required) | y.reads(required),
             Self::Call(_, args) => operands(args),
+            Self::Helper(..) if required => 0,
             Self::Helper(..) => u64::MAX,
         }
     }

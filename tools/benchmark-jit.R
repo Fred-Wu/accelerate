@@ -128,6 +128,42 @@ local({
                 matrix = compare(matrix(x, 1024), 5L)))
 })
 
+# Compare repeated uses of a probability with one evaluation per element.
+local({
+    square <- accelerate(function(x) x * x)
+    probability <- accelerate(function(x) {
+        p <- pnorm(x)
+        p * p
+    })
+    argument <- accelerate(function(x) square(pnorm(x)) + 1)
+    assigned <- accelerate(function(x) probability(x) + 1)
+    nested <- accelerate(function(x) square(square(pnorm(x))) + 1)
+    broadcast <- accelerate(function(x) x + square(qgamma(0.9, shape = 2)))
+    compare <- function(x) {
+        p <- pnorm(x)
+        p2 <- p * p
+        q <- qgamma(0.9, shape = 2)
+        time <- function(f, expected) {
+            runs <- function() accelerate:::loop_stats(f)[[1L]][["runs"]]
+            stopifnot(identical(f(x), expected))
+            before <- runs()
+            elapsed <- replicate(9L, {
+                start <- as.numeric(Sys.time())
+                value <- f(x)
+                ms <- (as.numeric(Sys.time()) - start) * 1000
+                stopifnot(identical(value, expected))
+                ms
+            })
+            stopifnot(runs() - before == length(elapsed))
+            median(elapsed)
+        }
+        c(argument_ms = time(argument, p2 + 1), local_ms = time(assigned, p2 + 1),
+          nested_ms = time(nested, p2 * p2 + 1), broadcast_ms = time(broadcast, x + q * q))
+    }
+    x <- seq(-3, 3, length.out = 262144L)
+    print(rbind(vector = compare(x), matrix = compare(matrix(x, 512))))
+})
+
 # Compare R retries with the same unmodified loops in ordinary R.
 local({
     roots <- function(x) {

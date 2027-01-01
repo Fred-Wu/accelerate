@@ -6,6 +6,7 @@ use extendr_api::prelude::*;
 pub struct Scalar {
     pub calls: Vec<inline::Call>,
     pub(super) nodes: usize,
+    pub(super) temporaries: usize,
     pub arity: usize,
     pub has_assignments: bool,
     // Whole functions retain their dispatcher for inlining. An expression
@@ -78,11 +79,13 @@ pub fn parse_scalar(
     }
     let calls = std::mem::take(&mut parser.calls);
     let nodes = parser.nodes;
+    let temporaries = parser.temporaries;
     Some(parser.finish(
         body,
         Some(Scalar {
             calls,
             nodes,
+            temporaries,
             arity,
             has_assignments,
             dispatch,
@@ -104,6 +107,7 @@ fn first_expression(stmt: &Stmt) -> Option<&Expr> {
 
 fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
     match expr {
+        Expr::Temporary(_, value) => return initial_reads(value, inputs),
         Expr::Literal(..) => return true,
         Expr::Scalar(id) => {
             inputs.push(*id);
