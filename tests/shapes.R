@@ -158,6 +158,14 @@ local({
         }
     }
     stopifnot(identical(g(x, 0.5), x * x + 0.5), counts(g)["runs"] == 1)
+    table <- data.frame(a = 1:3)
+    choose <- accelerate(function(x, enabled) if (enabled) x + 1 else 0)
+    missing <- accelerate(function(x) x + NA_real_)
+    stopifnot(identical(choose(table, FALSE), 0), identical(missing(x), x + NA_real_))
+    message <- tryCatch(choose(data.frame(a = 1:3), TRUE), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
+    message <- tryCatch(missing(table), error = conditionMessage)
+    stopifnot(startsWith(message, "Unsupported data type for numerical computation: data.frame"))
 })
 fallback(function(x) x + 1L, c(1L, .Machine$integer.max))
 native(function(x) x + 1, c(1, 2, NA, NaN))

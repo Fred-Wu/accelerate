@@ -79,6 +79,23 @@ local({
     stopifnot(accelerate:::loop_stats(g)[[1L]]["retries"] == 1)
 })
 
+# Random draws follow the calculation's order, including on R fallback.
+local({
+    f <- function(x, y) exp(1) * y + x
+    g <- accelerate(f)
+    set.seed(1)
+    expected <- f(rnorm(1), rnorm(1))
+    set.seed(1)
+    stopifnot(identical(g(rnorm(1), rnorm(1)), expected))
+    total <- accelerate(function(n, m, x) {
+        s <- 0
+        for (i in seq_len(n)) for (j in seq_len(m)) s <- s + x[i, j]
+        s
+    })
+    before <- .Random.seed
+    stopifnot(identical(total(2, 0, matrix(rnorm(2), 2)), 0), identical(.Random.seed, before))
+})
+
 # A failed subscript guard must discard *all* earlier native writes.
 grow <- function(x) {
     y <- x

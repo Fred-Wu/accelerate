@@ -24,8 +24,8 @@ accelerate <- function(f, native = NULL) {
         if (!is.null(ptr)) {
             rewritten <- as.call(list(dispatch_scalar, ptr, original))
             # Keep the complete body for scalar execution and inlining.
-            # Preserve separate statements when the array chain cannot be fused.
-            if (isTRUE(attr(ptr, "has_assignments")))
+            # R evaluates separate statements and selects branches on fallback.
+            if (isTRUE(attr(ptr, "statements")))
                 rewritten[[4L]] <- partial_body(original, bindings)
         }
     }
@@ -213,6 +213,9 @@ dispatch_scalar <- function(ptr, original, statements) {
     }
     if (is.null(value) || is.character(value)) {
         if (is.character(value)) {
+            # The expression can read its arguments in a different order
+            # than the function declares them, e.g. y * 2 + x.
+            if (length(value) > 1L) value <- intersect(all.vars(substitute(original)), value)
             check_inputs(value, frame)
             if (is.null(input) && !plan_visible(ptr, frame)) input <- as.name(value[[1L]])
         }

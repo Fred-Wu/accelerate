@@ -62,8 +62,6 @@ partial_expression <- function(expr, bindings) {
                            bindings$registry, NULL, bindings$scope)
         if (!is.null(ptr)) return(as.call(list(dispatch_scalar, ptr, expr)))
     }
-    if (!any(symbols %in% c(".Call", names(bindings$functions), names(.session$entries))))
-        return(expr)
     result_expression(expr, bindings)
 }
 
@@ -77,41 +75,41 @@ call_name <- function(expr) {
     }
 }
 
-# R evaluates each mapped export once. Compile the surrounding arithmetic
-# with the returned values, just as for results stored in local variables.
+# An export result or a literal that cannot be embedded in machine code
+# can still be passed to the same arithmetic plan as an ordinary variable.
 result_expression <- function(expr, bindings) {
+    state <- environment()
     inputs <- list()
-    native <- FALSE
     input <- function(x) {
         key <- paste0(".input", length(inputs) + 1L)
-        inputs[key] <<- list(x)
+        state$inputs[key] <- list(x)
         as.name(key)
     }
     build <- function(x, depth = 0L) {
-        if (!is.call(x) || depth >= 64L) return(input(x))
+        if (!is.call(x)) return(input(x))
+        if (depth >= 64L) return(NULL)
         name <- call_name(x)
-        if (is.null(name)) return(input(x))
+        if (is.null(name)) return(NULL)
         entry <- bindings$registry[[name]]
-        if (name %in% c(".Call", "base::.Call") || !is.null(entry$fun)) {
-            native <<- TRUE
-            return(input(x))
-        }
-        # Keep R calls that choose which arguments to evaluate intact.
+        if (name %in% c(".Call", "base::.Call") || !is.null(entry$fun)) return(input(x))
+        # Keep ordinary R calls and their arguments intact.
         if (is.null(entry) && typeof(get0(name, baseenv(), inherits = FALSE)) != "builtin")
-            return(input(x))
+            return(NULL)
         args <- as.list(x)[-1L]
-        if (any(vapply(args, identical, logical(1), quote(expr = )))) return(input(x))
+        if (any(vapply(args, identical, logical(1), quote(expr = )))) return(NULL)
         if (isFALSE(entry$primitive)) {
             dynamic <- vapply(args, function(a) is.symbol(a) || is.call(a), logical(1))
-            if (sum(dynamic) != 1L) return(input(x))
+            if (sum(dynamic) != 1L) return(NULL)
         }
-        # Use the same input slots for literals and variables. In particular
-        # a missing value can be an input even when it cannot be a constant.
-        for (i in seq_along(args)) x[[i + 1L]] <- build(args[[i]], depth + 1L)
+        for (i in seq_along(args)) {
+            item <- build(args[[i]], depth + 1L)
+            if (is.null(item)) return(NULL)
+            x[[i + 1L]] <- item
+        }
         x
     }
     code <- build(expr)
-    if (!native || !is.call(code)) return(expr)
+    if (!is.call(code) || !length(inputs)) return(expr)
     params <- lapply(names(inputs), as.name)
     ptr <- scalar_plan(code, params, .registry, NULL, baseenv())
     if (is.null(ptr)) return(expr)

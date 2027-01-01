@@ -568,12 +568,16 @@ fn plain_kind(x: &Robj) -> Option<i32> {
 // Do not force arguments on paths that R might skip.
 pub fn unchecked_inputs(program: &Program, frame: &Environment) -> Option<Robj> {
     let live = program.body.live_in(0);
-    let conditional = program.ops.iter().any(|op| {
-        matches!(
-            op.as_str(),
-            "if" | "&&" | "||" | "while" | "break" | "next" | "seq" | "seq.int"
-        )
-    });
+    use crate::ir::{Effects, Stmt, statements};
+    let nested = matches!(&program.body, Stmt::For(_, _, body)
+        if Effects::inspect(statements(body)).nested);
+    let conditional = nested
+        || program.ops.iter().any(|op| {
+            matches!(
+                op.as_str(),
+                "if" | "&&" | "||" | "while" | "break" | "next" | "seq" | "seq.int"
+            )
+        });
     let mut names = Vec::new();
     let mut check = false;
     for (i, (sym, &role)) in program.vars.iter().zip(&program.roles).enumerate() {

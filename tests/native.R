@@ -120,7 +120,11 @@ local({
               identical(pair(8, 3), 5), stats_of(pair)["runs"] == 1,
               copy_count() == n + 4L)
     table <- data.frame(x = 1:3)
-    for (f in list(function(x) copy(x) + NA_real_,
+    assigned_missing <- function(x) {
+        z <- copy(x)
+        z + NA_real_
+    }
+    for (f in list(assigned_missing, function(x) copy(x) + NA_real_,
                    function(x, y = NA_real_) copy(x) + y,
                    function(x) sqrt(copy(x) + NA_integer_),
                    function(x) stats::dnorm(copy(x), log = TRUE),

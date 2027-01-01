@@ -286,12 +286,11 @@ fn scalar_plan(
     let calls = parsed.as_ref().is_some_and(|p| {
         !p.users.is_empty() || p.scalar.as_ref().is_some_and(|s| !s.calls.is_empty())
     });
-    let assignments = parsed
+    let statements = parsed
         .as_ref()
-        .and_then(|p| p.scalar.as_ref())
-        .is_some_and(|s| s.has_assignments);
+        .is_some_and(syntax::Program::statement_fallback);
     let mut ptr = make_plan(parsed, false);
-    if assignments && ptr.set_attrib("has_assignments", true).is_err() {
+    if statements && ptr.set_attrib("statements", true).is_err() {
         return ().into();
     }
     if calls && ptr.set_attrib("function_calls", true).is_err() {
@@ -391,6 +390,9 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
         None => {
             if let Some(sym) = runtime::function_promise(program, &frame) {
                 return sym.into();
+            }
+            if program.statement_fallback() {
+                return ptr;
             }
             return runtime::unchecked_inputs(program, &frame).unwrap_or_else(|| ().into());
         }
