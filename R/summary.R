@@ -38,6 +38,16 @@ compact_objects <- function(expr) {
     if (typeof(expr) %in% c("language", "pairlist", "list", "expression")) {
         # Work on a plain copy so indexing embedded objects cannot call user methods.
         if (is.object(expr)) expr <- unclass(expr)
+        # For masked syntax with a different arity, force ordinary call
+        # notation. R's syntax printer can drop or invent operands otherwise.
+        if (is.call(expr) && is.symbol(expr[[1L]])) {
+            size <- switch(as.character(expr[[1L]]),
+                "if" = 3:4, "for" = 4L, "while" = 3L, "repeat" = 2L,
+                "<-" = , "=" = , "<<-" = 3L, "(" = 2L, "break" = , "next" = 1L
+            )
+            if (!is.null(size) && !length(expr) %in% size)
+                expr[[1L]] <- as.call(list(quote(`(`), expr[[1L]]))
+        }
         for (i in seq_along(expr)) {
             if (is.recursive(expr[[i]]) || isS4(expr[[i]]))
                 expr[[i]] <- compact_objects(expr[[i]])
@@ -75,11 +85,16 @@ plan_parts <- function(expr, depth = 0L) {
         if (identical(fun, numerical_input)) return(part(plan_code(expr[[2L]])))
         if (!is.null(fun)) return(dispatch_parts(expr, fun, depth))
     }
-    if (identical(head, base::`{`) || identical(head, quote(`{`))) {
+    # The rewriter visits every argument after the test, including extra
+    # arguments supplied to an ordinary function named `if`.
+    extra <- identical(head, quote(`if`)) && length(expr) > 4L
+    if (extra || identical(head, base::`{`) || identical(head, quote(`{`))) {
         if (length(expr) == 1L) return(part("{}"))
         # Tags on generated statements must never become arguments to rbind().
         statements <- unname(as.list(expr)[-1L])
-        return(do.call(rbind, lapply(statements, plan_parts, depth = depth)))
+        parts <- do.call(rbind, lapply(statements, plan_parts, depth = depth + as.integer(extra)))
+        if (extra) return(rbind(part("(`if`)("), parts, part(")")))
+        return(parts)
     }
     if (!is.symbol(head)) return(part(plan_code(expr)))
     op <- as.character(head)
@@ -97,13 +112,7 @@ plan_parts <- function(expr, depth = 0L) {
         return(rbind(header, yes, part("else"), plan_parts(expr[[4L]], depth + 1L)))
     }
     body_pos <- switch(op, "for" = 4L, "while" = 3L, "repeat" = 2L)
-    if (!is.null(body_pos)) {
-        # A function with a loop's name can accept other arguments. Parentheses
-        # keep deparse() from inventing or dropping arguments as loop syntax.
-        if (length(expr) != body_pos) {
-            expr[[1L]] <- as.call(list(quote(`(`), head))
-            return(part(plan_code(expr)))
-        }
+    if (!is.null(body_pos) && length(expr) == body_pos) {
         header <- switch(op,
             "for" = paste0("for (", plan_code(expr[[2L]]), " in ", plan_code(expr[[3L]]), ")"),
             "while" = paste0("while (", plan_code(expr[[2L]]), ")"),

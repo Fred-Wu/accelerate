@@ -78,12 +78,16 @@ stopifnot(identical(parts$plan, c("R", "Native", "R")),
 local({
     `for` <- `while` <- identity
     `repeat` <- sum
+    `if` <- sum
     first <- accelerate(function(x) `for`(x))
     second <- accelerate(function(x) `while`(x))
     last <- accelerate(function(x) `repeat`(x, 2))
+    many <- accelerate(function(x) `if`(x, 1, 2, x * 2))
+    inputs <- report(many, "partial")
     stopifnot(identical(report(first, "fallback")$code, "(`for`)(x)"),
               identical(report(second, "fallback")$code, "(`while`)(x)"),
               identical(report(last, "fallback")$code, "(`repeat`)(x, 2)"),
+              identical(inputs$code[inputs$plan == "Native"], "x * 2"), identical(many(3), 12),
               identical(first(5), 5), identical(second(5), 5), identical(last(5), 7))
 })
 saved <- unserialize(serialize(square, NULL))
