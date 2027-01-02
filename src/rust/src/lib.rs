@@ -48,6 +48,7 @@ struct Slot {
     start: i32,
     delayed: bool,
     reused_zero: bool,
+    fills: bool,
 }
 
 struct Entry {
@@ -169,8 +170,12 @@ impl Cache {
         let Some(kernel) = &self.entries[index].kernel else {
             return Ok(false);
         };
-        if let Some(kind) = kernel.output_kind
-            && call.allocate_output(kind).is_none()
+        if let Some(kind) = kernel.output_kind {
+            if call.allocate_output(kind).is_none() {
+                return Ok(false);
+            }
+        } else if program.scalar.is_none()
+            && call.prepare_outputs(program, &kernel.storage).is_none()
         {
             return Ok(false);
         }

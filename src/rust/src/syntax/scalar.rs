@@ -135,8 +135,8 @@ fn initial_reads(expr: &Expr, inputs: &mut Vec<usize>) -> bool {
 }
 
 impl Parser<'_> {
-    // Only a final expression supplies the result. Both arms of a final
-    // conditional must produce a value of the same storage type.
+    // Both arms of a final conditional define the same output slot.
+    // The selected assignment determines its R storage type.
     fn tail(&mut self, expr: &Robj, depth: usize) -> Option<Stmt> {
         if depth > 64 {
             return None;

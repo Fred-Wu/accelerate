@@ -11,6 +11,7 @@ mod ops;
 mod reduction;
 pub(crate) mod region;
 pub(crate) mod shape;
+pub(crate) mod types;
 pub(crate) mod uniform;
 use crate::{DOUBLE, INTEGER, functions, functions::Target};
 pub(crate) use effects::{Effects, Selectors};

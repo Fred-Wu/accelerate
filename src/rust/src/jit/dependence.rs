@@ -644,7 +644,7 @@ impl Emitter<'_, '_> {
                 self.read(id);
                 if local.may_be_missing() {
                     let value = self.scalar_value(local);
-                    self.require_value(super::Number(value, local.kind));
+                    self.require_value(super::Number::fixed(value, local.kind));
                 }
             }
         }
@@ -895,7 +895,7 @@ impl Emitter<'_, '_> {
         if !selectors.is_empty() {
             if self.locals[counter].kind == DOUBLE {
                 let value = self.b.ins().fcvt_from_sint(super::F64, last);
-                self.assign(counter, &[], super::Number(value, DOUBLE))?;
+                self.assign(counter, &[], super::Number::fixed(value, DOUBLE))?;
             } else {
                 self.locals[counter].index = Some(super::LoopIndex {
                     one_based: last,

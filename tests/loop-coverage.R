@@ -124,9 +124,8 @@ local({
     h <- accelerate(mixed)
     for (input in list(1:8, x, 1:8)) stopifnot(same(h(input), mixed(input)))
     paths <- accelerate:::loop_stats(h)
-    stopifnot(length(paths) == 3L, paths[[1L]]["runs"] == 2,
-              paths[[2L]]["runs"] == 3, paths[[3L]]["runs"] == 3,
-              Reduce(`+`, paths)["retries"] == 0)
+    stopifnot(length(paths) == 1L, paths[[1L]]["runs"] == 3,
+              paths[[1L]]["kernels"] == 2, paths[[1L]]["retries"] == 0)
 
     # A nested redefinition changes the enclosing R binding immediately.
     shadow <- function(x) {

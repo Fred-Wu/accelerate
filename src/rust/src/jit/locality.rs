@@ -486,6 +486,7 @@ impl Emitter<'_, '_> {
     ) -> Items {
         if kind == DOUBLE {
             Items::Steps {
+                tag: None,
                 from: self.b.ins().fcvt_from_sint(F64, first),
                 to: self.b.ins().fcvt_from_sint(F64, last),
                 by: self.b.ins().fcvt_from_sint(F64, stride),
@@ -923,7 +924,7 @@ impl Emitter<'_, '_> {
                 let j = this.b.ins().imul(col, dir);
                 if col_kind == DOUBLE {
                     let value = this.b.ins().fcvt_from_sint(F64, j);
-                    this.assign(plan.inner, &[], super::Number(value, DOUBLE))?;
+                    this.assign(plan.inner, &[], super::Number::fixed(value, DOUBLE))?;
                 } else {
                     this.locals[plan.inner].index = Some(super::LoopIndex {
                         one_based: j,

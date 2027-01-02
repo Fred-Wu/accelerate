@@ -3,7 +3,7 @@ use super::{
     Emitter, Expr, F, F64, I, I32, I64, InstBuilder, LoopIndex, MEM, Number, Slot, Stmt, Value,
 };
 use crate::ir::Effects;
-use crate::{DOUBLE, INTEGER, LOGICAL, ir::Sequence};
+use crate::{DOUBLE, INTEGER, ir::Sequence};
 use std::mem::offset_of;
 
 // The counter always counts positions. These values are computed once at
@@ -24,6 +24,7 @@ pub(super) enum Items {
         by: Value,
         ascending: Value,
         equal: Value,
+        tag: Option<Value>,
     },
 }
 
@@ -77,6 +78,16 @@ impl Emitter<'_, '_> {
         };
         let valid = self.b.ins().icmp(I::UnsignedLessThan, start, len);
         self.guard(valid);
+        if self.tagged {
+            // Type changes can be loop-carried dependencies even when
+            // addresses are disjoint. Preserve the original execution order.
+            self.emit_iterations(id, body, start, len, items)?;
+            if let Some(done) = done {
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
+            }
+            return Some(());
+        }
         let start = if let Some(plan) = self.dot_prefix(id, sequence, body) {
             let consumed = self.run_dot_prefix(plan, start, len, items)?;
             let more = self.b.ins().icmp(I::UnsignedLessThan, consumed, len);
@@ -232,7 +243,10 @@ impl Emitter<'_, '_> {
         let counted = matches!(items, Items::Indices { last: None, .. });
         let counter = super::variable(self.b, start);
         let end = self.b.create_block();
-        let tiles = if counted && let Some(plan) = self.tile_plan(id, body) {
+        let tiles = if !self.tagged
+            && counted
+            && let Some(plan) = self.tile_plan(id, body)
+        {
             Some(self.emit_tiles(plan, start, len)?)
         } else {
             None
@@ -241,7 +255,9 @@ impl Emitter<'_, '_> {
             Items::Elements(source) => Some(source),
             _ => None,
         };
-        let prefix = if matches!(items, Items::Indices { .. })
+        let prefix = if self.tagged {
+            None
+        } else if matches!(items, Items::Indices { .. })
             && let Some(plan) = self.reduction(id, body, None)
             && plan.use_prefix(counted)
         {
@@ -349,11 +365,16 @@ impl Emitter<'_, '_> {
             Items::Elements(source) => {
                 let address = self.element_address(source, k);
                 let value = self.load_element(source, address);
+                // A reused counter may change from an integer sequence
+                // to double storage. Never reinterpret the NA sentinel.
+                if self.locals[id].tag.is_some() && value.1 != self.locals[id].kind {
+                    self.require_value(value);
+                }
                 self.assign(id, &[], value)?;
             }
-            Items::Steps { .. } => {
+            Items::Steps { tag, .. } => {
                 let value = self.step_value(items, k);
-                self.assign(id, &[], Number(value, DOUBLE))?;
+                self.assign(id, &[], Number(value, DOUBLE, tag))?;
             }
         }
         Some(())
@@ -366,6 +387,7 @@ impl Emitter<'_, '_> {
             by,
             ascending,
             equal,
+            ..
         } = items
         else {
             unreachable!()
@@ -522,17 +544,22 @@ impl Emitter<'_, '_> {
         self.b.def_var(step, one);
         self.b.ins().brif(skip, done, &[], evaluate, &[]);
         self.b.switch_to_block(evaluate);
-        let Number(value, kind) = self.sequence_value(by)?;
+        let Number(value, kind, tag) = self.sequence_value(by)?;
+        let tag = tag.map(|tag| super::variable(self.b, tag));
         self.b.def_var(step, value);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
-        Some(Number(self.b.use_var(step), kind))
+        let tag = tag.map(|var| {
+            let evaluated = self.b.use_var(var);
+            let skipped = self.kind(to);
+            self.b.ins().select(skip, skipped, evaluated)
+        });
+        Some(Number(self.b.use_var(step), kind, tag))
     }
 
-    pub(super) fn endpoint(&mut self, Number(x, kind): Number) -> Option<Value> {
-        if kind == LOGICAL {
-            return None;
-        }
+    pub(super) fn endpoint(&mut self, n: Number) -> Option<Value> {
+        self.require_numeric(n)?;
+        let Number(x, kind, _) = n;
         let i = self.b.ins().fcvt_to_sint_sat(I32, x);
         if kind == DOUBLE {
             let back = self.b.ins().fcvt_from_sint(F64, i);
@@ -580,8 +607,8 @@ impl Emitter<'_, '_> {
         by: Number,
         seq_int: bool,
     ) -> Option<(Value, Items)> {
-        if [from.1, to.1, by.1].contains(&LOGICAL) {
-            return None;
+        for n in [from, to, by] {
+            self.require_numeric(n)?;
         }
         let kind = from.1.max(to.1).max(by.1);
         let (a, b, step) = (from.0, to.0, by.0);
@@ -655,12 +682,15 @@ impl Emitter<'_, '_> {
             ));
         }
         let ascending = self.b.ins().fcmp(F::GreaterThan, step, zero);
+        let endpoints = self.arithmetic_tag(from, to);
+        let tag = self.arithmetic_tag(Number(a, from.1.max(to.1), endpoints), by);
         Some((
             len,
             Items::Steps {
                 from: a,
                 to: b,
                 by: step,
+                tag,
                 ascending,
                 equal,
             },

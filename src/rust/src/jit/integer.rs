@@ -60,6 +60,10 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn assign_integer(&mut self, id: usize, value: Value) -> Option<()> {
+        if self.locals[id].tag.is_some() {
+            let value = self.b.ins().fcvt_from_sint(F64, value);
+            return self.assign(id, &[], super::Number::fixed(value, INTEGER));
+        }
         let local = &mut self.locals[id];
         if local.kind == UNBOUND {
             local.scalar = self.b.declare_var(I64);
@@ -77,8 +81,10 @@ impl Emitter<'_, '_> {
     pub(super) fn integer_expr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Literal(_, INTEGER) => true,
-            Expr::Scalar(i) => self.locals[*i].index.is_some() || self.locals[*i].kind == INTEGER,
-            Expr::Element(i, _) => self.locals[*i].kind == INTEGER,
+            Expr::Scalar(i) if self.locals[*i].index.is_some() => true,
+            Expr::Scalar(i) | Expr::Element(i, _) => {
+                self.locals[*i].kind == INTEGER && self.locals[*i].tag.is_none()
+            }
             Expr::Binary(op, a, b) => {
                 matches!(*op, Op::Add | Op::Sub | Op::Mul)
                     && self.integer_expr(a)

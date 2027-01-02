@@ -268,7 +268,7 @@ impl Emitter<'_, '_> {
                 this.b.def_var(this.locals[best].scalar, winner);
                 this.write(best);
             } else {
-                this.assign(best, &[], Number(value, this.locals[best].kind))?;
+                this.assign(best, &[], Number::fixed(value, this.locals[best].kind))?;
             }
             this.b.ins().jump(advance, &[]);
             this.b.switch_to_block(advance);

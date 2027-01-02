@@ -33,6 +33,15 @@ check(function(n) {
     s
 }, 1000000000L)
 
+# A path-dependent accumulator keeps the same polling and rollback rules.
+check(function(n) {
+    s <- 0L
+    for (i in seq_len(n)) {
+        if (i <= 4L) s <- s + 1L else s <- s + i / 2
+    }
+    s
+}, 1000000000L)
+
 check(function(n) {
     s <- 0
     repeat {

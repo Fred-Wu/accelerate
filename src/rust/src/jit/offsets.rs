@@ -56,7 +56,10 @@ impl Emitter<'_, '_> {
         let (base, shift) = bounds::split_shift(expr);
         let (counter, source) = match base {
             Expr::Scalar(i) => (*i, None),
-            Expr::Element(id, indices) if matches!(self.locals[*id].kind, INTEGER | DOUBLE) => {
+            Expr::Element(id, indices)
+                if self.locals[*id].tag.is_none()
+                    && matches!(self.locals[*id].kind, INTEGER | DOUBLE) =>
+            {
                 let [index] = indices.as_slice() else {
                     return None;
                 };
@@ -67,7 +70,8 @@ impl Emitter<'_, '_> {
         };
         let local = self.locals[counter];
         // Logical indexing has different semantics from integer arithmetic.
-        if local.index.is_none() && !matches!(local.kind, INTEGER | DOUBLE) {
+        if local.index.is_none() && (local.tag.is_some() || !matches!(local.kind, INTEGER | DOUBLE))
+        {
             return None;
         }
         Some(Key {
@@ -113,7 +117,7 @@ impl Emitter<'_, '_> {
             let local = self.locals[*id];
             let value = if let Some(index) = local.index {
                 index.one_based
-            } else if local.kind == INTEGER {
+            } else if local.kind == INTEGER && local.tag.is_none() {
                 self.b.use_var(local.scalar)
             } else {
                 continue;

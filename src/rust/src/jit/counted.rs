@@ -323,7 +323,7 @@ impl Emitter<'_, '_> {
     pub(super) fn advance_counter(&mut self, id: usize, next: Value) -> Option<()> {
         if self.locals[id].kind == DOUBLE {
             let v = self.b.ins().fcvt_from_sint(super::F64, next);
-            self.assign(id, &[], super::Number(v, DOUBLE))
+            self.assign(id, &[], super::Number::fixed(v, DOUBLE))
         } else {
             self.assign_integer(id, next)
         }

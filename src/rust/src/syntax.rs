@@ -408,7 +408,26 @@ impl<'a> Parser<'a> {
                     self.operator(Symbol::from_string("[<-"));
                     self.element(&subs, WRITE, depth)?
                 };
-                Stmt::Set(id, indices, self.expr(rhs, depth)?)
+                // A conditional RHS selects one value before evaluating the
+                // replacement indices. Lower it to the same two definitions
+                // as an if with an assignment in each arm.
+                if rhs
+                    .as_language()
+                    .and_then(|call| call.values().next()?.as_symbol())
+                    .is_some_and(|name| name.as_str() == "if")
+                {
+                    let (_, branches) = self.call(rhs, depth)?;
+                    let [test, yes, no] = branches.as_slice() else {
+                        return None;
+                    };
+                    Stmt::If(
+                        self.expr(test, depth + 1)?,
+                        Box::new(Stmt::Set(id, indices.clone(), self.expr(yes, depth + 1)?)),
+                        Some(Box::new(Stmt::Set(id, indices, self.expr(no, depth + 1)?))),
+                    )
+                } else {
+                    Stmt::Set(id, indices, self.expr(rhs, depth)?)
+                }
             }
             ("if", [test, yes] | [test, yes, _]) => Stmt::If(
                 self.expr(test, depth)?,

@@ -114,8 +114,8 @@ rewrite_statement <- function(expr, state, once = FALSE) {
         }
         ptr <- plan(expr, state$registry, once)
         if (is.null(ptr)) return(rewrite_r_loop(expr, op, state))
-        # The same counter can change storage between loops. When the
-        # actual types disagree, compile each child with its own binding.
+        # A reused counter can come from different sequences. Retain
+        # the child plans for calls that fail a sequence guard.
         if (isTRUE(attr(ptr, "typed_reuse")))
             return(loop_call(ptr, expr, rewrite_r_loop(expr, op, state)))
 

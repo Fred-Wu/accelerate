@@ -11,7 +11,7 @@ impl Emitter<'_, '_> {
         access: &[Access],
         cursors: &[Option<Variable>],
     ) -> Option<Plan<'a>> {
-        if !access.contains(&Access::Linear) {
+        if self.tagged || !access.contains(&Access::Linear) {
             return None;
         }
         let output = self.locals.len() - 1;
@@ -103,12 +103,13 @@ impl Emitter<'_, '_> {
                         this.load_element(id, address)
                     }
                     Some(Access::Shared(owner)) => {
-                        Number(this.scalar_value(locals[usize::from(*owner)]), source.kind)
+                        Number::fixed(this.scalar_value(locals[usize::from(*owner)]), source.kind)
                     }
-                    _ => Number(this.scalar_value(source), source.kind),
+                    _ => Number::fixed(this.scalar_value(source), source.kind),
                 };
                 let mut local = Local::new(this.b, source.role, value, clean);
                 local.buffer = source.buffer;
+                local.tag = source.tag;
                 locals.push(local);
             }
             this.locals = locals;
@@ -139,6 +140,13 @@ impl Emitter<'_, '_> {
             Some(())
         })?;
         // Only the output buffer escapes this traversal.
+        // A scalar condition selects the same arm for the whole map.
+        // Layout inference rules out empty maps for such conditionals.
+        if let Some(tag) = self.locals[output].tag {
+            let kind = self.b.use_var(tag);
+            let offset = super::field(output, std::mem::offset_of!(super::Slot, kind));
+            self.b.ins().store(super::MEM, kind, self.base, offset);
+        }
         let kind = self.locals[output].kind;
         self.locals.clear();
         Some(kind)
