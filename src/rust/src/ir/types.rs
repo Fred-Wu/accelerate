@@ -151,7 +151,14 @@ impl Inference {
                             if *seq_int && matches!(super::step_value(step), Some(1 | -1)) {
                                 int
                             } else {
-                                a.result(Op::Add, b).result(Op::Add, c)
+                                let steps = a.result(Op::Add, b).result(Op::Add, c);
+                                // A singleton takes its type from one endpoint,
+                                // even when the step itself is a double.
+                                if a.varies() || b.varies() || c.varies() {
+                                    steps.merge(a).merge(b)
+                                } else {
+                                    steps
+                                }
                             }
                         } else {
                             int

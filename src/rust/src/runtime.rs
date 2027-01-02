@@ -865,8 +865,11 @@ impl Slot {
     pub fn result(&self) -> Robj {
         match self.kind {
             DOUBLE => self.scalar.into(),
+            // A direct loop counter can carry an NA from a widened
+            // buffer whose executed stores kept its narrower R type.
+            INTEGER if self.scalar.is_nan() => Rint::na().into(),
             INTEGER => (self.scalar as i32).into(),
-            LOGICAL if self.scalar == i32::MIN as f64 => Rbool::na().into(),
+            LOGICAL if self.scalar.is_nan() || self.scalar == i32::MIN as f64 => Rbool::na().into(),
             _ => (self.scalar != 0.).into(),
         }
     }

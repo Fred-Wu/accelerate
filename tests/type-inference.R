@@ -168,6 +168,59 @@ local({
         })
         list(value, warnings)
     }
+    # Equal endpoints select an endpoint's own type, even with a double
+    # stride. An integer item must still trigger overflow before promotion.
+    for (op in c("seq", "seq.int")) {
+        range <- call(op, quote(s), quote(t), by = 2)
+        singleton <- eval(bquote(function(a, b, wide, add) {
+            s <- a
+            t <- b
+            for (i in 1L:2L) {
+                if (wide) s <- s + 0
+                if (wide) t <- t + 0
+                for (j in .(range)) v <- j + add
+            }
+            list(j, v)
+        }))
+        g <- accelerate(singleton)
+        for (wide in c(FALSE, TRUE, FALSE)) {
+            for (ends in list(list(1L, 1), list(1, 1L), list(-0, 0L), list(0L, -0))) {
+                a <- ends[[1L]]
+                b <- ends[[2L]]
+                stopifnot(same(g(a, b, wide, 1L), singleton(a, b, wide, 1L)))
+            }
+        }
+        stopifnot(stats(g)["runs"] == 12, stats(g)["retries"] == 0)
+        limit <- .Machine$integer.max
+        stopifnot(same(observe(g, 1L, 1L, FALSE, limit),
+                       observe(singleton, 1L, 1L, FALSE, limit)),
+                  stats(g)["retries"] == 1)
+    }
+
+    # Direct iteration can end with an NA in a buffer whose physical width
+    # differs from its current R type. Check both narrow and promoted exits.
+    last <- function(x, wide) {
+        for (i in 1L:2L) {
+            if (wide) x[1L] <- 1.5
+            for (j in x) missing <- is.na(j)
+        }
+        list(j, missing, x)
+    }
+    g <- accelerate(last)
+    for (x in list(c(1L, NA_integer_), c(TRUE, NA))) {
+        for (wide in c(FALSE, TRUE, FALSE)) stopifnot(same(g(x, wide), last(x, wide)))
+    }
+    stopifnot(stats(g)["runs"] == 6, stats(g)["retries"] == 0)
+
+    native(function(x) {
+        y <- c(1, NA_real_)
+        for (i in 1L:2L) {
+            for (v in y) a <- is.na(v)
+            for (v in x) b <- is.na(v)
+        }
+        list(v, a, b)
+    }, list(c(TRUE, NA), c(1L, NA_integer_)))
+
     overflow <- function(s, promote) {
         y <- integer(2L)
         for (i in 1L:2L) {

@@ -364,11 +364,13 @@ impl Emitter<'_, '_> {
             }
             Items::Elements(source) => {
                 let address = self.element_address(source, k);
-                let value = self.load_element(source, address);
-                // A reused counter may change from an integer sequence
-                // to double storage. Never reinterpret the NA sentinel.
-                if self.locals[id].tag.is_some() && value.1 != self.locals[id].kind {
-                    self.require_value(value);
+                let mut value = self.load_element(source, address);
+                // Keep missing counters usable by predicates, including
+                // when the same counter visits a wider sequence later.
+                if self.locals[id].kind == DOUBLE && value.1 != DOUBLE {
+                    let missing = self.missing(value);
+                    let na = self.b.ins().f64const(unsafe { extendr_ffi::R_NaReal });
+                    value.0 = self.b.ins().select(missing, na, value.0);
                 }
                 self.assign(id, &[], value)?;
             }
@@ -611,6 +613,7 @@ impl Emitter<'_, '_> {
             self.require_numeric(n)?;
         }
         let kind = from.1.max(to.1).max(by.1);
+        let tagged = from.2.is_some() || to.2.is_some() || by.2.is_some();
         let (a, b, step) = (from.0, to.0, by.0);
         let zero = self.b.ins().f64const(0.);
         let distance = self.b.ins().fsub(b, a);
@@ -641,7 +644,7 @@ impl Emitter<'_, '_> {
             let threshold = self.b.ins().fmul(scale, epsilon);
             let gap = self.b.ins().fabs(distance);
             let mut valid = self.b.ins().fcmp(F::GreaterThan, gap, threshold);
-            if from.1 == DOUBLE && to.1 == DOUBLE {
+            if tagged || (from.1 == DOUBLE && to.1 == DOUBLE) {
                 valid = self.b.ins().bor(valid, equal);
             }
             self.guard(valid);
@@ -682,8 +685,18 @@ impl Emitter<'_, '_> {
             ));
         }
         let ascending = self.b.ins().fcmp(F::GreaterThan, step, zero);
-        let endpoints = self.arithmetic_tag(from, to);
-        let tag = self.arithmetic_tag(Number(a, from.1.max(to.1), endpoints), by);
+        let tag = tagged.then(|| {
+            let first = self.kind(from);
+            let last = self.kind(to);
+            let stride = self.kind(by);
+            let endpoints = self.b.ins().umax(first, last);
+            let regular = self.b.ins().umax(endpoints, stride);
+            // Both seq and seq.int return 'to' at zero and 'from' for
+            // any other exact tie, before computing the sequence.
+            let at_zero = self.b.ins().fcmp(F::Equal, a, zero);
+            let singleton = self.b.ins().select(at_zero, last, first);
+            self.b.ins().select(equal, singleton, regular)
+        });
         Some((
             len,
             Items::Steps {
