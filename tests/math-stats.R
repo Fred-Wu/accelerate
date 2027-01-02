@@ -338,12 +338,12 @@ quoted <- function(x) {
     "flag" <- log1p(x) / x
     (stats::pnorm)(1, lower.tail = flag[1L])
 }
-stopifnot(identical(accelerate(quoted), quoted))
+stopifnot(identical(asS3(accelerate(quoted)), quoted))
 
 # Conflicting or missing distribution arguments prevent compilation.
 for (expr in alist(pgamma(x[i], 2, rate = 2, scale = 0.5),
                    dgamma(x[i], 2, rate = 2, scale = 4),
                    pnbinom(x[i], 2, prob = 0.3, mu = 4), qnbinom(x[i], 2))) {
     f <- mapped(expr)
-    stopifnot(identical(accelerate(f), f))
+    stopifnot(identical(asS3(accelerate(f)), f))
 }

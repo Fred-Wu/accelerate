@@ -168,6 +168,18 @@ local({
         z <- copy(x)
         z + NA_real_
     }
+    # Literal inputs to arithmetic on exports are checked before the kernel.
+    # A separate calculation earlier in the expression keeps its own plan.
+    n <- copy_count()
+    for (f in list(function(x) copy(x) + NA_real_, function(x) copy(x) + NaN,
+                   function(x) copy(x) + NA_integer_, function(x) copy(x) + NA)) {
+        stopifnot(summary(accelerate(f))$coverage == "fallback")
+    }
+    staged <- accelerate(function(x) x * 2 + copy(x) + NA_real_)
+    info <- summary(staged)
+    stopifnot(identical(info$coverage, "partial"), copy_count() == n,
+              identical(info$parts$code[info$parts$plan == "Native"], "x * 2"),
+              identical(staged(x), x * 2 + x + NA_real_), copy_count() == n + 1L)
     for (f in list(assigned_missing, function(x) copy(x) + NA_real_,
                    function(x, y = NA_real_) copy(x) + y,
                    function(x) sqrt(copy(x) + NA_integer_),
@@ -496,13 +508,33 @@ native_register(list(test_fun = cpp_step))
 stopifnot(identical(accelerate(mapped)(x), 2 * x), identical(session_fun(x), x + 1))
 
 # Select and cache a different plan for each function argument.
+ordinary <- accelerate(function(x, cpp_step = abs) {
+    for (i in seq_along(x)) x[i] <- cpp_step(x[i])
+    x
+})
+stopifnot(any(grepl("at call time", summary(ordinary)$parts$note)),
+          identical(ordinary(x), abs(x)), stats_of(ordinary)["runs"] == 0)
+progress <- accelerate(function(x, fun) {
+    for (i in seq_along(x)) {
+        print(i)
+        x[i] <- fun(x[i])
+    }
+    x
+}, native = list(fun = cpp_step))
+stopifnot(summary(progress)$coverage == "fallback",
+          any(grepl("checked against registrations", summary(progress)$parts$note)))
 dynamic <- accelerate(apply_fun, native = list(fun = cpp_step))
+planned <- summary(dynamic)
+stopifnot(identical(planned$coverage, "partial"),
+          any(grepl("registered function argument by default", planned$parts$note)),
+          stats_of(dynamic)["kernels"] == 0)
 stopifnot(identical(dynamic(x), 2 * x),
           identical(dynamic(x, fun = cpp_shift), x + 1),
           identical(dynamic(x, cpp_step), 2 * x),
           identical(dynamic(x, abs), abs(x)),
           stats_of(dynamic)["runs"] == 3, stats_of(dynamic)["kernels"] == 2,
-          identical(dynamic(numeric(), stop("unused")), numeric()))
+          identical(dynamic(numeric(), stop("unused")), numeric()),
+          identical(summary(dynamic), planned))
 unmapped <- accelerate(apply_fun)
 stopifnot(identical(unmapped(x, cpp_step), x * 2),
           identical(unmapped(x, cpp_shift), x + 1), stats_of(unmapped)["runs"] == 2)

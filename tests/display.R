@@ -98,7 +98,7 @@ stopifnot(identical(each(x, twice), 2 * x),
           counts()["runs"] == 1)
 
 plain <- function(x) sum(x)
-stopifnot(identical(accelerate(plain), plain), identical(accelerate(sum), sum))
+stopifnot(identical(asS3(accelerate(plain)), plain), identical(accelerate(sum), sum))
 
 # The original application class must still select its own S4 method.
 methods::setOldClass("step")

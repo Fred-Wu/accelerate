@@ -269,6 +269,10 @@ argument_dispatch <- function(expr, state) {
     cache$parameters <- lapply(keys, as.name)
     cache$functions <- lapply(entries, `[[`, "fun")
     cache$entries <- entries
+    # The dispatch table below changes with each new argument combination.
+    # Keep the original mappings for inspecting a fully specified default.
+    if (all(keys %in% state$mapped) && all(keys %in% names(entries)))
+        cache$defaults <- state$registry
     cache$registry <- list2env(as.list(state$registry, all.names = TRUE), parent = emptyenv())
     cache$expr <- expr
     cache$plans <- new.env(parent = emptyenv())

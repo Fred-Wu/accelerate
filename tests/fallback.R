@@ -384,7 +384,7 @@ with_callback <- function(x) {
 }
 stopifnot(identical(accelerate(with_callback)(1:3), c(2, 4, 6)), calls == 3L)
 quoted <- function() quote(for (i in seq_along(x)) y[i] <- x[i])
-stopifnot(identical(accelerate(quoted), quoted))
+stopifnot(identical(asS3(accelerate(quoted)), quoted))
 
 masked <- local({
     `+` <- function(a, b) a - b
