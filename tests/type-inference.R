@@ -137,6 +137,28 @@ local({
         x
     }, paths)
 
+    # Coercing a compact sequence can produce another compact sequence.
+    # Summary operations must see the updated cells as well as the values
+    # returned by ordinary indexing.
+    replace_first <- function(x, wide) {
+        for (i in 1L:1L) {
+            if (wide) x[i] <- -0.5 else x[i] <- 20L
+        }
+        list(x, sum(x), min(x), max(x))
+    }
+    g <- accelerate(replace_first)
+    for (x in list(1:10, 10:1, matrix(1:10, 2L))) {
+        original <- sum(x)
+        for (wide in c(TRUE, FALSE, TRUE)) {
+            stopifnot(same(g(x, wide), replace_first(x, wide)), identical(sum(x), original))
+        }
+    }
+    stopifnot(stats(g)["runs"] == 9, stats(g)["retries"] == 0)
+    native(function(x) {
+        for (i in 1L:1L) x[i] <- 0.5
+        sum(x)
+    }, list(1:10, 10:1))
+
     # A scalar or an entire mapped result takes the selected arm's type.
     native(function(x) {
         x <- x / 2
@@ -236,6 +258,47 @@ local({
         stopifnot(same(observe(g, limit, promote), observe(overflow, limit, promote)))
     }
     stopifnot(stats(g)["runs"] == 2, stats(g)["retries"] == 1)
+
+    # A later pass must finish after the earlier pass has checked every
+    # integer cell. Inside one loop the first widening store takes effect
+    # before the next iteration, including for reads from other cells.
+    passes <- function(x) {
+        for (i in seq_along(x)) x[i] <- x[i] + 1L
+        for (i in seq_along(x)) x[i] <- x[i] / 2
+        x
+    }
+    distinct <- function(x) {
+        y <- integer(length(x))
+        for (i in seq_along(x)) y[i] <- x[i] + 1L
+        for (i in seq_along(x)) x[i] <- x[i] / 2
+        list(x, y)
+    }
+    large <- c(1L, limit)
+    small <- 1:4
+    for (f in list(passes, distinct)) {
+        g <- accelerate(f)
+        stopifnot(same(g(small), f(small)), stats(g)["runs"] == 2,
+                  same(observe(g, large), observe(f, large)),
+                  same(g(small), f(small)))
+    }
+    native(function(x) {
+        for (i in seq_along(x)) {
+            x[i] <- x[i] + 1L
+            x[i] <- x[i] / 2
+        }
+        x
+    }, list(small, large))
+
+    signs <- function(x) {
+        for (i in seq_along(x)) x[i] <- -x[i]
+        for (i in seq_along(x)) x[i] <- x[i] / 2
+        x
+    }
+    g <- accelerate(signs)
+    x <- c(1L, 0L)
+    stopifnot(same(g(x), signs(x)), stats(g)["runs"] == 2)
+    x <- c(1, 0)
+    stopifnot(same(g(x), signs(x)), stats(g)["runs"] == 3, stats(g)["retries"] == 0)
 
     # Alias and rollback after a late failed store or a missing operand.
     indirect <- function(x, at) {

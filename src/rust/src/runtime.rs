@@ -945,35 +945,41 @@ impl Invocation {
             }
             let x = &self.roots[i];
             let storage = slot.storage();
-            let copy = if !slot.fills && x.sexptype() != storage {
-                // R also converts untouched NA cells to the destination type.
-                x.coerce_vector(storage)
-            } else {
-                let shape = if slot.matrix == 0 {
-                    Shape::Vector(slot.len)
-                } else {
-                    Shape::Matrix {
-                        rows: slot.rows,
-                        cols: slot.cols,
+            // R can coerce a compact integer sequence to another ALTREP
+            // whose summary methods still use the original sequence bounds.
+            // Only ordinary private buffers may become kernel destinations.
+            let converted =
+                (!slot.fills && x.sexptype() != storage).then(|| x.coerce_vector(storage));
+            let copy = match converted {
+                Some(value) if !value.is_altrep() && !x.is_altrep() => value,
+                other => {
+                    let source = other.as_ref().unwrap_or(x);
+                    let shape = if slot.matrix == 0 {
+                        Shape::Vector(slot.len)
+                    } else {
+                        Shape::Matrix {
+                            rows: slot.rows,
+                            cols: slot.cols,
+                        }
+                    };
+                    let dim = if slot.matrix == 0 {
+                        None
+                    } else {
+                        x.get_attrib(dim_symbol())
+                            .filter(|d| unsafe { R_getAttribCount(d.get()) } != 0)
+                    };
+                    let copy = shape.allocate(storage, dim)?;
+                    if !slot.fills && slot.len > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                ffi::DATAPTR_RO(source.get()).cast::<u8>(),
+                                slot.writable_data(&copy).cast::<u8>(),
+                                slot.byte_len(),
+                            );
+                        }
                     }
-                };
-                let dim = if slot.matrix == 0 {
-                    None
-                } else {
-                    x.get_attrib(dim_symbol())
-                        .filter(|d| unsafe { R_getAttribCount(d.get()) } != 0)
-                };
-                let copy = shape.allocate(storage, dim)?;
-                if !slot.fills && slot.len > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ffi::DATAPTR_RO(x.get()).cast::<u8>(),
-                            slot.writable_data(&copy).cast::<u8>(),
-                            slot.byte_len(),
-                        );
-                    }
+                    copy
                 }
-                copy
             };
             slot.data = slot.writable_data(&copy);
             self.roots[i] = copy;

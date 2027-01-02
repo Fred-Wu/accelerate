@@ -54,8 +54,10 @@ fused_passes <- function(block, state, once) {
                 loop[[4L]] <- as.call(c(list(quote(`{`)), stores))
                 ptr <- plan(loop, state$registry, once)
                 if (!is.null(ptr)) {
-                    if (any(vapply(stores, function(s) !identical(s[[2L]], first[[2L]]),
-                                   logical(1L)))) attr(ptr, "multiple_outputs") <- TRUE
+                    # Both single- and multi-output fusion reorder writes
+                    # across cells. The JIT checks their storage dependencies.
+                    distinct <- function(s) !identical(s[[2L]], first[[2L]])
+                    attr(ptr, "fused_multiple_outputs") <- any(vapply(stores, distinct, logical(1L)))
                     separate <- lapply(parts[i:end], rewrite_statement, state = state, once = once)
                     original <- as.call(c(list(base::`{`), separate))
                     parts[[i]] <- as.call(list(dispatch_fused, ptr, original))

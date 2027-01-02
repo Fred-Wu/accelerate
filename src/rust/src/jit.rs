@@ -182,6 +182,7 @@ pub fn compile(
     access: &[Access],
     single_use: bool,
     arithmetic: Arithmetic,
+    fused: bool,
 ) -> Option<Kernel> {
     let body = &program.body;
     let storage = if access.is_empty() || !program.scalar.as_ref()?.has_assignments {
@@ -190,6 +191,11 @@ pub fn compile(
         // The map emitter already gives each private definition its own type.
         Vec::new()
     };
+    // A store in a later pass can widen earlier passes on the next
+    // cell. Let each original loop specialise from its own entry types.
+    if fused && storage.iter().any(|s| s.tagged) {
+        return None;
+    }
     let incoming = slots;
     let mut specialized;
     let slots = if storage.is_empty() {
