@@ -34,7 +34,7 @@ impl Emitter<'_, '_> {
             if self.locals[id].buffer.is_some() {
                 self.read(id);
             } else {
-                let Number(v, kind) = self.expr(&Expr::Scalar(id))?;
+                let Number(v, kind, _) = self.expr(&Expr::Scalar(id))?;
                 self.b.ins().store(MEM, v, bindings, (8 * id) as i32);
                 scalars.push((id, kind));
             }
@@ -71,7 +71,7 @@ impl Emitter<'_, '_> {
         emit.arithmetic = self.arithmetic;
         for (slot, kind) in scalars {
             let v = emit.b.ins().load(F64, MEM, values, (slot * 8) as i32);
-            emit.assign(slot, &[], Number(v, kind))?;
+            emit.assign(slot, &[], Number::fixed(v, kind))?;
         }
         for ((slot, index), shift) in axes.into_iter().zip([row, col, end]).zip(offsets) {
             let counter = emit.b.ins().iadd_imm_s(index, -shift);

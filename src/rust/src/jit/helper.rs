@@ -13,9 +13,19 @@ impl Emitter<'_, '_> {
         for (i, &role) in program.roles.iter().enumerate() {
             let value = match args.get(i) {
                 Some(arg) => self.expr(arg)?,
-                None => Number(empty, UNBOUND),
+                None => Number::fixed(empty, UNBOUND),
             };
-            locals.push(Local::new(self.b, role, value, zero));
+            let local = if role & super::WRITE != 0 || value.2.is_some() {
+                let tag = self.kind(value);
+                let mut local =
+                    Local::new(self.b, role, Number::fixed(value.0, super::DOUBLE), zero);
+                local.tag = Some(super::variable(self.b, tag));
+                local.needs_init = value.1 == UNBOUND;
+                local
+            } else {
+                Local::new(self.b, role, value, zero)
+            };
+            locals.push(local);
         }
         let outer = std::mem::replace(&mut self.locals, locals);
         self.statement(&program.body, None)?;
@@ -24,6 +34,6 @@ impl Emitter<'_, '_> {
         let slot = self.locals[output];
         let value = self.scalar_value(slot);
         self.locals = outer;
-        Some(Number(value, slot.kind))
+        Some(self.number(slot, value))
     }
 }

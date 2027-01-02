@@ -415,7 +415,7 @@ local({
     })
     for (n in 8:9) reuse(n, x, numeric(n))
 
-    # A type change between an index and a data assignment requires R.
+    # The same binding can hold an integer index and then double data.
     retyped <- function(x, y, scale) {
         for (i in seq_along(y)) {
             j <- i * scale
@@ -429,7 +429,8 @@ local({
         y <- numeric(8L)
         stopifnot(identical(g(x, y, scale), retyped(x, y, scale)))
     }
-    stopifnot(counts(g)["runs"] == 1, counts(g)["simd_elements"] == paired(8L))
+    stopifnot(counts(g)["runs"] == 3, counts(g)["retries"] == 0,
+              counts(g)["simd_elements"] == paired(8L))
 
     # A computed limit and the pre-tested form of repeat.
     limit <- verify(function(x, omit) {

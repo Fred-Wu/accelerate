@@ -109,6 +109,7 @@ impl Emitter<'_, '_> {
         } else {
             DOUBLE
         };
+        let mut result_tag = None;
         if args.len() != native.args.len() {
             return None;
         }
@@ -122,14 +123,15 @@ impl Emitter<'_, '_> {
             }
         }
         for (i, (kind, arg)) in native.args.iter().zip(args).enumerate() {
-            let Number(value, arg_kind) = match evaluated.get(i) {
+            let number = match evaluated.get(i) {
                 Some(value) => (*value)?,
                 None => self.expr(arg)?,
             };
+            let Number(value, arg_kind, _) = number;
             // Native wrappers differ on converting logical values to
             // doubles. Let the wrapper decide, including for comparisons.
-            if target.scalar_only && arg_kind == super::LOGICAL {
-                return None;
+            if target.scalar_only {
+                self.require_numeric(number)?;
             }
             let value = match target.adjustment {
                 Some(Adjustment::ScaleFromRate(index)) if i + offset == index => {
@@ -149,6 +151,7 @@ impl Emitter<'_, '_> {
                 _ => value,
             };
             if target.preserve_integer {
+                result_tag = self.arithmetic_tag(Number(value, result_kind, result_tag), number);
                 result_kind = arg_kind.max(result_kind);
             }
             match kind {
@@ -219,6 +222,6 @@ impl Emitter<'_, '_> {
         } else {
             value
         };
-        Some(self.checked(value, result_kind))
+        Some(self.checked_result(value, result_kind, result_tag))
     }
 }

@@ -1255,7 +1255,7 @@ impl Emitter<'_, '_> {
         let empty = self.b.ins().f64const(0.);
         let clean = self.b.ins().iconst(I32, 0);
         self.locals.resize_with(plan.slots, || {
-            Local::new(self.b, 0, Number(empty, UNBOUND), clean)
+            Local::new(self.b, 0, Number::fixed(empty, UNBOUND), clean)
         });
 
         let count = self.b.ins().isub(len, start);
@@ -1331,7 +1331,7 @@ impl Emitter<'_, '_> {
                 && let Some(item) = self.locals[id].index.take()
             {
                 let value = self.b.ins().fcvt_from_sint(super::F64, item.one_based);
-                self.assign(id, &[], Number(value, super::DOUBLE))?;
+                self.assign(id, &[], Number::fixed(value, super::DOUBLE))?;
             }
             // Vector iteration can repeat a subscript. A floating step can
             // round or clip at its endpoint. Resume before the first store.

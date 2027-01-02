@@ -48,6 +48,7 @@ struct Slot {
     start: i32,
     delayed: bool,
     reused_zero: bool,
+    fills: bool,
 }
 
 struct Entry {
@@ -90,6 +91,7 @@ impl Cache {
         &mut self,
         program: &syntax::Program,
         call: &mut runtime::Invocation,
+        fused: bool,
     ) -> Result<bool, Robj> {
         // Keep one full grid of three storage types by three numeric modes.
         const CAPACITY: usize = 9;
@@ -154,6 +156,7 @@ impl Cache {
                     access,
                     self.single_use,
                     arithmetic,
+                    fused,
                 );
                 self.compile_seconds += start.elapsed().as_secs_f64();
                 self.entries.push(Entry {
@@ -169,8 +172,12 @@ impl Cache {
         let Some(kernel) = &self.entries[index].kernel else {
             return Ok(false);
         };
-        if let Some(kind) = kernel.output_kind
-            && call.allocate_output(kind).is_none()
+        if let Some(kind) = kernel.output_kind {
+            if call.allocate_output(kind).is_none() {
+                return Ok(false);
+            }
+        } else if program.scalar.is_none()
+            && call.prepare_outputs(program, &kernel.storage).is_none()
         {
             return Ok(false);
         }
@@ -360,10 +367,13 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
     if program.scalar.is_some() || !runtime::eligible(program, &frame, None) {
         return true.into();
     }
-    if !first
-        && ptr.get_attrib("multiple_outputs").is_some()
-        && !runtime::prefer_fusion(program, &frame)
-    {
+    let fusion = if first {
+        None
+    } else {
+        ptr.get_attrib("fused_multiple_outputs")
+            .and_then(|x| x.as_bool())
+    };
+    if fusion == Some(true) && !runtime::prefer_fusion(program, &frame) {
         return true.into();
     }
     if program.missing_constant {
@@ -380,7 +390,7 @@ fn needs_r(ptr: Robj, frame: Environment, first: bool) -> Robj {
             return inputs.fallback(|| true.into());
         }
     };
-    match execute(plan, &mut call) {
+    match execute(plan, &mut call, fusion.is_some()) {
         Ok(true) => {
             call.commit(program, &frame);
             false.into()
@@ -459,7 +469,7 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
             return inputs.fallback(|| ().into());
         }
     };
-    match execute(plan, &mut call) {
+    match execute(plan, &mut call, false) {
         Ok(true) => {
             // An expression in a larger R body must finish its argument
             // reads before the following statement can rebind their sources.
@@ -473,12 +483,12 @@ fn scalar_result(ptr: Robj, frame: Environment) -> Robj {
     }
 }
 
-fn execute(plan: &Plan, call: &mut runtime::Invocation) -> Result<bool, Robj> {
+fn execute(plan: &Plan, call: &mut runtime::Invocation, fused: bool) -> Result<bool, Robj> {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let Ok(mut cache) = plan.cache.try_borrow_mut() else {
             return Ok(false);
         };
-        cache.run(&plan.program, call)
+        cache.run(&plan.program, call, fused)
     }))
     .unwrap_or(Ok(false));
     if !matches!(result, Ok(true)) {

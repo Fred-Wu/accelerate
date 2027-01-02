@@ -12,10 +12,10 @@ impl Emitter<'_, '_> {
         descending: Value,
         active: Option<super::super::simd::LaneChoice>,
     ) -> Option<()> {
-        let mut acc = Number(self.scalar_value(seed), seed.kind);
+        let mut acc = Number::fixed(self.scalar_value(seed), seed.kind);
         let mut terms = Vec::with_capacity(fold.steps.len());
         for step in &fold.steps {
-            let Number(value, kind) = self.expr(step.term)?;
+            let Number(value, kind, _) = self.expr(step.term)?;
             let product = step.products[usize::from(!step.reversed)];
             let items = self.ordered_items(
                 value,
@@ -33,7 +33,7 @@ impl Emitter<'_, '_> {
                 self.save_fold(fold, 0, acc);
             }
             for (n, (step, &(values, kind))) in fold.steps.iter().zip(&terms).enumerate() {
-                let item = Number(values[lane], kind);
+                let item = Number::fixed(values[lane], kind);
                 // Comparisons can hide an earlier NaN. Arithmetic alone
                 // propagates it to the check after the last complete pair.
                 if step.op.tests_values() {

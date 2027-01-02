@@ -405,7 +405,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn output_value(&mut self, output: crate::ir::Output, sum: Value) -> Option<Number> {
-        self.assign(output.acc, &[], Number(sum, DOUBLE))?;
+        self.assign(output.acc, &[], Number::fixed(sum, DOUBLE))?;
         for def in output.definitions() {
             let Stmt::Set(id, at, rhs) = def else {
                 return None;
@@ -480,7 +480,7 @@ impl Emitter<'_, '_> {
             }
             self.write(group.output.id);
             let last = self.b.use_var(sums[3]);
-            self.assign(plan.acc, &[], Number(last, DOUBLE))?;
+            self.assign(plan.acc, &[], Number::fixed(last, DOUBLE))?;
             return self.assign_integer(group.row, rows.end);
         }
         let initial = self.splat_pair(initial);
@@ -528,7 +528,7 @@ impl Emitter<'_, '_> {
         // These bindings are visible to R even when there is no scalar tail.
         let last = self.b.use_var(sums[1].value);
         let last = self.b.ins().extractlane(last, 1);
-        self.assign(plan.acc, &[], Number(last, DOUBLE))?;
+        self.assign(plan.acc, &[], Number::fixed(last, DOUBLE))?;
         self.assign_integer(group.row, rows.end)
     }
 }

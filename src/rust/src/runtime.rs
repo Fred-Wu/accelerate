@@ -740,7 +740,7 @@ fn prepare_slot(
         slot.len = 1;
         return Some((slot, x));
     }
-    let (shape, dim) = slot.describe(&x)?;
+    let (_, dim) = slot.describe(&x)?;
     // nrow() and ncol() can return a named integer. The scalar IR
     // carries only its value, whereas length() ignores these names.
     if reads_dimension && dim.is_some() {
@@ -765,21 +765,9 @@ fn prepare_slot(
     }
     // A successful complete fill initializes every element before commit.
     // If any guard fails, the private buffer is discarded without being read.
-    let fills = role & FILLS != 0
+    slot.fills = role & FILLS != 0
         && (role & SEQUENCE_INPUT != 0 || sequence_len == Some(f64::from(slot.len)));
-    // All other writes use a private, materialized buffer.
-    let copy = shape.allocate(x.sexptype(), dim)?;
-    slot.data = slot.writable_data(&copy);
-    if !fills && slot.len > 0 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ffi::DATAPTR_RO(x.get()).cast::<u8>(),
-                slot.data.cast::<u8>(),
-                slot.byte_len(),
-            );
-        }
-    }
-    Some((slot, copy))
+    Some((slot, x))
 }
 
 // Compare whole blocks so the compiler can use wide loads. Reject a
@@ -841,6 +829,25 @@ impl Slot {
         }
     }
 
+    fn storage(&self) -> ffi::SEXPTYPE {
+        match self.kind {
+            DOUBLE => ffi::SEXPTYPE::REALSXP,
+            INTEGER => ffi::SEXPTYPE::INTSXP,
+            _ => ffi::SEXPTYPE::LGLSXP,
+        }
+    }
+
+    // A skipped widening store can leave a narrower R result even after
+    // other writes have changed the contents.
+    fn buffer_result(&self, x: Robj) -> Robj {
+        let storage = self.storage();
+        if x.sexptype() == storage {
+            x
+        } else {
+            x.coerce_vector(storage)
+        }
+    }
+
     fn writable_data(&self, x: &Robj) -> *mut c_void {
         unsafe {
             match self.kind {
@@ -858,8 +865,11 @@ impl Slot {
     pub fn result(&self) -> Robj {
         match self.kind {
             DOUBLE => self.scalar.into(),
+            // A direct loop counter can carry an NA from a widened
+            // buffer whose executed stores kept its narrower R type.
+            INTEGER if self.scalar.is_nan() => Rint::na().into(),
             INTEGER => (self.scalar as i32).into(),
-            LOGICAL if self.scalar == i32::MIN as f64 => Rbool::na().into(),
+            LOGICAL if self.scalar.is_nan() || self.scalar == i32::MIN as f64 => Rbool::na().into(),
             _ => (self.scalar != 0.).into(),
         }
     }
@@ -917,6 +927,66 @@ impl Invocation {
         })
     }
 
+    // Choose the physical width after the cache lookup, before exposing
+    // pointers to the JIT. A promoted buffer always has private storage.
+    pub fn prepare_outputs(
+        &mut self,
+        program: &Program,
+        storage: &[crate::ir::types::Storage],
+    ) -> Option<()> {
+        for s in storage {
+            let slot = &mut self.slots[s.id];
+            slot.kind = s.kind;
+            slot.reused_zero = false;
+        }
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if program.roles[i] & (VECTOR | WRITE) != VECTOR | WRITE || slot.reused_zero {
+                continue;
+            }
+            let x = &self.roots[i];
+            let storage = slot.storage();
+            // R can coerce a compact integer sequence to another ALTREP
+            // whose summary methods still use the original sequence bounds.
+            // Only ordinary private buffers may become kernel destinations.
+            let converted =
+                (!slot.fills && x.sexptype() != storage).then(|| x.coerce_vector(storage));
+            let copy = match converted {
+                Some(value) if !value.is_altrep() && !x.is_altrep() => value,
+                other => {
+                    let source = other.as_ref().unwrap_or(x);
+                    let shape = if slot.matrix == 0 {
+                        Shape::Vector(slot.len)
+                    } else {
+                        Shape::Matrix {
+                            rows: slot.rows,
+                            cols: slot.cols,
+                        }
+                    };
+                    let dim = if slot.matrix == 0 {
+                        None
+                    } else {
+                        x.get_attrib(dim_symbol())
+                            .filter(|d| unsafe { R_getAttribCount(d.get()) } != 0)
+                    };
+                    let copy = shape.allocate(storage, dim)?;
+                    if !slot.fills && slot.len > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                ffi::DATAPTR_RO(source.get()).cast::<u8>(),
+                                slot.writable_data(&copy).cast::<u8>(),
+                                slot.byte_len(),
+                            );
+                        }
+                    }
+                    copy
+                }
+            };
+            slot.data = slot.writable_data(&copy);
+            self.roots[i] = copy;
+        }
+        Some(())
+    }
+
     pub fn restore_outputs(&mut self) {
         for slot in &self.slots {
             if slot.reused_zero {
@@ -939,7 +1009,7 @@ impl Invocation {
             let result = if slot.dirty == crate::NULL_INDEX {
                 ().into()
             } else if program.roles[i] & VECTOR != 0 {
-                root
+                slot.buffer_result(root)
             } else {
                 slot.result()
             };

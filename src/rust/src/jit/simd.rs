@@ -497,7 +497,7 @@ impl Emitter<'_, '_> {
             };
             // Integer and logical inputs are widened exactly for the packed
             // arithmetic. Retain their R type for intermediate overflow checks.
-            let mut local = Local::new(self.b, 0, Number(value, DOUBLE), clean);
+            let mut local = Local::new(self.b, 0, Number::fixed(value, DOUBLE), clean);
             local.kind = kind;
             if id < self.locals.len() && plan.sizes & (1 << id) != 0 {
                 local.buffer = self.locals[id].buffer;
@@ -575,7 +575,7 @@ impl Emitter<'_, '_> {
                     self.b.def_var(self.locals[id].dirty, dirty);
                     self.scalar_value(self.locals[id])
                 };
-                result = Number(self.select_pair(test, left, right), kind);
+                result = Number::fixed(self.select_pair(test, left, right), kind);
             }
             if let Some((sum, op, reversed)) = plan.scan {
                 let reverse = descending?;
@@ -583,7 +583,7 @@ impl Emitter<'_, '_> {
                 let [first, second] = self.ordered_items(result.0, Some(reverse), product);
                 let mut acc = self.b.use_var(sum);
                 let mut step = |x| {
-                    let (s, t) = (Number(acc, DOUBLE), Number(x, result.1));
+                    let (s, t) = (Number::fixed(acc, DOUBLE), Number::fixed(x, result.1));
                     acc = if reversed {
                         self.infix(op, t, s, [product, false])?
                     } else {
@@ -597,7 +597,7 @@ impl Emitter<'_, '_> {
                 self.b.def_var(sum, second);
                 let lo = self.b.ins().select(reverse, second, first);
                 let hi = self.b.ins().select(reverse, first, second);
-                result = Number(self.pair(lo, hi), DOUBLE);
+                result = Number::fixed(self.pair(lo, hi), DOUBLE);
             }
             if plan.selection.is_none() && (plan.scan.is_some() || !propagate) {
                 self.check_lanes(result.0);
@@ -657,7 +657,7 @@ impl Emitter<'_, '_> {
                     let [lo, hi] = self.unpack_pair(value);
                     let last = self.b.ins().select(descending, lo, hi);
                     let mask = self.lane_mask.take();
-                    self.assign(id, &[], Number(last, packed[register].kind))?;
+                    self.assign(id, &[], Number::fixed(last, packed[register].kind))?;
                     self.lane_mask = mask;
                     continue;
                 }

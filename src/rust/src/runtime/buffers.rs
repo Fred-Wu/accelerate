@@ -140,7 +140,10 @@ impl Invocation {
 
     pub fn result(mut self) -> Robj {
         if self.layout.is_some() {
-            self.roots.pop().unwrap()
+            self.slots
+                .last()
+                .unwrap()
+                .buffer_result(self.roots.pop().unwrap())
         } else {
             self.slots.last().unwrap().result()
         }

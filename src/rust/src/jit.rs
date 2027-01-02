@@ -19,6 +19,7 @@ mod range;
 mod reduction;
 mod sequence;
 mod simd;
+mod types;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod unwind;
 mod updates;
@@ -72,6 +73,7 @@ pub struct Counts {
 
 // The pointer never leaves its owning plan.
 pub struct Kernel {
+    pub storage: Vec<crate::ir::types::Storage>,
     region: Option<crate::ir::region::Candidate>,
     indexed: Option<parallel::Indexed>,
     map_weight: usize,
@@ -180,8 +182,31 @@ pub fn compile(
     access: &[Access],
     single_use: bool,
     arithmetic: Arithmetic,
+    fused: bool,
 ) -> Option<Kernel> {
     let body = &program.body;
+    let storage = if access.is_empty() || !program.scalar.as_ref()?.has_assignments {
+        crate::ir::types::infer(body, slots)
+    } else {
+        // The map emitter already gives each private definition its own type.
+        Vec::new()
+    };
+    // A store in a later pass can widen earlier passes on the next
+    // cell. Let each original loop specialise from its own entry types.
+    if fused && storage.iter().any(|s| s.tagged) {
+        return None;
+    }
+    let incoming = slots;
+    let mut specialized;
+    let slots = if storage.is_empty() {
+        slots
+    } else {
+        specialized = slots.to_vec();
+        for s in &storage {
+            specialized[s.id].kind = s.kind;
+        }
+        &specialized
+    };
     // Check the IR we emit once in production. In debug builds also
     // verify Cranelift's internal transformations after each pass.
     let verify_passes = if cfg!(debug_assertions) {
@@ -224,6 +249,8 @@ pub fn compile(
         access,
         &mut module,
     );
+    emitter.specialize(&storage, incoming);
+    let tagged = emitter.tagged;
     emitter.arithmetic = arithmetic;
     emitter.inlined = inlined;
     if single_use {
@@ -234,7 +261,9 @@ pub fn compile(
         let zero = emitter.b.ins().iconst(I64, 0);
         emitter.counts = Some([(); 2].map(|_| variable(emitter.b, zero)));
     }
-    let indexed = parallel::Indexed::inspect(body, arithmetic, slots);
+    let indexed = (!tagged)
+        .then(|| parallel::Indexed::inspect(body, arithmetic, slots))
+        .flatten();
     emitter.split_range = indexed.is_some();
     let output_kind = if access.is_empty() {
         emitter.statement(body, None)?;
@@ -281,6 +310,7 @@ pub fn compile(
     let code = module.get_finalized_function(id);
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     let region = if cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+        && !tagged
         && program.rmath.is_none()
         && program.helper.is_none()
         && indexed.is_none()
@@ -292,6 +322,7 @@ pub fn compile(
         None
     };
     Some(Kernel {
+        storage,
         region,
         indexed,
         map_weight,
@@ -316,6 +347,7 @@ struct LoopIndex {
 struct Local {
     role: u8,
     kind: i32,
+    tag: Option<Variable>,
     needs_init: bool,
     // An index proven valid for a loop body or an adjacent store.
     index: Option<LoopIndex>,
@@ -346,6 +378,7 @@ impl Local {
         Self {
             role,
             kind: initial.1,
+            tag: None,
             needs_init: initial.1 == UNBOUND || role & INDEX != 0,
             index: None,
             buffer: None,
@@ -358,14 +391,16 @@ impl Local {
 
 // Numeric expressions cross the R and scalar-call boundaries as binary64.
 // Keep the R type for promotion, overflow checks, stores and write-back.
+// The kind is the widest reaching type. A tag gives the actual R type
+// where control flow can still select a narrower value.
 #[derive(Clone, Copy)]
-struct Number(Value, i32);
+struct Number(Value, i32, Option<Value>);
 
 impl Number {
     // Replacing an element preserves the buffer's storage type. All
     // supported promotions are exact in the binary64 expression register.
     fn for_cell(self, kind: i32) -> Option<Self> {
-        (self.1 <= kind).then_some(Self(self.0, kind))
+        (self.1 <= kind).then_some(Self::fixed(self.0, kind))
     }
 }
 
@@ -376,6 +411,7 @@ struct Emitter<'a, 'b> {
     map_start: Option<Value>,
     map_index: Option<Value>,
     split_range: bool,
+    tagged: bool,
     arithmetic: Arithmetic,
     b: &'a mut FunctionBuilder<'b>,
     // Dimensions observed during compilation are hints only. Every
@@ -467,7 +503,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let initial = b
                 .ins()
                 .load(F64, MEM, base, field(i, offset_of!(Slot, scalar)));
-            let mut local = Local::new(b, role, Number(initial, kind), zero);
+            let mut local = Local::new(b, role, Number::fixed(initial, kind), zero);
             let mapped = !access.is_empty()
                 && (i == slots.len() - 1 || access.get(i).is_some_and(|a| *a != Access::Scalar));
             if role & VECTOR != 0 || mapped {
@@ -489,6 +525,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             map_start: None,
             map_index: None,
             split_range: false,
+            tagged: false,
             arithmetic: Arithmetic::default(),
             initial_slots: slots,
             base,
@@ -590,10 +627,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 .store(MEM, dirty, self.base, field(i, offset_of!(Slot, dirty)));
             if slot.role & VECTOR == 0 {
                 let value = self.scalar_value(slot);
-                let kind = self.b.ins().iconst(I32, slot.kind as i64);
                 self.b
                     .ins()
                     .store(MEM, value, self.base, field(i, offset_of!(Slot, scalar)));
+            }
+            if slot.role & VECTOR == 0 || slot.tag.is_some() {
+                let kind = match slot.tag {
+                    Some(tag) => self.b.use_var(tag),
+                    None => self.b.ins().iconst(I32, slot.kind as i64),
+                };
                 self.b
                     .ins()
                     .store(MEM, kind, self.base, field(i, offset_of!(Slot, kind)));
@@ -680,10 +722,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let zero = self.b.ins().f64const(0.);
             let yes = self.splat_pair(one);
             let no = self.splat_pair(zero);
-            return Number(self.select_pair(test, yes, no), LOGICAL);
+            return Number::fixed(self.select_pair(test, yes, no), LOGICAL);
         }
         let x = self.b.ins().uextend(I32, test);
-        Number(self.b.ins().fcvt_from_sint(F64, x), LOGICAL)
+        Number::fixed(self.b.ins().fcvt_from_sint(F64, x), LOGICAL)
     }
 
     fn checked(&mut self, x: Value, kind: i32) -> Number {
@@ -698,14 +740,14 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.guard(ok);
                 let zero = self.b.ins().f64const(0.);
                 let zero = self.splat_pair(zero);
-                return Number(self.b.ins().fadd(x, zero), kind);
+                return Number::fixed(self.b.ins().fadd(x, zero), kind);
             }
             let magnitude = self.b.ins().fabs(x);
             let ok = self.b.ins().fcmp(F::LessThanOrEqual, magnitude, limit);
             self.guard(ok);
             // Integer operations cannot produce a negative zero.
             let zero = self.b.ins().f64const(0.0);
-            return Number(self.b.ins().fadd(x, zero), kind);
+            return Number::fixed(self.b.ins().fadd(x, zero), kind);
         }
         // Packed arithmetic propagates NaN to the next assignment, where
         // both lanes are checked together before the result is published.
@@ -713,7 +755,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
             let ordered = self.b.ins().fcmp(F::Ordered, x, x);
             self.guard(ordered);
         }
-        Number(x, kind)
+        Number::fixed(x, kind)
     }
 
     fn dim(&mut self, id: usize, offset: usize) -> Value {
@@ -735,9 +777,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn exact_integer(&mut self, n: Number) -> Option<Value> {
-        if n.1 == LOGICAL {
-            return None;
-        }
+        self.require_numeric(n)?;
         let v = self.b.ins().fcvt_to_sint_sat(I64, n.0);
         let back = self.b.ins().fcvt_from_sint(F64, v);
         let exact = self.b.ins().fcmp(F::Equal, n.0, back);
@@ -811,15 +851,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
 
     fn load_element(&mut self, id: usize, addr: Value) -> Number {
         let kind = self.locals[id].kind;
-        if kind == DOUBLE {
-            Number(self.b.ins().load(F64, MEM, addr, 0), DOUBLE)
+        let value = if kind == DOUBLE {
+            self.b.ins().load(F64, MEM, addr, 0)
         } else {
             let x = self.b.ins().load(I32, MEM, addr, 0);
-            Number(self.b.ins().fcvt_from_sint(F64, x), kind)
-        }
+            self.b.ins().fcvt_from_sint(F64, x)
+        };
+        self.number(self.locals[id], value)
     }
 
-    fn missing(&mut self, Number(x, kind): Number) -> Value {
+    fn missing(&mut self, Number(x, kind, _): Number) -> Value {
         if kind == DOUBLE {
             self.b.ins().fcmp(F::Unordered, x, x)
         } else {
@@ -829,9 +870,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
     }
 
     fn predicate(&mut self, op: &Op, arg: &Expr) -> Option<Number> {
-        let Number(x, kind) = self.expr_value(arg, true)?;
+        let Number(x, kind, _) = self.expr_value(arg, true)?;
         let test = match op {
-            Op::IsNa => self.missing(Number(x, kind)),
+            Op::IsNa => self.missing(Number::fixed(x, kind)),
             Op::IsNan if kind == DOUBLE => {
                 let mut sig =
                     cranelift_codegen::ir::Signature::new(self.b.func.signature.call_conv);
@@ -847,10 +888,10 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 self.b.ins().icmp_imm_s(I::NotEqual, flag, 0)
             }
             Op::IsNan | Op::Infinite if kind != DOUBLE => {
-                return Some(Number(self.b.ins().f64const(0.), LOGICAL));
+                return Some(Number::fixed(self.b.ins().f64const(0.), LOGICAL));
             }
             Op::Finite if kind != DOUBLE => {
-                let missing = self.missing(Number(x, kind));
+                let missing = self.missing(Number::fixed(x, kind));
                 self.b.ins().icmp_imm_s(I::Equal, missing, 0)
             }
             Op::Finite | Op::Infinite => {
@@ -872,6 +913,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
     // nonzero scales has no ambiguous NA/NaN precedence or warning.
     // Keep the ordinary checks for indices, predicates and reductions.
     fn propagates(&self, x: &Expr) -> bool {
+        if self.tagged {
+            return false;
+        }
         match x {
             Expr::Element(id, _) | Expr::Scalar(id) =>
                 self.locals[*id].kind == DOUBLE && self.locals[*id].buffer.is_some(),
@@ -896,7 +940,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 Op::Mul => self.b.ins().fmul(a, b),
                 _ => return None,
             };
-            Some(Number(value, DOUBLE))
+            Some(Number::fixed(value, DOUBLE))
         } else {
             self.expr_value(x, true)
         }
@@ -923,12 +967,12 @@ impl<'a, 'b> Emitter<'a, 'b> {
             }
             Expr::Literal(x, kind) => {
                 let value = self.b.ins().f64const(*x);
-                Number(self.broadcast(value), *kind)
+                Number::fixed(self.broadcast(value), *kind)
             }
             Expr::Scalar(id) => {
                 let local = self.locals[*id];
                 if let Some(index) = local.index {
-                    return Some(Number(
+                    return Some(Number::fixed(
                         self.b.ins().fcvt_from_sint(F64, index.one_based),
                         INTEGER,
                     ));
@@ -937,7 +981,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     return None;
                 }
                 self.read(*id);
-                let number = Number(self.scalar_value(local), local.kind);
+                let value = self.scalar_value(local);
+                let number = self.number(local, value);
                 if !allow_missing && local.may_be_missing() && self.lane_mask.is_none() {
                     self.require_value(number);
                 }
@@ -949,18 +994,18 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     // Scalar calls, including helpers inlined in explicit loops.
                     return (*op == crate::ir::Dimension::Length).then(|| {
                         let one = self.b.ins().f64const(1.);
-                        Number(self.broadcast(one), INTEGER)
+                        Number::fixed(self.broadcast(one), INTEGER)
                     });
                 }
                 let offset = op.offset();
                 let n = self.size(*id, offset);
                 let value = self.b.ins().fcvt_from_sint(F64, n);
-                Number(self.broadcast(value), INTEGER)
+                Number::fixed(self.broadcast(value), INTEGER)
             }
             // The SIMD plan has already loaded each validated pair.
             Expr::Element(..) if self.lane_mask.is_some() => {
                 let register = self.packed_reads.pop()?;
-                Number(
+                Number::fixed(
                     self.scalar_value(self.locals[register]),
                     self.locals[register].kind,
                 )
@@ -976,24 +1021,26 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Expr::Call(target, args) if crate::ir::square(target, args).is_some() => {
                 // Base R_pow(x, 2) multiplies the base by itself.
                 let base = self.expr(crate::ir::square(target, args)?)?;
-                self.binary(&Op::Mul, Number(base.0, DOUBLE), base)?
+                self.binary(&Op::Mul, Number::fixed(base.0, DOUBLE), base)?
             }
             Expr::Call(target, args) if self.lane_mask.is_none() => self.call(target, args)?,
             Expr::Call(..) => return None,
             Expr::Helper(id, args) => self.helper(*id, args)?,
             Expr::Unary(op, arg) if op.predicate() => self.predicate(op, arg)?,
             Expr::Unary(op, arg) => {
-                let Number(x, kind) = self.expr(arg)?;
-                let k = op.result(kind, kind);
+                let arg = self.expr(arg)?;
+                let x = arg.0;
+                let k = op.result(arg.1, arg.1);
+                let tag = self.arithmetic_tag(arg, arg);
                 match *op {
-                    Op::Add => Number(x, k),
+                    Op::Add => Number(x, k, tag),
                     Op::Abs => {
                         let v = self.b.ins().fabs(x);
-                        self.checked(v, k)
+                        self.checked_result(v, k, tag)
                     }
                     Op::Sub => {
                         let v = self.b.ins().fneg(x);
-                        self.checked(v, k)
+                        self.checked_result(v, k, tag)
                     }
                     Op::Not => {
                         let zero = self.b.ins().f64const(0.0);
@@ -1060,7 +1107,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.def_var(answer, value.0);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
-        Some(Number(self.b.use_var(answer), LOGICAL))
+        Some(Number::fixed(self.b.use_var(answer), LOGICAL))
     }
 
     fn binary(&mut self, op: &Op, a: Number, b: Number) -> Option<Number> {
@@ -1132,12 +1179,34 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 return Some(self.logical(test));
             }
         };
-        Some(self.checked(value, kind))
+        let tag = if *op == Op::Div {
+            None
+        } else {
+            self.arithmetic_tag(a, b)
+        };
+        Some(self.checked_result(value, kind, tag))
     }
 
     fn assign(&mut self, id: usize, indices: &[Expr], rhs: Number) -> Option<()> {
         let kind = self.locals[id].kind;
-        if indices.is_empty() {
+        if let Some(tag) = self.locals[id].tag {
+            let new = self.kind(rhs);
+            let new = if indices.is_empty() {
+                let value = if kind == INTEGER {
+                    self.b.ins().fcvt_to_sint_sat(I64, rhs.0)
+                } else {
+                    rhs.0
+                };
+                self.b.def_var(self.locals[id].scalar, value);
+                new
+            } else {
+                let addr = self.address(id, indices)?;
+                self.store(addr, kind, rhs.0);
+                let old = self.b.use_var(tag);
+                self.b.ins().umax(old, new)
+            };
+            self.b.def_var(tag, new);
+        } else if indices.is_empty() {
             if kind != UNBOUND && kind != rhs.1 {
                 return None;
             }
@@ -1173,6 +1242,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
     // compiler never merges separate index computations.
     fn update(&mut self, id: usize, at: &[Expr], expr: &Expr) -> Option<bool> {
         if self.locals[id].kind == DOUBLE
+            && self.locals[id].tag.is_none()
             && let Expr::Binary(op, left, right) = expr
             && op.arithmetic()
             && let Expr::Element(source, indices) = left.as_ref()
@@ -1297,7 +1367,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 return Some(false);
             }
             Stmt::For(id, sequence, body) => self.for_loop(*id, sequence, body)?,
-            Stmt::While(test, body) if self.counted_loop(test.as_ref(), body)? => {}
+            Stmt::While(test, body)
+                if !self.tagged && self.counted_loop(test.as_ref(), body)? => {}
             Stmt::While(condition, body) => self.general_while(condition.as_ref(), body)?,
         }
         self.single_span = parent;

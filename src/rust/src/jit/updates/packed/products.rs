@@ -408,7 +408,7 @@ impl Emitter<'_, '_> {
                     self.b
                         .ins()
                         .load(crate::jit::F64, crate::jit::MEM, bindings, (8 * id) as i32);
-                self.assign(id, &[], crate::jit::Number(value, kind))?;
+                self.assign(id, &[], crate::jit::Number::fixed(value, kind))?;
             }
         } else if let Some(s) = acc {
             let row = self.b.ins().iadd_imm_s(bottom, -1);
