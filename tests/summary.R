@@ -60,6 +60,48 @@ stopifnot(identical(lines[3:8], c("     R  if (length(x))",
                                  "     R    return",
                                  "Native    x * 2")))
 
+# The placement of length(y) changes which value of y it reads.
+outside <- accelerate(function(x) {
+    y <- x
+    y <- {
+        z <- rev(x)
+        sum(z)
+    }
+    length(y)
+})
+inside <- accelerate(function(x) {
+    y <- x
+    y <- {
+        z <- rev(x)
+        sum(z)
+        length(y)
+    }
+})
+lines <- capture.output(print(summary(outside)))
+stopifnot(identical(lines[3:8], c("     R  y <- x",
+                                 "     R  y <- {",
+                                 "     R    z <- rev(x)",
+                                 "     R    sum(z)",
+                                 "        }",
+                                 "     R  length(y)")),
+          identical(report(outside, "fallback")$depth, c(0L, 0L, 1L, 1L, 0L, 0L)),
+          identical(report(inside, "fallback")$depth, c(0L, 0L, 1L, 1L, 1L, 0L)),
+          identical(outside(1:3), 1L), identical(inside(1:3), 3L))
+blocks <- accelerate(function(x) {
+    return({
+        y <- {
+            z <- rev(x)
+            z * 2
+        }
+        sum(y)
+    })
+})
+parts <- report(blocks, "partial")
+stopifnot(identical(parts$plan, c("R", "R", "R", "Native", "", "R", "")),
+          identical(parts$code, c("return({", "y <- {", "z <- rev(x)", "z * 2", "}", "sum(y)", "})")),
+          identical(parts$depth, c(0L, 1L, 2L, 2L, 1L, 1L, 0L)),
+          identical(blocks(1:3), 12))
+
 plain <- function(x = stop("unused")) sum(x)
 attr(plain, "label") <- "total"
 total <- accelerate(plain)

@@ -4,7 +4,7 @@
 #' @export
 summary.accelerate <- function(object, ...) {
     parts <- plan_parts(body(object))
-    native <- parts$plan == "Native"
+    native <- parts$plan[nzchar(parts$plan)] == "Native"
     coverage <- if (all(native)) "full" else if (any(native)) "partial" else "fallback"
     structure(list(coverage = coverage, parts = parts), class = "summary.accelerate")
 }
@@ -83,8 +83,16 @@ plan_dispatcher <- function(head) {
     NULL
 }
 
+is_block <- function(expr, nonempty = FALSE) {
+    if (!is.call(expr)) return(FALSE)
+    if (is.object(expr)) expr <- unclass(expr)
+    if (nonempty && length(expr) == 1L) return(FALSE)
+    head <- expr[[1L]]
+    identical(head, base::`{`) || identical(head, quote(`{`))
+}
+
 plan_parts <- function(expr, depth = 0L) {
-    part <- function(code) data.frame(plan = "R", code, note = "", depth)
+    part <- function(code, plan = "R") data.frame(plan, code, note = "", depth)
     if (!is.call(expr)) return(part(plan_code(expr)))
     if (is.object(expr)) expr <- unclass(expr)
     head <- expr[[1L]]
@@ -97,7 +105,7 @@ plan_parts <- function(expr, depth = 0L) {
     # The rewriter visits every argument after the test, including extra
     # arguments supplied to an ordinary function named `if`.
     extra <- identical(head, quote(`if`)) && length(expr) > 4L
-    if (extra || identical(head, base::`{`) || identical(head, quote(`{`))) {
+    if (extra || is_block(expr)) {
         if (length(expr) == 1L) return(part("{}"))
         # Tags on generated statements must never become arguments to rbind().
         statements <- unname(as.list(expr)[-1L])
@@ -131,14 +139,22 @@ plan_parts <- function(expr, depth = 0L) {
     }
     if ((op %in% c("<-", "=") && length(expr) == 3L && is.symbol(expr[[2L]])) ||
         (op == "return" && length(expr) == 2L)) {
-        # The value belongs to the same statement, even when its plan differs.
-        value <- plan_parts(expr[[length(expr)]], depth)
+        label <- if (op == "return") "return" else paste(plan_code(expr[[2L]]), op)
+        value_pos <- length(expr)
+        # Keep the end of a block value distinct from the following statement.
+        # A closing delimiter carries no evaluation plan.
+        if (is_block(expr[[value_pos]], nonempty = TRUE)) {
+            opening <- if (op == "return") "return({" else paste(label, "{")
+            closing <- if (op == "return") "})" else "}"
+            value <- plan_parts(expr[[value_pos]], depth + 1L)
+            return(rbind(part(opening), value, part(closing, "")))
+        }
+        value <- plan_parts(expr[[value_pos]], depth)
         if (nrow(value) == 1L && value$plan == "R") {
             value$code <- if (op == "return") paste0("return(", value$code, ")") else
-                paste(plan_code(expr[[2L]]), op, value$code)
+                paste(label, value$code)
             return(value)
         }
-        label <- if (op == "return") "return" else paste(plan_code(expr[[2L]]), op)
         return(rbind(part(label), value))
     }
     part(plan_code(expr))

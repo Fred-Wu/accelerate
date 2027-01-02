@@ -46,7 +46,9 @@ A \code{summary.accelerate} list with two components.
 \item{coverage}{One of \code{"full"}, \code{"partial"} or \code{"fallback"}.}
 \item{parts}{A data frame with the planned evaluator (\code{plan}),
 source text (\code{code}), any additional explanation (\code{note})
-and indentation level (\code{depth}).}
+and indentation level (\code{depth}). Blocks used as assignment or return
+values retain their braces. A closing delimiter has an empty \code{plan}
+and does not affect coverage.}
 The print method returns this list invisibly.
 }
 \examples{
